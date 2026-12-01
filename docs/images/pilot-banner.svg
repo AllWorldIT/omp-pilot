@@ -1,0 +1,43 @@
+<!-- Copyright 2026, AllWorldIT
+     SPDX-License-Identifier: MIT -->
+
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="240" viewBox="0 0 1160 240" role="img" aria-labelledby="banner-title">
+<title id="banner-title">Put OMP in the pilot seat!</title>
+<defs>
+  <clipPath id="frame"><rect x=".5" y=".5" width="1159" height="239" rx="18"/></clipPath>
+  <linearGradient id="sky" x2="1" y2=".65">
+    <stop stop-color="#2A202A"/><stop offset="1" stop-color="#1B141F"/>
+  </linearGradient>
+  <radialGradient id="glow">
+    <stop stop-color="#734D58" stop-opacity=".52"/><stop offset="1" stop-color="#734D58" stop-opacity="0"/>
+  </radialGradient>
+  <pattern id="grid" x="668" y="29" width="24" height="24" patternUnits="userSpaceOnUse">
+    <circle cx="1" cy="1" r="1" fill="#846677" opacity=".45"/>
+  </pattern>
+  <linearGradient id="course" gradientUnits="userSpaceOnUse" x1="669" x2="1015">
+    <stop stop-color="#AE879C"/><stop offset="1" stop-color="#FFBA85"/>
+  </linearGradient>
+</defs>
+<g clip-path="url(#frame)">
+  <rect width="1160" height="240" fill="url(#sky)"/>
+  <ellipse cx="1008" cy="96" rx="330" ry="196" fill="url(#glow)"/>
+  <rect x="668" y="29" width="442" height="182" fill="url(#grid)"/>
+  <g fill="none" stroke="#6D505D">
+    <circle cx="1015" cy="90" r="49"/>
+    <circle cx="1015" cy="90" r="65" stroke-dasharray="2 6"/>
+    <path d="M669 180H723C765 180 777 204 821 204H951Q1015 204 1015 140V90"
+          stroke-dasharray="4 6" stroke-linecap="round"/>
+  </g>
+  <path d="M669 180H736C772 180 793 170 825 150L895 106Q920 90 951 90H1015"
+        fill="none" stroke="url(#course)" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="669" cy="180" r="5" fill="#2A202A" stroke="#AE879C" stroke-width="2"/>
+  <circle cx="825" cy="150" r="4" fill="#2A202A" stroke="#FFBA85" stroke-width="2"/>
+  <circle cx="1015" cy="90" r="32" fill="#2A202A" stroke="#FFBA85" stroke-width="1.5"/>
+  <path d="M12 4 21 18.5 15.5 16 12 10 8.5 16 3 18.5Z M12 14.5 14.5 19 12 21 9.5 19Z" fill="#FFBA85" transform="translate(985 60) scale(2.5)"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="56" font-weight="700" letter-spacing="-1.25">
+    <text x="58" y="109" fill="#FFF1EA">Put OMP in the</text>
+    <text x="58" y="175" fill="#FFBA85">pilot seat!</text>
+  </g>
+</g>
+<rect x=".5" y=".5" width="1159" height="239" rx="18" fill="none" stroke="#6D505D"/>
+</svg>

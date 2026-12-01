@@ -1,0 +1,10 @@
+.dev/
+*.code-workspace
+node_modules/
+out/
+dist/
+.test-out/
+.vscode-test/
+.dev-state/
+*.vsix
+npm-debug.log*

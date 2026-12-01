@@ -1,0 +1,456 @@
+// Copyright 2026, AllWorldIT
+// SPDX-License-Identifier: MIT
+
+import * as assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as vscode from "vscode";
+import { gitOk, readWorktreeInfo } from "../../../src/ext/worktree-git";
+import { type SessionMeta, sessionDir } from "../../../src/shared/protocol";
+import { recordedRestorePlatformSupported } from "../../../src/shared/review-platform";
+import { DevTools } from "./history-probe";
+import { HostClient, env, pidAlive, readMeta, sessionIds, waitFor } from "./util";
+import { Workbench } from "./workbench";
+
+const workspace = env("OMP_E2E_WORKSPACE");
+const sessionHeader = '.pane-header:has([aria-label="Sessions actions"])';
+const sessionTree = '.customview-tree [role="tree"][aria-label="Sessions"]';
+const sessionLabels = `${sessionTree} [role="treeitem"] .monaco-icon-name-container`;
+const title = "Native worktree menu fixture";
+const projectSession = "Native worktree main checkout fixture";
+const projectBase = "native-worktree-base";
+const pilotBranch = "omp/native-worktree-menu-fixture";
+const parallelReply = "parallel-worktree-fixture";
+const parallelTask = `echo ${parallelReply}`;
+const newWorktreeAction = "New Session in Git Worktree…";
+const bestOfNAction = "Best-of-N: Same Task in Parallel Worktrees…";
+const linkedBranch = "native-worktree-change";
+const trackedFile = "worktree-example.txt";
+const baseText = ["original contents", ""].join("\n");
+const changedText = ["changes from the worktree", ""].join("\n");
+const removeTitle = `Remove "${title}" and its worktree?`;
+
+function isFixtureTitle(label: string): boolean {
+	return label === title || label.startsWith(`${parallelTask} #`);
+}
+
+function fixtureTabs(root: string): vscode.Tab[] {
+	return vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => {
+		const input = tab.input;
+		return (input instanceof vscode.TabInputWebview && isFixtureTitle(tab.label))
+			|| (input instanceof vscode.TabInputTextDiff && input.modified.fsPath.startsWith(`${root}${path.sep}`));
+	});
+}
+
+describe("OMP Pilot — Native worktree menus", () => {
+	const settings = [["groupBy", "project"], ["sessionScope", "workspace"], ["panelLocation", "active"]] as const;
+	const originalSettings = new Map<string, unknown>();
+	const global = vscode.ConfigurationTarget.Global;
+	let workbench: Workbench;
+	let fixture: string;
+	let repo: string;
+	let previousSessions: Set<string>;
+	let previousWorkspaceCheckouts: Set<string> | undefined;
+	let stoppedFixtures: string[];
+
+	async function addStoppedSession(label: string, cwd: string): Promise<string> {
+		const id = randomUUID();
+		const dir = sessionDir(id);
+		const now = Date.now();
+		const meta: SessionMeta = {
+			id, title: label, cwd, status: "stopped", pid: 0, socket: path.join(dir, "s.sock"), createdAt: now, updatedAt: now, changedFiles: 0,
+		};
+		stoppedFixtures.push(id);
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta));
+		await vscode.commands.executeCommand("ompPilot.refresh");
+		return id;
+	}
+
+	async function rowMenu(row: string, action: string): Promise<void> {
+		await vscode.commands.executeCommand("ompPilot.sessions.focus");
+		await workbench.waitForNativeControl(sessionLabels, row);
+		await workbench.waitForNativeListSettled(sessionTree);
+		await workbench.useNativeControl(sessionLabels, row, "right");
+		await workbench.chooseNativeMenu(action);
+	}
+
+	async function toolbarMenu(action: string): Promise<void> {
+		await vscode.commands.executeCommand("ompPilot.sessions.focus");
+		await workbench.waitForNativeListSettled(sessionHeader);
+		await workbench.useNativeControl(`${sessionHeader} .codicon-toolbar-more`);
+		await workbench.chooseNativeMenu(action);
+	}
+
+	async function chooseLaunchPlacement(placement: "Sessions toolbar" | "Command Palette" | "Command Center", action: string): Promise<void> {
+		if (placement === "Sessions toolbar") await toolbarMenu(action);
+		else if (placement === "Command Palette") {
+			await vscode.commands.executeCommand("workbench.action.showCommands");
+			await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${action}`);
+		} else {
+			await workbench.pressPilotShortcut("p");
+			await workbench.pickByPlaceholder("omp: search every omp command", action);
+		}
+	}
+
+	async function projectMenu(action: string): Promise<string> {
+		const mainSession = await addStoppedSession(projectSession, repo);
+		await rowMenu(path.basename(repo), action);
+		return mainSession;
+	}
+
+	function launchedSessions(): SessionMeta[] {
+		return sessionIds().filter(id => !previousSessions.has(id) && !stoppedFixtures.includes(id))
+			.map(readMeta).filter((meta): meta is SessionMeta => !!meta && isFixtureTitle(meta.title));
+	}
+
+	function launchedSession(): SessionMeta | undefined {
+		return launchedSessions().find(meta => meta.title === title);
+	}
+
+	async function finishNewWorktree(base: string): Promise<SessionMeta> {
+		const step = (n: number) => `New session in a git worktree (${n}/${recordedRestorePlatformSupported ? 4 : 3})`;
+		await workbench.quickInput(step(1), { text: title });
+		await workbench.pickByPlaceholder("Base branch (Enter = current); or type any branch, tag or commit", base);
+		await workbench.quickInput(step(3), { key: "Enter", focusedItem: "Start working on it" });
+		if (recordedRestorePlatformSupported) await workbench.quickInput(step(4), { key: "Enter", focusedItem: "Review only" });
+		return waitFor("fake OMP to finish the worktree session’s initial prompt", () => {
+			const current = launchedSession();
+			return current?.status === "idle" && current.lastText === title && current.ompPid && current.ompSessionFile ? current : undefined;
+		});
+	}
+
+	async function createFromProjectMenu(base: string) {
+		const mainSession = await projectMenu(newWorktreeAction);
+		return { meta: await finishNewWorktree(base), mainSession };
+	}
+
+	async function commitInSourceControl(checkout: string, baseCommit: string): Promise<void> {
+		const message = "Change the worktree through VS Code Source Control";
+		await gitOk(checkout, ["add", "--", trackedFile]);
+		await vscode.commands.executeCommand("git.openRepository", checkout);
+		try {
+			await vscode.commands.executeCommand("workbench.view.scm");
+			await workbench.commitInSourceControl(path.basename(checkout), message);
+			await waitFor("Source Control commits the staged worktree file", async () => await gitOk(checkout, ["rev-parse", "HEAD"]) !== baseCommit);
+			assert.equal(await gitOk(checkout, ["log", "-1", "--format=%s"]), message);
+			assert.equal(await gitOk(checkout, ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]), trackedFile);
+			assert.equal(await gitOk(repo, ["rev-parse", "HEAD"]), baseCommit);
+		} finally {
+			await vscode.commands.executeCommand("git.close", vscode.Uri.file(checkout));
+		}
+	}
+
+	async function addChangedWorktree(commitFromSourceControl = false) {
+		const checkout = path.join(fixture, "linked-checkout");
+		const baseCommit = await gitOk(repo, ["rev-parse", "HEAD"]);
+		await gitOk(repo, ["worktree", "add", "--quiet", "-b", linkedBranch, checkout]);
+		fs.writeFileSync(path.join(checkout, trackedFile), changedText);
+		if (commitFromSourceControl) await commitInSourceControl(checkout, baseCommit);
+		else await gitOk(checkout, ["commit", "--quiet", "-am", "Change the worktree fixture"]);
+		const branchCommit = await gitOk(checkout, ["rev-parse", "HEAD"]);
+		await addStoppedSession(title, checkout);
+		return { checkout, baseCommit, branchCommit };
+	}
+
+	async function registeredWorktrees(root: string) {
+		const worktrees = await gitOk(root, ["worktree", "list", "--porcelain", "-z"]);
+		return worktrees.split("\0\0").filter(Boolean).map(entry => {
+			const [checkout, head, ref] = entry.split("\0");
+			return {
+				cwd: checkout.slice("worktree ".length),
+				commit: head?.slice("HEAD ".length),
+				branch: ref?.startsWith("branch refs/heads/") ? ref.slice("branch refs/heads/".length) : undefined,
+			};
+		});
+	}
+
+	async function registeredWorktree(branch: string): Promise<boolean> {
+		return (await registeredWorktrees(repo)).some(checkout => checkout.branch === branch);
+	}
+
+	async function advanceProjectMain(): Promise<string> {
+		await gitOk(repo, ["branch", projectBase]);
+		fs.writeFileSync(path.join(repo, trackedFile), changedText);
+		await gitOk(repo, ["commit", "--quiet", "-am", "Advance main beyond the chosen base"]);
+		return gitOk(repo, ["rev-parse", "HEAD"]);
+	}
+
+	async function assertCreatedCheckout(meta: SessionMeta, root: string, branch: string, base: string, baseCommit: string) {
+		const info = readWorktreeInfo(meta.id);
+		assert.ok(info, `worktree metadata for ${meta.title}`);
+		assert.equal(fs.realpathSync(info.mainRoot), fs.realpathSync(root), "the action must target the intended repository");
+		assert.equal(info.worktree, meta.cwd);
+		assert.equal(info.branch, branch);
+		assert.equal(info.base, base);
+		assert.equal(info.baseCommit, baseCommit);
+		assert.notEqual(fs.realpathSync(meta.cwd), fs.realpathSync(root));
+		assert.equal(await gitOk(meta.cwd, ["branch", "--show-current"]), branch);
+		assert.equal(await gitOk(meta.cwd, ["rev-parse", "HEAD"]), baseCommit);
+		const registered = await registeredWorktrees(root);
+		assert.ok(registered.some(checkout => checkout.branch === branch && checkout.commit === baseCommit
+			&& fs.realpathSync(checkout.cwd) === fs.realpathSync(meta.cwd)), `${meta.cwd} must be registered as ${branch} in ${root}`);
+		return info;
+	}
+
+	async function assertRemoved(meta: SessionMeta): Promise<void> {
+		await waitFor("selected session record and linked checkout removed", () => !fs.existsSync(sessionDir(meta.id)) && !fs.existsSync(meta.cwd));
+		assert.equal(await registeredWorktree(pilotBranch), false, "Git must no longer list the removed worktree");
+		assert.equal(pidAlive(meta.pid), false, "the session host must exit");
+		assert.equal(pidAlive(meta.ompPid), false, "fake OMP must exit");
+		await workbench.waitForNativeControl(sessionLabels, title, false);
+	}
+
+	before(async () => {
+		const configuration = vscode.workspace.getConfiguration("ompPilot");
+		for (const [key, value] of settings) {
+			originalSettings.set(key, configuration.inspect(key)?.globalValue);
+			await configuration.update(key, value, global);
+		}
+	});
+
+	after(async () => {
+		const configuration = vscode.workspace.getConfiguration("ompPilot");
+		for (const [key, value] of originalSettings) await configuration.update(key, value, global);
+	});
+
+	beforeEach(async () => {
+		previousWorkspaceCheckouts = undefined;
+		previousSessions = new Set(sessionIds());
+		stoppedFixtures = [];
+		fixture = fs.realpathSync(fs.mkdtempSync(path.join(workspace, "native-worktree-")));
+		repo = path.join(fixture, `${path.basename(fixture)}-repo`);
+		fs.mkdirSync(repo);
+		await gitOk(repo, ["init", "--quiet", "--initial-branch=main"]);
+		await gitOk(repo, ["config", "user.name", "OMP Desktop E2E"]);
+		await gitOk(repo, ["config", "user.email", "e2e@localhost"]);
+		await gitOk(repo, ["config", "commit.gpgsign", "false"]);
+		fs.writeFileSync(path.join(repo, trackedFile), baseText);
+		await gitOk(repo, ["add", "--", trackedFile]);
+		await gitOk(repo, ["commit", "--quiet", "-m", "Initial worktree fixture"]);
+		previousWorkspaceCheckouts = new Set((await registeredWorktrees(workspace)).map(checkout => checkout.cwd));
+		workbench = await Workbench.connect();
+	});
+
+	afterEach(async () => {
+		try {
+			for (const meta of launchedSessions()) {
+				if (meta.status !== "stopped") {
+					const { client } = await HostClient.connect(meta.socket, "e2e-native-worktree-cleanup");
+					client.send({ t: "stop" });
+					client.close();
+				}
+				await waitFor("fixture session host and fake OMP stopped", () => readMeta(meta.id)?.status === "stopped" && !pidAlive(meta.pid) && !pidAlive(meta.ompPid));
+				fs.rmSync(sessionDir(meta.id), { recursive: true, force: true });
+			}
+			// Clear toolbar checkouts even if their Git setup succeeded but OMP did not launch.
+			if (previousWorkspaceCheckouts) {
+				for (const { cwd, branch } of await registeredWorktrees(workspace)) {
+					if (previousWorkspaceCheckouts.has(cwd)) continue;
+					await gitOk(workspace, ["worktree", "remove", cwd]);
+					if (branch) await gitOk(workspace, ["branch", "-d", branch]);
+				}
+			}
+			if (fixture) await vscode.window.tabGroups.close(fixtureTabs(fixture));
+			for (const id of stoppedFixtures) fs.rmSync(sessionDir(id), { recursive: true, force: true });
+			if (fixture) fs.rmSync(fixture, { recursive: true, force: true });
+			await vscode.commands.executeCommand("ompPilot.refresh");
+		} finally {
+			workbench?.close();
+		}
+	});
+
+	for (const placement of ["Sessions toolbar", "Command Palette", "Command Center"] as const) {
+		it(`creates a linked checkout and starts the task from the ${placement}`, async () => {
+			const base = await gitOk(workspace, ["branch", "--show-current"]);
+			const baseCommit = await gitOk(workspace, ["rev-parse", "HEAD"]);
+			await chooseLaunchPlacement(placement, newWorktreeAction);
+			const meta = await finishNewWorktree(base);
+			await assertCreatedCheckout(meta, workspace, pilotBranch, base, baseCommit);
+			assert.equal(await gitOk(workspace, ["rev-parse", "HEAD"]), baseCommit);
+			await waitFor("created worktree chat in an editor tab", () => fixtureTabs(fixture).some(tab => tab.isActive && tab.input instanceof vscode.TabInputWebview));
+		});
+	}
+
+	it("creates a linked checkout from the project menu’s selected base and starts the task", async () => {
+		const baseCommit = await gitOk(repo, ["rev-parse", "HEAD"]);
+		const mainCommit = await advanceProjectMain();
+
+		const { meta } = await createFromProjectMenu(projectBase);
+		await assertCreatedCheckout(meta, repo, pilotBranch, projectBase, baseCommit);
+		assert.equal(await gitOk(repo, ["rev-parse", "HEAD"]), mainCommit);
+		assert.equal(fs.readFileSync(path.join(meta.cwd, trackedFile), "utf8"), baseText);
+		await waitFor("created worktree chat in an editor tab", () => fixtureTabs(fixture).some(tab => tab.isActive && tab.input instanceof vscode.TabInputWebview));
+		await workbench.waitForNativeControl(sessionLabels, title);
+	});
+
+	for (const placement of ["Sessions toolbar", "project row", "Command Palette", "Command Center"] as const) {
+		const fromProject = placement === "project row";
+		it(`runs the same task in two distinct checkouts through Best-of-N from the ${placement}`, async () => {
+			const root = fromProject ? repo : workspace;
+			const base = fromProject ? projectBase : await gitOk(root, ["branch", "--show-current"]);
+			const baseCommit = await gitOk(root, ["rev-parse", "HEAD"]);
+			const mainCommit = fromProject ? await advanceProjectMain() : baseCommit;
+			if (fromProject) await projectMenu(bestOfNAction);
+			else await chooseLaunchPlacement(placement, bestOfNAction);
+			const step = (n: number) => `Best-of-N in git worktrees (${n}/4)`;
+			await workbench.quickInput(step(1), { text: parallelTask });
+			await workbench.quickInput(step(2), { key: "Enter" });
+			await workbench.pickByPlaceholder("How many parallel runs?", "2 runs");
+			await workbench.pickByPlaceholder("Base branch (Enter = current); or type any branch, tag or commit", base);
+			const sessions = await waitFor("both Best-of-N worktrees completed the same prompt", () => {
+				const sessions = launchedSessions();
+				return sessions.length === 2 && sessions.every(meta => meta.status === "idle" && meta.lastText === parallelReply && meta.ompSessionFile) ? sessions : undefined;
+			}, 15_000);
+			sessions.sort((a, b) => a.title.localeCompare(b.title));
+			assert.deepEqual(sessions.map(meta => meta.title), [`${parallelTask} #1`, `${parallelTask} #2`]);
+			assert.notEqual(sessions[0].cwd, sessions[1].cwd);
+			assert.notEqual(sessions[0].ompSessionFile, sessions[1].ompSessionFile);
+			const info = await Promise.all(sessions.map((meta, index) => assertCreatedCheckout(
+				meta, root, `omp/echo-parallel-worktree-fixture-${index + 1}`, base, baseCommit,
+			)));
+			assert.ok(info[0].batch, "the parallel runs must be recorded as a batch");
+			assert.equal(info[0].batch, info[1].batch);
+			for (const meta of sessions) assert.ok(meta.ompSessionFile && fs.existsSync(meta.ompSessionFile), `recorded transcript for ${meta.title}`);
+			assert.equal(await gitOk(root, ["rev-parse", "HEAD"]), mainCommit);
+		});
+	}
+
+	type WorktreeAction = (label: string, picker: string) => Promise<void>;
+
+	async function checkDiff(activate: WorktreeAction, commitFromSourceControl: boolean): Promise<void> {
+		const { checkout } = await addChangedWorktree(commitFromSourceControl);
+		await activate("Compare Worktree Branch with Base", "Compare which worktree session with its base?");
+		await workbench.pickByPlaceholder("Open which diff?", trackedFile);
+
+		const tab = await waitFor("active text diff for the selected worktree file", () => {
+			const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+			return active?.input instanceof vscode.TabInputTextDiff && active.input.modified.fsPath === path.join(checkout, trackedFile) ? active : undefined;
+		});
+		assert.ok(tab.input instanceof vscode.TabInputTextDiff);
+		const original = await vscode.workspace.openTextDocument(tab.input.original);
+		const modified = await vscode.workspace.openTextDocument(tab.input.modified);
+		assert.equal(original.getText(), baseText);
+		assert.equal(modified.getText(), changedText);
+	}
+
+	async function checkOpenFolder(activate: WorktreeAction): Promise<void> {
+		const { checkout } = await addChangedWorktree();
+		const devTools = await DevTools.connect();
+		try {
+			const initial = await devTools.request<{ targetInfos: { targetId: string }[] }>("Target.getTargets");
+			const existing = new Set(initial.targetInfos.map(target => target.targetId));
+			await activate("Open Worktree in New Window", "Open which session's worktree?");
+			const opened = await waitFor("second VS Code window for the selected worktree", async () => {
+				const { targetInfos } = await devTools.request<{ targetInfos: { targetId: string; type: string; url: string; title: string }[] }>("Target.getTargets");
+				return targetInfos.find(target => !existing.has(target.targetId) && target.type === "page" &&
+					target.url.startsWith("vscode-file://") && target.title.includes(path.basename(checkout)));
+			}, 10_000);
+			await devTools.request("Target.closeTarget", { targetId: opened.targetId });
+			await waitFor("worktree window closed without closing the test window", async () => {
+				const { targetInfos } = await devTools.request<{ targetInfos: { targetId: string }[] }>("Target.getTargets");
+				return !targetInfos.some(target => target.targetId === opened.targetId);
+			}, 5_000);
+			await workbench.waitForNativeControl(sessionLabels, title);
+		} finally {
+			devTools.close();
+		}
+	}
+
+	async function checkMerge(activate: WorktreeAction): Promise<void> {
+		const { checkout, baseCommit, branchCommit } = await addChangedWorktree();
+		await activate("Merge Worktree Branch into Main Checkout…", "Merge which worktree session's branch?");
+		await workbench.confirm("Merge", `Merge ${linkedBranch} into main?`);
+
+		const parents = await waitFor("main checkout advances to a merge commit", async () =>
+			await gitOk(repo, ["rev-parse", "HEAD"]) !== baseCommit && gitOk(repo, ["show", "-s", "--format=%P", "HEAD"]));
+		assert.equal(parents, `${baseCommit} ${branchCommit}`);
+		assert.equal(fs.readFileSync(path.join(repo, trackedFile), "utf8"), changedText);
+		assert.equal(await gitOk(checkout, ["rev-parse", "HEAD"]), branchCommit);
+		assert.equal(await registeredWorktree(linkedBranch), true);
+		await workbench.waitForNativeControl(sessionLabels, title);
+	}
+
+	async function checkRemoveKeepingBranch(activate: WorktreeAction): Promise<void> {
+		const { meta, mainSession } = await createFromProjectMenu("main");
+		const originalCommit = await gitOk(repo, ["rev-parse", `refs/heads/${pilotBranch}`]);
+		assert.ok(meta.ompSessionFile && fs.existsSync(meta.ompSessionFile));
+		assert.ok(pidAlive(meta.pid) && pidAlive(meta.ompPid), "the host and fake OMP must be running before removal");
+
+		await activate("Remove Worktree and Session…", "Remove which worktree session?");
+		await workbench.confirm("Remove", removeTitle);
+
+		await assertRemoved(meta);
+		assert.equal(await gitOk(repo, ["rev-parse", `refs/heads/${pilotBranch}`]), originalCommit);
+		assert.ok(fs.existsSync(meta.ompSessionFile));
+		assert.equal(readMeta(mainSession)?.cwd, repo);
+		await workbench.waitForNativeControl(sessionLabels, projectSession);
+	}
+
+	for (const placement of ["Sessions row menu", "Command Palette", "Command Center"] as const) {
+		async function activate(label: string, picker: string): Promise<void> {
+			if (placement === "Sessions row menu") await rowMenu(title, label);
+			else {
+				await chooseLaunchPlacement(placement, label);
+				await workbench.pickByPlaceholder(picker, title);
+			}
+		}
+
+		const commitFromSourceControl = placement === "Sessions row menu";
+		it(`opens the selected worktree file’s diff from the ${placement}${commitFromSourceControl ? " after committing in Source Control" : ""}`, () => checkDiff(activate, commitFromSourceControl));
+		it(`opens the selected worktree in a second VS Code window from the ${placement}`, () => checkOpenFolder(activate));
+		it(`merges the selected worktree branch from the ${placement}`, () => checkMerge(activate));
+		it(`removes the running worktree session from the ${placement} but keeps its branch and transcript`, () => checkRemoveKeepingBranch(activate));
+	}
+
+	it("preserves uncommitted work unless force removal is confirmed", async () => {
+		const { meta } = await createFromProjectMenu("main");
+		const file = path.join(meta.cwd, trackedFile);
+		const mainCommit = await gitOk(repo, ["rev-parse", "HEAD"]);
+		const forceWarning = "Force removal deletes its uncommitted and untracked changes.";
+		const requestRemoval = async () => {
+			await rowMenu(title, "Remove Worktree and Session…");
+			await workbench.confirm("Remove", removeTitle);
+		};
+		fs.writeFileSync(file, changedText);
+
+		await requestRemoval();
+		await workbench.confirm("Cancel", forceWarning);
+		await workbench.waitForNativeControl(".monaco-dialog-box .monaco-button", "Force Remove", false);
+		assert.equal(fs.readFileSync(file, "utf8"), changedText);
+		assert.equal(await registeredWorktree(pilotBranch), true);
+		assert.equal(readMeta(meta.id)?.status, "stopped");
+
+		await requestRemoval();
+		await workbench.confirm("Force Remove", forceWarning);
+
+		await assertRemoved(meta);
+		assert.equal(await gitOk(repo, ["rev-parse", `refs/heads/${pilotBranch}`]), mainCommit);
+	});
+
+	it("deletes the worktree branch only after a separate confirmation", async () => {
+		const { meta } = await createFromProjectMenu("main");
+		const deletionTitle = `Also delete branch ${pilotBranch}?`;
+		const mainCommit = await gitOk(repo, ["rev-parse", "HEAD"]);
+		const requestRemoval = async () => {
+			await rowMenu(title, "Remove Worktree and Session…");
+			await workbench.confirm("Remove and Delete Branch", removeTitle);
+		};
+
+		await requestRemoval();
+		await workbench.confirm("Cancel", deletionTitle);
+		await workbench.waitForNativeControl(".monaco-dialog-box .monaco-button", "Delete Branch", false);
+		assert.equal(await gitOk(repo, ["rev-parse", `refs/heads/${pilotBranch}`]), mainCommit);
+		assert.equal(await registeredWorktree(pilotBranch), true);
+		assert.equal(await gitOk(meta.cwd, ["rev-parse", "HEAD"]), mainCommit, "canceling must leave the actual checkout in place");
+		assert.equal(readMeta(meta.id)?.cwd, meta.cwd);
+
+		await requestRemoval();
+		await workbench.confirm("Delete Branch", deletionTitle);
+
+		await assertRemoved(meta);
+		assert.equal(await gitOk(repo, ["for-each-ref", "--format=%(refname)", `refs/heads/${pilotBranch}`]), "");
+		assert.equal(await gitOk(repo, ["rev-parse", "HEAD"]), mainCommit);
+	});
+});

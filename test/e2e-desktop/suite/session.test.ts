@@ -1,0 +1,2326 @@
+// Copyright 2026, AllWorldIT
+// SPDX-License-Identifier: MIT
+
+// Runs inside a local desktop VS Code extension host (Electron), with omp.path → test/fake-omp.mjs.
+import * as assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { gzipSync } from "node:zlib";
+import * as vscode from "vscode";
+import { gitOk } from "../../../src/ext/worktree-git";
+import { ReviewJournal } from "../../../src/host/review-journal";
+import { HOST_PROTOCOL_VERSION, type OmpFrame, type SessionMeta, sessionDir } from "../../../src/shared/protocol";
+import { recordedRestorePlatformSupported } from "../../../src/shared/review-platform";
+import { TRANSCRIPT_PAGE_SIZE } from "../../../src/shared/transcript-page";
+import { type ChatProbe, DevTools } from "./history-probe";
+import { HostClient, ancestors, env, hostPids, joinEditorGroups, pidAlive, procStat, readChanges, readMeta, readQueue, sessionIds, waitFor } from "./util";
+import { Workbench } from "./workbench";
+
+const EXTENSION_ID = "allworldit.omp-pilot";
+const workspace = env("OMP_E2E_WORKSPACE");
+const stateFile = env("OMP_E2E_STATE");
+const fakeLog = env("FAKE_OMP_LOG");
+const helloFile = path.join(workspace, "hello.txt");
+const existingFile = path.join(workspace, "existing.txt");
+
+// Native v19 gzip blob keys (base-36 byte length and Bun.hash), fixed for this fixture.
+const reviewBefore = "heading\none old\none returned\nseparator one\ntwo old\nseparator two\nthree old\nfooter\n";
+const reviewAfter = "heading\none new\nseparator one\ntwo new\nseparator two\nthree new\nfooter\n";
+
+function writeNativeReviewFixture(sessionFile: string, file: string): void {
+	const artifacts = sessionFile.slice(0, -".jsonl".length);
+	const before = "2a-36co5z6ntc5eq";
+	const after = "1x-1xf15ir3vaocy";
+	fs.mkdirSync(path.join(artifacts, "blobs"), { recursive: true });
+	fs.writeFileSync(path.join(artifacts, "blobs", before), gzipSync(reviewBefore));
+	fs.writeFileSync(path.join(artifacts, "blobs", after), gzipSync(reviewAfter));
+	fs.writeFileSync(file, reviewAfter, { flag: "wx" });
+	const pending = path.join(artifacts, "changes.pending");
+	fs.writeFileSync(pending, `${JSON.stringify({ type: "change", path: file, before, after, tool: "edit", agent: "root", at: Date.now() })}\n`);
+	fs.renameSync(pending, path.join(artifacts, "changes.jsonl"));
+}
+
+async function assertActiveSnapshotDiff(file: string, title: RegExp, expected: [string, string], labels: [string, string]): Promise<void> {
+	const tab = await waitFor(`active native diff ${title}`, () => {
+		const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+		return active?.input instanceof vscode.TabInputTextDiff && title.test(active.label) ? active : undefined;
+	});
+	assert.ok(tab.input instanceof vscode.TabInputTextDiff);
+	const sides = [tab.input.original, tab.input.modified];
+	for (const [index, uri] of sides.entries()) {
+		assert.equal(uri.scheme, "omp-pilot-snapshot");
+		assert.equal(uri.path, vscode.Uri.file(file).path);
+		assert.equal(new URLSearchParams(uri.query).get("l"), labels[index]);
+		assert.equal((await vscode.workspace.openTextDocument(uri)).getText(), expected[index]);
+	}
+}
+
+/** The session host must not be a descendant of this (extension host) process and must lead its own session. */
+function assertDetached(pid: number): void {
+	const st = procStat(pid);
+	assert.ok(st, `no process ${pid} for the host`);
+	assert.notEqual(st.ppid, process.pid, "host's parent is the extension host");
+	const chain = ancestors(pid);
+	assert.ok(!chain.includes(process.pid), `extension host ${process.pid} is an ancestor of host ${pid}: ${chain.join(" → ")}`);
+	assert.ok(st.sessionLeader, "host is not a session leader (not setsid'd)");
+}
+
+function fakeArgvs(): string[][] {
+	return fs
+		.readFileSync(fakeLog, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.map(l => JSON.parse(l) as { kind: string; argv?: string[] })
+		.filter(e => e.kind === "argv")
+		.map(e => e.argv ?? []);
+}
+
+function fakeUiResponses(...ids: string[]): unknown[] {
+	return fs.readFileSync(fakeLog, "utf8").split("\n").filter(Boolean).flatMap(line => {
+		const entry: unknown = JSON.parse(line);
+		if (!entry || typeof entry !== "object" || !("cmd" in entry)) return [];
+		const cmd = entry.cmd;
+		return cmd && typeof cmd === "object" && "type" in cmd && cmd.type === "extension_ui_response"
+			&& "id" in cmd && typeof cmd.id === "string" && ids.includes(cmd.id) ? [cmd] : [];
+	});
+}
+
+/** Runs `ompPilot.tasks.add` with the input box answered by `text`; returns the options it was shown with. */
+async function addTask(arg: unknown, text: string): Promise<vscode.InputBoxOptions | undefined> {
+	const win = vscode.window as unknown as Record<string, unknown>;
+	const original = win.showInputBox;
+	let asked: vscode.InputBoxOptions | undefined;
+	win.showInputBox = async (options?: vscode.InputBoxOptions) => {
+		asked = options;
+		return text;
+	};
+	try {
+		await vscode.commands.executeCommand("ompPilot.tasks.add", arg);
+	} finally {
+		win.showInputBox = original;
+	}
+	return asked;
+}
+
+/** "title:status" per task, in queue order. */
+function queueState(id: string): string | undefined {
+	return readQueue(id)
+		?.tasks.map(t => `${t.title}:${t.status}`)
+		.join(",");
+}
+
+
+describe("OMP Pilot — local desktop extension host", () => {
+	let id = "";
+	let hostPid = 0;
+	let ompPid = 0;
+	let preexistingSessions: Set<string>;
+
+	before(async function () {
+		preexistingSessions = new Set(sessionIds());
+		const ext = vscode.extensions.getExtension(EXTENSION_ID);
+		assert.ok(ext, `${EXTENSION_ID} not loaded`);
+		await ext.activate();
+	});
+
+	it("activates in a local Electron extension host", () => {
+		const ext = vscode.extensions.getExtension(EXTENSION_ID);
+		assert.ok(ext?.isActive);
+		assert.equal(vscode.env.remoteName, undefined, "expected a local (non-remote) window");
+		// Local window: extensions run where the UI runs, regardless of the manifest's "workspace" kind.
+		assert.equal(ext.extensionKind, vscode.ExtensionKind.UI);
+		assert.ok(process.versions.electron, "extension host is not Electron");
+		assert.equal(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath, workspace);
+		assert.ok(vscode.workspace.getConfiguration("ompPilot").get<string>("path")?.endsWith("fake-omp.mjs"));
+	});
+
+	it("registers every contributed command", async () => {
+		const ext = vscode.extensions.getExtension(EXTENSION_ID);
+		const contributed = (ext?.packageJSON.contributes.commands as { command: string }[]).map(c => c.command);
+		for (const c of [
+			"ompPilot.newSession",
+			"ompPilot.openSession",
+			"ompPilot.stopSession",
+			"ompPilot.resumeSession",
+			"ompPilot.reviewChanges",
+			"ompPilot.addToChat",
+			"ompPilot.reviewRecordedChanges",
+			"ompPilot.openInSidebar",
+			"ompPilot.scm.review",
+			"ompPilot.tasks.add",
+			"ompPilot.tasks.start",
+			"ompPilot.tasks.pause",
+			"ompPilot.tasks.markDone",
+			"ompPilot.tasks.markPending",
+			"ompPilot.tasks.skip",
+			"ompPilot.tasks.moveUp",
+			"ompPilot.tasks.moveDown",
+			"ompPilot.tasks.delete",
+		]) {
+			assert.ok(contributed.includes(c), `${c} not contributed`);
+		}
+		const registered = new Set(await vscode.commands.getCommands(true));
+		for (const c of ["ompPilot.startProtocolCapture", "ompPilot.stopProtocolCapture", "ompPilot.exportHtml", "ompPilot.importClaude", "ompPilot.importCodex"]) {
+			assert.ok(!contributed.includes(c), `${c} is still contributed`);
+			assert.ok(!registered.has(c), `${c} is still registered`);
+		}
+		const missing = contributed.filter(c => !registered.has(c));
+		assert.deepEqual(missing, [], `contributed but not registered: ${missing.join(", ")}`);
+	});
+
+	it("ompPilot.newSession starts a double-forked host that reaches idle", async function () {
+		this.timeout(40_000);
+		const before = new Set(sessionIds());
+		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		id = await waitFor("new session dir", () => sessionIds().find(s => !before.has(s)), 20_000);
+		await waitFor("new session: meta idle", () => readMeta(id)?.status === "idle");
+		const meta = readMeta(id);
+		assert.ok(meta);
+		assert.equal(meta.cwd, workspace);
+		// sun_path holds ~104 bytes: a deep state dir (macOS's /var/folders/… temp) uses a short tmp path.
+		const preferred = path.join(sessionDir(id), "s.sock");
+		assert.equal(meta.socket, Buffer.byteLength(preferred) < 100 ? preferred : path.join(os.tmpdir(), `ompv-${process.getuid?.() ?? "u"}`, `${id}.sock`));
+		assert.ok(fs.existsSync(meta.socket), "socket missing");
+		hostPid = meta.pid;
+		ompPid = meta.ompPid ?? 0;
+		assert.ok(pidAlive(hostPid), `host ${hostPid} not alive`);
+		assert.ok(pidAlive(ompPid), `omp ${ompPid} not alive`);
+		assertDetached(hostPid);
+		assert.equal(procStat(ompPid)?.ppid, hostPid, "omp is not a child of the session host");
+		const argv = fakeArgvs().at(-1) ?? [];
+		assert.deepEqual(argv.slice(0, 4), ["--mode", "rpc-ui", "--cwd", workspace]);
+		await waitFor(
+			"chat panel tab",
+			() => vscode.window.tabGroups.all.some(g => g.tabs.some(t => t.input instanceof vscode.TabInputWebview && t.input.viewType.endsWith("ompPilot.chat"))),
+			10_000,
+		);
+	});
+
+	it("logs OMP traffic at inherited and direct Trace while retaining Info tool registration", async function () {
+		this.timeout(90_000);
+		const logPath = env("OMP_E2E_PILOT_LOG");
+		const logLines = () => fs.readFileSync(logPath, "utf8").split(/\r?\n/);
+		const trace = (sessionId: string, lines = logLines()) => {
+			const prefix = `[trace] [${sessionId}] `;
+			return lines.flatMap((line, lineIndex) => {
+				const index = line.indexOf(prefix);
+				if (index < 0) return [];
+				const match = /^(send|recv) (\{.*\})$/u.exec(line.slice(index + prefix.length));
+				return match ? [{ direction: match[1], frame: JSON.parse(match[2]) as OmpFrame, lineIndex }] : [];
+			});
+		};
+		const sessions = new Map<string, vscode.Tab | undefined>();
+		const launch = async () => {
+			const before = new Set(sessionIds());
+			const tabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
+			await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+			const session = await waitFor("new Trace test session", () => sessionIds().find(id => !before.has(id)));
+			sessions.set(session, undefined);
+			const tab = await waitFor("new Trace test chat", () => vscode.window.tabGroups.all.flatMap(group => group.tabs).find(t =>
+				!tabs.has(t) && t.input instanceof vscode.TabInputWebview && t.input.viewType.endsWith("ompPilot.chat")));
+			sessions.set(session, tab);
+			return waitFor("idle session with acknowledged permissions", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+		};
+		const workbench = await Workbench.connect();
+		let observer: HostClient | undefined;
+		const pickerEditor = vscode.Uri.file(existingFile);
+		const pickerEditorTabs = () => vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
+			tab.input instanceof vscode.TabInputText && tab.input.uri.fsPath === pickerEditor.fsPath);
+		const originalEditorTabs = new Set(pickerEditorTabs());
+		const setLogLevel = async (level: "Trace" | "Info", channel?: "OMP Pilot") => {
+			// A late initial snapshot can focus a chat in another editor group even
+			// after showTextDocument resolves. Close these test chats before the picker.
+			for (const [id, tab] of sessions) {
+				if (!tab) continue;
+				await vscode.window.tabGroups.close(tab);
+				sessions.set(id, undefined);
+			}
+			await vscode.window.showTextDocument(pickerEditor, { preview: false });
+			const selection = vscode.commands.executeCommand("workbench.action.setLogLevel");
+			// Both stages offer log levels. Accept only in the picker for the intended scope.
+			if (channel) await workbench.pickByPlaceholder("Set Log Level", channel, true);
+			await workbench.pickByPlaceholder(channel ? `${channel}: Select log level` : "Set Log Level", level, true);
+			await selection;
+			if (!channel) await waitFor(`window log level ${level}`, () => vscode.env.logLevel === vscode.LogLevel[level]);
+		};
+		try {
+			const meta = await launch();
+			const { client } = await HostClient.connect(meta.socket, "e2e-tool-registration");
+			observer = client;
+			const emitToolChange = (id: string, message: string) => client.send({
+				t: "rpc", cmd: { id, type: "test_emit", frames: [{ type: "notice", source: "toolCommands", level: "info", message }] },
+			});
+			const toolTraffic = (message: string, lines?: string[]) => trace(meta.id, lines).filter(({ frame }) =>
+				(frame.type === "notice" && frame.message === message) ||
+				(frame.type === "test_emit" && Array.isArray(frame.frames) && JSON.stringify(frame.frames).includes(JSON.stringify(message))));
+			const registrationOutput = async (id: string, names: string, info: string) => {
+				const message = `Tool commands: added ${names}`;
+				emitToolChange(id, message);
+				// The Info line follows both raw frames on the same log, if captured.
+				const lines = await waitFor(`OMP Pilot Info output: ${info}`, () => {
+					const lines = logLines();
+					return lines.some(line => line.includes(`[info] [${meta.id}] `) && line.endsWith(` ${info}`)) ? lines : undefined;
+				});
+				return { message, directions: toolTraffic(message, lines).map(({ direction }) => direction) };
+			};
+			const checkRegistration = async (id: string, names: string, info: string, captured: boolean) => {
+				const { message, directions } = await registrationOutput(id, names, info);
+				assert.deepEqual(directions, captured ? ["send", "recv"] : [], message);
+				return message;
+			};
+			let probeSequence = 0;
+			const waitForCapture = async (enabled: boolean) => {
+				// Picker completion does not fence the extension's channel update or the host's
+				// subscription on a different socket. Use fresh probes, not the test registrations.
+				await waitFor(`OMP Pilot Trace ${enabled ? "enabled" : "disabled"}`, async () => {
+					const probe = ++probeSequence;
+					const { directions } = await registrationOutput(`trace-probe-${probe}`, `mcp__vscode_trace_probe_${probe}`, `1 VS Code tool added: VS Code trace probe ${probe}`);
+					return directions.join(",") === (enabled ? "send,recv" : "");
+				});
+			};
+			await workbench.waitForQuietToolRegistration();
+			const beforeTrace = await checkRegistration("before-trace", "mcp__vscode_diagnostics", "1 VS Code tool added: Show diagnostics", false);
+
+			await setLogLevel("Trace"); // The OMP Pilot channel inherits the window's level.
+			await waitForCapture(true);
+			const launched = await launch();
+			// Identify the first get_state on OMP's stdin, not a later request from the opened chat.
+			const startupRequest = fs.readFileSync(fakeLog, "utf8").split("\n").filter(Boolean)
+				.map(line => JSON.parse(line) as { kind: string; pid: number; cmd?: OmpFrame })
+				.find(entry => entry.kind === "cmd" && entry.pid === launched.ompPid && entry.cmd?.type === "get_state")?.cmd;
+			assert.ok(startupRequest && typeof startupRequest.id === "string", "OMP did not receive a startup get_state call");
+			const startup = await waitFor("startup get_state response in OMP Pilot Trace", () => {
+				const lines = logLines();
+				const traffic = trace(launched.id, lines);
+				const response = traffic.find(({ direction, frame }) => direction === "recv" && frame.type === "response" &&
+					frame.command === "get_state" && frame.id === startupRequest.id && frame.success === true);
+				return response && { lines, traffic, response };
+			});
+			const ready = startup.traffic.filter(({ direction, frame }) => direction === "recv" && frame.type === "ready");
+			const sent = startup.traffic.filter(({ direction, frame }) => direction === "send" && frame.type === "get_state" && frame.id === startupRequest.id);
+			const snapshot = startup.lines.findIndex(line => line.includes(`[trace] [${launched.id}] Snapshot parsed in `));
+			assert.equal(ready.length, 1);
+			assert.deepEqual(sent.map(({ frame }) => frame), [startupRequest]);
+			assert.ok(snapshot >= 0 && snapshot < ready[0].lineIndex, "startup trace must follow the snapshot");
+			assert.ok(ready[0].lineIndex < sent[0].lineIndex && sent[0].lineIndex < startup.response.lineIndex, "startup call and response must be ordered");
+			await checkRegistration("inherited-trace", "mcp__vscode_implementations", "1 VS Code tool added: Find implementations", true);
+			assert.ok(!trace(meta.id).some(({ frame }) => frame.type === "ready"), "enabling Trace on an existing session must not replay startup");
+
+			await setLogLevel("Info", "OMP Pilot"); // Direct Info overrides window Trace.
+			await waitForCapture(false);
+			assert.equal(vscode.env.logLevel, vscode.LogLevel.Trace, "direct Info must not change the window log level");
+			const whileDisabled = await checkRegistration("trace-disabled", "mcp__vscode_hover", "1 VS Code tool added: Show hover information", false);
+			await setLogLevel("Info");
+			await setLogLevel("Trace", "OMP Pilot");
+			await waitForCapture(true);
+			assert.equal(vscode.env.logLevel, vscode.LogLevel.Info, "direct Trace must not change the window log level");
+			await checkRegistration("direct-trace", "mcp__vscode_signature_help", "1 VS Code tool added: Show signature help", true);
+			assert.deepEqual(toolTraffic(beforeTrace), [], "Trace must not backfill traffic from before it was enabled");
+			assert.deepEqual(toolTraffic(whileDisabled), [], "Trace must not backfill traffic from when it was disabled");
+
+			await vscode.commands.executeCommand("ompPilot.openSession", meta.id);
+			await workbench.waitForQuietToolRegistration();
+			emitToolChange("mixed-registration", "Tool commands: added mcp__vscode_references, mcp__example_status");
+			await workbench.expandToolRegistration();
+		} finally {
+			observer?.close();
+			try {
+				for (const [id, tab] of sessions) {
+					if (tab) await vscode.window.tabGroups.close(tab);
+					await vscode.commands.executeCommand("ompPilot.stopSession", id);
+					await waitFor("Trace test session host and OMP exited", () => {
+						const current = readMeta(id);
+						return current?.status === "stopped" && !pidAlive(current.pid) && !pidAlive(current.ompPid);
+					}, 15_000);
+				}
+				if (vscode.env.logLevel !== vscode.LogLevel.Info) await setLogLevel("Info");
+				await setLogLevel("Info", "OMP Pilot");
+				await vscode.commands.executeCommand("workbench.action.closePanel");
+			} finally {
+				await vscode.window.tabGroups.close(pickerEditorTabs().filter(tab => !originalEditorTabs.has(tab)));
+				workbench.close();
+			}
+		}
+	});
+
+	it("runs a prompt over the socket, shows the broad chat Cost separately from /cost, and records the file change", async function () {
+		this.timeout(60_000);
+		const meta = readMeta(id);
+		assert.ok(meta);
+		const { client, snapshot } = await HostClient.connect(meta.socket, "e2e-desktop");
+		let workbench: Workbench | undefined;
+		try {
+			assert.equal(snapshot.meta.id, id);
+			assert.equal(snapshot.meta.status, "idle");
+			workbench = await Workbench.connect();
+			await workbench.waitForSessionCost(0);
+			// Use a visible per-assistant price for the tool call and final answer; the fixture's default is sub-cent.
+			const testAssistantCost = 0.068;
+			// A title-side model call is billed in the transcript but excluded from native active-message stats.
+			const sideCost = 0.23;
+			assert.ok(snapshot.meta.ompSessionFile);
+			fs.appendFileSync(snapshot.meta.ompSessionFile, `${JSON.stringify({
+				type: "model_usage", purpose: "title", provider: "test", model: "title-model", timestamp: new Date().toISOString(),
+				usage: { input: 90, output: 10, totalTokens: 100, cost: { total: sideCost } },
+			})}\n`);
+			client.send({ t: "rpc", cmd: { id: "p1", type: "prompt", message: "write hello.txt hi", testAssistantCost } });
+			const change = await client.next("change broadcast", m => m.t === "change");
+			assert.equal(change.t === "change" && change.change.files[0]?.path, helloFile);
+			await waitFor("hello.txt written", () => fs.existsSync(helloFile) && fs.readFileSync(helloFile, "utf8") === "hi\n");
+			const nativeCost = 2 * testAssistantCost;
+			const estimate = nativeCost + sideCost;
+			await client.next("idle meta with the broad estimated cost", m => m.t === "meta" && m.meta.status === "idle" && m.meta.cost?.toFixed(4) === estimate.toFixed(4));
+			await workbench.waitForSessionCost(estimate);
+			await workbench.showSessionStats();
+			await workbench.waitForSessionCost(estimate, nativeCost);
+
+			client.send({ t: "rpc", cmd: { id: "p2", type: "prompt", message: "edit existing.txt original => changed" } });
+			await waitFor("existing.txt edited", () => fs.readFileSync(existingFile, "utf8") === "changed line\n");
+			await client.next("idle meta after edit", m => m.t === "meta" && m.meta.status === "idle");
+		} finally {
+			workbench?.close();
+			client.close();
+		}
+
+		const changes = await waitFor("two changes.jsonl entries", () => {
+			const c = readChanges(id);
+			return c.length >= 2 ? c : undefined;
+		});
+		const created = changes.find(c => c.files.some(f => f.path === helloFile));
+		assert.ok(created, "no change entry for hello.txt");
+		assert.equal(created.toolName, "write");
+		assert.deepEqual(
+			created.files.map(f => ({ path: f.path, op: f.op, before: f.before })),
+			[{ path: helloFile, op: "create", before: null }],
+		);
+		assert.ok(created.files[0].after && fs.existsSync(path.join(sessionDir(id), "blobs", created.files[0].after)), "after blob missing");
+		const edited = changes.find(c => c.files.some(f => f.path === existingFile));
+		assert.ok(edited, "no change entry for existing.txt");
+		assert.equal(edited.files[0].op, "update");
+		const beforeBlob = edited.files[0].before;
+		assert.ok(beforeBlob);
+		assert.equal(fs.readFileSync(path.join(sessionDir(id), "blobs", beforeBlob), "utf8"), "original line\n");
+		await waitFor("meta.changedFiles == 2 and title from first prompt", () => {
+			const m = readMeta(id);
+			return m?.changedFiles === 2 && m.title === "write hello.txt hi";
+		});
+	});
+
+	it("keeps running async task details and recovers a pinned row without child lifecycle", async function () {
+		this.timeout(35_000);
+		const previous = new Set(sessionIds());
+		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		const session = await waitFor("new async task card session", () => sessionIds().find(id => !previous.has(id)));
+		let client: HostClient | undefined;
+		let workbench: Workbench | undefined;
+		try {
+			const meta = await waitFor("async task card session ready", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			({ client } = await HostClient.connect(meta.socket, "e2e-async-task-cards"));
+			await vscode.commands.executeCommand("ompPilot.openSession", session);
+			workbench = await Workbench.connect();
+			await workbench.waitForRootActivity("ready");
+			const fallback = "DesktopAsyncFallback";
+			const detached = "DesktopAsyncDetached";
+			const assignment = "Inspect the desktop assignment";
+			const call = { toolCallId: "desktop-async-launch", toolName: "task" };
+			const taskResult = (status: "pending" | "running", durationMs = 0) => ({ content: [], details: {
+				async: { jobId: fallback, state: "running", type: "task" }, results: [], progress: [{ id: fallback, status, durationMs }],
+			} });
+			const active = { id: detached, detached: true, status: "running", progress: { id: detached, status: "running", durationMs: 9000 }, assignment };
+			const running = { type: "tool_execution_update", ...call, partialResult: taskResult("running") };
+			const emit = (id: string, frames: OmpFrame[], subagents: unknown[] = []) => client!.send({ t: "rpc", cmd: { type: "get_test_emit", id, frames, subagents } });
+			emit("async-cards-pending", [{ type: "tool_execution_start", ...call }, { type: "tool_execution_end", ...call, result: taskResult("pending") }]);
+			await workbench.waitForAsyncSubagentCards("pending");
+			emit("async-cards-running", [running,
+				{ type: "subagent_lifecycle", payload: { id: detached, detached: true, status: "started" } },
+				{ type: "subagent_progress", payload: active },
+				{ type: "subagent_event", payload: { id: detached, event: { type: "message_end", messageId: "async-detached-prompt", message: { role: "user", timestamp: Date.now(), content: `Complete assignment thoroughly:\n\n${assignment}` } } } },
+			], [active]);
+			await workbench.waitForAsyncSubagentCards("running");
+			emit("async-cards-settled", [
+				{ type: "message_end", messageId: "async-fallback-result", message: { role: "custom", customType: "async-result", content: "", details: { jobs: [{ jobId: fallback, agentId: fallback, status: "completed", type: "task" }] } } },
+				{ type: "subagent_lifecycle", payload: { id: detached, status: "completed" } },
+				{ ...running, partialResult: taskResult("running", 12000) },
+			]);
+			await workbench.waitForAsyncSubagentCards("settled");
+		} finally {
+			workbench?.close();
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", session);
+			await waitFor("async task card session stopped", () => readMeta(session)?.status === "stopped");
+		}
+	});
+
+	for (const surface of ["editor", "sidebar"] as const) it(`restores a paged transcript reader anchor and follows the real tail on explicit reopen in the ${surface}`, async function () {
+		this.timeout(40_000);
+		await joinEditorGroups();
+		const title = `Paged follow output regression (${surface})`;
+		const count = TRANSCRIPT_PAGE_SIZE * 11;
+		const text = (row: number) => `Paged follow output row ${row}.`;
+		const tailText = JSON.stringify(text(count));
+		const oldestText = JSON.stringify(text(1));
+		const readerRow = 251;
+		const previous = new Set(sessionIds());
+		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		const session = await waitFor("new follow output session", () => sessionIds().find(id => !previous.has(id)));
+		let driver: DevTools | undefined;
+		let client: HostClient | undefined;
+		try {
+			const meta = await waitFor("follow output session ready", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			({ client } = await HostClient.connect(meta.socket, "e2e-follow-output"));
+			client.send({ t: "rename", title });
+			const ui = driver = await DevTools.connect();
+			const chat = () => waitFor(`visible chat: ${title}`, () => ui.findChat(title));
+			const readyTime = (panel: ChatProbe) => panel.evaluate<number>(`
+				const perf = doc.defaultView.performance;
+				if (perf.getEntriesByName('omp-pilot:webview:init').length) return perf.timeOrigin;
+			`);
+			const reload = async (panel: ChatProbe): Promise<ChatProbe> => {
+				const prior = await readyTime(panel);
+				assert.ok(prior, "Expected an initialized webview before reload");
+				await panel.detach();
+				await vscode.commands.executeCommand("workbench.action.webview.reloadWebviewAction");
+				return waitFor(`replacement webview for ${title}`, async () => {
+					const next = await ui.findChat(title);
+					if (!next) return;
+					const time = await readyTime(next);
+					if (time && time !== prior) return next;
+					await next.detach();
+				});
+			};
+			const atCurrentTail = (panel: ChatProbe) => panel.evaluate<boolean>(`
+				const transcript = doc.querySelector('.transcript');
+				const last = Array.from(transcript.querySelectorAll(':scope > .msg')).at(-1);
+				return doc.querySelector('.follow-output').ariaPressed === 'true'
+					&& transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop <= 1
+					&& last?.textContent.includes(${tailText}) && last.getBoundingClientRect().bottom <= transcript.getBoundingClientRect().bottom + 1;
+			`);
+			interface ReaderViewport { row: number; offset: number; follow: string; fresh: boolean; saved: boolean; mounted: number }
+			const viewport = (panel: ChatProbe, extra = "") => panel.evaluate<ReaderViewport>(`
+				const transcript = doc.querySelector('.transcript');
+				const bounds = transcript.getBoundingClientRect();
+				const rows = [...transcript.querySelectorAll(':scope > .msg:not(.transcript-pinned)')];
+				const visible = rows.find(row => row.getBoundingClientRect().bottom > bounds.top && row.getBoundingClientRect().top < bounds.bottom);
+				const row = Number(/Paged follow output row (\\d+)\\./.exec(visible?.textContent)?.[1]);
+				${extra}
+				return { row, offset: visible?.getBoundingClientRect().top - bounds.top, follow: doc.querySelector('.follow-output').ariaPressed,
+					fresh: !doc.documentElement.dataset.beforeFollowReload && !!doc.defaultView.performance.getEntriesByName('omp-pilot:webview:init').length,
+					saved: !!doc.getElementById('_vscodeApiScript')?.textContent.includes('transcriptReader'), mounted: rows.length };
+			`);
+			const seek = async (panel: ChatProbe, row: number, direction: -1 | 1) => {
+				let scroll: { top: number; height: number; extent: number; hit: boolean; rows: string[]; gap: string | null } | undefined;
+				await waitFor(`scroll through warmed transcript evidence to row ${row}`, async () => {
+					scroll = await panel.evaluate<NonNullable<typeof scroll>>(`
+						const transcript = doc.querySelector('.transcript');
+						const mounted = [...transcript.querySelectorAll(':scope > .msg:not(.transcript-pinned)')];
+						const target = mounted.find(candidate => candidate.textContent.includes(${JSON.stringify(text(row))}));
+						transcript.dispatchEvent(new doc.defaultView.WheelEvent('wheel', { deltaY: ${direction} }));
+						if (target) {
+							transcript.scrollTop += target.getBoundingClientRect().top - transcript.getBoundingClientRect().top + 11;
+						} else {
+							transcript.scrollTop += ${direction} * transcript.clientHeight * 0.75;
+						}
+						transcript.dispatchEvent(new doc.defaultView.Event('scroll'));
+						return { top: transcript.scrollTop, height: transcript.clientHeight, extent: transcript.scrollHeight, hit: !!target,
+							rows: [mounted[0]?.textContent, mounted.at(-1)?.textContent], gap: transcript.querySelector('.earlier-btn')?.textContent ?? null };
+					`);
+					return scroll?.hit;
+				}).catch(error => { throw new Error(`${error.message}; scroll=${JSON.stringify(scroll)}`, { cause: error }); });
+				return waitFor(`reader at row ${row} with a bounded DOM`, async () => {
+					const current = await viewport(panel);
+					return current?.row === row && current.follow === "false" && current.offset < -5 && current.mounted <= 164 ? current : undefined;
+				});
+			};
+			await vscode.commands.executeCommand("ompPilot.openInEditor", session);
+			let panel = await chat();
+			assert.equal(await panel.evaluate(`return doc.querySelector('.follow-output').ariaPressed;`), "true");
+			client.send({ t: "rpc", cmd: { type: "test_emit", id: "paged-follow-output", frames: Array.from({ length: count }, (_, i) => ({
+				type: "message_end", messageId: `follow-row-${i + 1}`,
+				message: { role: "assistant", content: [{ type: "text", text: text(i + 1) }] },
+			})) } });
+			await waitFor("new session follows populated output", () => atCurrentTail(panel));
+			panel = await reload(panel);
+
+			const exercise = async (command: "ompPilot.openInEditor" | "ompPilot.openInSidebar") => {
+				await waitFor(`${command}: latest page loaded`, () => atCurrentTail(panel));
+				assert.ok(await panel.evaluate<boolean>(`
+					const start = doc.querySelector('.header [aria-label="Jump to start"]');
+					if (!start?.checkVisibility() || start.disabled) return false;
+					start.click();
+					return true;
+				`));
+				await waitFor(`${command}: jump to the real oldest evidence pauses Follow output`, async () => {
+					const current = await viewport(panel);
+					return current?.row === 1 && current.follow === "false";
+				});
+				const before = await seek(panel, readerRow, 1);
+				await viewport(panel, "doc.documentElement.dataset.beforeFollowReload = 'true';");
+				// The renderer debounces persisted reader state; wait for that write before replacing it.
+				await sleep(200);
+				panel = await reload(panel);
+				let restored: ReaderViewport | undefined;
+				await waitFor(`${command}: reload restores the same reader row and pixel offset`, async () => {
+					restored = await viewport(panel);
+					return restored?.fresh && restored.saved && restored.follow === "false" && restored.row === before.row
+						&& Math.abs(restored.offset - before.offset) <= 2 && restored.mounted <= 164;
+				}).catch(error => { throw new Error(`${error.message}; before=${JSON.stringify(before)}, restored=${JSON.stringify(restored)}`, { cause: error }); });
+				await seek(panel, readerRow - 120, -1);
+				await seek(panel, readerRow + 160, 1);
+				assert.ok(await panel.evaluate<boolean>(`
+					const transcript = doc.querySelector('.transcript');
+					const latest = doc.querySelector('.header [aria-label="Jump to latest"]');
+					if (!latest?.checkVisibility() || latest.disabled || transcript.textContent.includes(${tailText}) || transcript.textContent.includes(${oldestText})) return false;
+					latest.click();
+					return true;
+				`));
+				await waitFor(`${command}: jump to the actual latest evidence leaves Follow output paused`, () => panel.evaluate<boolean>(`
+					const transcript = doc.querySelector('.transcript');
+					return doc.querySelector('.follow-output').ariaPressed === 'false'
+						&& transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop <= 1
+						&& [...transcript.querySelectorAll(':scope > .msg')].at(-1)?.textContent.includes(${tailText});
+				`));
+				await vscode.commands.executeCommand(command, session);
+				if (command === "ompPilot.openInEditor") panel = await reload(panel);
+				await waitFor(`${command}: reopened at the actual latest row`, () => atCurrentTail(panel));
+				await panel.detach();
+			};
+			if (surface === "editor") {
+				await exercise("ompPilot.openInEditor");
+			} else {
+				const tab = await waitFor("editor tab for the paged follow fixture", () =>
+					vscode.window.tabGroups.all.flatMap(group => group.tabs).find(tab =>
+						tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat") && tab.label === title));
+				assert.ok(await vscode.window.tabGroups.close(tab));
+				await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
+				const workbench = await Workbench.connect();
+				try {
+					await workbench.withRoomForSidebarChat(async () => {
+						panel = await chat();
+						await exercise("ompPilot.openInSidebar");
+					});
+				} finally { workbench.close(); }
+			}
+		} finally {
+			driver?.close();
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", session);
+			await waitFor("follow output session stopped", () => readMeta(session)?.status === "stopped");
+			const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
+				tab.input instanceof vscode.TabInputWebview && tab.label === title);
+			if (tabs.length) await vscode.window.tabGroups.close(tabs);
+		}
+	});
+
+	it("promotes standalone live tool cards on late output and completion", async function () {
+		this.timeout(40_000);
+		const title = "Standalone live tool promotion";
+		const previous = new Set(sessionIds());
+		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		const session = await waitFor("new standalone tool session", () => sessionIds().find(id => !previous.has(id)));
+		let driver: DevTools | undefined;
+		let client: HostClient | undefined;
+		try {
+			const meta = await waitFor("standalone tool session ready", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			const { client: source } = await HostClient.connect(meta.socket, "e2e-tool-promotion");
+			client = source;
+			source.send({ t: "rename", title });
+			const ui = driver = await DevTools.connect();
+			const panel = await waitFor(`visible chat: ${title}`, () => ui.findChat(title));
+			const emit = (id: string, ...frames: OmpFrame[]) => source.send({ t: "rpc", cmd: { id, type: "test_emit", frames } });
+			const notice = (message: string): OmpFrame => ({ type: "notice", message });
+			const result = (text: string) => ({ content: [{ type: "text", text }] });
+			const rootTool = { toolName: "bash", toolCallId: "promoted-root" };
+			const childTool = { toolName: "bash", toolCallId: "promoted-child" };
+			const worker = "PromotionWorker";
+			const child = (event: OmpFrame): OmpFrame => ({ type: "subagent_event", payload: { id: worker, event } });
+			const childId = `${worker}:${childTool.toolCallId}`;
+			const inspect = (callId: string, markerText: string) => `
+				const transcript = doc.querySelector('.transcript');
+				const follow = doc.querySelector('.follow-output');
+				const cards = transcript.querySelectorAll(${JSON.stringify(`details[data-tool-call-id="${callId}"]`)});
+				const card = cards[0];
+				const row = card?.closest('[data-row-key]');
+				const marker = [...transcript.querySelectorAll(':scope > .notice')].find(node => node.textContent === ${JSON.stringify(markerText)});
+				const rows = [...transcript.children];
+				const order = cards.length === 1 && row?.parentElement === transcript && marker ? Math.sign(rows.indexOf(row) - rows.indexOf(marker)) : 0;
+				const tailGap = () => transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop;
+				const output = card?.querySelector('.tool-output')?.textContent ?? '';
+				const summary = card?.querySelector(':scope > summary');
+			`;
+
+			// No assistant call blocks: both tools own separate transcript rows.
+			const rootMarker = "Root notice after tool start";
+			emit("promotion-root-start", { type: "agent_start" }, notice("Earlier transcript output\n".repeat(120)),
+				{ ...rootTool, type: "tool_execution_start", args: { command: "echo root" } },
+				{ ...rootTool, type: "tool_execution_update", partialResult: result("Initial root output") }, notice(rootMarker));
+			await waitFor("one running root card before the intervening notice", () => panel.evaluate<boolean>(`
+				${inspect(rootTool.toolCallId, rootMarker)}
+				const count = doc.querySelector('.footer .tool-count');
+				return order === -1 && card.dataset.status === 'running' && output.includes('Initial root output')
+					&& count?.checkVisibility() && count.textContent === 'Tools: 1' && count.title === 'Tool calls in-flight';
+			`));
+			emit("promotion-root-update", { ...rootTool, type: "tool_execution_update", partialResult: result("Initial root output\nLate root output") });
+			await waitFor("one updated root card after the notice at the followed tail", () => panel.evaluate<boolean>(`
+				${inspect(rootTool.toolCallId, rootMarker)}
+				return order === 1 && card.dataset.status === 'running' && output.includes('Late root output')
+					&& follow.ariaPressed === 'true' && tailGap() <= 1;
+			`));
+
+			const childMarker = "Root notice after subagent tool start";
+			emit("promotion-child-start", { type: "subagent_lifecycle", payload: { id: worker, status: "started" } },
+				child({ ...childTool, type: "tool_execution_start", args: { command: "echo child" } }),
+				child({ ...childTool, type: "tool_execution_update", partialResult: result("Initial child output") }), notice(childMarker));
+			await waitFor("one running subagent card before the intervening notice", () => panel.evaluate<boolean>(`
+				${inspect(childId, childMarker)}
+				return order === -1 && card.dataset.status === 'running' && output.includes('Initial child output') && tailGap() <= 1;
+			`));
+			const pausedTop = await panel.evaluate<number>(`
+				${inspect(childId, childMarker)}
+				if (follow.ariaPressed !== 'true') return;
+				summary.focus({ preventScroll: true });
+				summary.click();
+				follow.click();
+				transcript.scrollTop = transcript.scrollHeight - transcript.clientHeight - 120;
+				const { promise, resolve } = Promise.withResolvers();
+				doc.defaultView.requestAnimationFrame(() => doc.defaultView.requestAnimationFrame(resolve));
+				await promise;
+				if (follow.ariaPressed === 'false' && tailGap() >= 100 && card.open && doc.activeElement === summary) return transcript.scrollTop;
+			`);
+			assert.ok(pausedTop && pausedTop > 0, "expected a focused, expanded subagent card while following is paused above the tail");
+			const staysPaused = `follow.ariaPressed === 'false' && tailGap() >= 100 && Math.abs(transcript.scrollTop - ${pausedTop}) <= 1 && card.open`;
+			const lateChildResult = result("Initial child output\nLate child output");
+			emit("promotion-child-update", child({ ...childTool, type: "tool_execution_update", partialResult: lateChildResult }));
+			await waitFor("updated subagent output stays before the notice while its card has focus", () => panel.evaluate<boolean>(`
+				${inspect(childId, childMarker)}
+				return order === -1 && card.dataset.status === 'running' && output.includes('Late child output') && ${staysPaused} && doc.activeElement === summary;
+			`));
+			await panel.evaluate(`doc.querySelector('.transcript').focus({ preventScroll: true });`);
+			await waitFor("one updated subagent card after the notice without following the tail", () => panel.evaluate<boolean>(`
+				${inspect(childId, childMarker)}
+				return order === 1 && card.dataset.status === 'running' && output.includes('Late child output') && ${staysPaused} && doc.activeElement === transcript;
+			`));
+
+			const completionMarker = "Root notice before subagent tool completion";
+			emit("promotion-child-before-end", notice(completionMarker));
+			await waitFor("completion notice after the still-running subagent card", () => panel.evaluate<boolean>(`
+				${inspect(childId, completionMarker)}
+				return order === -1 && card.dataset.status === 'running';
+			`));
+			emit("promotion-child-end", child({ ...childTool, type: "tool_execution_end", result: lateChildResult }));
+			await waitFor("one completed subagent card after the notice, with unchanged output and preserved UI state", () => panel.evaluate<boolean>(`
+				${inspect(childId, completionMarker)}
+				return order === 1 && card.dataset.status === 'done' && output.includes('Late child output') && ${staysPaused};
+			`));
+			emit("promotion-root-end", { ...rootTool, type: "tool_execution_end", result: result("Late root output") });
+			await waitFor("the Tools pill to disappear after the last call ends", () => panel.evaluate<boolean>(`
+				return !doc.querySelector('.footer .tool-count')?.checkVisibility();
+			`));
+			await panel.detach();
+		} finally {
+			driver?.close();
+			const processes = readMeta(session);
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", session);
+			await waitFor("standalone tool session and its processes stopped", () => {
+				const current = readMeta(session);
+				return current?.status === "stopped" && !pidAlive(processes?.pid ?? current.pid) && !pidAlive(processes?.ompPid ?? current.ompPid);
+			});
+		}
+	});
+
+	it("renders compact wait progress and preserves job status after the call ends", async function () {
+		this.timeout(40_000);
+		const title = "Compact wait progress";
+		const previous = new Set(sessionIds());
+		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		const session = await waitFor("new wait progress session", () => sessionIds().find(id => !previous.has(id)));
+		let driver: DevTools | undefined;
+		let client: HostClient | undefined;
+		try {
+			const meta = await waitFor("wait progress session ready", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			const { client: source } = await HostClient.connect(meta.socket, "e2e-wait-progress");
+			client = source;
+			source.send({ t: "rename", title });
+			const ui = driver = await DevTools.connect();
+			const panel = await waitFor(`visible chat: ${title}`, () => ui.findChat(title));
+			const emit = (id: string, ...frames: OmpFrame[]) => source.send({ t: "rpc", cmd: { id, type: "test_emit", frames } });
+			const call = { toolName: "wait", toolCallId: "desktop-wait" };
+			const log = "local://fixture.log";
+			const details = { op: "wait", jobs: [
+				{ id: "bg_1", type: "bash", status: "running", label: `make test-long >${log} 2>&1`, durationMs: 68_000 },
+			] };
+			const result = (text: string) => ({ content: [{ type: "text", text }], details });
+			const inspect = `
+				const card = doc.querySelector(${JSON.stringify(`details[data-tool-call-id="${call.toolCallId}"]`)});
+				const summary = card?.querySelector(':scope > summary');
+				if (!summary?.checkVisibility()) return false;
+				if (!card.open) summary.click();
+				const header = summary.querySelector('.wait-summary');
+				const rows = card.querySelector('.wait-rows');
+			`;
+
+			emit("desktop-wait-live", { type: "agent_start" },
+				{ ...call, type: "tool_execution_start", args: {} },
+				{ ...call, type: "tool_execution_update", args: {}, partialResult: result("") });
+			await waitFor("compact running wait without an inferred log link or output block", () => panel.evaluate<boolean>(`
+				${inspect}
+				return card.dataset.status === 'running' && header?.textContent === 'Waiting on 1 job'
+					&& rows?.innerText.includes('Running · 1m8s') && !rows.querySelector('a')
+					&& !card.querySelector('.tool-output pre');
+			`));
+			const finalText = "No job finished.";
+			emit("desktop-wait-end", { ...call, type: "tool_execution_end", result: {
+				...result(finalText), details: { ...details, jobs: [{ ...details.jobs[0], meta: { source: { type: "internal", value: log } } }] },
+			} });
+			await waitFor("ended wait with the running job and final result", () => panel.evaluate<boolean>(`
+				${inspect}
+				const link = rows?.querySelector(${JSON.stringify(`a[data-url="${log}"]`)});
+				return card.dataset.status === 'done' && header?.textContent === 'Wait ended · 1 job still running'
+					&& rows?.innerText.includes('Running · 1m8s')
+					&& link?.checkVisibility() && link.textContent === 'Open log'
+					&& card.querySelector('.tool-output')?.innerText.includes(${JSON.stringify(finalText)});
+			`));
+			await panel.detach();
+		} finally {
+			driver?.close();
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", session);
+			await waitFor("wait progress session stopped", () => readMeta(session)?.status === "stopped");
+		}
+	});
+
+	it("stacks live summary lines below the desktop tool at the transcript tail with elapsed time in the footer", async function () {
+		this.timeout(45_000);
+		await joinEditorGroups();
+		const title = "Live thinking summaries";
+		const previous = new Set(sessionIds());
+		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		const summarySession = await waitFor("new summary session", () => sessionIds().find(session => !previous.has(session)));
+		let workbench: Workbench | undefined;
+		let summaryClient: HostClient | undefined;
+		try {
+			const meta = await waitFor("summary session ready", () => {
+				const current = readMeta(summarySession);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			await vscode.commands.executeCommand("ompPilot.openSession", summarySession);
+			workbench = await Workbench.connect(title);
+			const { client } = await HostClient.connect(meta.socket, "e2e-desktop");
+			summaryClient = client;
+			client.send({ t: "rename", title });
+			await client.next("named summary session", m => m.t === "meta" && m.meta.title === title);
+			try {
+				// The fake tool runs until abort; its long duration is only a backstop.
+				const prompt = "slow 120000";
+				client.send({ t: "rpc", cmd: { id: "live-transcript-tail", type: "prompt", message: prompt } });
+				await client.next("live desktop tool output", m => m.t === "event" && m.ev.type === "tool_execution_update");
+				await workbench.waitForWorkingTranscriptTail("Working...");
+				const messageId = "live-desktop-provider-summary";
+				const message = {
+					role: "assistant",
+					content: [
+						{ type: "thinking", summary: true, thinking: "Checking **the live tool**……\nComparing its status…" },
+						{ type: "thinking", summary: false, thinking: "Raw reasoning" },
+						{ type: "thinking", summary: true, thinking: "Reading tool output." },
+					],
+					timestamp: Date.now(),
+				};
+				client.send({ t: "rpc", cmd: { id: "emit-live-summary", type: "test_emit", frames: [
+					{ type: "message_update", messageId, message },
+				] } });
+				await workbench.waitForWorkingTranscriptTail("Checking the live tool...", "Comparing its status...", "Reading tool output...");
+				client.send({ t: "rpc", cmd: { id: "restart-live-summary", type: "test_emit", frames: [
+					{ type: "message_update", messageId, message: { ...message, content: [] }, assistantMessageEvent: { type: "start" } },
+				] } });
+				await workbench.waitForWorkingTranscriptTail("Working...");
+				client.send({ t: "rpc", cmd: { id: "finish-live-summary-retry", type: "test_emit", frames: [
+					{ type: "message_end", messageId, message },
+				] } });
+				await workbench.waitForWorkingTranscriptTail("Checking the live tool...", "Comparing its status...", "Reading tool output...");
+				client.send({ t: "rpc", cmd: { id: "desktop-compaction-start", type: "test_emit", frames: [{ type: "auto_compaction_start", reason: "threshold" }] } });
+				await workbench.waitForCompactionProgress();
+				client.send({ t: "rpc", cmd: { id: "desktop-compaction-skipped", type: "test_emit", frames: [{ type: "auto_compaction_end", skipped: true, aborted: false, willRetry: false }] } });
+				await workbench.waitForWorkingTranscriptTail("Checking the live tool...", "Comparing its status...", "Reading tool output...");
+
+				const worker = "DesktopWorker";
+				const activeWorker = { id: worker, status: "running", description: "Check desktop task rows" };
+				const sibling = { id: "DesktopSibling", status: "running", description: "Keep desktop sibling running" };
+				const child = (event: Record<string, unknown>) => ({ type: "subagent_event", payload: { id: worker, event } });
+				const assigned = "DesktopAssigned";
+				const assignment = "Check the retained assignment in the desktop transcript";
+				client.send({ t: "rpc", cmd: { id: "desktop-task-content", type: "test_emit", subagents: [activeWorker], frames: [
+					{ type: "subagent_lifecycle", payload: { ...activeWorker, status: "started" } },
+					{ type: "subagent_progress", payload: { progress: { id: worker, status: "running", durationMs: 0 } } },
+					child({ type: "message_end", messageId: "assignment", message: { role: "user", content: "Check task row placement", timestamp: Date.now() } }),
+					child({ type: "message_end", messageId: "first", message: { role: "assistant", content: [
+						{ type: "thinking", thinking: "Checking task attribution" },
+						{ type: "text", text: "First desktop worker update" },
+					] } }),
+					{ type: "notice", message: "Root event between task rows" },
+					{ type: "message_end", messageId: "root-advice", message: {
+						role: "custom", customType: "advisor", display: true, content: "<advisory>Model-facing wrapper</advisory>",
+						details: { notes: [{ note: "Review the status label", severity: "concern", turnsAgo: 1 }] },
+					} },
+					{ type: "message_end", messageId: "desktop-async-notify", message: {
+						role: "custom", customType: "async-notify", display: true, content: "<system-notice>Long model-facing command</system-notice>",
+						details: { reports: [{ id: "bg_17", type: "bash", pattern: "ready", lines: ["  <ready>"], running: true, omitted: 0, stopped: false }] },
+					} },
+					child({ type: "message_end", messageId: "task-advice", message: {
+						role: "custom", customType: "advisor", display: true, content: "Compare <status> with src/status.ts",
+					} }),
+					child({ type: "message_end", messageId: "thinking-only", message: { role: "assistant", content: [
+						{ type: "thinking", thinking: "Checking task attribution" },
+					] } }),
+					child({ type: "tool_execution_start", toolCallId: "desktop-child-tool", toolName: "bash", args: { command: "echo verified" } }),
+					{ type: "subagent_progress", payload: { assignment, progress: { id: assigned, status: "completed" } } },
+				] } });
+				await workbench.waitForDesktopTaskAssignment(assigned, assignment, "fallback");
+				client.send({ t: "rpc", cmd: { id: "desktop-task-assignment-prompt", type: "test_emit", frames: [
+					{ type: "subagent_event", payload: { id: assigned, event: { type: "message_end", messageId: "desktop-assigned", message: {
+						role: "user", content: `Complete assignment thoroughly:\n\n${assignment}`, timestamp: Date.now(),
+					} } } },
+				] } });
+				await workbench.waitForDesktopTaskAssignment(assigned, assignment, "prompt");
+				await workbench.waitForInlineDesktopTask(worker, "running");
+				await workbench.waitForStaticThinkingSummary();
+				await workbench.checkAdvisorCards(worker);
+				await workbench.checkBackgroundOutputCard();
+				client.send({ t: "rpc", cmd: { id: "desktop-task-sibling", type: "test_emit", subagents: [activeWorker, sibling], frames: [
+					{ type: "subagent_lifecycle", payload: { ...sibling, status: "started" } },
+				] } });
+				await workbench.waitForInlineDesktopTask(worker, "running", sibling.description);
+
+				// The wait tool finishes without reporting the missing worker's outcome.
+				client.send({ t: "rpc", cmd: { id: "desktop-task-registry", type: "test_emit", subagents: [sibling], frames: [
+					{ type: "tool_execution_end", toolCallId: "desktop-wait", toolName: "wait", result: { content: [], details: { op: "wait", jobs: [] } } },
+				] } });
+				await workbench.waitForInlineDesktopTask(worker, "inactive", sibling.description);
+
+				// The parent is still running when the sibling's async delivery arrives.
+				// It has no wait result or terminal lifecycle frame to clear the strip.
+				client.send({ t: "rpc", cmd: { id: "desktop-async-task-delivery", type: "test_emit", subagents: [], frames: [
+					{ type: "message_end", messageId: "desktop-async-task-result", message: {
+						role: "custom", customType: "async-result", display: true, attribution: "agent",
+						content: ["<system-notice>", "Resume your work using the result below.", "Desktop sibling output", "</system-notice>"].join("\n"),
+						details: { jobs: [{ jobId: "desktop-sibling-job", agentId: sibling.id, type: "task", status: "completed" }] },
+					} },
+				] } });
+				await workbench.waitForInlineDesktopTask(worker, "inactive");
+				assert.equal(readMeta(summarySession)?.status, "working");
+
+				client.send({ t: "rpc", cmd: { id: "desktop-task-completion", type: "test_emit", subagents: [], frames: [
+					{ type: "subagent_lifecycle", payload: { id: worker, status: "completed" } },
+					{ type: "tool_execution_end", toolCallId: "desktop-task-call", toolName: "task", result: { content: [], details: { results: [{
+						id: worker, exitCode: 0, output: '{"answer":42,"notes":["desktop task result"]}',
+						structuredOutput: { source: "agent", mode: "permissive", status: "valid", data: { notes: ["desktop task result"], answer: 42 } },
+					}] } } },
+				] } });
+				await workbench.waitForInlineDesktopTask(worker, "completed");
+			} finally {
+				client.send({ t: "rpc", cmd: { id: "stop-live-transcript-tail", type: "abort" } });
+				await waitFor("session idle after the desktop live tool was aborted", () => readMeta(summarySession)?.status === "idle");
+			}
+			await workbench.waitForStaticThinkingSummary();
+			await workbench.checkFollowThroughRowGrowth();
+			const tab = await waitFor("active summary chat tab", () => {
+				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+				return active?.input instanceof vscode.TabInputWebview && active.label === title ? active : undefined;
+			});
+			assert.ok(await vscode.window.tabGroups.close(tab));
+			await vscode.commands.executeCommand("ompPilot.openSession", summarySession);
+			await workbench.waitForStaticThinkingSummary();
+			await workbench.checkBackgroundOutputCard();
+		} finally {
+			workbench?.close();
+			if (summaryClient) {
+				summaryClient.send({ t: "stop" });
+				summaryClient.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", summarySession);
+			await waitFor("summary session host exited", () => {
+				const meta = readMeta(summarySession);
+				return meta?.status === "stopped" && !pidAlive(meta.pid);
+			});
+		}
+	});
+
+	it("labels compaction and keeps the transcript Ready divider transient", async function () {
+		this.timeout(45_000);
+		await joinEditorGroups();
+		const title = "Transcript divider fixture";
+		const previous = new Set(sessionIds());
+		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		const session = await waitFor("new divider session", () => sessionIds().find(id => !previous.has(id)));
+		let client: HostClient | undefined;
+		let workbench: Workbench | undefined;
+		try {
+			const meta = await waitFor("divider session ready", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			await vscode.commands.executeCommand("ompPilot.openSession", session);
+			const { client: source } = await HostClient.connect(meta.socket, "e2e-transcript-dividers");
+			client = source;
+			source.send({ t: "rename", title });
+			await waitFor("named divider session", () => readMeta(session)?.title === title);
+			workbench = await Workbench.connect(title);
+			await workbench.waitForTranscriptReady(false);
+
+			source.send({ t: "rpc", cmd: { type: "prompt", id: "divider-first-turn", message: "First divider reply" } });
+			await source.next("first prompt settled", m => m.t === "event" && m.ev.type === "session_settled");
+			await workbench.waitForTranscriptReady(true);
+			const sentFromComposer = "Second divider reply";
+			await workbench.submitWithReadyDivider(sentFromComposer);
+			await source.next("composer prompt reached OMP", m => m.t === "event" && m.ev.type === "message_end" && JSON.stringify(m.ev.message)?.includes(JSON.stringify(sentFromComposer)) === true);
+			await source.next("composer prompt settled", m => m.t === "event" && m.ev.type === "session_settled");
+			await workbench.waitForTranscriptReady(true);
+
+			// The fixture's actual compact RPC finishes immediately; surface its start first to inspect the progress divider.
+			source.send({ t: "rpc", cmd: { type: "test_emit", id: "divider-start", frames: [{ type: "manual_compaction_start" }] } });
+			await workbench.waitForCompactionProgress();
+			source.send({ t: "rpc", cmd: { type: "compact", id: "divider-compact" } });
+			await workbench.waitForCompactionSummary();
+
+			const tab = await waitFor("active divider session chat tab", () => {
+				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+				return active?.input instanceof vscode.TabInputWebview && active.label === readMeta(session)?.title ? active : undefined;
+			});
+			assert.ok(await vscode.window.tabGroups.close(tab));
+			await vscode.commands.executeCommand("ompPilot.openSession", session);
+			await workbench.waitForCompactionSummary();
+			await workbench.waitForTranscriptReady(false);
+		} finally {
+			workbench?.close();
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", session);
+			await waitFor("divider session host stopped", () => readMeta(session)?.status === "stopped");
+		}
+	});
+
+	it("keeps up with sustained live subtask output", async function () {
+		this.timeout(75_000);
+		await joinEditorGroups();
+		const previous = new Set(sessionIds());
+		// Open in the final viewport without moving a live webview between editor groups.
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const originalLocation = config.inspect<string>("panelLocation")?.workspaceValue;
+		await config.update("panelLocation", "active", vscode.ConfigurationTarget.Workspace);
+		try {
+			await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		} finally {
+			await config.update("panelLocation", originalLocation, vscode.ConfigurationTarget.Workspace);
+		}
+		const session = await waitFor("new sustained subtask session", () => sessionIds().find(id => !previous.has(id)));
+		const title = `Sustained live subtask fixture ${session}`;
+		let client: HostClient | undefined;
+		let workbench: Workbench | undefined;
+		let tab: vscode.Tab | undefined;
+		try {
+			const meta = await waitFor("sustained subtask session ready", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			const { client: source } = await HostClient.connect(meta.socket, "e2e-live-subtasks");
+			client = source;
+			source.send({ t: "rename", title });
+			await waitFor("named sustained subtask session", () => readMeta(session)?.title === title);
+			tab = await waitFor("active sustained subtask editor", () => {
+				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+				return active?.input instanceof vscode.TabInputWebview && active.label === title ? active : undefined;
+			});
+			workbench = await Workbench.connect(title);
+			await workbench.waitForTranscriptReady(false);
+			const emit = (id: string, frames: OmpFrame[], isStreaming?: boolean) => source.send({
+				t: "rpc", cmd: { id, type: "test_emit", frames, ...(isStreaming === undefined ? {} : { state: { isStreaming, isSettled: !isStreaming } }) },
+			});
+			const child = (id: string, event: OmpFrame): OmpFrame => ({ type: "subagent_event", payload: { id, event } });
+			const terminalText = (id: string) => `Verification complete for ${id}.`;
+			const workersPerCohort = 4;
+			const ticksBetweenCohorts = 4;
+			const terminalTick = 15;
+			const waves = Array.from({ length: 3 }, (_, phase) => Array.from({ length: 40 }, (_, worker) => `LiveSubtask-${phase + 1}-${worker + 1}`));
+			const sent: { frames: number; terminals: number; elapsedMs: number }[] = [];
+			// The host also polls get_state; keep the fake's state consistent with its events.
+			const openingText = "Starting the parallel source checks.";
+			emit("sustained-start", [{ type: "agent_start" }, {
+				type: "message_end", messageId: "sustained-opening", message: { role: "assistant", content: [{ type: "text", text: openingText }] },
+			}], true);
+			await workbench.waitForRootActivity("working");
+			// Start timing only after the working transcript has left the empty state and painted a row.
+			await workbench.waitForRestoredAssistant(openingText);
+			const observed = await workbench.observeLiveSubtasks(waves, async () => {
+				for (const [phase, ids] of waves.entries()) {
+					const started = performance.now();
+					const workers = ids.map(id => ({ id, thought: "Check the reported offsets against the source.", text: "", stdout: "" }));
+					let count = 0;
+					let terminals = 0;
+					const lastLaunch = (ids.length / workersPerCohort - 1) * ticksBetweenCohorts;
+					for (let tick = 0; tick <= lastLaunch + terminalTick; tick++) {
+						const frames: OmpFrame[] = [];
+						for (const [index, worker] of workers.entries()) {
+							const { id, thought } = worker;
+							const age = tick - Math.floor(index / workersPerCohort) * ticksBetweenCohorts;
+							if (age < 0 || age > terminalTick) continue;
+							const bash = { toolName: "bash", toolCallId: "inspect" };
+							if (age === 0) {
+								frames.push({ type: "subagent_lifecycle", payload: { id, status: "started", description: `Verify source offsets for ${id}` } });
+							} else if (age === 1) {
+								frames.push(child(id, { ...bash, type: "tool_execution_start", args: { command: "rg -n offset src" } }));
+							} else if (age <= 5) {
+								worker.stdout += `src/segment-${index}.ts:${age * 11}: verified offset for block ${age}\n`;
+								const evidence = { content: [{ type: "text", text: worker.stdout }], details: { exitCode: 0 } };
+								frames.push(child(id, age === 5 ? { ...bash, type: "tool_execution_end", result: evidence }
+									: { ...bash, type: "tool_execution_update", partialResult: evidence }));
+							} else {
+								if (age > 6) worker.text += `\n\n### Segment ${age - 6}\n\nThe offset in \`src/segment-${index}.ts\` includes its leading separator. `
+									+ `The narrow scan returned block ${age - 6} in the expected range. Keep the boundary check and the original ordering when combining the results.`;
+								const update = child(id, {
+									type: age === 6 ? "message_start" : age === terminalTick ? "message_end" : "message_update",
+									messageId: "analysis", message: { role: "assistant", content: [{ type: "thinking", thinking: thought }, { type: "text", text: worker.text }] },
+								});
+								frames.push(update);
+								// The native stream can repeat the same cumulative snapshot before adding more text.
+								if (age > 6 && age < terminalTick) frames.push(update, update);
+								if (age === terminalTick) {
+									frames.push({ type: "subagent_lifecycle", payload: { id, status: "completed", result: { output: terminalText(id), exitCode: 0 } } });
+									terminals++;
+								}
+							}
+						}
+						const requestId = `sustained-${phase}-${tick}`;
+						emit(requestId, frames);
+						count += frames.length;
+						const reply = await source.next(requestId, msg => msg.t === "response" && msg.res.id === requestId);
+						assert.ok(reply.t === "response" && reply.res.success);
+					}
+					sent.push({ frames: count, terminals, elapsedMs: Math.round(performance.now() - started) });
+				}
+			});
+			const measurements = observed.phases.map((result, phase) => {
+				const { frames, terminals, elapsedMs } = sent[phase];
+				return `live subtasks wave ${phase + 1}: ${frames} frames sent in ${elapsedMs} ms; terminal markers sent/ingress/batch-applied `
+					+ `${terminals}/${result.ingress.length}/${result.applied.length}; peak/final marker backlog ${result.peakBacklog}/${result.backlog}; `
+					+ `rAF max/p95 ${result.maxFrameGapMs.toFixed(1)}/${result.p95FrameGapMs.toFixed(1)} ms (${result.frameSamples} gaps)`;
+			});
+			measurements.push(`peak mounted transcript rows (live and reader scan): ${observed.peakMountedRows}`);
+			measurements.push(`viewport scan: ${observed.scan}`);
+			fs.writeFileSync(path.join(path.dirname(env("OMP_E2E_RESULT")), "live-subtasks.log"), measurements.join("\n") + "\n");
+			for (const [phase, ids] of waves.entries()) {
+				const result = observed.phases[phase];
+				assert.equal(sent[phase].terminals, ids.length);
+				assert.deepEqual(result.ingress, ids, `wave ${phase + 1}: terminal marker ingress order`);
+				assert.deepEqual(result.applied, ids, `wave ${phase + 1}: terminal marker batch application order`);
+				assert.equal(result.backlog, 0);
+				assert.ok(result.frameSamples > 0, `wave ${phase + 1}: expected live rAF samples`);
+			}
+			const ids = waves.flat();
+			assert.equal(observed.completed.length, ids.length, `completed task titles; ${observed.scan}`);
+			assert.deepEqual(observed.completed, ids.map(id => ({ id, status: "completed" })), `completed task titles in reading order; ${observed.scan}`);
+			const headings = Array.from({ length: terminalTick - 6 }, (_, i) => `Segment ${i + 1}`);
+			assert.equal(observed.assistant.length, ids.length, `retained assistant rows; ${observed.scan}`);
+			assert.deepEqual(observed.assistant, ids.map(id => ({ id, headings })), "cumulative assistant output should retain each segment once and in order");
+			assert.equal(observed.outputs.length, ids.length, `terminal output rows; ${observed.scan}`);
+			assert.deepEqual(observed.outputs, ids.map(id => ({ id, text: terminalText(id) })));
+			assert.equal(observed.finishedTools.length, ids.length, `finished tool cards; ${observed.scan}`);
+			assert.deepEqual(observed.finishedTools, ids);
+			const latest = ids.at(-1)!;
+			assert.deepEqual(observed.liveTail, { id: latest, text: terminalText(latest) }, "Follow should show the last output before navigating history");
+			assert.ok(observed.peakMountedRows > 0 && observed.peakMountedRows <= 164, `Mounted ${observed.peakMountedRows} rows (window plus pinned controls)`);
+			assert.equal(observed.runningTasks, false, "no active child tasks should remain after all deliveries");
+			assert.equal(observed.hidden, false, "rAF measurements require a visible panel");
+			assert.equal(observed.resets, 0, "all three waves must use the same live transcript");
+			emit("sustained-settled", [{ type: "session_settled" }], false);
+			await workbench.waitForRootActivity("ready");
+		} finally {
+			workbench?.close();
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", session);
+			await waitFor("sustained subtask session host stopped", () => {
+				const meta = readMeta(session);
+				return meta?.status === "stopped" && !pidAlive(meta.pid);
+			});
+			if (tab) await vscode.window.tabGroups.close(tab);
+		}
+	});
+
+	it("keeps background wait distinct from working across host refresh and chat reopen", async () => {
+		await joinEditorGroups();
+		const title = "Background wait fixture";
+		const previous = new Set(sessionIds());
+		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		const session = await waitFor("new background wait session", () => sessionIds().find(id => !previous.has(id)));
+		let client: HostClient | undefined;
+		let workbench: Workbench | undefined;
+		try {
+			const meta = await waitFor("background wait session ready", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			({ client } = await HostClient.connect(meta.socket, "e2e-background-wait"));
+			client.send({ t: "rename", title });
+			await waitFor("named background wait session", () => readMeta(session)?.title === title);
+			workbench = await Workbench.connect(title);
+			await workbench.waitForTranscriptReady(false);
+			client.send({ t: "rpc", cmd: { id: "background-start", type: "test_emit", state: { isSettled: false, isStreaming: true },
+				frames: [{ type: "agent_start" }] } });
+			await workbench.waitForRootActivity("working");
+			client.send({ t: "rpc", cmd: { id: "background-yield", type: "test_emit", state: { isSettled: false, hasPendingAsyncWork: true, isStreaming: false },
+				frames: [{ type: "agent_end", isTerminal: false, yielded: true, awaitingAsyncWork: true }] } });
+			await client.next("unsettled host state after yield", m => m.t === "state" && !!m.state && typeof m.state === "object" && "hasPendingAsyncWork" in m.state && m.state.hasPendingAsyncWork === true);
+			await workbench.waitForRootActivity("awaiting-background");
+			const tab = await waitFor("editor tab for the background wait fixture", () =>
+				vscode.window.tabGroups.all.flatMap(group => group.tabs).find(tab =>
+					tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat") && tab.label.endsWith(title)));
+			assert.ok(await vscode.window.tabGroups.close(tab));
+			await vscode.commands.executeCommand("ompPilot.openSession", session);
+			await workbench.waitForRootActivity("awaiting-background");
+			client.send({ t: "rpc", cmd: { id: "background-settled", type: "test_emit", state: { isSettled: true, hasPendingAsyncWork: false, isStreaming: false },
+				frames: [{ type: "session_settled" }] } });
+			await workbench.waitForTranscriptReady(true);
+		} finally {
+			workbench?.close();
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", session);
+			await waitFor("background wait session host stopped", () => readMeta(session)?.status === "stopped");
+		}
+	});
+
+	it("shows Ready after a finished notification when OMP omits the prompt result", async function () {
+		this.timeout(40_000);
+		await joinEditorGroups();
+		const previous = new Set(sessionIds());
+		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		const session = await waitFor("new session for settlement recovery", () => sessionIds().find(id => !previous.has(id)));
+		let client: HostClient | undefined;
+		let workbench: Workbench | undefined;
+		try {
+			const meta = await waitFor("session ready for settlement recovery", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			({ client } = await HostClient.connect(meta.socket, "e2e-settlement"));
+			const title = "Settlement recovery";
+			client.send({ t: "rename", title });
+			await client.next("named recovery session", m => m.t === "meta" && m.meta.title === title);
+			workbench = await Workbench.connect(title);
+			const logPath = env("OMP_E2E_PILOT_LOG");
+			const logLines = () => fs.readFileSync(logPath, "utf8").split("\n");
+			const lifecycleLines = () => logLines().filter(line => line.includes(`[lifecycle] [${session}] `));
+			const applied = (lines: string[], batch: string) => lines.some(line => line.includes(`chat applied batch=${batch} handled=`));
+			const setLevel = async (level: "Info" | "Debug") => {
+				const selection = vscode.commands.executeCommand("workbench.action.setLogLevel");
+				await workbench!.pickByPlaceholder("Set Log Level", "OMP Pilot");
+				await workbench!.pickByPlaceholder("OMP Pilot: Select log level", level);
+				await selection;
+			};
+			await workbench.waitForTranscriptReady(false);
+			await setLevel("Debug");
+			const taskId = "private-task-name";
+			const siblingId = "private-sibling-name";
+			const parentToolCallId = "private-launch-call";
+			const messageId = "private-task-message";
+			const text = "private-task-output";
+			const siblingText = "private-sibling-output";
+			const unknownType = "private-unknown-event";
+			const prompt = "Completed reply";
+			const progress = (id: string, durationMs: number, output: string) => ({
+				type: "subagent_progress", payload: { id, agent: "scout", parentToolCallId,
+					progress: { id, status: "running", currentTool: "yield", durationMs, text: output } },
+			});
+			const childUpdate = { type: "subagent_event", payload: { id: taskId, event: {
+				type: "message_update", messageId, message: { role: "assistant", content: text },
+			} } };
+			client.send({ t: "rpc", cmd: { id: "missing-result", type: "prompt", message: prompt, testHoldAdmission: true, testOmitPromptResult: true } });
+			client.send({ t: "rpc", cmd: { id: "task-progress", type: "get_test_emit", frames: [
+				{ type: "agent_start" },
+				{ type: "subagent_lifecycle", payload: { id: taskId, status: "started" } },
+				progress(taskId, 123, text),
+				progress(siblingId, 456, siblingText),
+				childUpdate,
+				childUpdate,
+				{ type: unknownType, text },
+			] } });
+			await workbench.waitForRootActivity("working");
+			const { batches, primary, sibling } = await waitFor("both task progress samples posted in the same burst", () => {
+				const posted = lifecycleLines().flatMap(line => {
+					const batch = line.match(/\bchat post=accepted batch=(\d+) events=\d+\b/)?.[1];
+					const count = line.match(/\bsubagent_progress=(\d+)\b/)?.[1];
+					const samples = [...line.matchAll(/subagent_progress \(sample\) owner=(task:[0-9a-f]{12}) agent=scout status=running tool=yield elapsedMs=(123|456) parent=call:[0-9a-f]{12}\b/g)];
+					return batch && count && samples.length ? [{ batch, count: Number(count), samples }] : [];
+				});
+				const samples = posted.flatMap(batch => batch.samples);
+				const primary = samples.find(sample => sample[2] === "123");
+				const sibling = samples.find(sample => sample[2] === "456");
+				return primary && sibling ? { batches: posted, primary, sibling } : undefined;
+			});
+			assert.notEqual(primary[1], sibling[1], "different tasks must have distinct progress sample aliases");
+			assert.equal(batches.reduce((total, batch) => total + batch.count, 0), 2, "count both progress events across posted batches");
+			await waitFor("the posted progress batches applied in chat and match the host samples", () => {
+				const lines = lifecycleLines();
+				return batches.every(({ batch }) => applied(lines, batch)) &&
+					[primary, sibling].every(sample => lines.some(line => line.includes(`host ${sample[0]}`))) &&
+					lines.some(line => line.includes(`host subagent_lifecycle owner=${primary[1]} status=started`));
+			});
+			const droppedOwner = await waitFor("host duplicate snapshot identity matches the delivered chat batch member at Debug", () => {
+				const debug = logLines().filter(line => line.includes(`[${session}]`) && line.includes("[debug]"));
+				const dropped = debug.find(line => line.includes("[event-drop] host") && line.includes("duplicate child assistant snapshot"))
+					?.match(/(subagent_event\/message_update owner=(task:[0-9a-f]{12}) message=msg:[0-9a-f]{12})\b/);
+				if (!dropped || !debug.some(line => line.includes("[event-drop]") && line.includes("webview unsupported-event"))) return;
+				const detail = debug.find(line => line.includes("[lifecycle]") && line.includes(`(${dropped[1]})`));
+				const batch = detail?.match(/\bchat batch=(\d+) events=\d+ .*\bmembers=/)?.[1];
+				return batch && applied(lifecycleLines(), batch) ? dropped[2] : undefined;
+			});
+			assert.equal(droppedOwner, primary[1], "the deduplicated child update must use the same owner alias as its progress sample");
+			assert.ok(!logLines().some(line => line.includes(`[trace] [${session}] `)), "Debug must not enable raw protocol Trace");
+			await setLevel("Info");
+			// Notifications are suppressed while the chat is attended. Leave its tab open.
+			await vscode.window.showTextDocument(vscode.Uri.file(existingFile));
+			client.send({ t: "rpc", cmd: { id: "release-prompt", type: "get_test_release_prompt" } });
+			await client.next("model loop ended", m => m.t === "event" && m.ev.type === "agent_end");
+			await client.next("quiescent state refreshed", m => m.t === "state" && !!m.state && typeof m.state === "object" && "isSettled" in m.state && m.state.isSettled === true);
+			await workbench.waitForNotification(`omp finished: ${title}`);
+			await vscode.commands.executeCommand("ompPilot.openSession", session);
+			await workbench.waitForRootActivity("ready");
+			await waitFor("shareable host and notification diagnostics", () => {
+				const lines = lifecycleLines();
+				return ["host agent_end", "host session_settled", "window notification=finished"].every(text => lines.some(line => line.includes(text)));
+			});
+			const diagnostics = logLines().filter(line => line.includes(`[${session}]`) && (line.includes("[lifecycle]") || line.includes("[event-drop]")));
+			for (const value of [title, prompt, taskId, siblingId, parentToolCallId, messageId, text, siblingText, unknownType, workspace]) {
+				assert.ok(!diagnostics.some(line => line.includes(value)), `shareable Debug and Info diagnostics must not expose ${value}`);
+			}
+		} finally {
+			workbench?.close();
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", session);
+			await waitFor("settlement recovery session host stopped", () => readMeta(session)?.status === "stopped");
+		}
+	});
+
+	it("shows outbound message and reply text without evidence settings across chat reopen", async () => {
+		await joinEditorGroups();
+		const title = "Outbound tool text fixture";
+		const previous = new Set(sessionIds());
+		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		const session = await waitFor("outbound session", () => sessionIds().find(id => !previous.has(id)));
+		const meta = await waitFor("outbound session ready", () => {
+			const current = readMeta(session);
+			return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+		});
+		const { client } = await HostClient.connect(meta.socket, "e2e-desktop");
+		let workbench: Workbench | undefined;
+		try {
+			client.send({ t: "rename", title });
+			await waitFor("named outbound session", () => readMeta(session)?.title === title);
+			await vscode.commands.executeCommand("ompPilot.openSession", session);
+			workbench = await Workbench.connect(title);
+			await workbench.waitForTranscriptReady(false);
+			const text = ["Keep <status> literal.", "  Open **nothing** at src/session/status.ts."].join("\n");
+			const peer = { toolCallId: "desktop-peer-message", toolName: "write" };
+			const direct = { toolCallId: "desktop-direct-reply", toolName: "write" };
+			const bridged = { toolCallId: "desktop-bridged-reply", toolName: "bash" };
+			const reply = "A **repeated** reply.";
+			const steering = ["Compare <status> literally.", "  Keep **the draft**."].join("\n");
+			const launch = { toolCallId: "desktop-task-brief", toolName: "task" };
+			const brief = ["Review the reconnect label.", "  Report **where** it wraps."].join("\n");
+			client.send({ t: "rpc", cmd: { id: "desktop-outbound-frames", type: "test_emit", subagents: [{ id: "Builder", agent: "Builder", status: "running" }], frames: [
+				{ type: "tool_execution_start", ...peer, args: { path: "agent://Builder", content: text } },
+				{ type: "tool_execution_end", ...peer, result: { content: [{ type: "text", text: "Delivered to Builder." }], details: { message: { op: "send", to: "Builder", receipts: [{ to: "Builder", outcome: "injected" }] } } } },
+				{ type: "tool_execution_start", ...direct, args: { path: "out://", content: "The **direct** check passed." } },
+				{ type: "tool_execution_end", ...direct, result: { content: [{ type: "text", text: "Shown to the user." }] } },
+				{ type: "tool_execution_start", ...bridged, args: { command: "run checks" } },
+				{ type: "tool_execution_update", ...bridged, partialResult: { content: [], details: { replies: [reply] } } },
+				{ type: "tool_execution_update", ...bridged, partialResult: { content: [], details: { replies: [reply, reply] } } },
+				{ type: "tool_execution_end", ...bridged, result: { content: [{ type: "text", text: "Finished checks." }], details: { replies: [reply, reply] } } },
+				{ type: "tool_execution_start", ...launch, args: { name: "LayoutReview", task: brief } },
+				{ type: "tool_execution_end", ...launch, result: { content: [{ type: "text", text: "Launch not admitted." }] }, isError: true },
+			] } });
+			client.send({ t: "rpc", cmd: { id: "desktop-steer-builder", type: "steer_subagent", subagentId: "Builder", message: steering } });
+			const check = async (chat: Workbench) => {
+				await chat.checkOutboundToolText(peer.toolCallId, ".tool-message-body", [text], { noFileActions: true, status: "Delivery confirmed" });
+				await chat.checkOutboundToolText(direct.toolCallId, ".tool-reply-body", ["The direct check passed."], { markdown: true, noFileActions: true, status: "Accepted reply" });
+				await chat.checkOutboundToolText(bridged.toolCallId, ".tool-reply-body", ["A repeated reply.", "A repeated reply."], { markdown: true });
+				await chat.checkOutboundToolText(launch.toolCallId, ".task-brief-text", [brief], { status: "Task brief" });
+				await chat.waitForAcceptedSteering("Builder", steering);
+			};
+			await check(workbench);
+			const tab = await waitFor("outbound chat tab", () => {
+				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+				return active?.input instanceof vscode.TabInputWebview && active.label === title ? active : undefined;
+			});
+			assert.ok(await vscode.window.tabGroups.close(tab));
+			await vscode.commands.executeCommand("ompPilot.openSession", session);
+			await workbench.waitForTranscriptReady(false);
+			await check(workbench);
+		} finally {
+			workbench?.close();
+			client.send({ t: "stop" });
+			client.close();
+			await waitFor("outbound session host exited", () => {
+				const current = readMeta(session);
+				return current?.status === "stopped" && !pidAlive(current.pid);
+			});
+		}
+	});
+
+	it("opens separate single-file and aggregate Session Start vs. Current diffs", async () => {
+		await vscode.commands.executeCommand("ompPilot.openSessionFileDiff", id, existingFile);
+		await waitFor("text diff tab for existing.txt", () =>
+			vscode.window.tabGroups.all.some(g => g.tabs.some(t => t.label.includes("Session Start vs. Current") && t.input instanceof vscode.TabInputTextDiff && t.input.modified.fsPath === existingFile)),
+		);
+		await vscode.commands.executeCommand("ompPilot.reviewChanges", id);
+		const inputs = await waitFor("multi-file session history diff", () => {
+			for (const group of vscode.window.tabGroups.all) {
+				for (const { label, input } of group.tabs) {
+					if (label.includes("Session Start vs. Current") && input && typeof input === "object" && "textDiffs" in input && Array.isArray(input.textDiffs)) {
+						return input.textDiffs as vscode.TabInputTextDiff[];
+					}
+				}
+			}
+		});
+		assert.deepEqual(inputs.map(input => input.modified.fsPath).sort(), [existingFile, helloFile].sort());
+	});
+
+	it("opens per-file changes from the selected Sessions row and aggregate diffs from every Review Changes placement", async () => {
+		const root = fs.mkdtempSync(path.join(workspace, "native-changes-"));
+		const first = path.join(root, "changed.txt");
+		const second = path.join(root, "added.txt");
+		fs.writeFileSync(first, ["original line", ""].join("\n"));
+		const previous = new Set(sessionIds());
+		const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
+		const workbench = await Workbench.connect();
+		let fixtureId: string | undefined;
+		try {
+			await vscode.commands.executeCommand("ompPilot.newSession", vscode.Uri.file(root));
+			const selected = fixtureId = await waitFor("changed-files fixture was created", () => sessionIds().find(candidate => !previous.has(candidate)));
+			const meta = await waitFor("changed-files fixture is ready", () => {
+				const current = readMeta(selected);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			const title = "Native changed-files menu fixture";
+			const { client } = await HostClient.connect(meta.socket, "e2e-native-changes");
+			try {
+				client.send({ t: "rename", title });
+				await client.next("fixture named", frame => frame.t === "meta" && frame.meta.title === title);
+				const changes = [["edit changed.txt original => edited", first], ["write added.txt created", second]] as const;
+				for (const [message, file] of changes) {
+					client.send({ t: "rpc", cmd: { id: `native-changes-${path.basename(file)}`, type: "prompt", message } });
+					await client.next(`captured change for ${file}`, frame => frame.t === "change" && frame.change.files.some(change => change.path === file));
+					await client.next("turn settled", frame => frame.t === "event" && frame.ev.type === "session_settled");
+				}
+			} finally {
+				client.close();
+			}
+			const tree = '.customview-tree [role="tree"][aria-label="Sessions"]';
+			const rows = `${tree} [role="treeitem"]`;
+			const labels = `${rows} .label-name`;
+			async function focusChangesRow(): Promise<void> {
+				await vscode.commands.executeCommand("ompPilot.sessions.focus");
+				await workbench.waitForNativeControl(labels, title);
+				await workbench.waitForNativeListSettled(tree);
+			}
+			async function useChangesMenu(label: string): Promise<void> {
+				await focusChangesRow();
+				await workbench.useNativeControl(labels, title, "right");
+				await workbench.chooseNativeMenu(label);
+			}
+			await useChangesMenu("Show Changed Files…");
+			await workbench.pickByPlaceholder(`2 file(s) changed by "${title}"`, path.basename(first));
+			const diff = await waitFor("selected file's start-versus-current diff", () => {
+				const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+				return tab?.input instanceof vscode.TabInputTextDiff && tab.input.modified.fsPath === first ? tab : undefined;
+			});
+			assert.ok(diff.input instanceof vscode.TabInputTextDiff);
+			assert.equal((await vscode.workspace.openTextDocument(diff.input.original)).getText(), "original line\n");
+			assert.equal((await vscode.workspace.openTextDocument(diff.input.modified)).getText(), "edited line\n");
+			await vscode.window.tabGroups.close(diff);
+			async function assertAndCloseAggregateDiff(route: string): Promise<void> {
+				const { tab, entries } = await waitFor(`aggregate diff opened by ${route}`, () => {
+					for (const group of vscode.window.tabGroups.all) {
+						for (const tab of group.tabs) {
+							const input = tab.input;
+							if (tab.label.includes("Session Start vs. Current") && input && typeof input === "object" && "textDiffs" in input && Array.isArray(input.textDiffs)) {
+								const entries = input.textDiffs as vscode.TabInputTextDiff[];
+								if (entries.some(entry => entry.modified.fsPath === first)) return { tab, entries };
+							}
+						}
+					}
+				});
+				assert.equal(tab.label, `Session Start vs. Current · ${title} (2 files)`, route);
+				assert.deepEqual(entries.map(entry => entry.modified.fsPath).sort(), [first, second].sort(), route);
+				for (const entry of entries) {
+					const file = entry.modified.fsPath;
+					const [before, after] = file === first ? ["original line\n", "edited line\n"] : ["", "created\n"];
+					assert.equal((await vscode.workspace.openTextDocument(entry.original)).getText(), before, `${route}: ${file} before`);
+					assert.equal((await vscode.workspace.openTextDocument(entry.modified)).getText(), after, `${route}: ${file} after`);
+				}
+				assert.ok(await vscode.window.tabGroups.close(tab), `could not close the aggregate diff from ${route}`);
+				await waitFor(`aggregate diff from ${route} closed`, () =>
+					vscode.window.tabGroups.all.every(group => !group.tabs.includes(tab)),
+				);
+			}
+			async function pickReviewCommand(placeholder: string, label: string): Promise<void> {
+				const desktop = await DevTools.connect();
+				try {
+					const selector = `.quick-input-widget input[placeholder$=${JSON.stringify(placeholder)}]`;
+					await waitFor(`focused quick input “${placeholder}”`, async () => {
+						const { result } = await desktop.request<{ result: { value?: boolean } }>("Runtime.evaluate", {
+							expression: `(() => {
+								const input = [...document.querySelectorAll(${JSON.stringify(selector)})].find(input => input.checkVisibility());
+								if (!input) return false;
+								input.focus();
+								input.setSelectionRange(input.value.startsWith('>') ? 1 : 0, input.value.length);
+								return document.activeElement === input;
+							})()`,
+							returnByValue: true,
+						});
+						return result.value === true;
+					}, 7_000);
+					await desktop.request("Input.insertText", { text: label });
+					// Choose the exact command even if VS Code ranks a related command first.
+					await workbench.pick(label);
+				} finally {
+					desktop.close();
+				}
+			}
+			await useChangesMenu("Review Changes");
+			await assertAndCloseAggregateDiff("row context menu");
+
+			await focusChangesRow();
+			await workbench.useNativeControl(labels, title, "hover");
+			await workbench.useNativeControl(`${rows}:hover .action-label`, "Review Changes");
+			await assertAndCloseAggregateDiff("inline Sessions action");
+
+			const sessionPicker = "Review changes of which session?";
+			await vscode.commands.executeCommand("workbench.action.showCommands");
+			await pickReviewCommand("Type the name of a command to run.", "OMP Pilot: Review Changes");
+			await workbench.pickByPlaceholder(sessionPicker, title);
+			await assertAndCloseAggregateDiff("Command Palette");
+
+			await focusChangesRow();
+			await workbench.pressPilotShortcut("p");
+			await pickReviewCommand("omp: search every omp command", "Review Changes");
+			await workbench.pickByPlaceholder(sessionPicker, title);
+			await assertAndCloseAggregateDiff("Command Center");
+		} finally {
+			workbench.close();
+			const stopped = fixtureId;
+			if (stopped) {
+				await vscode.commands.executeCommand("ompPilot.stopSession", stopped);
+				await waitFor("native changes fixture host exited", () => hostPids(stopped).length === 0);
+			}
+			const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previousTabs.has(tab));
+			if (tabs.length) await vscode.window.tabGroups.close(tabs);
+			if (fixtureId) fs.rmSync(sessionDir(fixtureId), { recursive: true, force: true });
+			fs.rmSync(root, { recursive: true, force: true });
+			await vscode.commands.executeCommand("ompPilot.refresh");
+		}
+	});
+
+	it("retired baseline Revert cannot change files", async () => {
+		const original = fs.readFileSync(existingFile);
+		const created = fs.readFileSync(helloFile);
+		await assert.rejects(Promise.resolve(vscode.commands.executeCommand("ompPilot.revertFile", id, existingFile)), /not found/i);
+		assert.deepEqual(fs.readFileSync(existingFile), original);
+		assert.deepEqual(fs.readFileSync(helloFile), created);
+	});
+
+	it("ompPilot.stopSession stops the host; omp.resumeSession restarts it with the same id", async function () {
+		this.timeout(60_000);
+		await joinEditorGroups();
+		const transcript = readMeta(id)?.ompSessionFile;
+		assert.ok(transcript, "meta has no ompSessionFile to resume");
+		await vscode.commands.executeCommand("ompPilot.stopSession", id);
+		const stopped = await waitFor("meta stopped", () => {
+			const m = readMeta(id);
+			return m?.status === "stopped" ? m : undefined;
+		});
+		assert.equal(stopped.exitReason, "stopped");
+		await waitFor("host exited", () => !pidAlive(hostPid), 15_000);
+		await waitFor("omp exited", () => !pidAlive(ompPid), 15_000);
+		await waitFor("socket removed", () => !fs.existsSync(stopped.socket), 5_000);
+
+		assert.ok(stopped.ompSessionId);
+		const childDir = transcript.slice(0, -".jsonl".length);
+		fs.mkdirSync(childDir, { recursive: true });
+		const recordedChild = "RecoveredWorker";
+		const recordedOutput = "Saved output from a finished OMP child";
+		const timestamp = new Date().toISOString();
+		fs.writeFileSync(path.join(childDir, `${recordedChild}.jsonl`), [
+			JSON.stringify({ type: "session", version: 3, id: "recorded-child", timestamp, cwd: workspace, parentSession: transcript }),
+			JSON.stringify({ type: "message", id: "child-message", parentId: null, timestamp, message: { role: "assistant", timestamp: Date.now(), content: [{ type: "text", text: recordedOutput }] } }),
+			"",
+		].join("\n"));
+
+		await vscode.commands.executeCommand("ompPilot.resumeSession", id);
+		await waitFor("resumed session: meta idle", () => readMeta(id)?.status === "idle");
+		const resumed = readMeta(id);
+		assert.ok(resumed);
+		assert.equal(resumed.id, id);
+		assert.equal(resumed.createdAt, stopped.createdAt);
+		assert.notEqual(resumed.pid, hostPid, "same host pid after resume");
+		hostPid = resumed.pid;
+		ompPid = resumed.ompPid ?? 0;
+		assert.ok(pidAlive(hostPid) && pidAlive(ompPid));
+		assertDetached(hostPid);
+		const argv = fakeArgvs().at(-1) ?? [];
+		assert.equal(argv[argv.indexOf("--resume") + 1], transcript, `resume did not pass the transcript: ${argv.join(" ")}`);
+		await waitFor("open chat panel reattached to the resumed host", () => (readMeta(id)?.viewers ?? 0) > 0, 10_000);
+		await vscode.commands.executeCommand("ompPilot.openSession", id);
+		const workbench = await Workbench.connect(resumed.title);
+		try {
+			await workbench.waitForRestoredAssistant("Wrote hello.txt");
+			await workbench.waitForRestoredAssistant(recordedOutput, recordedChild);
+		} finally {
+			workbench.close();
+		}
+
+		const { client, snapshot } = await HostClient.connect(resumed.socket, "e2e-desktop");
+		client.close();
+		assert.ok(JSON.stringify(snapshot.messages).includes("write hello.txt hi"), "resumed transcript lost earlier prompts");
+		assert.equal(fs.existsSync(path.join(sessionDir(id), "output-journal.jsonl")), false, "the host wrote a duplicate output history");
+		assert.equal(snapshot.changes.length, readChanges(id).length, "resumed host did not reload changes.jsonl");
+		await vscode.commands.executeCommand("ompPilot.resumeSession", id);
+		assert.equal(readMeta(id)?.pid, hostPid, "resuming a running session replaced its host");
+		assert.equal(sessionIds().filter(s => readMeta(s)?.status !== "stopped").length, 1);
+	});
+
+	it("ompPilot.tasks.add/start/pause: the host runs queued tasks in order, also after a stopped session is edited on disk", async function () {
+		this.timeout(120_000);
+		const queueFile = path.join(sessionDir(id), "queue.json");
+		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "fresh session already has queued tasks");
+		const asked = await addTask(id, "echo one :: a; b");
+		assert.equal(asked?.title, "New task", "ompPilot.tasks.add did not ask through window.showInputBox");
+		await waitFor("first task in queue.json", () => readQueue(id)?.tasks.length === 1);
+		await addTask(id, "echo two");
+		const queued = await waitFor("two tasks in queue.json", () => {
+			const q = readQueue(id);
+			return q?.tasks.length === 2 ? q : undefined;
+		});
+		assert.deepEqual(
+			queued.tasks.map(t => [t.title, t.status, t.subtasks.map(s => [s.title, s.done])]),
+			[
+				["echo one", "pending", [["a", false], ["b", false]]],
+				["echo two", "pending", []],
+			],
+		);
+		assert.equal(queued.autoRun, false, "a new queue must not auto-run");
+		await sleep(1000); // negative check: the host's dispatch timer (400 ms) must not fire a paused queue
+		assert.equal(queueState(id), "echo one:pending,echo two:pending", "tasks ran before omp.tasks.start");
+
+		await vscode.commands.executeCommand("ompPilot.tasks.start", id);
+		const done = await waitFor(
+			"both tasks done",
+			() => {
+				const q = readQueue(id);
+				return q?.tasks.length === 2 && q.tasks.every(t => t.status === "done") ? q : undefined;
+			},
+			30_000,
+		);
+		const [one, two] = done.tasks;
+		assert.ok(one.startedAt && one.finishedAt && two.startedAt && two.finishedAt, "missing start/finish timestamps");
+		assert.ok(one.finishedAt <= two.startedAt, "second task started before the first finished");
+		assert.deepEqual(
+			one.subtasks.map(s => s.done),
+			[true, true],
+		);
+		assert.equal(one.summary, "one");
+		assert.equal(two.summary, "two");
+		await waitFor("meta.queue summary 2/2 auto-run, idle", () => {
+			const m = readMeta(id);
+			return m?.status === "idle" && JSON.stringify(m.queue) === JSON.stringify({ pending: 0, running: 0, done: 2, total: 2, autoRun: true });
+		});
+		{
+			const { client, snapshot } = await HostClient.connect(readMeta(id)?.socket ?? "", "e2e-desktop");
+			client.close();
+			const texts = JSON.stringify(snapshot.messages);
+			assert.ok(texts.indexOf("[Task 1/2 from the queue] echo one") >= 0, "omp never got task 1");
+			assert.ok(texts.indexOf("[Task 2/2 from the queue] echo two") > texts.indexOf("[Task 1/2 from the queue] echo one"), "task 2 not sent after task 1");
+		}
+
+		await vscode.commands.executeCommand("ompPilot.tasks.pause", id);
+		await waitFor("paused: autoRun off in queue.json and meta", () => readQueue(id)?.autoRun === false && readMeta(id)?.queue?.autoRun === false);
+
+		// Stopped session: the extension edits queue.json (and meta.queue) itself.
+		await vscode.commands.executeCommand("ompPilot.stopSession", id);
+		await waitFor("meta stopped", () => readMeta(id)?.status === "stopped");
+		await waitFor("host exited", () => !pidAlive(hostPid) && hostPids(id).length === 0, 15_000);
+		await vscode.commands.executeCommand("ompPilot.refresh");
+		const rawBefore = fs.readFileSync(queueFile, "utf8");
+		await addTask(id, "echo three");
+		assert.notEqual(fs.readFileSync(queueFile, "utf8"), rawBefore, "queue.json of the stopped session unchanged");
+		assert.equal(queueState(id), "echo one:done,echo two:done,echo three:pending");
+		const stoppedMeta = readMeta(id);
+		assert.equal(stoppedMeta?.status, "stopped");
+		assert.deepEqual(stoppedMeta?.queue, { pending: 1, running: 0, done: 2, total: 3, autoRun: false });
+		assert.deepEqual(hostPids(id), [], "editing a stopped queue launched a host");
+
+		await vscode.commands.executeCommand("ompPilot.tasks.start", id);
+		const resumed = await waitFor("ompPilot.tasks.start resumed the session", () => {
+			const m = readMeta(id);
+			return m && m.status !== "stopped" && m.pid !== hostPid && pidAlive(m.pid) ? m : undefined;
+		});
+		hostPid = resumed.pid;
+		ompPid = resumed.ompPid ?? 0;
+		assertDetached(hostPid);
+		const resumedQueue = await waitFor(
+			"third task done after resume",
+			() => {
+				const q = readQueue(id);
+				return q?.tasks[2]?.status === "done" ? q : undefined;
+			},
+			30_000,
+		);
+		assert.equal(queueState(id), "echo one:done,echo two:done,echo three:done");
+		assert.ok((resumedQueue.tasks[2].startedAt ?? 0) > (two.finishedAt ?? Infinity), "task 3 did not run after the resume");
+		assert.equal(resumedQueue.tasks[2].summary, "three");
+		await waitFor("meta.queue summary 3/3, idle", () => {
+			const m = readMeta(id);
+			return m?.status === "idle" && JSON.stringify(m.queue) === JSON.stringify({ pending: 0, running: 0, done: 3, total: 3, autoRun: true });
+		});
+		ompPid = readMeta(id)?.ompPid ?? 0;
+	});
+
+	it("ompPilot.tasks.markDone/markPending/skip/moveUp/moveDown/delete edit the queue through task nodes", async function () {
+		this.timeout(40_000);
+		await vscode.commands.executeCommand("ompPilot.tasks.pause", id);
+		await waitFor("autoRun off", () => readQueue(id)?.autoRun === false);
+		const node = (index: number) => {
+			const task = readQueue(id)?.tasks[index];
+			assert.ok(task, `no task at ${index}`);
+			return { kind: "task", sessionId: id, task, index };
+		};
+		const run = async (command: string, index: number, expect: string) => {
+			await vscode.commands.executeCommand(command, node(index));
+			await waitFor(`${command}(${index}) → ${expect}`, () => queueState(id) === expect, 10_000);
+		};
+		assert.equal(queueState(id), "echo one:done,echo two:done,echo three:done");
+
+		await run("ompPilot.tasks.markPending", 0, "echo one:pending,echo two:done,echo three:done");
+		const reopened = readQueue(id)?.tasks[0];
+		assert.deepEqual([reopened?.startedAt, reopened?.finishedAt, reopened?.summary], [undefined, undefined, undefined]);
+		await sleep(1500); // negative check: no dispatch (400–800 ms timer) while paused
+		assert.equal(readQueue(id)?.tasks[0].status, "pending", "paused queue re-ran a task marked pending");
+		assert.equal(readMeta(id)?.status, "idle");
+
+		await run("ompPilot.tasks.skip", 0, "echo one:skipped,echo two:done,echo three:done");
+		await run("ompPilot.tasks.markDone", 0, "echo one:done,echo two:done,echo three:done");
+		assert.ok(readQueue(id)?.tasks[0].subtasks.every(s => s.done));
+		await run("ompPilot.tasks.moveDown", 0, "echo two:done,echo one:done,echo three:done");
+		await run("ompPilot.tasks.moveUp", 2, "echo two:done,echo three:done,echo one:done");
+		await run("ompPilot.tasks.delete", 0, "echo three:done,echo one:done");
+		await waitFor("meta.queue after edits", () => JSON.stringify(readMeta(id)?.queue) === JSON.stringify({ pending: 0, running: 0, done: 2, total: 2, autoRun: false }));
+	});
+
+
+	it("ompPilot.scm.review sends the review prompt to the repository's session", async function () {
+		this.timeout(30_000);
+		assert.ok(fs.existsSync(path.join(workspace, ".git")), "workspace is not a git repository");
+		const info: string[] = [];
+		const win = vscode.window as unknown as Record<string, unknown>;
+		const original = win.showInformationMessage;
+		win.showInformationMessage = async (message: string) => {
+			info.push(message);
+			return undefined;
+		};
+		const meta = readMeta(id);
+		assert.ok(meta);
+		const { client } = await HostClient.connect(meta.socket, "e2e-desktop");
+		try {
+			await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(workspace) });
+			assert.deepEqual(info, []);
+			await client.next("working meta", m => m.t === "meta" && m.meta.status === "working");
+			await client.next("idle meta", m => m.t === "meta" && m.meta.status === "idle");
+		} finally {
+			client.close();
+			win.showInformationMessage = original;
+		}
+		const { client: c2, snapshot } = await HostClient.connect(meta.socket, "e2e-desktop");
+		c2.close();
+		assert.ok(JSON.stringify(snapshot.messages).includes("Review the uncommitted changes in this repository"), "review prompt not in the transcript");
+	});
+
+	it("a second host for a running session refuses to start", async function () {
+		this.timeout(30_000);
+		assert.deepEqual(hostPids(id), [hostPid]);
+		await vscode.commands.executeCommand("ompPilot.resumeSession", id);
+		await sleep(1000); // negative check: a (daemonized) second host would appear within this window
+		assert.deepEqual(hostPids(id), [hostPid], "ompPilot.resumeSession on a running session started another host");
+
+		// Bypass the extension's guard, as a second window racing to resume would.
+		const ext = vscode.extensions.getExtension(EXTENSION_ID);
+		assert.ok(ext);
+		const omp = vscode.workspace.getConfiguration("ompPilot").get<string>("path") ?? "";
+		const dup = spawn(process.execPath, [path.join(ext.extensionPath, "out", "host.js"), "--id", id, "--cwd", workspace, "--omp", omp], {
+			stdio: ["ignore", "ignore", "pipe"],
+			env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+		});
+		let refusal = "";
+		dup.stderr?.on("data", chunk => { refusal += String(chunk); });
+		// Watchdog only: a refusing host exits at once; a second real host would never exit.
+		const watchdog = setTimeout(() => dup.kill("SIGKILL"), 10_000);
+		const [code] = (await once(dup, "exit")) as [number | null];
+		clearTimeout(watchdog);
+		assert.equal(code, 0, "duplicate host did not exit cleanly");
+		assert.deepEqual(hostPids(id), [hostPid], "two hosts for one session");
+		assert.match(refusal, new RegExp(`another host is already running for this session: ${hostPid}`));
+		const meta = readMeta(id);
+		assert.equal(meta?.pid, hostPid, "duplicate host overwrote meta.json");
+		assert.notEqual(meta?.status, "stopped");
+		assert.ok(pidAlive(ompPid), "duplicate host disturbed omp");
+		const { client } = await HostClient.connect(meta?.socket ?? "", "e2e-desktop");
+		client.close();
+	});
+
+	it("a chat panel whose host socket is missing does not throw in the extension host", async function () {
+		this.timeout(20_000);
+		// A live-looking session (pid = this process) without a socket, like the window between a
+		// resumed host writing meta.json ("starting") and listening: the panel's reconnect loop
+		// must treat ENOENT as "not up yet" instead of raising an uncaught exception.
+		const ghost = `e2eghost${Date.now().toString(36)}`;
+		const dir = sessionDir(ghost);
+		const metaFile = path.join(dir, "meta.json");
+		fs.mkdirSync(dir, { recursive: true });
+		const meta: SessionMeta = { id: ghost, cwd: workspace, title: "ghost", status: "idle", pid: process.pid, socket: path.join(dir, "s.sock"), createdAt: Date.now(), updatedAt: Date.now(), changedFiles: 0 };
+		fs.writeFileSync(metaFile, JSON.stringify(meta));
+		const uncaught: string[] = [];
+		const onUncaught = (err: Error) => uncaught.push(err.message);
+		process.on("uncaughtException", onUncaught);
+		try {
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			await vscode.commands.executeCommand("ompPilot.openSession", ghost);
+			await sleep(1500); // the panel retries after ~250 and ~750 ms
+			assert.deepEqual(uncaught, [], "src/ext/client.ts: readline re-emits the socket's connect error with no listener");
+		} finally {
+			process.off("uncaughtException", onUncaught);
+			fs.writeFileSync(metaFile, JSON.stringify({ ...meta, status: "stopped", updatedAt: Date.now() }));
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			const tabs = vscode.window.tabGroups.all.flatMap(g => g.tabs).filter(t => t.input instanceof vscode.TabInputWebview && t.label === "ghost");
+			await vscode.window.tabGroups.close(tabs);
+			fs.rmSync(dir, { recursive: true, force: true });
+			await vscode.commands.executeCommand("ompPilot.refresh");
+		}
+	});
+
+	it("opens recorded review from a new worktree and restores only on supported hosts", async function () {
+		this.timeout(160_000);
+		const existing = sessionIds().sort();
+		const worktrees = await gitOk(workspace, ["worktree", "list", "--porcelain"]);
+		const workbench = await Workbench.connect();
+		const step = (n: number) => `New session in a git worktree (${n}/${recordedRestorePlatformSupported ? 4 : 3})`;
+		async function runWizard(optIn: boolean): Promise<void> {
+			const command = vscode.commands.executeCommand("ompPilot.newWorktreeSession", workspace);
+			await workbench.quickInput(step(1), { text: "Desktop recorded review" });
+			await workbench.quickInput(step(2), { key: "Enter" });
+			await workbench.pick("Just open the chat");
+			if (recordedRestorePlatformSupported) {
+				if (optIn) await workbench.pick("Enable recorded restore");
+				else await workbench.quickInput(step(4), { key: "Escape", focusedItem: "Review only" });
+			}
+			await command;
+		}
+		let createdId: string | undefined;
+		let fileUri: vscode.Uri | undefined;
+		let live: vscode.TextDocument | undefined;
+		try {
+			if (recordedRestorePlatformSupported) {
+				await runWizard(false);
+				assert.deepEqual(sessionIds().sort(), existing, "canceling opt-in started a session");
+				assert.equal(await gitOk(workspace, ["worktree", "list", "--porcelain"]), worktrees, "canceling opt-in created a checkout");
+			}
+			await runWizard(true);
+			const reviewId = createdId = await waitFor("new managed worktree session", () => sessionIds().find(s => !existing.includes(s)));
+			const meta = await waitFor("managed review host ready and bound to its transcript", () => {
+				const m = readMeta(reviewId);
+				return m?.status === "idle" && m.permissionState?.status === "ready" && m.ompSessionFile ? m : undefined;
+			});
+			assert.equal(meta.reviewRestore, recordedRestorePlatformSupported ? true : undefined);
+			assert.ok(meta.ompSessionFile);
+			const checkout = meta.cwd;
+			const file = path.join(fs.realpathSync.native(checkout), "review-desktop.txt");
+			const uri = fileUri = vscode.Uri.file(file);
+			await waitFor("review panel attached", () => (readMeta(reviewId)?.viewers ?? 0) === 1);
+			writeNativeReviewFixture(meta.ompSessionFile, file);
+			const row = await waitFor("native journal fixture imported", () => new ReviewJournal(sessionDir(reviewId), checkout).update().entries.find(entry => entry.path === file && entry.available));
+
+			const pickActions = async (...labels: string[]) => {
+				const command = vscode.commands.executeCommand("ompPilot.reviewRecordedChanges", reviewId);
+				for (const label of [path.basename(file), ...labels]) await workbench.pick(label);
+				await command;
+			};
+			await vscode.commands.executeCommand("workbench.action.showCommands");
+			await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: Review Recorded Changes…");
+			await workbench.pickByPlaceholder("Review recorded changes from which session?", meta.title);
+			await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
+			await workbench.pick("Compare Recorded Change");
+			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			const sessionRows = '.customview-tree [role="tree"][aria-label="Sessions"]';
+			await vscode.commands.executeCommand("ompPilot.sessions.focus");
+			await workbench.waitForNativeControl(`${sessionRows} [role="treeitem"] .monaco-icon-name-container`, meta.title);
+			await workbench.waitForNativeListSettled(sessionRows);
+			await workbench.useNativeControl(`${sessionRows} [role="treeitem"] .monaco-icon-name-container`, meta.title, "right");
+			await workbench.chooseNativeMenu("Review Recorded Changes…");
+			await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
+			await workbench.pick("Compare Recorded Change");
+			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			await pickActions("Open File");
+			const editor = await waitFor("active normal editor at the first recorded hunk", () => {
+				const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+				const active = vscode.window.activeTextEditor;
+				return input instanceof vscode.TabInputText && input.uri.toString() === uri.toString() && active?.document.uri.toString() === uri.toString() ? active : undefined;
+			});
+			assert.ok(editor.selection.active.isEqual(new vscode.Position(1, 0)), `first hunk anchor was ${editor.selection.active.line}:${editor.selection.active.character}`);
+			const document = live = editor.document;
+			assert.equal(document.getText(), reviewAfter);
+			assert.equal(document.isDirty, false);
+			assert.equal(vscode.workspace.getConfiguration("files", uri).get("autoSave"), "off");
+			if (!recordedRestorePlatformSupported) return;
+			async function reviewCommand(label: string): Promise<void> {
+				await vscode.commands.executeCommand("workbench.action.showCommands");
+				await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${label}`);
+			}
+			await pickActions("Hunk 1 of 3 — Replacement", "Restore Hunk…");
+			await workbench.waitForNotification("Inspect the restore preview. Nothing has been changed.");
+			await reviewCommand("Cancel Recorded Restore");
+			await reviewCommand("Confirm Recorded Restore…");
+			await workbench.waitForNotification("No active, current recorded restore preview. Open the preview or select Restore again.");
+			assert.equal(document.getText(), reviewAfter);
+			assert.equal(document.isDirty, false);
+
+			const restore = async (title: RegExp, next: string, detail: string, ...actions: string[]) => {
+				const previous = document.getText();
+				const version = document.version;
+				const dirty = document.isDirty;
+				await pickActions(...actions);
+				await assertActiveSnapshotDiff(file, title, [previous, next], ["restore-preview-current", "restore-preview-proposed"]);
+				assert.equal(document.getText(), previous, "preview changed the live text before confirmation");
+				assert.equal(document.version, version);
+				assert.equal(document.isDirty, dirty);
+				assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
+				await reviewCommand("Confirm Recorded Restore…");
+				await workbench.confirm("Restore in Editor", `${detail}. This edits the live editor and does not save the file.`);
+				await waitFor("confirmed restore applied to the live editor", () => document.getText() === next);
+				assert.equal(document.version, version + 1, "restore should perform one native editor edit");
+				assert.equal(document.isDirty, true);
+				assert.equal(fs.readFileSync(file, "utf8"), reviewAfter, "restore unexpectedly saved or wrote to disk");
+			};
+			const afterOne = reviewAfter.replace("one new\n", "one old\none returned\n");
+			const afterTwo = afterOne.replace("two new\n", "two old\n");
+			const hunkScope = "only this hunk; other hunks will be left unchanged";
+			await restore(/Preview Restore Hunk 1 \(line 2\)/, afterOne, hunkScope, "Hunk 1 of 3 — Replacement", "Restore Hunk…");
+			// The first edit added a line; the second hunk must now resolve one line later in the same dirty model.
+			await restore(/Preview Restore Hunk 2 \(line 5\)/, afterTwo, hunkScope, "Hunk 2 of 3 — Replacement", "Restore Hunk…");
+			const markedAt = document.version;
+			await pickActions("Hunk 3 of 3 — Replacement", "Mark Hunk Reviewed");
+			await waitFor("third hunk recorded as Reviewed", () => new ReviewJournal(sessionDir(reviewId), checkout).update().entries.find(entry => entry.id === row.id)?.reviewedHunks.includes("v1:2"));
+			assert.equal(document.version, markedAt, "Reviewed edited the live text");
+			assert.equal(document.getText(), afterTwo);
+			assert.equal(fs.readFileSync(file, "utf8"), reviewAfter, "Reviewed wrote to disk");
+
+			await restore(/Preview Restore File/, reviewBefore, "the entire recorded before, including Reviewed hunks", "Restore File…");
+			await pickActions("Compare Recorded Change");
+			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			assert.equal(document.getText(), reviewBefore, "recorded compare used or changed the dirty editor");
+			assert.equal(document.isDirty, true);
+			assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
+			await reviewCommand("Disable Recorded Restore for Session…");
+			await workbench.pickByPlaceholder("Disable recorded restore in which session?", meta.title);
+			await workbench.confirm("Disable Recorded Restore", "Permanently disable recorded restore for this session?");
+			await workbench.waitForNotification("Recorded restore disabled for this session. Recorded evidence is unchanged.");
+			const review = vscode.commands.executeCommand("ompPilot.reviewRecordedChanges", reviewId);
+			await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
+			const options = '.quick-input-widget .quick-input-list .label-name';
+			await workbench.waitForNativeControl(options, "Compare Recorded Change");
+			await workbench.waitForNativeControl(options, "Restore File…", false);
+			await workbench.pick("Compare Recorded Change");
+			await review;
+			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			assert.equal(document.getText(), reviewBefore);
+			assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
+		} finally {
+			try {
+				await vscode.commands.executeCommand("ompPilot.cancelRecordedRestore");
+				if (live?.isDirty) {
+					await vscode.window.showTextDocument(live, { preview: false });
+					await vscode.commands.executeCommand("workbench.action.files.revert");
+				}
+				const uri = fileUri;
+				const title = createdId ? readMeta(createdId)?.title : undefined;
+				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => {
+					const input = tab.input;
+					return (input instanceof vscode.TabInputWebview && tab.label === title) || !!uri && (
+						(input instanceof vscode.TabInputText && input.uri.toString() === uri.toString()) || (input instanceof vscode.TabInputTextDiff && input.modified.path === uri.path)
+					);
+				});
+				if (tabs.length) await vscode.window.tabGroups.close(tabs);
+			} finally {
+				workbench.close();
+				const reviewId = createdId;
+				if (reviewId) {
+					await vscode.commands.executeCommand("ompPilot.stopSession", reviewId);
+					await waitFor("managed review host and OMP stopped", () => {
+						const m = readMeta(reviewId);
+						return m?.status === "stopped" && !pidAlive(m.pid) && !pidAlive(m.ompPid);
+					});
+				}
+			}
+		}
+	});
+
+	it("animates the native Sessions and Tasks icons only while the queued prompt is active", async function () {
+		this.timeout(90_000);
+		await joinEditorGroups();
+		const title = "Native tree spinner fixture";
+		const previous = new Set(sessionIds());
+		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+		const session = await waitFor("new spinner session", () => sessionIds().find(id => !previous.has(id)));
+		// The fake tool keeps running until we abort after observing both trees; the long delay is only a backstop.
+		const task = "slow 120000";
+		const workbench = await Workbench.connect();
+		let client: HostClient | undefined;
+		const checkIcons = async (spinning: boolean) => {
+			await vscode.commands.executeCommand("ompPilot.sessions.focus");
+			await vscode.commands.executeCommand("list.focusFirst");
+			await workbench.waitForTreeIcons("Sessions", [title], spinning);
+			await vscode.commands.executeCommand("ompPilot.tasks.focus");
+			await vscode.commands.executeCommand("list.focusFirst");
+			await workbench.waitForTreeIcons("Tasks", [title, task], spinning);
+		};
+		try {
+			const meta = await waitFor("ready spinner host", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			const { client: source } = await HostClient.connect(meta.socket, "e2e-tree-spinners");
+			client = source;
+			source.send({ t: "rename", title });
+			await waitFor("named spinner session", () => readMeta(session)?.title === title);
+			try {
+				client.send({ t: "queue", ops: [{ op: "add", title: task }, { op: "run" }] });
+				await client.next("fake queued tool running", m => m.t === "event" && m.ev.type === "tool_execution_update");
+				await checkIcons(true);
+			} finally {
+				client.send({ t: "rpc", cmd: { id: "stop-spinner-task", type: "abort" } });
+			}
+			await waitFor("queued prompt interrupted and session idle", () => readMeta(session)?.status === "idle" && readQueue(session)?.tasks.some(t => t.title === task && t.status === "pending"));
+			await checkIcons(false);
+		} finally {
+			workbench.close();
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", session);
+			await waitFor("spinner session host stopped", () => readMeta(session)?.status === "stopped");
+		}
+	});
+
+	it("submits and dismisses an OMP 19.1 ask form and restores both history outcomes", async () => {
+		const previous = new Set(sessionIds());
+		const fixture = fs.mkdtempSync(path.join(workspace, "form-history-"));
+		await vscode.commands.executeCommand("ompPilot.newSession", fixture);
+		const formSession = await waitFor("new form session", () => sessionIds().find(session => !previous.has(session)));
+		let client: HostClient | undefined;
+		let workbench: Workbench | undefined;
+		try {
+			const meta = await waitFor("form session ready", () => {
+				const current = readMeta(formSession);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			const { client: formClient } = await HostClient.connect(meta.socket, "e2e-form");
+			client = formClient;
+			workbench = await Workbench.connect({ cwd: fixture });
+			const present = async (promptId: string, message: string, timeout?: number): Promise<string> => {
+				formClient.send({ t: "rpc", cmd: { type: "prompt", id: promptId, message } });
+				const request = await formClient.next("OMP form request", m => m.t === "event" && m.ev.type === "extension_ui_request" && m.ev.method === "form");
+				assert.ok(request.t === "event" && typeof request.ev.id === "string");
+				assert.equal(request.ev.timeout, timeout);
+				return request.ev.id;
+			};
+			const settled = async (promptId: string, status: "completed" | "aborted"): Promise<void> => {
+				const result = await formClient.next("form prompt result", m => m.t === "event" && m.ev.type === "prompt_result"
+					&& typeof m.ev.id === "string" && m.ev.id.endsWith(`:${promptId}`));
+				assert.ok(result.t === "event");
+				assert.equal(result.ev.status, status);
+			};
+
+			const submitted = await present("submit-form", "ask-form with-timeout", 120_000);
+			await workbench.waitForQuestions(1, 1);
+			await workbench.clickQuestionsControl("Questions (1)");
+			await workbench.waitForFormContext(submitted);
+			await workbench.clickDialogControl(submitted, "West preview");
+			await workbench.clickDialogControl(submitted, "Accessibility review");
+			await workbench.clickDialogControl(submitted, "Submit");
+			await settled("submit-form", "completed");
+			await workbench.waitForFormOutcomes("resolved");
+
+			const dismissed = await present("dismiss-form", "ask-form");
+			await workbench.waitForQuestions(1, 1);
+			await workbench.clickQuestionsControl("Questions (1)");
+			await workbench.waitForFormContext(dismissed);
+			await workbench.clickDialogControl(dismissed, "Dismiss");
+			await settled("dismiss-form", "aborted");
+			await workbench.waitForFormOutcomes("resolved", "cancelled");
+
+			assert.deepEqual(fakeUiResponses(submitted, dismissed), [
+				{ type: "extension_ui_response", id: submitted, data: { environment: "preview-west", checks: ["smoke", "a11y"], retention: 7, release: "pilot-preview" } },
+				{ type: "extension_ui_response", id: dismissed, cancelled: true },
+			]);
+
+			const tab = await waitFor("active form chat tab", () => {
+				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+				return active?.input instanceof vscode.TabInputWebview && active.label === readMeta(formSession)?.title ? active : undefined;
+			});
+			assert.ok(await vscode.window.tabGroups.close(tab));
+			await vscode.commands.executeCommand("ompPilot.openSession", formSession);
+			await workbench.waitForFormOutcomes("resolved", "cancelled");
+		} finally {
+			workbench?.close();
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", formSession);
+			await waitFor("form session host stopped", () => readMeta(formSession)?.status === "stopped");
+			fs.rmSync(fixture, { recursive: true, force: true });
+		}
+	});
+
+	it("previews exclusive built-in ask forms read-only until each form activates", async () => {
+		const previous = new Set(sessionIds());
+		const fixture = fs.mkdtempSync(path.join(workspace, "exclusive-asks-"));
+		await vscode.commands.executeCommand("ompPilot.newSession", fixture);
+		const session = await waitFor("new exclusive asks session", () => sessionIds().find(id => !previous.has(id)));
+		let client: HostClient | undefined;
+		let workbench: Workbench | undefined;
+		try {
+			const meta = await waitFor("exclusive asks session ready", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			const { client: askClient } = await HostClient.connect(meta.socket, "e2e-exclusive-asks");
+			client = askClient;
+			workbench = await Workbench.connect({ cwd: fixture });
+			askClient.send({ t: "rpc", cmd: { type: "prompt", id: "exclusive-asks", message: "ask-queued" } });
+			const first = await askClient.next("first built-in ask form request", message => message.t === "event"
+				&& message.ev.type === "extension_ui_request" && message.ev.method === "form");
+			assert.ok(first.t === "event" && typeof first.ev.id === "string" && typeof first.ev.html === "string");
+			const firstId = first.ev.id;
+			const firstPrompt = "Which region should receive the rollout?";
+			const secondPrompt = "Which checks should run?";
+			await workbench.waitForQuestionSummary('[data-tool-family="ask"]', ["Rollout region", firstPrompt], ["East preview", "West preview"]);
+			await workbench.waitForQuestionSummary('[data-tool-family="ask"]', ["Verification plan", secondPrompt], ["Smoke test", "Full verification"]);
+			await workbench.clickQuestionsControl("Questions (2)");
+			await workbench.waitForQuestions(1, 2, { id: firstId, prompt: firstPrompt });
+			await workbench.waitForWebview("right-aligned navigation and read-only queued ask preview", `
+				const questions = doc.querySelector('.questions');
+				const toggle = questions?.querySelector('.question-toggle');
+				const previous = questions?.querySelector('[aria-label="Previous question"]');
+				const position = questions?.querySelector('.question-position');
+				const next = questions?.querySelector('[aria-label="Next question"]');
+				const preview = doc.querySelector('#questions-panel .queued-ask');
+				const bounds = [toggle, position, previous, next].map(el => el?.getBoundingClientRect());
+				return toggle?.checkVisibility() && toggle.textContent.trim() === 'Questions (2)'
+					&& previous?.checkVisibility() && next?.checkVisibility() && position?.textContent.trim() === '1 of 2'
+					&& bounds.every(Boolean) && bounds[0].right <= bounds[1].left && bounds[1].right <= bounds[2].left
+					&& bounds[2].right <= bounds[3].left && bounds[3].right > bounds[0].right
+					&& preview?.hidden && preview.textContent.includes('Queued') && preview.textContent.includes(${JSON.stringify(secondPrompt)})
+					&& !preview.querySelector('input, select, textarea, button, vscode-button, [role=button]');
+			`);
+			await workbench.clickQuestionsControl("Next question");
+			await workbench.waitForWebview("next queued form is a read-only preview with no active RPC dialog", `
+				const preview = doc.querySelector('#questions-panel .queued-ask:not([hidden])');
+				const active = [...doc.querySelectorAll('#questions-panel .dialog[data-request-id]')].filter(dialog => dialog.checkVisibility());
+				return preview?.checkVisibility() && preview.textContent.includes(${JSON.stringify(secondPrompt)})
+					&& !preview.querySelector('input, select, textarea, button, vscode-button, [role=button]') && active.length === 0;
+			`);
+			assert.equal(askClient.received.filter(message => message.t === "event" && message.ev.type === "extension_ui_request" && message.ev.method === "form").length, 1,
+				"navigating to a queued ask must not open its form");
+			assert.deepEqual(fakeUiResponses(firstId), [], "previewing the second ask must not submit either form");
+			await workbench.clickQuestionsControl("Previous question");
+			await workbench.waitForQuestions(1, 2, { id: firstId, prompt: firstPrompt });
+			await workbench.clickDialogControl(firstId, "West preview");
+			await workbench.clickDialogControl(firstId, "Submit");
+			const second = await askClient.next("second built-in ask form opens after the first submits", message => message.t === "event"
+				&& message.ev.type === "extension_ui_request" && message.ev.method === "form");
+			assert.ok(second.t === "event" && typeof second.ev.id === "string" && typeof second.ev.html === "string");
+			const secondId = second.ev.id;
+			assert.notEqual(firstId, secondId);
+			await workbench.waitForQuestions(1, 1, { id: secondId, prompt: secondPrompt });
+			await workbench.clickDialogControl(secondId, "Full verification");
+			await workbench.clickDialogControl(secondId, "Submit");
+			const result = await askClient.next("exclusive asks turn settles", message => message.t === "event"
+				&& message.ev.type === "prompt_result" && typeof message.ev.id === "string" && message.ev.id.endsWith(":exclusive-asks"));
+			assert.ok(result.t === "event");
+			assert.equal(result.ev.status, "completed");
+			assert.deepEqual(fakeUiResponses(firstId, secondId), [
+				{ type: "extension_ui_response", id: firstId, data: { region: "west" } },
+				{ type: "extension_ui_response", id: secondId, data: { checks: "full" } },
+			]);
+			await workbench.waitForWebview("each ask card shows its submitted display answer", `
+				const answers = [...doc.querySelectorAll('[data-tool-call-id] [data-tool-family="ask"] .question-summary-item')];
+				const answerFor = prompt => answers.find(item => item.querySelector('.question-summary-heading, .question-summary-prompt')?.textContent.trim() === prompt)
+					?.querySelector('.question-summary-answer')?.textContent.trim();
+				return answerFor(${JSON.stringify(firstPrompt)}) === 'West preview'
+					&& answerFor(${JSON.stringify(secondPrompt)}) === 'Full verification';
+			`);
+			await workbench.waitForQuestions();
+		} finally {
+			workbench?.close();
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", session);
+			await waitFor("exclusive asks session host stopped", () => readMeta(session)?.status === "stopped");
+			fs.rmSync(fixture, { recursive: true, force: true });
+		}
+	});
+
+	it("navigates concurrent Questions below Todos and submits only fully accepted requests", async () => {
+		await joinEditorGroups();
+		const previous = new Set(sessionIds());
+		const fixture = fs.mkdtempSync(path.join(workspace, "concurrent-questions-"));
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const originalLocation = config.inspect<string>("panelLocation")?.workspaceValue;
+		await config.update("panelLocation", "active", vscode.ConfigurationTarget.Workspace);
+		try {
+			await vscode.commands.executeCommand("ompPilot.newSession", fixture);
+		} finally {
+			await config.update("panelLocation", originalLocation, vscode.ConfigurationTarget.Workspace);
+		}
+		const session = await waitFor("new concurrent questions session", () => sessionIds().find(id => !previous.has(id)));
+		let client: HostClient | undefined;
+		let workbench: Workbench | undefined;
+		try {
+			const meta = await waitFor("concurrent questions session ready", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			const { client: questionClient } = await HostClient.connect(meta.socket, "e2e-questions");
+			client = questionClient;
+			workbench = await Workbench.connect({ cwd: fixture });
+			questionClient.send({ t: "rpc", cmd: { type: "prompt", id: "pending-questions", message: "ask-concurrently" } });
+			const requests = new Map<string, string>();
+			for (let i = 0; i < 2; i++) {
+				const request = await questionClient.next("concurrent OMP question request", m => m.t === "event"
+					&& m.ev.type === "extension_ui_request" && (m.ev.method === "ask" || m.ev.method === "form"));
+				assert.ok(request.t === "event" && typeof request.ev.id === "string" && typeof request.ev.method === "string");
+				requests.set(request.ev.method, request.ev.id);
+			}
+			const form = requests.get("form");
+			const ask = requests.get("ask");
+			assert.ok(form && ask && form !== ask, "expected two outstanding OMP requests with distinct IDs");
+			const first = { id: ask, prompt: "Pick a release window" };
+			const second = { id: ask, prompt: "Pick a verification lane" };
+			const resolved = (id: string) => questionClient.next(`host resolution of ${id}`, m => m.t === "ui_resolved" && m.id === id);
+			const formPrompts = ["Preview rollout", "Target environment", "Release checks"];
+			const formChoices = ["East preview", "West preview", "Smoke test", "Accessibility review", "Performance test"];
+
+			await workbench.waitForQuestions(1, 3);
+			await workbench.waitForQuestionsBelowTodos();
+			await workbench.waitForQuestionSummary('.pilot-question[data-status="pending"]', [first.prompt, second.prompt], ["Today", "Tomorrow", "Smoke", "Full"]);
+			await workbench.waitForQuestionSummary('.pilot-question[data-status="pending"]', formPrompts, formChoices);
+			await workbench.waitForQuestionSummary("[data-tool-call-id]", formPrompts, formChoices);
+			await workbench.clickQuestionsControl("Questions (3)");
+			await workbench.waitForQuestions(1, 3, first);
+			await workbench.waitForQuestionsBelowTodos();
+			await workbench.clickDialogControl(ask, "Tomorrow");
+			await workbench.clickDialogControl(ask, "Accept answer");
+			await workbench.waitForQuestions(2, 3, second);
+			assert.deepEqual(fakeUiResponses(ask, form), [], "accepting the first question must not submit either request");
+			await workbench.clickDialogControl(ask, "Full");
+			await workbench.collapseQuestionWithEscape(ask);
+			await workbench.waitForQuestions(2, 3);
+			await workbench.clickQuestionsControl("Next question");
+			await workbench.waitForQuestions(3, 3);
+			await workbench.clickQuestionsControl("Questions (3)");
+			await workbench.waitForQuestions(3, 3, { id: form, prompt: "Preview rollout" });
+			await workbench.clickDialogControl(form, "West preview");
+			await workbench.clickDialogControl(form, "Submit");
+			await resolved(form);
+			await workbench.waitForQuestions(2, 2, second);
+			const formReply = { type: "extension_ui_response", id: form, data: { environment: "preview-west", checks: ["smoke"], retention: 7, release: "pilot-preview" } };
+			assert.deepEqual(fakeUiResponses(ask, form), [formReply], "settling the independent form must not submit the partial ask");
+			await workbench.clickQuestionsControl("Questions (2)");
+			await workbench.waitForQuestions(2, 2);
+			await workbench.waitForQuestionSummary('.pilot-question[data-status="resolved"]', formPrompts, formChoices);
+			await workbench.clickQuestionsControl("Questions (2)");
+			await workbench.waitForQuestions(2, 2, second);
+			await workbench.clickQuestionsControl("Previous question");
+			await workbench.waitForQuestions(1, 2, first);
+			await workbench.clickQuestionsControl("Next question");
+			await workbench.waitForQuestions(2, 2, second);
+			await workbench.clickDialogControl(ask, "Accept answer");
+			await resolved(ask);
+			const result = await questionClient.next("concurrent questions prompt result", m => m.t === "event"
+				&& m.ev.type === "prompt_result" && typeof m.ev.id === "string" && m.ev.id.endsWith(":pending-questions"));
+			assert.ok(result.t === "event");
+			assert.equal(result.ev.status, "completed");
+			assert.deepEqual(fakeUiResponses(ask, form), [formReply, {
+				type: "extension_ui_response", id: ask, answers: [{ id: "q1", selectedOptions: ["Tomorrow"] }, { id: "q2", selectedOptions: ["Full"] }],
+			}]);
+			await workbench.waitForQuestions();
+			await workbench.waitForWebview("Todos remains visible after both questions settle", `
+				return doc.querySelector('.todos .todo-summary')?.checkVisibility() === true;
+			`);
+		} finally {
+			workbench?.close();
+			if (client) {
+				client.send({ t: "stop" });
+				client.close();
+			} else await vscode.commands.executeCommand("ompPilot.stopSession", session);
+			await waitFor("concurrent questions session host stopped", () => readMeta(session)?.status === "stopped");
+			fs.rmSync(fixture, { recursive: true, force: true });
+		}
+	});
+
+	after(async () => {
+		// The runner checks, after VS Code exits, that this host is still alive, then stops it.
+		if (id && pidAlive(hostPid)) {
+			const meta = readMeta(id);
+			fs.writeFileSync(stateFile, JSON.stringify({ id, pid: hostPid, ompPid, socket: meta?.socket, protocolVersion: HOST_PROTOCOL_VERSION }));
+		}
+		// Do not leave fixtures from this suite in the native views used by later suites.
+		const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
+			tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat"));
+		if (tabs.length) await vscode.window.tabGroups.close(tabs);
+		for (const session of sessionIds()) {
+			if (session !== id && !preexistingSessions.has(session) && readMeta(session)?.status === "stopped") {
+				fs.rmSync(sessionDir(session), { recursive: true, force: true });
+			}
+		}
+		await vscode.commands.executeCommand("ompPilot.refresh");
+	});
+});

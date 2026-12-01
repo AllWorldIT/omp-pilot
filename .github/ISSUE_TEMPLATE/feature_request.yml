@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest an improvement to the OMP VS Code extension.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Do not share credentials, tokens, private source code, or other confidential information. Redact sensitive details from attachments and use public or fictional data in examples.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what happens in the current workflow that makes it difficult?
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-behavior
+    attributes:
+      label: Proposed behavior
+      description: What should the extension do instead? Describe how you would use it and what result you would expect.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: What have you tried or considered, and where does it fall short?
+  - type: textarea
+    id: environment
+    attributes:
+      label: Versions and environment
+      description: If relevant, include the VS Code, extension, and OMP versions, the operating system and architecture, and whether the workspace is local or remote.

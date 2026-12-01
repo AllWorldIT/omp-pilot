@@ -1,0 +1,557 @@
+// Copyright 2026, AllWorldIT
+// SPDX-License-Identifier: MIT
+
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import * as path from "node:path";
+import { test } from "node:test";
+import type * as Esbuild from "esbuild";
+import type * as Panel from "../../src/ext/panel";
+import type { ChatTranscriptPage, DispatchGuard, OmpFrame, QueueOp, SessionMeta } from "../../src/shared/protocol";
+import { readFlags } from "../../src/shared/session-config";
+import { parseConfigList } from "../../src/shared/session-discovery";
+import { TRANSCRIPT_PAGE_SIZE, TranscriptPageIndex } from "../../src/shared/transcript-page";
+import type { ChatSettingDefaults, FromWebview, ToWebview } from "../../src/shared/webview";
+import { parseFromWebview } from "../../src/shared/webview-message";
+
+let bundle: Promise<string> | undefined;
+let sequence = 0;
+async function harness() {
+	const discovery = { args: [] as string[], launcher: {} as { model?: string }, config: "{}", models: "{}", calls: [] as string[][] };
+	const api = {
+		ThemeIcon: class {}, ThemeColor: class {},
+		DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+		LogLevel: { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 },
+		workspace: { getConfiguration: () => ({ get: (name: string) => name === "sendWhileBusy" ? "followUp" : name === "path" ? process.execPath : undefined }) },
+		window: { showQuickPick: async (_items: unknown[]) => undefined as unknown },
+		discovery,
+		readFlags,
+		parseConfigList,
+	};
+	Reflect.set(globalThis, "busySendVscode", api);
+	bundle ??= (async () => {
+		const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
+		const result = await build({
+			entryPoints: [path.resolve("src/ext/panel.ts")], bundle: true, write: false, platform: "node", format: "esm", target: "node22",
+			plugins: [{ name: "busy-send-vscode", setup(builder) {
+				builder.onResolve({ filter: /^\.\.\/shared\/(launch|session-config|session-discovery)$/ }, args => args.importer.endsWith("/ext/panel.ts") ? { path: args.path, namespace: "panel-discovery" } : undefined);
+				builder.onLoad({ filter: /.*/, namespace: "panel-discovery" }, () => ({ loader: "js", contents: [
+					'const api = Reflect.get(globalThis, "busySendVscode");',
+					'export const readFlags = api.readFlags;',
+					'export const parseConfigList = api.parseConfigList;',
+					'export const newSessionLaunch = () => ({ ompArgs: api.discovery.args });',
+					'export const readLauncherSettings = () => api.discovery.launcher;',
+					'export const setSessionPermissionMode = async () => true;',
+					'export const runOmp = async (_omp, args) => { api.discovery.calls.push(args); return args[0] === "config" ? api.discovery.config : api.discovery.models; };',
+				].join("\n") }));
+				builder.onResolve({ filter: /^vscode$/ }, () => ({ path: "vscode", namespace: "busy-send" }));
+				builder.onLoad({ filter: /.*/, namespace: "busy-send" }, () => ({ loader: "js", contents: [
+					'const api = Reflect.get(globalThis, "busySendVscode");',
+					'export const workspace = api.workspace;',
+					'export const window = api.window;',
+					'export const LogLevel = api.LogLevel;',
+					'export class EventEmitter { event() { return { dispose() {} }; } fire() {} dispose() {} }',
+					...["commands", "env", "Uri", "RelativePattern", "ThemeIcon", "ThemeColor", "TreeItem", "TreeItemCollapsibleState", "ViewColumn", "StatusBarAlignment", "QuickPickItemKind", "DiagnosticSeverity", "ConfigurationTarget", "ProgressLocation", "languages", "Position", "Range", "SymbolKind", "Location", "MarkdownString", "SymbolInformation", "DocumentSymbol", "Disposable", "TreeItemCheckboxState", "DataTransferItem", "FileType", "TabInputText"].map(name => `export const ${name} = api[${JSON.stringify(name)}];`),
+				].join("\n") }));
+			} }],
+		});
+		return result.outputFiles[0]!.text;
+	})();
+	// The generated bundle injects a fresh VS Code boundary per test; static import cannot do that.
+	const module = await import(`data:text/javascript;base64,${Buffer.from(await bundle).toString("base64")}#${++sequence}`) as typeof Panel;
+	const meta: SessionMeta = { id: "pilot", cwd: "", title: "Test", status: "working", pid: 1, socket: "test", createdAt: 0, updatedAt: 0, changedFiles: 0, ompSessionId: "native", ompSessionFile: "/session.jsonl", permissionMode: "ask", permissionState: { status: "ready", revision: 1 } };
+	let indexedMeta = meta;
+	let state: Record<string, unknown> = { isStreaming: true, sessionId: "native", sessionFile: "/session.jsonl", steeringMode: "all", followUpMode: "one-at-a-time", interruptMode: "wait" };
+	const calls: Array<{ command: Record<string, unknown>; guard?: DispatchGuard }> = [];
+	let starredModels: string[] = [];
+	const queueEdits: Array<{ ops: QueueOp[]; guard?: DispatchGuard }> = [];
+	const posts: ToWebview[] = [];
+	let admission: OmpFrame = { type: "response", success: true };
+	let queueAdmission: OmpFrame = { type: "response", success: true };
+	let rpc: ((command: Record<string, unknown>) => OmpFrame | Promise<OmpFrame>) | undefined;
+	const client = {
+		connected: true,
+		async rpc(command: Record<string, unknown>, _timeout?: number, guard?: DispatchGuard) {
+			calls.push({ command, guard });
+			if (rpc) return rpc(command);
+			return command.type === "get_state" ? { type: "response", success: true, data: state } : admission;
+		},
+		async editQueue(ops: QueueOp[], guard?: DispatchGuard) { queueEdits.push({ ops, guard }); return queueAdmission; },
+		write() { return true; },
+	};
+	const panel = Object.create(module.ChatPanel.prototype) as Panel.ChatPanel;
+	Object.assign(panel, { sessionId: "pilot", composerGeneration: 3, resetGeneration: 0, modelOptionsGeneration: 0, modelChangeGeneration: 0, modelStateGeneration: 0, modelChange: Promise.resolve(), disposed: false, snippets: [], pickedAttachments: new Set<string>(), state, connection: { client, mirror: { current: { meta } } }, sessions: { get: () => indexedMeta }, globalState: { get: () => starredModels, async update(_key: string, value: string[]) { starredModels = value; } }, checkpoints: { clearRedo() {} }, post: (message: ToWebview) => posts.push(message) });
+	return {
+		api, discovery, meta, state, client, calls, queueEdits, posts, panel,
+		setIndexedMeta(next: Partial<SessionMeta>) { indexedMeta = { ...meta, ...next }; },
+		setState(next: Record<string, unknown>) { state = next; },
+		setAdmission(next: OmpFrame) { admission = next; },
+		setRpc(handler: NonNullable<typeof rpc>) { rpc = handler; },
+		setQueueAdmission(next: OmpFrame) { queueAdmission = next; },
+		async discoverDefaults() {
+			const load: unknown = Reflect.get(panel, "loadSettingDefaults");
+			assert.equal(typeof load, "function");
+			if (typeof load === "function") await Reflect.apply(load, panel, [meta.cwd]);
+			return Reflect.get(panel, "settingDefaults") as ChatSettingDefaults;
+		},
+		async send(message: FromWebview) {
+			const handler: unknown = Reflect.get(panel, "onWebviewMessage");
+			assert.equal(typeof handler, "function");
+			if (typeof handler === "function") await Reflect.apply(handler, panel, [message]);
+		},
+	};
+}
+
+const context = { sessionId: "pilot", generation: 3 };
+
+test("simultaneously visible edit cards each receive their own inline diff even with the same revision", { timeout: 3000 }, async () => {
+	const h = await harness();
+	const revision = 1;
+	const generation = 3;
+	const cards = [
+		{ toolCallId: "edit-a", path: "/project/a.ts", newText: "first edit\n" },
+		{ toolCallId: "edit-b", path: "/project/b.ts", newText: "second edit\n" },
+	];
+	const bothPosted = Promise.withResolvers<void>();
+	Object.assign(h.panel, {
+		webviewReady: true, diffGeneration: generation, diffQueue: new Map(), changesByTool: new Map(),
+		inlineDiffSources: new Map(cards.map(({ toolCallId, path }) => [toolCallId, { toolCallId, paths: [path], revision }])),
+		editTexts: new Map(cards.map(({ toolCallId, path, newText }) => [toolCallId, [{ path, oldText: "original\n", newText }]])),
+		post(message: ToWebview) {
+			h.posts.push(message);
+			if (h.posts.length === cards.length) bothPosted.resolve();
+		},
+	});
+	// Dispatch both visible-card requests before either asynchronous calculation finishes.
+	await Promise.all(cards.map(({ toolCallId }) => h.send({ type: "requestDiff", generation, toolCallId, revision })));
+	await bothPosted.promise;
+	const replies = h.posts.filter(post => post.type === "diffs");
+	for (const { toolCallId, path, newText } of cards) {
+		const reply = replies.find(post => post.toolCallId === toolCallId);
+		assert.equal(reply?.diffs[path].hunks[0].lines.find(line => line.t === "+")?.s, newText.slice(0, -1));
+	}
+});
+
+test("the panel correlates older history and registers its raw edit evidence without resetting the chat", async () => {
+	const h = await harness();
+	const replies: ((reply: { page: ChatTranscriptPage | null }) => void)[] = [];
+	const requests: { generation: number; before: string }[] = [];
+	const texts = new Map();
+	Object.assign(h.panel, { transcriptGeneration: 18, hostTranscriptGeneration: 4, diffRevision: 0, diffQueue: new Map(), changesByTool: new Map(), inlineDiffSources: new Map(), editTexts: texts });
+	Object.assign(h.client, {
+		readTranscriptPage(generation: number, before: string, done: (reply: { page: ChatTranscriptPage | null }) => void) {
+			requests.push({ generation, before });
+			replies.push(done);
+		},
+	});
+	const evidence = { path: "/project/a.ts", oldText: "  before\n", newText: "  after\n" };
+	const page: ChatTranscriptPage = { generation: 4, watermark: 21, rootCount: 100, offset: 4, before: "before-4", after: "after-4", anchor: "start-4", messages: [{ role: "toolResult", toolCallId: "edit", details: evidence }], subagents: [], runtimeEvents: [] };
+	await h.send({ type: "requestTranscriptPage", generation: 18, requestId: 63, before: "older" });
+	replies[0]({ page });
+	assert.deepEqual(requests, [{ generation: 4, before: "older" }]);
+	assert.deepEqual(texts.get("edit"), [evidence]);
+	assert.deepEqual(h.posts, [
+		{ type: "diffSource", source: { toolCallId: "edit", paths: [evidence.path], revision: 1 } },
+		{ type: "transcriptPage", generation: 18, requestId: 63, page: { ...page, generation: 18 } },
+	]);
+	await h.send({ type: "requestTranscriptPage", generation: 18, requestId: 64, before: "earlier" });
+	Object.assign(h.panel, { transcriptGeneration: 19 });
+	replies[1]({ page });
+	assert.equal(h.posts.length, 2, "the replacement transcript never receives a stale page");
+});
+
+test("the live panel sends explicit oldest history to the bound host generation", async () => {
+	const h = await harness();
+	const transcriptGeneration = 18;
+	const hostGeneration = 4;
+	const index = new TranscriptPageIndex("host", hostGeneration);
+	index.rebuildRoot([{ role: "user", content: "first" }]);
+	const page = index.page(0, null, undefined, "oldest");
+	const requests: unknown[][] = [];
+	Object.assign(h.panel, { transcriptGeneration, hostTranscriptGeneration: hostGeneration });
+	Object.assign(h.client, {
+		readTranscriptPage(generation: number, before: string | null, done: (reply: { page: ChatTranscriptPage }) => void, anchor?: string, direction?: string) {
+			requests.push([generation, before, anchor, direction]);
+			done({ page });
+		},
+	});
+
+	await h.send({ type: "requestTranscriptPage", generation: transcriptGeneration, requestId: 62, before: null, direction: "oldest" });
+	assert.deepEqual(requests, [[hostGeneration, null, undefined, "oldest"]]);
+	assert.deepEqual(h.posts, [{ type: "transcriptPage", generation: transcriptGeneration, requestId: 62, page: { ...page, generation: transcriptGeneration } }]);
+});
+
+test("the stopped panel serves explicit oldest history in the webview generation", async () => {
+	const h = await harness();
+	const transcriptGeneration = 18;
+	const recorded = new TranscriptPageIndex("recorded", 4);
+	const messages = Array.from({ length: TRANSCRIPT_PAGE_SIZE + 1 }, (_, i) => ({ role: "user", content: `root ${i}` }));
+	recorded.rebuildRoot(messages);
+	Object.assign(h.panel, { transcriptGeneration, stoppedTranscript: recorded });
+	h.client.connected = false;
+
+	await h.send({ type: "requestTranscriptPage", generation: transcriptGeneration, requestId: 63, before: null, direction: "oldest" });
+	assert.equal(h.posts.length, 1);
+	const reply = h.posts[0];
+	assert.ok(reply.type === "transcriptPage" && reply.page);
+	assert.equal(reply.requestId, 63);
+	assert.equal(reply.generation, transcriptGeneration);
+	assert.equal(reply.page.generation, transcriptGeneration);
+	assert.equal(reply.page.supportsOldest, true);
+	assert.equal(reply.page.before, null);
+	assert.ok(reply.page.after);
+	assert.deepEqual(reply.page.messages, messages.slice(0, TRANSCRIPT_PAGE_SIZE));
+});
+
+test("a cached stopped page does not advertise explicit oldest without a recording", { timeout: 3000 }, async () => {
+	const h = await harness();
+	const stopped: SessionMeta = { ...h.meta, status: "stopped", ompSessionFile: undefined };
+	const host = new TranscriptPageIndex("host");
+	host.rebuildRoot(Array.from({ length: TRANSCRIPT_PAGE_SIZE + 1 }, (_, i) => `root ${i}`));
+	const cached = host.page(0, null);
+	const init = Promise.withResolvers<ChatTranscriptPage | undefined>();
+	Object.assign(h.panel, {
+		webviewReady: true,
+		connection: { mirror: { current: { transcriptPage: cached } } },
+		sessions: { get: () => stopped, queue: () => null, changes: () => [] },
+		sendInit(...args: unknown[]) { init.resolve(args.at(-1) as ChatTranscriptPage | undefined); },
+		post(message: ToWebview) { if (message.type === "error") init.reject(new Error(message.message)); },
+	});
+	const restore: unknown = Reflect.get(h.panel, "restoreStopped");
+	assert.ok(typeof restore === "function");
+	Reflect.apply(restore, h.panel, [stopped]);
+
+	const page = await init.promise;
+	assert.ok(page);
+	assert.deepEqual(page.messages, cached.messages);
+	assert.equal(page.supportsOldest, undefined);
+});
+
+test("panel discovers only the default role suffix when task and slow share its model", async () => {
+	const h = await harness();
+	const selector = "plexus/openai-codex/gpt-6.1-sol";
+	h.discovery.config = JSON.stringify({ modelRoles: { value: { default: `${selector}:medium`, task: `${selector}:high`, slow: `${selector}:xhigh` } }, defaultThinkingLevel: { value: "low" } });
+	h.discovery.models = JSON.stringify({ models: [{ provider: "plexus", id: "openai-codex/gpt-6.1-sol" }] });
+	const defaults = await h.discoverDefaults();
+	assert.deepEqual(defaults.model, { provider: "plexus", id: "openai-codex/gpt-6.1-sol" });
+	assert.equal(defaults.modelThinkingLevel, "medium");
+	assert.equal(defaults.thinkingLevel, "low");
+	assert.equal(defaults.launchThinkingLevel, undefined);
+	assert.deepEqual(h.discovery.calls, [["config", "list", "--json"], ["models", "--json"]]);
+});
+
+for (const [args, launcherModel, expectedModel, suffix, explicit] of [
+	[[], "test/other", "other", undefined, undefined],
+	[["--model=test/other:high"], "test/default:low", "other", "high", undefined],
+	[["--model", "test/other:max", "--thinking=low", "--thinking", "high"], undefined, "other", "max", "high"],
+	[["--thinking", "auto"], undefined, "default", "medium", "auto"],
+	[["--model", "test/literal:max"], undefined, "literal:max", undefined, undefined],
+	[["--model", "test/missing:high"], undefined, undefined, undefined, undefined],
+] as const) {
+	test(`panel launch defaults respect model and thinking overrides: ${args.join(" ") || launcherModel}`, async () => {
+		const h = await harness();
+		h.discovery.args = [...args];
+		h.discovery.launcher = { model: launcherModel };
+		h.discovery.config = JSON.stringify({ modelRoles: { value: { default: "test/default:medium", task: "test/other:xhigh" } }, defaultThinkingLevel: { value: "low" } });
+		h.discovery.models = JSON.stringify({ models: ["default", "other", "literal:max"].map(id => ({ provider: "test", id })) });
+		const defaults = await h.discoverDefaults();
+		assert.deepEqual(defaults.model, expectedModel ? { provider: "test", id: expectedModel } : undefined);
+		assert.equal(defaults.modelThinkingLevel, suffix);
+		assert.equal(defaults.launchThinkingLevel, explicit);
+		assert.equal(defaults.thinkingLevel, "low");
+	});
+}
+
+test("panel leaves role thinking unknown when the default selector is unresolved", async () => {
+	const h = await harness();
+	h.discovery.config = JSON.stringify({ modelRoles: { value: { default: "unresolved:medium", task: "test/other:high", slow: "test/other:xhigh" } } });
+	h.discovery.models = JSON.stringify({ models: [{ provider: "test", id: "other" }] });
+	const defaults = await h.discoverDefaults();
+	assert.equal(defaults.model, undefined);
+	assert.equal(defaults.modelThinkingLevel, undefined);
+	assert.equal(defaults.thinkingLevel, undefined);
+});
+
+for (const level of ["medium", "auto"] as const) {
+	test(`panel forwards validated ${level === "medium" ? "Default medium" : "native Auto"} without guessing reported state`, async () => {
+		const h = await harness();
+		const message = parseFromWebview({ type: "setThinking", level });
+		assert.ok(message);
+		await h.send(message);
+		assert.deepEqual(h.calls.map(call => call.command), [{ type: "set_thinking_level", level }]);
+		assert.equal(h.posts.some(post => post.type === "state"), false);
+	});
+}
+
+test("rejected Default medium reset reports the error without speculative state", async () => {
+	const h = await harness();
+	h.setAdmission({ type: "response", success: false, error: "Thinking change rejected" });
+	const message = parseFromWebview({ type: "setThinking", level: "medium" });
+	assert.ok(message);
+	await h.send(message);
+	assert.deepEqual(h.calls.map(call => call.command), [{ type: "set_thinking_level", level: "medium" }]);
+	assert.ok(h.posts.some(post => post.type === "error" && post.message === "Thinking change rejected"));
+	assert.equal(h.posts.some(post => post.type === "state"), false);
+});
+
+test("opening model or thinking options refreshes effective state without replacing configured auto", async () => {
+	const h = await harness();
+	h.state.thinkingLevel = "auto";
+	h.setState({ thinkingLevel: "high" });
+	await h.send({ type: "getModels" });
+	assert.deepEqual(h.calls.map(call => call.command.type), ["get_available_models", "get_available_thinking_levels", "get_state"]);
+	const current = h.posts.find(message => message.type === "state");
+	assert.ok(current?.type === "state");
+	assert.equal(current.state?.thinkingLevel, "auto");
+	assert.equal(current.state?.effectiveThinkingLevel, "high");
+});
+
+test("model options retain catalogue defaults independently of configured and effective effort", async () => {
+	for (const configured of ["auto", "high"]) {
+		const h = await harness();
+		h.state.thinkingLevel = configured;
+		let model = { provider: "new", id: "first", reasoning: true, thinking: { mode: "effort", efforts: ["low", "high"], defaultLevel: "low" } };
+		let effective = "high";
+		h.setRpc(command => ({ type: "response", success: true, data: command.type === "get_state" ? { model, thinkingLevel: effective, resolvedThinkingLevel: effective } : command.type === "get_available_models" ? { models: [model] } : { levels: ["low", "high"] } }));
+		for (const effort of ["high", "low"]) {
+			effective = effort;
+			await h.send({ type: "getModels" });
+			const current = h.posts.filter(message => message.type === "state").at(-1);
+			const options = h.posts.filter(message => message.type === "models").at(-1);
+			assert.ok(current?.type === "state" && options?.type === "models");
+			assert.equal(current.state?.thinkingLevel, configured);
+			assert.equal(current.state?.model?.thinkingDefaultLevel, "low");
+			assert.equal(options.models[0]?.thinkingDefaultLevel, "low");
+		}
+		model = { ...model, id: "second", thinking: { ...model.thinking, defaultLevel: "high" } };
+		await h.send({ type: "setModel", provider: model.provider, id: model.id });
+		const current = h.posts.filter(message => message.type === "state").at(-1);
+		assert.ok(current?.type === "state");
+		assert.equal(current.state?.model?.thinkingDefaultLevel, "high");
+	}
+});
+
+for (const [configured, levels, reset] of [["max", [], true], ["high", ["off", "low"], true], ["high", ["off", "high"], false], ["off", [], false], ["auto", [], false]] as const) {
+	test(`model selection ${reset ? "resets unsupported" : "retains valid"} ${configured} with ${levels.join(",") || "no concrete levels"}`, async () => {
+		const h = await harness();
+		h.state.thinkingLevel = configured;
+		const model = { provider: "new", id: "limited", reasoning: true };
+		let effective = "low";
+		h.setRpc(command => {
+			if (command.type === "get_available_models") return { type: "response", success: true, data: { models: [model] } };
+			if (command.type === "get_available_thinking_levels") return { type: "response", success: true, data: { levels } };
+			if (command.type === "get_state") return { type: "response", success: true, data: { model, thinkingLevel: effective } };
+			if (command.type === "set_thinking_level") effective = "medium";
+			return { type: "response", success: true };
+		});
+		await h.send({ type: "setModel", ...model });
+		assert.deepEqual(h.calls.filter(call => call.command.type === "set_thinking_level").map(call => call.command.level), reset ? ["auto"] : []);
+		const options = h.posts.filter(message => message.type === "models").at(-1);
+		assert.ok(options?.type === "models");
+		assert.deepEqual(options.levels, levels);
+		const current = h.posts.filter(message => message.type === "state").at(-1);
+		assert.ok(current?.type === "state");
+		assert.equal(current.state?.thinkingLevel, reset ? "auto" : configured);
+		assert.equal(current.state?.effectiveThinkingLevel, reset ? "medium" : "low");
+	});
+}
+
+test("starring a model during compatibility discovery still resets unsupported thinking to auto", async () => {
+	const h = await harness();
+	h.state.thinkingLevel = "max";
+	const model = { provider: "new", id: "limited" };
+	const discovering = Promise.withResolvers<void>();
+	const selectionLevels = Promise.withResolvers<OmpFrame>();
+	let firstLevels = true;
+	h.setRpc(command => {
+		if (command.type === "get_available_thinking_levels") {
+			if (firstLevels) {
+				firstLevels = false;
+				discovering.resolve();
+				return selectionLevels.promise;
+			}
+			return { type: "response", success: true, data: { levels: ["low"] } };
+		}
+		return { type: "response", success: true, data: command.type === "get_state" ? { model, thinkingLevel: "low" } : { models: [model] } };
+	});
+	const change = h.send({ type: "setModel", ...model });
+	await discovering.promise;
+	await h.send({ type: "starModel", ...model });
+	selectionLevels.resolve({ type: "response", success: true, data: { levels: ["low"] } });
+	await change;
+	assert.deepEqual(h.calls.filter(call => call.command.type === "set_thinking_level").map(call => call.command.level), ["auto"]);
+	const current = h.posts.filter(message => message.type === "state").at(-1);
+	assert.ok(current?.type === "state");
+	assert.equal(current.state?.thinkingLevel, "auto");
+	const options = h.posts.filter(message => message.type === "models").at(-1);
+	assert.ok(options?.type === "models");
+	assert.deepEqual(options.starred, ["new/limited"]);
+});
+
+test("failed model thinking reset reports the error without claiming auto", async () => {
+	const h = await harness();
+	h.state.thinkingLevel = "max";
+	const model = { provider: "new", id: "limited" };
+	h.setRpc(command => ({ type: "response", success: command.type !== "set_thinking_level", error: command.type === "set_thinking_level" ? "Reset rejected" : undefined, data: command.type === "get_state" ? { model, thinkingLevel: "low" } : command.type === "get_available_thinking_levels" ? { levels: [] } : { models: [model] } }));
+	await h.send({ type: "setModel", ...model });
+	assert.ok(h.posts.some(message => message.type === "error" && message.message === "Reset rejected"));
+	assert.equal(h.posts.some(message => message.type === "state" && message.state?.thinkingLevel === "auto"), false);
+});
+
+test("stale model option response cannot replace the newly selected model levels", async () => {
+	const h = await harness();
+	h.state.thinkingLevel = "high";
+	const oldLevels = Promise.withResolvers<OmpFrame>();
+	let selected = false;
+	const model = { provider: "new", id: "limited" };
+	h.setRpc(command => {
+		if (command.type === "set_model") selected = true;
+		if (command.type === "get_available_thinking_levels") return selected ? { type: "response", success: true, data: { levels: ["low"] } } : oldLevels.promise;
+		return { type: "response", success: true, data: command.type === "get_state" ? { model, thinkingLevel: "low" } : { models: [model] } };
+	});
+	const old = h.send({ type: "getModels" });
+	await Promise.resolve();
+	await h.send({ type: "setModel", ...model });
+	oldLevels.resolve({ type: "response", success: true, data: { levels: ["max"] } });
+	await old;
+	assert.ok(h.posts.filter(message => message.type === "models").every(message => !message.levels.includes("max")));
+});
+
+for (const [delivery, expectedType, behavior] of [["steer", "prompt", "steer"], ["followUp", "prompt", "followUp"], ["interrupt", "abort_and_prompt", undefined]] as const) {
+	test(`${delivery} sends one correlated native admission with the image payload intact`, async () => {
+		const h = await harness();
+		const images = [{ data: "aQ==", mimeType: "image/png", name: "image.png" }];
+		await h.send({ type: "prompt", text: "continue", images, delivery, requestId: 7, context });
+		assert.deepEqual(h.calls.map(call => call.command.type), ["get_state", expectedType]);
+		assert.deepEqual(h.calls[1], { command: { type: expectedType, message: "continue", images: [{ type: "image", data: "aQ==", mimeType: "image/png" }], ...(behavior ? { streamingBehavior: behavior } : {}) }, guard: { sessionId: "native", sessionFile: "/session.jsonl", busy: true } });
+		assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 7, accepted: true });
+		assert.equal(h.posts.some(message => message.type === "event"), false, "admission is not completion evidence");
+	});
+}
+
+test("implicit prompts use configured follow-up delivery and explicit actions do not mutate configuration", async () => {
+	const h = await harness();
+	await h.send({ type: "prompt", text: "plain draft", requestId: 1, context });
+	assert.equal(h.calls.at(-1)?.command.streamingBehavior, "followUp");
+	await h.send({ type: "prompt", text: "explicit steering", delivery: "steer", requestId: 2, context });
+	await h.send({ type: "prompt", text: "next draft", requestId: 3, context });
+	assert.equal(h.calls.at(-1)?.command.streamingBehavior, "followUp");
+});
+
+test("first Send follows the host's ready policy while the Sessions index still shows startup", async () => {
+	const h = await harness();
+	h.state.isStreaming = false;
+	h.setIndexedMeta({ status: "starting", ompSessionId: undefined, ompSessionFile: undefined, permissionState: { status: "initializing", revision: 0 } });
+	await h.send({ type: "prompt", text: "first draft", requestId: 1, context });
+	assert.deepEqual(h.calls.at(-1), {
+		command: { type: "prompt", message: "first draft" },
+		guard: { sessionId: "native", sessionFile: "/session.jsonl" },
+	});
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 1, accepted: true });
+});
+
+test("Send cannot use a ready Sessions entry when the host has started switching policy", async () => {
+	const h = await harness();
+	h.setIndexedMeta({});
+	h.meta.permissionState = { status: "initializing", revision: 2 };
+	await h.send({ type: "prompt", text: "keep this draft", requestId: 2, context });
+	assert.deepEqual(h.calls.map(call => call.command.type), ["get_state"]);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 2, accepted: false, message: "Session permission policy is not ready; nothing was sent or changed." });
+});
+
+test("native admission rejection remains correlated and never substitutes another delivery", async () => {
+	const h = await harness();
+	h.setAdmission({ type: "response", success: false, error: "Unsupported abort_and_prompt" });
+	await h.send({ type: "prompt", text: "draft", delivery: "interrupt", requestId: 5, context });
+	assert.deepEqual(h.calls.map(call => call.command.type), ["get_state", "abort_and_prompt"]);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 5, accepted: false, message: "Unsupported abort_and_prompt" });
+});
+
+test("busy actions reject stale conversations, idle state, unavailable policy and command drafts without sending", async () => {
+	for (const variant of ["stale", "idle", "policy", "native-session", "command", "snippet"] as const) {
+		const h = await harness();
+		if (variant === "idle") h.state.isStreaming = false;
+		if (variant === "policy") h.meta.permissionState = { status: "initializing", revision: 2 };
+		if (variant === "native-session") h.state.sessionId = "another";
+		await h.send({ type: "prompt", text: variant === "command" ? "!danger" : variant === "snippet" ? "/p:snippet" : "draft", delivery: "steer", requestId: 9, context: variant === "stale" ? { ...context, generation: 2 } : context });
+		assert.equal(h.calls.every(call => call.command.type === "get_state"), true, variant);
+		assert.equal(h.posts.at(-1)?.type, "promptResult");
+		assert.equal((h.posts.at(-1) as Extract<ToWebview, { type: "promptResult" }>).accepted, false, variant);
+	}
+});
+
+test("background task uses existing title/subtask/notes parsing and waits for durable admission", async () => {
+	const h = await harness();
+	h.setQueueAdmission({ type: "response", success: false, error: "Queue storage unavailable" });
+	await h.send({ type: "prompt", text: "Title :: first; second\nnotes", delivery: "task", requestId: 10, context });
+	assert.deepEqual(h.queueEdits, [{ ops: [{ op: "add", title: "Title", subtasks: ["first", "second"], notes: "notes" }], guard: { sessionId: "native", sessionFile: "/session.jsonl", busy: true } }]);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 10, accepted: false, message: "Queue storage unavailable" });
+	assert.equal(h.calls.some(call => call.command.type === "prompt"), false);
+});
+
+test("explicit tasks and slash queue never discard attachments", async () => {
+	for (const delivery of ["task", undefined] as const) {
+		const h = await harness();
+		await h.send({ type: "prompt", text: delivery ? "task" : "/queue task", delivery, images: [{ data: "aQ==", mimeType: "image/png" }], requestId: 11, context });
+		assert.deepEqual(h.calls, []);
+		assert.deepEqual(h.queueEdits, []);
+		assert.match((h.posts.at(-1) as Extract<ToWebview, { type: "promptResult" }>).message ?? "", /text-only/);
+	}
+});
+
+for (const [index, command, mode] of [[0, "set_steering_mode", "all"], [1, "set_follow_up_mode", "all"], [2, "set_interrupt_mode", "immediate"]] as const) {
+	test(`Delivery settings ${command} reads native session values and never mutates the draft`, async () => {
+		const h = await harness();
+		const pickers: unknown[][] = [];
+		h.api.window.showQuickPick = async items => { pickers.push(items); return items[pickers.length === 1 ? index : 0]; };
+		await h.send({ type: "deliverySettings", context });
+		assert.equal(pickers.length, 2);
+		assert.deepEqual(h.calls.map(call => call.command.type), ["get_state", "get_state", "get_state", command]);
+		assert.deepEqual(h.calls.at(-1)?.command, { type: command, mode });
+		assert.equal(h.posts.some(message => ["promptResult", "clearComposerIf", "insertText"].includes(message.type)), false);
+	});
+}
+
+test("Delivery settings cancellation and Plan restrictions never write settings", async () => {
+	for (const plan of [false, true]) {
+		const h = await harness();
+		if (plan) h.meta.permissionMode = "plan";
+		await h.send({ type: "deliverySettings", context });
+		assert.deepEqual(h.calls.map(call => call.command.type), ["get_state"]);
+		if (plan) assert.match((h.posts.at(-1) as Extract<ToWebview, { type: "error" }>).message, /Plan/);
+	}
+});
+
+test("Delivery settings revalidates busy state and native setting changes after picker handoff", async () => {
+	for (const change of ["idle", "setting", "plan"] as const) {
+		const h = await harness();
+		let picked = 0;
+		h.api.window.showQuickPick = async items => {
+			picked++;
+			if (picked === 2) {
+				if (change === "idle") h.state.isStreaming = false;
+				if (change === "setting") h.state.steeringMode = "one-at-a-time";
+				if (change === "plan") h.meta.permissionMode = "plan";
+			}
+			return items[0];
+		};
+		await h.send({ type: "deliverySettings", context });
+		assert.equal(h.calls.every(call => call.command.type === "get_state"), true, change);
+		assert.equal(h.posts.at(-1)?.type, "error", change);
+	}
+});
+
+test("unselected disk attachments reject before native admission", async () => {
+	const h = await harness();
+	await h.send({ type: "prompt", text: "message", files: [{ name: "private.txt", path: "/private.txt" }], delivery: "followUp", requestId: 12, context });
+	assert.deepEqual(h.calls.map(call => call.command.type), ["get_state"]);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 12, accepted: false, message: "Attachment was not selected in this chat." });
+});
+
+test("Stop correlates request acknowledgement without creating interruption outcome evidence", async () => {
+	const h = await harness();
+	await h.send({ type: "abort", requestId: 13, context });
+	assert.deepEqual(h.calls.map(call => call.command.type), ["abort"]);
+	assert.deepEqual(h.posts, [{ type: "abortResult", requestId: 13, accepted: true }]);
+});
+

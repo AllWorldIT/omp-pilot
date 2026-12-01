@@ -1,0 +1,607 @@
+// Copyright 2026, AllWorldIT
+// SPDX-License-Identifier: MIT
+
+import * as assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as vscode from "vscode";
+import { launchHost, readHostVersion, sendToHost } from "../../../src/shared/launch";
+import { type QueueSubtask, type QueueTask, type SessionMeta, type TaskQueue, sessionDir } from "../../../src/shared/protocol";
+import { queueSummary } from "../../../src/shared/queue";
+import { formatStartTime } from "../../../src/shared/task-text";
+import { env, hostPids, joinEditorGroups, readMeta, readQueue, waitFor } from "./util";
+import { Workbench } from "./workbench";
+
+const workspace = env("OMP_E2E_WORKSPACE");
+const sessionTitle = "Native queue fixture";
+const tasksTree = '.customview-tree [role="tree"][aria-label="Tasks"]';
+const taskRows = `${tasksTree} [role="treeitem"]`;
+const taskLabels = `${taskRows} .monaco-icon-name-container`;
+const hoveredTaskActions = `${taskRows}:hover .action-label`;
+const tasksToolbar = '.pane-header [aria-label="Tasks actions"]';
+const doneTaskLabels = `${taskRows}:has(.custom-view-tree-node-item-icon.codicon-pass-filled) .monaco-icon-name-container`;
+
+function pendingTask(title: string): QueueTask {
+	return { id: randomUUID(), title, status: "pending", createdAt: Date.now(), subtasks: [] };
+}
+
+function subtask(title: string, done = false): QueueSubtask {
+	return { id: randomUUID(), title, done };
+}
+
+describe("OMP Pilot — Native queue", () => {
+	let workbench: Workbench;
+	const fixtures = new Map<string, string>();
+
+	async function showQueue(tasks: QueueTask[], { title = sessionTitle, autoRun = false, reply }: {
+		title?: string; autoRun?: boolean; reply?: string;
+	} = {}): Promise<string> {
+		const id = randomUUID();
+		fixtures.set(id, title);
+		const dir = sessionDir(id);
+		const now = Date.now();
+		const queue: TaskQueue = { tasks, autoRun };
+		const meta: SessionMeta = {
+			id, title, cwd: workspace, status: "stopped", pid: 0, socket: path.join(dir, "s.sock"),
+			createdAt: now, updatedAt: now, changedFiles: 0, queue: queueSummary(queue),
+		};
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "queue.json"), JSON.stringify(queue));
+		fs.writeFileSync(path.join(dir, "launch.json"), JSON.stringify({ title }));
+		if (reply !== undefined) {
+			const timestamp = new Date(now).toISOString();
+			meta.ompSessionId = id;
+			meta.ompSessionFile = path.join(dir, "transcript.jsonl");
+			const entries = [
+				{ type: "session", version: 3, id, timestamp, cwd: workspace },
+				{ type: "message", id: "00000001", parentId: null, timestamp, message: {
+					role: "assistant", content: [{ type: "text", text: reply }], timestamp: now,
+					provider: "fake", api: "fake", model: "fake-model", stopReason: "stop",
+				} },
+			];
+			fs.writeFileSync(meta.ompSessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+		}
+		fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta));
+		await vscode.commands.executeCommand("ompPilot.refresh");
+		await vscode.commands.executeCommand("ompPilot.tasks.focus");
+		await workbench.waitForNativeOrder(taskLabels, [title, ...tasks.flatMap(task => [task.title, ...task.subtasks.map(sub => sub.title)])]);
+		return id;
+	}
+
+	async function openTaskMenu(row: string): Promise<void> {
+		await workbench.waitForNativeListSettled(tasksTree);
+		await workbench.useNativeControl(taskLabels, row, "right");
+	}
+
+	async function useTaskMenu(row: string, label: string): Promise<void> {
+		await openTaskMenu(row);
+		await workbench.chooseNativeMenu(label);
+	}
+
+	async function useInlineAction(row: string, label: string): Promise<void> {
+		await workbench.waitForNativeListSettled(tasksTree);
+		await workbench.useNativeControl(taskLabels, row, "hover");
+		await workbench.useNativeControl(hoveredTaskActions, label);
+	}
+
+	async function resumeSelectionFixtures(...ids: string[]): Promise<void> {
+		// With one running session the command deliberately skips the picker. Start both
+		// fixtures so the placement must choose a target, even in a focused run.
+		const extension = vscode.extensions.getExtension("allworldit.omp-pilot");
+		const omp = vscode.workspace.getConfiguration("ompPilot").get<string>("path");
+		assert.ok(extension && omp);
+		const hostScript = path.join(extension.extensionPath, "out", "host.js");
+		for (const id of ids) {
+			launchHost({ hostScript, omp, hostVersion: readHostVersion(hostScript), extraArgs: [] }, { id, cwd: workspace });
+			await waitFor(`selection fixture ${id} ready`, () => readMeta(id)?.status === "idle");
+		}
+		await vscode.commands.executeCommand("ompPilot.refresh");
+	}
+
+	beforeEach(async () => {
+		workbench = await Workbench.connect();
+	});
+
+	afterEach(async () => {
+		await workbench?.dismissNativeOverlay();
+		workbench?.close();
+		if (!fixtures.size) return;
+		const titles = new Set(fixtures.values());
+		for (const id of fixtures.keys()) {
+			const meta = readMeta(id);
+			if (meta && meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
+			await waitFor(`native queue fixture host ${id} exited`, () => hostPids(id).length === 0, 15_000);
+		}
+		const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
+			titles.has(tab.label) && tab.input instanceof vscode.TabInputWebview,
+		);
+		try {
+			if (tabs.length) await vscode.window.tabGroups.close(tabs);
+		} finally {
+			for (const id of fixtures.keys()) fs.rmSync(sessionDir(id), { recursive: true, force: true });
+			fixtures.clear();
+			await vscode.commands.executeCommand("ompPilot.refresh");
+		}
+	});
+
+	it("persists task and subtask edits and deletes only selected rows from the Tasks context menu", async () => {
+		const otherTask = pendingTask("Keep task in the other context-menu queue");
+		const otherId = await showQueue([otherTask], { title: "Other context-menu queue" });
+		const check = subtask("Inspect draft", true);
+		const original = { ...pendingTask("Review draft"), notes: "Old criteria", subtasks: [check] };
+		const id = await showQueue([original]);
+		const title = "Review revised draft";
+		const notes = "Keep the revised acceptance criteria";
+		const subtaskTitle = "Inspect revision";
+
+		await useTaskMenu(original.title, "Rename…");
+		await workbench.quickInput("Task", { text: title });
+		await workbench.waitForNativeControl(taskLabels, title);
+
+		await useTaskMenu(title, "Edit Details…");
+		await workbench.quickInput(`Details for "${title}"`, { text: notes });
+		await waitFor("edited task details on disk", () => readQueue(id)?.tasks[0]?.notes === notes);
+
+		await useTaskMenu(check.title, "Rename…");
+		await workbench.quickInput("Subtask", { text: subtaskTitle });
+		await workbench.waitForNativeOrder(taskLabels, [title, subtaskTitle]);
+		assert.deepEqual(readQueue(id), { autoRun: false, tasks: [{ ...original, title, notes, subtasks: [{ ...check, title: subtaskTitle }] }] });
+		await useTaskMenu(subtaskTitle, "Delete");
+		await waitFor("only the chosen subtask deleted", () => readQueue(id)?.tasks[0]?.subtasks.length === 0);
+		await workbench.waitForNativeControl(taskLabels, subtaskTitle, false);
+		await workbench.waitForNativeControl(taskLabels, title);
+		await useTaskMenu(title, "Delete");
+		await waitFor("the chosen task removed from the saved queue", () => readQueue(id)?.tasks.length === 0);
+		await workbench.waitForNativeControl(taskLabels, title, false);
+		await workbench.waitForNativeControl(taskLabels, otherTask.title);
+		const remaining = { autoRun: false, tasks: [] };
+		assert.deepEqual(readQueue(id), remaining);
+		assert.deepEqual(readMeta(id)?.queue, queueSummary(remaining));
+		assert.deepEqual(readQueue(otherId), { autoRun: false, tasks: [otherTask] });
+		assert.equal(readMeta(id)?.status, "stopped");
+	});
+
+	it("deletes only the chosen task and subtask using the inline Delete actions", async () => {
+		const otherTask = pendingTask("Keep task in the other inline-delete queue");
+		const otherId = await showQueue([otherTask], { title: "Other inline-delete queue" });
+		const removed = pendingTask("Remove abandoned draft");
+		const removedCheck = subtask("Remove obsolete checklist entry");
+		const keepCheck = subtask("Keep acceptance check", true);
+		const keep = { ...pendingTask("Keep draft review"), subtasks: [removedCheck, keepCheck] };
+		const id = await showQueue([removed, keep]);
+
+		await useInlineAction(removedCheck.title, "Delete");
+		await waitFor("only the chosen subtask removed from its parent", () => readQueue(id)?.tasks[1]?.subtasks.length === 1);
+		await workbench.waitForNativeControl(taskLabels, removedCheck.title, false);
+		assert.deepEqual(readQueue(id)?.tasks, [removed, { ...keep, subtasks: [keepCheck] }]);
+
+		await useInlineAction(removed.title, "Delete");
+		await waitFor("the chosen task removed from the saved queue", () => readQueue(id)?.tasks.length === 1);
+		await workbench.waitForNativeControl(taskLabels, removed.title, false);
+		await workbench.waitForNativeOrder(taskLabels, [sessionTitle, keep.title]);
+		await workbench.waitForNativeControl(taskLabels, otherTask.title);
+		const remaining = { autoRun: false, tasks: [{ ...keep, subtasks: [keepCheck] }] };
+		assert.deepEqual(readQueue(id), remaining);
+		assert.deepEqual(readMeta(id)?.queue, queueSummary(remaining));
+		assert.deepEqual(readQueue(otherId), { autoRun: false, tasks: [otherTask] });
+	});
+
+	it("adds a subtask to an existing Tasks row and toggles it independently", async () => {
+		const existing = subtask("Check the draft");
+		const task = { ...pendingTask("Prepare the checklist"), subtasks: [existing] };
+		const id = await showQueue([task]);
+		const title = "Check checklist formatting";
+		const row = `${taskRows}[aria-label^=${JSON.stringify(title)}]`;
+		const checkbox = '[role="checkbox"]';
+
+		await useInlineAction(task.title, "Add Subtask…");
+		await workbench.quickInput(`Subtask of "${task.title}"`, { text: title });
+		const added = await waitFor("new subtask saved under the selected task", () => {
+			const added = readQueue(id)?.tasks[0]?.subtasks[1];
+			return added?.title === title ? added : undefined;
+		});
+		assert.ok(added.id && added.id !== existing.id);
+		assert.equal(added.done, false);
+		await workbench.waitForNativeOrder(taskLabels, [task.title, existing.title, title]);
+
+		await workbench.waitForNativeListSettled(tasksTree);
+		await workbench.useNativeControl(`${row} ${checkbox}[aria-checked="false"]`);
+		await waitFor("only the added subtask checked on disk", () => readQueue(id)?.tasks[0]?.subtasks[1]?.done === true);
+		await workbench.waitForNativeControl(`${row}:has(${checkbox}[aria-checked="true"]) .monaco-icon-name-container`, title);
+		assert.deepEqual(readQueue(id), { autoRun: false, tasks: [{ ...task, subtasks: [existing, { ...added, done: true }] }] });
+	});
+
+	it("duplicates a finished task beside the original as fresh pending work", async () => {
+		const check = subtask("Verify archive contents", true);
+		const original: QueueTask = {
+			...pendingTask("Archive completed draft"), notes: "Archive only the final draft", status: "done",
+			subtasks: [check], options: { freshContext: true, retries: 2 }, finishedAt: Date.now(), summary: "Archived",
+		};
+		const following = pendingTask("Publish archive index");
+		const id = await showQueue([original, following]);
+
+		await useTaskMenu(original.title, "Duplicate Task");
+		const queue = await waitFor("duplicated task on disk", () => {
+			const queue = readQueue(id);
+			return queue?.tasks.length === 3 ? queue : undefined;
+		});
+		const [saved, copy, next] = queue.tasks;
+		assert.deepEqual(saved, original);
+		assert.deepEqual(next, following);
+		assert.notEqual(copy.id, original.id);
+		assert.notEqual(copy.subtasks[0]?.id, check.id);
+		assert.deepEqual([copy.title, copy.notes, copy.options, copy.status], [original.title, original.notes, original.options, "pending"]);
+		assert.deepEqual(copy.subtasks.map(sub => [sub.title, sub.done]), [[check.title, false]]);
+		assert.equal(copy.finishedAt, undefined);
+		assert.equal(copy.summary, undefined);
+		assert.equal(queue.autoRun, false);
+		await workbench.waitForNativeOrder(taskLabels, [original.title, copy.title, following.title]);
+	});
+
+	it("persists task and subtask reordering and reflects both in the Tasks tree", async () => {
+		const draft = subtask("Write release notes");
+		const inspect = subtask("Inspect the release diff");
+		const release = { ...pendingTask("Prepare release"), subtasks: [draft, inspect] };
+		const build = pendingTask("Verify build");
+		const id = await showQueue([release, build]);
+
+		await useTaskMenu(draft.title, "Move Down");
+		await workbench.waitForNativeOrder(taskLabels, [release.title, inspect.title, draft.title, build.title]);
+		const reordered = { ...release, subtasks: [inspect, draft] };
+		assert.deepEqual(readQueue(id)?.tasks, [reordered, build]);
+
+		await useTaskMenu(build.title, "Move Up");
+		await workbench.waitForNativeOrder(taskLabels, [build.title, release.title, inspect.title, draft.title]);
+		assert.deepEqual(readQueue(id), { autoRun: false, tasks: [build, reordered] });
+	});
+
+	it("skips and requeues a task, then clears only finished tasks from its queue", async () => {
+		const first = pendingTask("Check generated files");
+		const keep = pendingTask("Leave pending");
+		const id = await showQueue([first, keep]);
+		async function setStatus(action: string, status: QueueTask["status"]): Promise<void> {
+			await useTaskMenu(first.title, action);
+			await waitFor(`${action} saved for the selected task`, () => readQueue(id)?.tasks[0]?.status === status);
+		}
+		await setStatus("Skip", "skipped");
+		await setStatus("Mark Pending (re-run)", "pending");
+		await setStatus("Mark Done", "done");
+		await workbench.waitForNativeControl(doneTaskLabels, first.title);
+		await useTaskMenu(sessionTitle, "Clear Finished Tasks");
+		await waitFor("only the pending task remains in the queue", () => readQueue(id)?.tasks.length === 1);
+		assert.deepEqual(readQueue(id)?.tasks, [keep]);
+		await workbench.waitForNativeControl(taskLabels, first.title, false);
+		await workbench.waitForNativeControl(taskLabels, keep.title);
+	});
+
+	const markDone = "Mark Done";
+	const markPending = "Mark Pending (re-run)";
+	const skip = "Skip";
+	for (const [initial, actions] of [
+		["pending", [[markDone, "done"], [skip, "skipped"]]],
+		["failed", [[markDone, "done"], [markPending, "pending"]]],
+		["skipped", [[markDone, "done"], [markPending, "pending"]]],
+		["done", [[markPending, "pending"]]],
+	] as const) {
+		for (const [action, expected] of actions) {
+			it(`offers the correct status actions on a ${initial} task and applies ${action}`, async () => {
+				const task: QueueTask = { ...pendingTask("Selected status task"), status: initial };
+				const other = pendingTask("Unselected status task");
+				const id = await showQueue([task, other]);
+				await openTaskMenu(task.title);
+				for (const label of [markDone, markPending, skip]) {
+					await workbench.waitForNativeControl(".monaco-menu .action-label", label, actions.some(([available]) => available === label));
+				}
+				await workbench.chooseNativeMenu(action);
+				await waitFor("selected task status saved", () => readQueue(id)?.tasks.find(row => row.id === task.id)?.status === expected);
+				assert.deepEqual(readQueue(id)?.tasks.find(row => row.id === other.id), other);
+				assert.equal(readMeta(id)?.status, "stopped", "status changes should not start a stopped session");
+			});
+		}
+	}
+
+	async function checkAddTask(activate: (label: string) => Promise<void>): Promise<void> {
+		const existing = pendingTask("Keep existing toolbar task");
+		const id = await showQueue([existing]);
+		const otherTask = pendingTask("Keep task in the unselected toolbar queue");
+		const otherId = await showQueue([otherTask], { title: "Unselected add-task queue" });
+		const title = "Review toolbar task";
+		await resumeSelectionFixtures(id, otherId);
+
+		await activate("Add Task…");
+		await workbench.pickByPlaceholder("Add the task to which session?", sessionTitle);
+		await workbench.quickInput("New task", { text: title });
+		const queue = await waitFor("new task appended to the selected queue on disk", () => {
+			const queue = readQueue(id);
+			return queue?.tasks.length === 2 && queue.tasks[1].title === title ? queue : undefined;
+		});
+		await workbench.waitForNativeOrder(taskLabels, [sessionTitle, existing.title, title]);
+		assert.deepEqual(queue.tasks[0], existing);
+		assert.equal(queue.tasks[1].status, "pending");
+		assert.equal(queue.autoRun, false);
+		const summary = await waitFor("host published the appended task in session metadata", () => {
+			const summary = readMeta(id)?.queue;
+			return summary?.total === queue.tasks.length ? summary : undefined;
+		});
+		assert.deepEqual(summary, queueSummary(queue));
+		assert.deepEqual(readQueue(otherId), { autoRun: false, tasks: [otherTask] });
+	}
+
+	async function checkQueueControls(activate: (label: string) => Promise<void>): Promise<void> {
+		const otherTitle = "Other toolbar queue";
+		const otherTask = pendingTask("Leave the other queue untouched");
+		const otherId = await showQueue([otherTask], { title: otherTitle });
+		const pending = pendingTask("echo queue-toolbar-target");
+		const id = await showQueue([pending]);
+		await resumeSelectionFixtures(id, otherId);
+		await activate("Start Queue");
+		await workbench.pickByPlaceholder("Add the task to which session?", sessionTitle);
+		await waitFor("starts the selected task and captures its response", () => {
+			const queue = readQueue(id);
+			return queue?.autoRun && queue.tasks[0]?.status === "done" && queue.tasks[0].summary === "queue-toolbar-target";
+		});
+		await activate("Pause Queue");
+		await workbench.pickByPlaceholder("Add the task to which session?", sessionTitle);
+		await waitFor("paused the selected queue", () => readQueue(id)?.autoRun === false);
+		await workbench.waitForNativeControl(doneTaskLabels, pending.title);
+		await activate("Clear Finished Tasks");
+		await workbench.pickByPlaceholder("Add the task to which session?", sessionTitle);
+		await waitFor("clears the executed task", () => readQueue(id)?.tasks.length === 0);
+		await workbench.waitForNativeControl(taskLabels, pending.title, false);
+		await workbench.waitForNativeControl(taskLabels, otherTask.title);
+		assert.deepEqual(readQueue(otherId), { autoRun: false, tasks: [otherTask] });
+		assert.equal(readMeta(otherId)?.status, "idle");
+	}
+
+	for (const placement of ["Tasks toolbar", "Command Palette", "Command Center"] as const) {
+		async function activate(label: string): Promise<void> {
+			if (placement === "Command Palette") {
+				await vscode.commands.executeCommand("workbench.action.showCommands");
+				await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${label}`);
+			} else if (placement === "Command Center") {
+				await workbench.pressPilotShortcut("p");
+				await workbench.pickByPlaceholder("omp: search every omp command", label);
+			} else {
+				await vscode.commands.executeCommand("ompPilot.tasks.focus");
+				if (label === "Clear Finished Tasks") {
+					await workbench.useNativeControl(`${tasksToolbar} .codicon-toolbar-more`);
+					await workbench.chooseNativeMenu(label);
+				} else await workbench.useNativeControl(`${tasksToolbar} .action-label`, label);
+			}
+		}
+
+		it(`adds a pending task only to the session picked from the ${placement}`, () => checkAddTask(activate));
+		it(`starts, pauses, and clears only the queue selected through the ${placement}`, () => checkQueueControls(activate));
+	}
+
+	for (const status of ["pending", "failed", "skipped", "done"] as const) {
+		it(`runs a selected ${status} task before earlier pending work using the Run Now row action`, async () => {
+			const earlier = pendingTask("echo native-queue-earlier");
+			const selected: QueueTask = { ...pendingTask("echo native-queue-selected"), status };
+			if (status !== "pending") {
+				selected.finishedAt = Date.now() - 1_000;
+				selected.summary = "Previous outcome";
+			}
+			if (status === "failed") selected.attempts = 1;
+			const id = await showQueue([earlier, selected]);
+			await useInlineAction(selected.title, "Run Now");
+
+			const queue = await waitFor("both fake OMP turns completed", () => {
+				const queue = readQueue(id);
+				return queue?.tasks.length === 2 && queue.tasks.every(task => task.status === "done") ? queue : undefined;
+			}, 30_000);
+			const [first, second] = queue.tasks;
+			assert.deepEqual(queue.tasks.map(task => [task.id, task.summary]), [[selected.id, "native-queue-selected"], [earlier.id, "native-queue-earlier"]]);
+			assert.ok(first.finishedAt && second.startedAt && first.finishedAt <= second.startedAt, "the selected task must finish before the earlier row starts");
+			assert.equal(first.attempts, undefined, "Run Now should reset the previous failure count");
+			await vscode.commands.executeCommand("ompPilot.tasks.focus");
+			await workbench.waitForNativeOrder(doneTaskLabels, [selected.title, earlier.title]);
+		});
+	}
+
+	it("requeues failed tasks from the session menu and completes the corrected task after Start Queue", async () => {
+		const task = pendingTask("fail native-queue-provider-error");
+		const skipped: QueueTask = { ...pendingTask("Keep skipped task"), status: "skipped", finishedAt: Date.now() };
+		const id = await showQueue([task, skipped]);
+		await useInlineAction(sessionTitle, "Start Queue");
+		const failed = await waitFor("fake OMP failure paused the queue", () => {
+			const queue = readQueue(id);
+			return queue?.autoRun === false && queue.tasks[0]?.status === "failed" ? queue.tasks[0] : undefined;
+		});
+		assert.equal(failed.summary, "native-queue-provider-error");
+		assert.equal(failed.attempts, 1);
+
+		await vscode.commands.executeCommand("ompPilot.tasks.focus");
+		await workbench.expandNativeTreeRow(taskLabels, sessionTitle);
+		await useTaskMenu(task.title, "Rename…");
+		const title = "echo native-queue-recovered";
+		await workbench.quickInput("Task", { text: title });
+		await workbench.waitForNativeControl(taskLabels, title);
+		assert.equal(readQueue(id)?.tasks[0]?.status, "failed", "correcting a task should not requeue it");
+
+		await useTaskMenu(sessionTitle, "Retry Failed Tasks");
+		await waitFor("failed task returned to pending", () => readQueue(id)?.tasks[0]?.status === "pending");
+		assert.deepEqual(readQueue(id), { autoRun: false, tasks: [{ ...task, title }, skipped] });
+
+		await useInlineAction(sessionTitle, "Start Queue");
+		const done = await waitFor("retried task completed with fake OMP output", () => {
+			const current = readQueue(id)?.tasks[0];
+			return current?.status === "done" ? current : undefined;
+		});
+		assert.equal(done.id, task.id);
+		assert.equal(done.summary, "native-queue-recovered");
+		assert.deepEqual(readQueue(id)?.tasks[1], skipped);
+		await workbench.waitForNativeControl(doneTaskLabels, title);
+	});
+
+	it("pauses only the selected queue without interrupting its in-flight task", async () => {
+		await joinEditorGroups();
+		const otherTitle = "Other armed native queue";
+		const otherTasks = [pendingTask("echo native-queue-other-first"), pendingTask("echo native-queue-other-second")];
+		const otherId = await showQueue(otherTasks, { title: otherTitle, autoRun: true });
+		const release = path.join(workspace, `.native-queue-release-${randomUUID()}`);
+		// Fake OMP holds this turn at its file gate until the test releases all 24 rows.
+		const running = pendingTask(`benchmark-composer 1 24 ${release}`);
+		const pending = pendingTask("echo native-queue-after-pause");
+		const id = await showQueue([running, pending]);
+
+		try {
+			await useInlineAction(sessionTitle, "Start Queue");
+			await waitFor("the first task running before Pause Queue", () => {
+				const queue = readQueue(id);
+				return queue?.autoRun === true && queue.tasks[0]?.status === "running";
+			});
+			await vscode.commands.executeCommand("ompPilot.tasks.focus");
+			const runningTaskIcon = `${taskRows}[aria-level="2"] .custom-view-tree-node-item-icon.codicon-loading`;
+			await workbench.waitForNativeListSettled(tasksTree);
+			await workbench.useNativeControl(runningTaskIcon, undefined, "right");
+			try {
+				const menu = ".monaco-menu .action-label";
+				await workbench.waitForNativeControl(menu, "Open Chat");
+				for (const label of [markDone, markPending, skip, "Delete"]) {
+					await workbench.waitForNativeControl(menu, label, false);
+				}
+			} finally {
+				await workbench.dismissNativeOverlay();
+			}
+			await workbench.useNativeControl(runningTaskIcon, undefined, "hover");
+			await workbench.waitForNativeControl(hoveredTaskActions, "Add Subtask…");
+			await workbench.waitForNativeControl(hoveredTaskActions, "Run Now", false);
+			await workbench.waitForNativeControl(hoveredTaskActions, "Delete", false);
+			assert.equal(readQueue(id)?.tasks[0]?.status, "running");
+			await useInlineAction(sessionTitle, "Pause Queue");
+			await waitFor("selected queue paused on disk and in session metadata", () =>
+				readQueue(id)?.autoRun === false && readMeta(id)?.queue?.autoRun === false);
+			assert.equal(readQueue(id)?.tasks[0]?.status, "running");
+			assert.deepEqual(readQueue(otherId), { autoRun: true, tasks: otherTasks });
+			assert.equal(readMeta(otherId)?.queue?.autoRun, true);
+
+			fs.writeFileSync(release, "24");
+			await waitFor("in-flight task completed after pausing", () => readQueue(id)?.tasks[0]?.status === "done");
+
+			// Let another armed host dispatch twice before checking that this queue is still held.
+			await vscode.commands.executeCommand("ompPilot.resumeSession", otherId);
+			const otherQueue = await waitFor("the other queue ran while the selected queue was paused", () => {
+				const queue = readQueue(otherId);
+				return queue?.tasks[1]?.status === "done" ? queue : undefined;
+			});
+			assert.deepEqual(otherQueue.tasks.map(task => [task.status, task.summary]), [
+				["done", "native-queue-other-first"], ["done", "native-queue-other-second"],
+			]);
+			await vscode.commands.executeCommand("ompPilot.tasks.focus");
+			await workbench.waitForNativeOrder(doneTaskLabels, otherTasks.map(task => task.title));
+			await workbench.waitForNativeControl(doneTaskLabels, running.title);
+			await workbench.waitForNativeOrder(taskLabels, [running.title, pending.title]);
+			await workbench.useNativeControl(taskLabels, sessionTitle, "hover");
+			await workbench.waitForNativeControl(hoveredTaskActions, "Start Queue");
+			assert.equal(readQueue(id)?.autoRun, false);
+			assert.deepEqual(readQueue(id)?.tasks[1], pending);
+
+			await useInlineAction(sessionTitle, "Start Queue");
+			const done = await waitFor("held task completed after explicitly restarting its queue", () => {
+				const task = readQueue(id)?.tasks[1];
+				return task?.status === "done" ? task : undefined;
+			});
+			assert.equal(done.summary, "native-queue-after-pause");
+			await workbench.waitForNativeControl(doneTaskLabels, pending.title);
+			assert.deepEqual(readQueue(otherId), otherQueue);
+		} finally {
+			fs.rmSync(release, { force: true });
+		}
+	});
+
+	it("opens the owning chat from both session and task rows without starting either queue", async () => {
+		await joinEditorGroups();
+		const first = pendingTask("Queued work for the first transcript");
+		const firstReply = "Saved answer in the first queue session.";
+		const firstId = await showQueue([first], { reply: firstReply });
+		const secondTitle = "Second native queue chat";
+		const second = pendingTask("Queued work for the second transcript");
+		const secondReply = "Saved answer in the second queue session.";
+		const secondId = await showQueue([second], { title: secondTitle, reply: secondReply });
+
+		async function expectChat(title: string, reply: string): Promise<void> {
+			await waitFor(`active chat tab for ${title}`, () => {
+				const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+				return tab?.label === title && tab.input instanceof vscode.TabInputWebview;
+			});
+			await workbench.waitForWebview(`the saved transcript for ${title}`, `
+				return doc.querySelector('.header > .title')?.textContent === ${JSON.stringify(title)}
+					&& [...doc.querySelectorAll('.transcript .msg.assistant')].some(row =>
+						row.checkVisibility() && row.textContent.includes(${JSON.stringify(reply)}));
+			`);
+		}
+
+		await useInlineAction(sessionTitle, "Open Chat");
+		await expectChat(sessionTitle, firstReply);
+		await vscode.commands.executeCommand("ompPilot.tasks.focus");
+		await useTaskMenu(second.title, "Open Chat");
+		await expectChat(secondTitle, secondReply);
+		assert.deepEqual(readQueue(firstId), { autoRun: false, tasks: [first] });
+		assert.deepEqual(readQueue(secondId), { autoRun: false, tasks: [second] });
+		assert.equal(readMeta(firstId)?.status, "stopped");
+		assert.equal(readMeta(secondId)?.status, "stopped");
+	});
+
+	it("saves and changes a delayed queue start, then starts it from the Tasks row", async () => {
+		const task = pendingTask("echo native-queue-scheduled");
+		const id = await showQueue([task]);
+		const picker = `Start the queue for “${sessionTitle}” at`;
+		const first = Date.now();
+		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
+		await workbench.quickInput(picker, { text: "+30m" });
+		const initial = await waitFor("queue start time saved", () => readQueue(id)?.startAt);
+		assert.ok(initial >= first + 30 * 60_000 && initial <= Date.now() + 30 * 60_000);
+		assert.equal(readMeta(id)?.status, "stopped");
+		assert.equal(readQueue(id)?.autoRun, false);
+
+		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
+		await workbench.pick("Change scheduled time…");
+		const changed = Date.now();
+		await workbench.quickInput(picker, { text: "+2h" });
+		const revised = await waitFor("changed queue start time saved", () => {
+			const time = readQueue(id)?.startAt;
+			return time && time !== initial ? time : undefined;
+		});
+		assert.ok(revised >= changed + 2 * 60 * 60_000 && revised <= Date.now() + 2 * 60 * 60_000);
+		assert.equal(readMeta(id)?.status, "stopped");
+
+		await useInlineAction(sessionTitle, "Start Queue");
+		const done = await waitFor("manual start completes the scheduled task", () => {
+			const current = readQueue(id)?.tasks[0];
+			return current?.status === "done" ? current : undefined;
+		});
+		assert.equal(done.summary, "native-queue-scheduled");
+		assert.equal(readQueue(id)?.startAt, undefined);
+		await workbench.waitForNativeControl(doneTaskLabels, task.title);
+	});
+
+	it("starts a delayed queue automatically when its scheduled time arrives", async () => {
+		const task = pendingTask("echo native-queue-timer-fired");
+		const id = await showQueue([task]);
+		await vscode.commands.executeCommand("ompPilot.resumeSession", id);
+		await waitFor("the unarmed queue's host is idle", () => readMeta(id)?.status === "idle");
+		await vscode.commands.executeCommand("ompPilot.tasks.focus");
+		assert.deepEqual(readQueue(id), { autoRun: false, tasks: [task] });
+
+		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
+		await workbench.quickInput(`Start the queue for “${sessionTitle}” at`, { text: "+5s" });
+		const at = await waitFor("the pending queue and its metadata agree on the scheduled start", () => {
+			const queue = readQueue(id);
+			return queue?.autoRun === false && queue.tasks[0]?.status === "pending" && queue.startAt === readMeta(id)?.queue?.startAt
+				? queue.startAt : undefined;
+		});
+		await workbench.waitForNativeControl(`${taskRows} .label-description`, `1 pending · 0/1 done · ⏰ starts ${formatStartTime(at)}`);
+
+		const done = await waitFor("scheduled task completes without clicking Start Queue", () => {
+			const current = readQueue(id)?.tasks[0];
+			return current?.status === "done" ? current : undefined;
+		});
+		assert.equal(done.id, task.id);
+		assert.equal(done.summary, "native-queue-timer-fired");
+		assert.ok(done.startedAt && done.startedAt >= at, "the task should not start before its scheduled time");
+		assert.deepEqual(readQueue(id), { autoRun: true, tasks: [done] });
+		await workbench.waitForNativeControl(doneTaskLabels, task.title);
+	});
+});

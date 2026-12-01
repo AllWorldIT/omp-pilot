@@ -1,0 +1,73 @@
+name: Bug report
+description: Report a problem with the OMP VS Code extension.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Do not report suspected vulnerabilities here; see the [security policy](https://github.com/AllWorldIT/omp-pilot/security/policy) for private reporting instructions.
+
+        Do not share credentials, tokens, private source code, or other confidential information. Redact sensitive details from logs and screenshots, and use a minimal public example if one is needed.
+  - type: input
+    id: vscode-version
+    attributes:
+      label: VS Code version
+      description: Enter the version shown in About, or Unknown if unavailable. If you use a different VS Code distribution, include its name.
+    validations:
+      required: true
+  - type: input
+    id: extension-version
+    attributes:
+      label: Extension version
+      description: Enter the version shown in the Extensions view, or Unknown if unavailable. Note whether it is a pre-release if known.
+    validations:
+      required: true
+  - type: input
+    id: omp-version
+    attributes:
+      label: OMP version
+      description: Enter the version used by the extension, or enter Unknown or Not installed if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the operating system, architecture, and whether the workspace is local or remote (for example, WSL, SSH, or a dev container). For a remote workspace, include the remote OS if known.
+    validations:
+      required: true
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to reproduce
+      description: List the setup and actions that trigger the problem, starting from an empty workspace if possible. Note whether the problem happens every time.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: Actual behavior
+      description: What happened instead? Include any relevant error message after removing sensitive details.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor-output
+    attributes:
+      label: OMP Pilot Doctor report
+      description: >-
+        In the affected VS Code window, open the Command Palette and run
+        **OMP Pilot: Run Doctor**. Select **Copy diagnostics** in the report,
+        review the copied Markdown for sensitive details, and paste it here if
+        available. If you cannot open Doctor, leave this field blank.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs
+      description: If available, paste only the relevant excerpt. Remove credentials, private source, internal URLs, and identifying paths before posting.
+      render: text

@@ -1,0 +1,2475 @@
+// Copyright 2026, AllWorldIT
+// SPDX-License-Identifier: MIT
+
+// Requires Chromium: TEST_FILTER=webview-streaming.browser npm run test:unit (override with CHROMIUM_BIN).
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+import type * as Esbuild from "esbuild";
+import { readBrowserResult } from "../browser-result";
+import { rpcFrameNames } from "./event-output-cases";
+import { representativeTranscriptFixture, type TranscriptPresentationFixture } from "../fixtures/transcript-presentation";
+import type { ReadEvidenceSettings, ToolEvidenceSettings } from "../../src/shared/webview";
+
+import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
+function chromium(): string {
+	if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
+	const names = process.platform === "win32" ? ["chrome.exe", "chromium.exe"] : ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"];
+	const candidates = (process.env.PATH ?? "").split(path.delimiter).flatMap(dir => names.map(name => path.join(dir, name)));
+	candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium");
+	for (const base of [process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA]) {
+		if (base) candidates.push(path.join(base, "Google", "Chrome", "Application", "chrome.exe"));
+	}
+	const executable = candidates.find(candidate => {
+		try { fs.accessSync(candidate, fs.constants.X_OK); return true; } catch { return false; }
+	});
+	assert.ok(executable, "Chromium is required; set CHROMIUM_BIN to its executable (no test skip).");
+	return executable;
+}
+
+async function browserAssertions(invalidNestedTypes: readonly string[]): Promise<void> {
+	type Data = Record<string, unknown>;
+	const results: { name: string; error?: string }[] = [];
+	const frames = Reflect.get(window, "testFrames") as Map<number, FrameRequestCallback>;
+	const posted = Reflect.get(window, "testPosted") as Data[];
+	let sequence = 0;
+	let conversationId = "";
+	function resetFixture(overrides: Data = {}, drain = true): void {
+		window.dispatchEvent(new MessageEvent("message", { data: {
+			type: "reset", conversationId, messages: [], state: null, changes: [], diffGeneration: 0, inlineDiffSources: [],
+			inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], runtimeEvents: [], ...overrides,
+		} }));
+		if (drain) flush();
+	}
+	function check(condition: unknown, message: string): asserts condition {
+		if (!condition) throw new Error(message);
+	}
+	function equal(actual: unknown, expected: unknown, message: string): void {
+		check(actual === expected, `${message}: expected ${String(expected).slice(0, 120)}, received ${String(actual).slice(0, 120)}`);
+	}
+	function element<T extends HTMLElement = HTMLElement>(selector: string, scope: ParentNode = document): T {
+		const found = scope.querySelector<T>(selector);
+		if (found instanceof HTMLPreElement && !found.textContent) {
+			const details = found.closest("details");
+			if (details) { details.open = true; details.dispatchEvent(new Event("toggle")); }
+		}
+		check(found, `Missing ${selector}`);
+		return found;
+	}
+	function advanceFrame(): void {
+		const callbacks = [...frames.values()];
+		frames.clear();
+		for (const callback of callbacks) callback(0);
+	}
+	function flush(): void {
+		let iterations = 0;
+		while (frames.size) {
+			check(++iterations < 100, "Renderer failed to settle");
+			advanceFrame();
+		}
+	}
+	async function settle(): Promise<void> {
+		const paint = Reflect.get(window, "testPaint") as (callback: FrameRequestCallback) => void;
+		for (let i = 0; i < 20; i++) {
+			await new Promise<void>(resolve => paint(() => resolve()));
+			flush();
+			const find = document.querySelector('.find-status');
+			if (!/^(Searching|Showing)/.test(find?.textContent ?? '') && !document.querySelector('.find-bar vscode-button[title="Render earlier messages so their matches can be shown"][disabled]:not(.hidden)')) return;
+		}
+		throw new Error('Find did not settle');
+	}
+	function event(ev: Data): void {
+		window.dispatchEvent(new MessageEvent("message", { data: { type: "event", ev } }));
+		flush();
+	}
+	function configureEvidence(toolEvidence?: ToolEvidenceSettings, readEvidence?: ReadEvidenceSettings): void {
+		window.dispatchEvent(new MessageEvent("message", { data: { type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {}, toolEvidence, readEvidence } }));
+		flush();
+	}
+	const allEvidence = { showCompleteArguments: true, showRawResultEvidence: true };
+	const cases: Array<{ name: string; scenario: () => void | Promise<void> }> = [];
+	function run(name: string, scenario: () => void | Promise<void>): void { cases.push({ name, scenario }); }
+	async function updated(): Promise<void> {
+		await Promise.all([...document.querySelectorAll<VscodeButton | VscodeTextarea | VscodeTextfield>("vscode-button, vscode-textarea, vscode-textfield")].map(control => control.updateComplete));
+		await Promise.resolve();
+	}
+	function owner() {
+		const id = `StreamWorker${++sequence}`;
+		event({ type: "subagent_lifecycle", payload: { id, status: "started", agent: "task" } });
+		const launch = element<HTMLDetailsElement>(`.transcript > .subagent[data-agent-id="${id}"]`);
+		check(element(".task-name-pill", launch).textContent === `Task: ${id}` && !launch.open, `Expected closed launch for ${id}`);
+		const rows = `.transcript > .sa-entry[data-agent-id="${id}"]`;
+		return { id, get launch() { return document.querySelector<HTMLDetailsElement>(`.transcript > .subagent[data-agent-id="${id}"]`) ?? launch; }, rows, raw: (ev: Data) => event({ type: "subagent_event", payload: { id, event: ev } }) };
+	}
+	function assistant(text: string, content?: Data[]): Data {
+		return { role: "assistant", timestamp: ++sequence, content: content ?? [{ type: "text", text }] };
+	}
+	function card(id: string): HTMLDetailsElement {
+		return element<HTMLDetailsElement>(`[data-tool-call-id="${id}"]`);
+	}
+	function toolStatus(current: HTMLDetailsElement, state: "pending" | "running" | "partial" | "warning" | "error" | "done", label: string): void {
+		const tone = { pending: "pending", running: "busy", partial: "warning", warning: "warning", error: "error", done: "completed" }[state];
+		const status = element(`:scope > summary .card-icon[data-tone="${tone}"]`, current);
+		equal(status.getAttribute("aria-label"), label, "Tool status has an accessible name");
+		equal(status.title, label, "Tool status has a matching tooltip");
+		check(!status.closest('[aria-hidden="true"]'), "Tool icon status is exposed to assistive technology");
+		const glyph = status.querySelector("svg");
+		check(glyph && glyph.getBoundingClientRect().width === 16 && glyph.getBoundingClientRect().height === 16, "Tool identity icon is visible at 16×16");
+		const visibility = { opacityProperty: true, visibilityProperty: true };
+		const outcome = current.querySelector<HTMLElement>(":scope > summary .tool-outcome");
+		if (label.startsWith("Interrupted") || label === "No final result received") {
+			check(outcome && outcome.checkVisibility(visibility) && !outcome.classList.contains("status-pill"), "Exceptional outcome is visible plain text, not a pill");
+			equal(outcome.textContent, label, "Exceptional outcome explains the warning");
+		} else check(!outcome?.checkVisibility(visibility), "Routine lifecycle states do not show an outcome label");
+	}
+	function copy(scope: ParentNode, expected: string, title = "Copy raw output"): void {
+		const before = posted.length;
+		element<VscodeButton>(`vscode-button[title="${title}"]`, scope).click();
+		equal(posted.length, before + 1, "Copy must reach the host once");
+		equal(posted.at(-1)?.type, "copy", "Copy transport type");
+		equal(posted.at(-1)?.text, expected, "Copied output must be complete");
+	}
+	run("background output batches keep literal matches grouped under their task owner", () => {
+		const owned = owner();
+		const raw = "<system-notice>Long model-facing command</system-notice>";
+		owned.raw({ type: "message_end", messageId: "match-batch", message: {
+			role: "custom", customType: "async-notify", display: true, content: raw,
+			details: { reports: [
+				{ id: "preview", type: "service", pattern: "ready", lines: ["  <ready>", "\t[status](https://example.invalid)"], running: true, omitted: 0, stopped: false },
+				{ id: "bg_21", type: "bash", pattern: "snapshot", lines: ["snapshot saved"], running: false, omitted: 1, stopped: true },
+			] },
+		} });
+		const notice = element<HTMLDetailsElement>(`${owned.rows} .async-notify-card`);
+		const header = element(":scope > summary", notice);
+		check(!notice.open && header.innerText.includes("2 sources") && !notice.innerText.includes("snapshot saved"), "The collapsed batch must show the count, not output");
+		equal(element(".task-name-pill", header).textContent, `Task: ${owned.id}`, "Only the containing task owns the notice");
+		header.click();
+		const reports = notice.querySelectorAll<HTMLElement>(".async-notify-report");
+		check(reports[0].innerText.includes("preview · Running") && reports[1].innerText.includes("bg_21 · Ended"), "Each source must keep its own status in received order");
+		equal(element("pre", reports[0]).textContent, "  <ready>\n\t[status](https://example.invalid)", "Matches must retain their whitespace and markup literally");
+		check(!notice.querySelector("a, ready") && reports[1].innerText.includes("1 matching line omitted") && reports[1].innerText.includes("Further match notices suppressed"), "Omission and notification suppression must not be lost");
+		copy(element(".async-notify-evidence", notice), raw, "Copy exact received text");
+	});
+	run("older background notices show literal text only when display is enabled", () => {
+		const raw = "<system-notice>\n  Legacy match **as received**\n</system-notice>";
+		const message = { role: "custom", customType: "async-notify", content: [{ type: "text", text: raw }] };
+		const before = document.querySelectorAll(".transcript > .async-notify-card").length;
+		event({ type: "message_end", messageId: "hidden-match", message: { ...message, display: false } });
+		equal(document.querySelectorAll(".transcript > .async-notify-card").length, before, "Hidden notices must not appear");
+		event({ type: "message_end", messageId: "legacy-match", message: { ...message, display: true } });
+		const notice = [...document.querySelectorAll<HTMLDetailsElement>(".transcript > .async-notify-card")].at(-1)!;
+		element(":scope > summary", notice).click();
+		equal(element("pre", notice).textContent, raw, "The legacy body must be shown directly and literally");
+	});
+
+	const large = `BEGIN ${"all received bytes ".repeat(9_000)} END`;
+	const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf1sAAAAASUVORK5CYII=";
+	// Valid PNG bytes, with trailing data beyond the old output thresholds.
+	const imageData = btoa(atob(tinyPng) + "\0".repeat(150_000));
+	const image = { type: "image", mimeType: "image/png", data: imageData, alt: "Complete received PNG" };
+	const variants = ["start", "text_start", "text_delta", "text_end", "thinking_start", "thinking_delta", "thinking_end", "toolcall_start", "toolcall_delta", "toolcall_end", "image_end", "done", "error"] as const;
+	for (const nested of [false, true]) {
+		for (const variant of variants) {
+			run(`${nested ? "nested" : "root"} message_update assistant ${variant}: complete full-message projection`, () => {
+				configureEvidence({ unregistered_projection: { showCompleteArguments: true } });
+				const owned = nested ? owner() : undefined;
+				const send = owned?.raw ?? event;
+				const id = `assistant-${++sequence}`;
+				const toolId = `projected-${++sequence}`;
+				const text = `${variant} ${large}`;
+				const thinking = `Reasoning ${variant} ${large}`;
+				const args = { query: `Arguments ${large}` };
+				const message = assistant(text, [{ type: "text", text }, { type: "thinking", thinking }, { type: "toolCall", id: toolId, name: "unregistered_projection", arguments: args }, image]);
+				const delta = { type: variant, partial: message, message, error: message, contentIndex: variant.startsWith("thinking") ? 1 : variant.startsWith("toolcall") ? 2 : variant === "image_end" ? 3 : 0, delta: "DO NOT RENDER THIS REDUNDANT DELTA", content: text, toolCall: { id: toolId, name: "unregistered_projection", arguments: args }, reason: variant === "error" ? "error" : "stop" };
+				send({ type: "message_update", messageId: id, message, assistantMessageEvent: delta });
+				const scope = owned ? element(`${owned.rows}[data-entry-id="message:assistant:${id}"]`) : Array.from(document.querySelectorAll<HTMLElement>(".transcript > .msg.assistant:not(.sa-entry)")).at(-1);
+				check(scope, "Full assistant snapshot did not render");
+				equal(element(".blocks > .md > p", scope).textContent, text, "Complete text projection");
+				equal(element(".thinking .md > p", scope).textContent, thinking, "Complete thinking projection");
+				element<HTMLDetailsElement>(".thinking", scope).open = true;
+				const projectedTool = card(owned ? `${owned.id}:${toolId}` : toolId);
+				equal(element(".args", projectedTool).textContent, JSON.stringify(args, null, 2), "Complete projected tool arguments after explicit inspection");
+				if (variant === "toolcall_end") toolStatus(projectedTool, "pending", "Pending");
+				const tail = owned ? element(`${owned.rows}[data-entry-id="message:assistant:${id}:continuation:1"]`) : scope;
+				if (owned) {
+					const toolRow = projectedTool.closest(`${owned.rows}[data-entry-id="tool:${toolId}"]`);
+					check(scope.nextElementSibling === toolRow && toolRow?.nextElementSibling === tail, "Nested prose, tool and image did not render in separate consecutive rows");
+				}
+				equal(element<HTMLImageElement>(".md-img", tail).getAttribute("src"), `data:image/png;base64,${imageData}`, "Complete assistant image");
+				check(!scope.textContent?.includes("DO NOT RENDER THIS REDUNDANT DELTA") && !tail.textContent?.includes("DO NOT RENDER THIS REDUNDANT DELTA"), "Delta duplicated the authoritative full snapshot");
+				if (variant === "done" || variant === "error") {
+					send({ type: "message_end", messageId: id, message: { ...message, stopReason: variant === "error" ? "error" : "stop", ...(variant === "error" ? { errorMessage: "provider failed after partial output" } : {}) } });
+					copy(scope, text, "Copy response");
+					if (variant === "error") check(element(".msg-error", tail).textContent?.includes("provider failed after partial output"), "Partial output lost its terminal failure diagnostic");
+				}
+			});
+		}
+	}
+
+	run("root stream restart replaces a shorter full snapshot and retracts only provisional tools", () => {
+		const messageId = `restart-${++sequence}`;
+		const call = (suffix: string) => ({ type: "toolCall", id: `${messageId}-${suffix}`, name: "bash", arguments: { command: suffix } });
+		const abandoned = call("abandoned");
+		const detached = call("standalone-preview");
+		const finished = call("executed");
+		const text = { type: "text", text: "Same prefix with abandoned output" };
+		const message = assistant("", [text, abandoned, finished]);
+		event({ type: "message_start", messageId, message });
+		const row = [...document.querySelectorAll('.transcript > .msg.assistant')].at(-1)!;
+		for (const tool of [abandoned, detached]) {
+			event({ type: "tool_stream_update", toolCallId: tool.id, toolName: tool.name, update: { content: [{ type: "text", text: "Abandoned preview" }] } });
+			check(card(tool.id).isConnected, "Initial provisional card did not render");
+		}
+		event({ type: "tool_execution_start", toolCallId: finished.id, toolName: finished.name, args: finished.arguments });
+		event({ type: "tool_execution_end", toolCallId: finished.id, toolName: finished.name, result: { content: [{ type: "text", text: "Executed output" }] } });
+		const executed = card(finished.id);
+		// The first painted frame after a restart can be a later delta, not the native start marker.
+		const restarted = { ...message, pilotStreamAttempt: 1, pilotAbandonedToolPreviews: [detached.id], content: [{ ...text, text: "Same prefix" }] };
+		event({ type: "message_update", messageId, message: restarted, assistantMessageEvent: { type: "text_delta", delta: "Do not replay this" } });
+		equal(element(":scope > .blocks > .md > p", row).textContent, "Same prefix", "Restart did not replace the longer abandoned text");
+		for (const tool of [abandoned, detached]) check(!document.querySelector(`[data-tool-call-id="${tool.id}"]`), "Restart did not retract the provisional card");
+		equal(card(finished.id), executed, "Restart discarded the executed card");
+		equal(element(".tool-output .out", executed).textContent, "Executed output", "Restart erased observed execution output");
+
+		event({ type: "message_update", messageId, message });
+		const final = { ...restarted, content: [{ ...text, text: "Same prefix, fresh output" }], stopReason: "stop" };
+		event({ type: "message_end", messageId, message: final });
+		event({ type: "message_update", messageId, message: { ...restarted, pilotStreamAttempt: 2 } });
+		copy(row, "Same prefix, fresh output", "Copy response");
+		equal(element(":scope > .blocks > .md > p", row).textContent, "Same prefix, fresh output", "A late update regressed the settled retry");
+		equal(card(finished.id), executed, "Finalizing the retry removed its executed tool");
+		check(!document.querySelector(`[data-tool-call-id="${abandoned.id}"]`), "A stale attempt recreated an abandoned tool");
+	});
+
+	run("elapsed-only child progress leaves inline output and the reading position alone", () => {
+		const { id, launch, rows, raw } = owner();
+		const progress = (durationMs: number, status = "running") => event({ type: "subagent_progress", payload: { id, progress: { id, status, durationMs } } });
+		raw({ type: "message_end", messageId: "child-finding", message: assistant("Keep the finding inline.") });
+		progress(2_000);
+		const finding = element(rows);
+		const duration = element(".tool-duration", launch);
+		const transcript = element(".transcript");
+		const scrollTop = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+		let scrollWrites = 0;
+		Object.defineProperty(transcript, "scrollTop", { configurable: true, get: () => scrollTop.get!.call(transcript), set: (value: number) => {
+			scrollWrites++;
+			scrollTop.set!.call(transcript, value);
+		} });
+		try {
+			progress(2_200);
+			progress(3_000);
+			equal(duration.textContent, "3s", "Task duration did not advance");
+			equal(scrollWrites, 0, "Time-only progress requested a transcript scroll");
+			equal(element(rows), finding, "Time-only progress replaced the existing child row");
+			equal(document.querySelectorAll(rows).length, 1, "Time-only progress emitted another row");
+		} finally {
+			Reflect.deleteProperty(transcript, "scrollTop");
+		}
+		progress(4_000, "completed");
+		progress(6_000);
+		equal(duration.textContent, "4s", "Late progress changed the completed duration");
+		check(![...document.querySelectorAll(".active-task-name")].some(row => row.textContent === id), "Late progress reopened the completed task");
+	});
+
+	run("tool duration stays at the top right and omits milliseconds above two seconds", () => {
+		const originalNow = Date.now;
+		const startedAt = 1_700_000_000_000;
+		let now = startedAt;
+		Date.now = () => now;
+		try {
+			for (const [elapsed, expected] of [[90_061_005, "1d1h1m1s"], [3_601_000, "1h1s"], [2_001, "2s"], [2_000, "2s"], [1_999, "1s999ms"], [46, "46ms"], [0, "0ms"]] as const) {
+				const call = { toolCallId: `duration-${elapsed}`, toolName: "unknown_tool" };
+				now = startedAt;
+				event({ type: "tool_execution_start", ...call, args: {} });
+				now += elapsed;
+				event({ type: "tool_execution_end", ...call, result: { content: [{ type: "text", text: "Done" }] } });
+				const current = card(call.toolCallId);
+				current.open = false;
+				const summary = element(":scope > summary", current);
+				const duration = element(".tool-duration", summary);
+				const timingBox = duration.getBoundingClientRect();
+				const headerBox = summary.getBoundingClientRect();
+				check(headerBox.right - timingBox.right <= 12 && timingBox.top - headerBox.top < 20, "Timing belongs at the header's top-right edge");
+				equal(current.parentElement!.querySelectorAll(".tool-duration").length, 1, "Tool has one duration and no duplicate footer");
+				equal(duration.textContent, expected, `Elapsed duration for ${elapsed}ms`);
+				check(duration.getClientRects().length > 0, "Tool duration is visible while collapsed");
+			}
+			const read = { toolCallId: "duration-with-action", toolName: "read" };
+			now = startedAt;
+			event({ type: "tool_execution_start", ...read, args: { path: "/project/src/example.ts" } });
+			now += 3_200;
+			event({ type: "tool_execution_end", ...read, result: { content: [{ type: "text", text: "example" }] } });
+			const readCard = card(read.toolCallId);
+			readCard.parentElement!.style.maxWidth = "300px";
+			const header = element(":scope > summary", readCard);
+			const action = element(".read-action a", header);
+			const time = element(".tool-duration", header);
+			for (const expanded of [false, true]) {
+				readCard.open = expanded;
+				const timingBox = time.getBoundingClientRect();
+				check(action.getBoundingClientRect().right <= timingBox.left, "File action sits to the left of elapsed time");
+				check(header.getBoundingClientRect().right - timingBox.right <= 12, "Read duration stays flush right at narrow width");
+				equal(time.textContent, "3s", "Long read reports whole seconds");
+			}
+			event({ type: "tool_execution_end", toolCallId: "duration-not-observed", toolName: "unknown_tool", result: { content: [] } });
+			const untimed = card("duration-not-observed");
+			check(!element(".tool-duration", untimed).getClientRects().length, "An unobserved start has no displayed duration");
+		} finally {
+			Date.now = originalNow;
+		}
+	});
+
+	for (const nested of [false, true]) {
+		for (const type of ["tool_stream_update", "tool_execution_start", "tool_execution_update", "tool_execution_end"]) {
+			run(`${nested ? "nested" : "root"} ${type}: original card, complete arguments and mixed output`, () => {
+				configureEvidence({ unknown_complete_tool: allEvidence });
+				const owned = nested ? owner() : undefined;
+				const send = owned?.raw ?? event;
+				const id = `tool-${++sequence}`;
+				const key = owned ? `${owned.id}:${id}` : id;
+				const args = { command: `run ${large}`, nested: { exact: large } };
+				const content = [{ type: "text", text: `stdout ${large}` }, image, { type: "text", text: `stderr ${large}` }, { type: "opaque", payload: { exact: large } }];
+				if (type !== "tool_stream_update") send({ type: "tool_execution_start", toolCallId: id, toolName: "unknown_complete_tool", args: type === "tool_execution_update" ? { before: true } : args });
+				if (type === "tool_stream_update") {
+					send({ type, toolCallId: id, toolName: "unknown_complete_tool", update: { content: [{ type: "text", text: `preview ${large}` }] } });
+					const previewCard = card(key);
+					check(element(".tool-preview", previewCard).textContent?.includes(`preview ${large}`), "Complete provisional content missing");
+					toolStatus(previewCard, "partial", "Provisional");
+					send({ type: "tool_execution_start", toolCallId: id, toolName: "unknown_complete_tool", args });
+					equal(card(key), previewCard, "Execution replaced the provisional card identity");
+					toolStatus(previewCard, "running", "Running");
+				} else if (type === "tool_execution_start") {
+					toolStatus(card(key), "running", "Running");
+				} else {
+					send({ type, toolCallId: id, toolName: "unknown_complete_tool", args, ...(type === "tool_execution_update" ? { partialResult: { content, details: { diagnostic: large } } } : { result: { content, details: { diagnostic: large } } }) });
+					if (type === "tool_execution_update") toolStatus(card(key), "running", "Running");
+				}
+				const current = card(key);
+				equal(element(".args", current).textContent, JSON.stringify(args, null, 2), "Complete tool arguments");
+				if (type === "tool_execution_update" || type === "tool_execution_end") {
+					const blocks = element(".tool-output", current).children;
+					equal(blocks.length, 4, "Mixed content block count/order");
+					equal(blocks[0].textContent, `stdout ${large}`, "Complete stdout");
+					equal(element<HTMLImageElement>("img", blocks[1]).getAttribute("src"), `data:image/png;base64,${imageData}`, "Complete tool media");
+					equal(blocks[2].textContent, `stderr ${large}`, "Complete stderr");
+					equal(element("pre", blocks[3]).textContent, JSON.stringify(content[3], null, 2), "Unknown structured block fallback");
+					equal(element(".tool-structured pre", current).textContent, JSON.stringify({ diagnostic: large }, null, 2), "Complete structured diagnostics");
+					copy(blocks[0], `stdout ${large}`);
+				}
+				if (owned) check(current.closest(`${owned.rows}[data-entry-id="tool:${id}"]`), "Tool escaped its attributed row");
+				if (type === "tool_stream_update") {
+					send({ type: "tool_execution_end", toolCallId: id, toolName: "unknown_complete_tool", result: { content: [{ type: "text", text: "committed result" }] } });
+					equal(card(key), current, "Final execution replaced provisional card");
+					equal(element(".tool-output", current).textContent, "committed result", "Final result did not replace provisional output");
+					equal(element<HTMLDetailsElement>(".tool-preview", current).open, false, "Final result did not collapse retained provisional preview");
+					check(element(".preview-content", current).textContent?.includes(`preview ${large}`), "Final result discarded complete received preview");
+					send({ type: "tool_stream_update", toolCallId: id, toolName: "unknown_complete_tool", update: { content: [{ type: "text", text: "stale preview" }] } });
+					equal(element(".tool-output", current).textContent, "committed result", "Stale preview regressed completed output");
+				}
+			});
+		}
+
+		run(`${nested ? "nested" : "root"} tool_execution_update before start: one original card and terminal result reconciliation`, () => {
+			const owned = nested ? owner() : undefined;
+			const send = owned?.raw ?? event;
+			const id = `out-of-order-${++sequence}`;
+			const key = owned ? `${owned.id}:${id}` : id;
+			send({ type: "tool_execution_update", toolCallId: id, toolName: "unknown_tool", args: { input: large }, partialResult: { content: [{ type: "text", text: large }] } });
+			const original = card(key);
+			equal(element(".tool-output", original).textContent, large, "Update before start lost complete partial output");
+			toolStatus(original, "running", "Running");
+			send({ type: "tool_execution_start", toolCallId: id, toolName: "unknown_tool", args: { input: large } });
+			equal(card(key), original, "Late start duplicated the tool card");
+			send({ type: "tool_execution_end", toolCallId: id, toolName: "unknown_tool", result: { content: [{ type: "text", text: `${large} final` }] } });
+			send({ type: "message_end", messageId: `result-${++sequence}`, message: { role: "toolResult", toolCallId: id, toolName: "unknown_tool", content: [{ type: "text", text: `${large} final` }], timestamp: sequence } });
+			equal(document.querySelectorAll(`[data-tool-call-id="${key}"]`).length, 1, "Tool-result message duplicated the completed card");
+			equal(element(".tool-output", original).textContent, `${large} final`, "Result reconciliation erased final output");
+			send({ type: "tool_execution_update", toolCallId: id, toolName: "unknown_tool", partialResult: { content: [{ type: "text", text: "stale" }] } });
+			equal(element(".tool-output", original).textContent, `${large} final`, "Late update regressed completed output");
+			toolStatus(original, "done", "Completed");
+		});
+
+		run(`${nested ? "nested" : "root"} cumulative ANSI tool output: retained node and exact raw copy`, () => {
+			const owned = nested ? owner() : undefined;
+			const send = owned?.raw ?? event;
+			const id = `ansi-${++sequence}`;
+			const key = owned ? `${owned.id}:${id}` : id;
+			send({ type: "tool_execution_start", toolCallId: id, toolName: "bash", args: { command: "emit ANSI" } });
+			send({ type: "tool_execution_update", toolCallId: id, toolName: "bash", partialResult: { content: [{ type: "text", text: "\u001b[31mA\u001b[0m" }] } });
+			const output = element(".tool-output .out", card(key));
+			equal(output.textContent, "A", "Initial ANSI partial output");
+			send({ type: "tool_execution_update", toolCallId: id, toolName: "bash", partialResult: { content: [{ type: "text", text: "\u001b[31mAB\u001b[0m" }] } });
+			equal(element(".tool-output .out", card(key)), output, "ANSI partial update replaced output node");
+			equal(output.textContent, "AB", "Cumulative ANSI partial appended old bytes");
+			const final = "\u001b[31mABC\u001b[0m";
+			send({ type: "tool_execution_end", toolCallId: id, toolName: "bash", result: { content: [{ type: "text", text: final }] } });
+			equal(element(".tool-output .out", card(key)), output, "Final ANSI output replaced output node");
+			equal(output.textContent, "ABC", "Final cumulative ANSI output duplicated previous snapshots");
+			copy(element(".tool-output", card(key)), final);
+		});
+
+		run(`${nested ? "nested" : "root"} late tool failure diagnostics: preserve partial output and terminal error`, () => {
+			configureEvidence({ unknown_diagnostic_tool: { showRawResultEvidence: true } });
+			const owned = nested ? owner() : undefined;
+			const send = owned?.raw ?? event;
+			const id = `late-diagnostics-${++sequence}`;
+			const key = owned ? `${owned.id}:${id}` : id;
+			send({ type: "tool_execution_end", toolCallId: id, toolName: "unknown_diagnostic_tool", isError: true, result: { content: [{ type: "text", text: large }], details: { stderr: "original stderr" } } });
+			const current = card(key);
+			send({ type: "tool_execution_end", toolCallId: id, toolName: "unknown_diagnostic_tool", result: { details: { finalDiagnostic: large } } });
+			send({ type: "tool_execution_end", toolCallId: id, toolName: "unknown_diagnostic_tool", result: { content: [], details: { stderr: "late stderr", finalDiagnostic: large } } });
+			equal(element(".tool-output .out", current).textContent, large, "Late diagnostic erased received output");
+			toolStatus(current, "error", "Error");
+			const details = element(".tool-structured pre", current).textContent ?? "";
+			equal(card(key), current, "Late diagnostic replaced original tool card");
+			check(details.includes("late stderr") && details.includes(large), "Late structured diagnostics did not enrich original result");
+			copy(element(".tool-output", current), large);
+		});
+
+		run(`${nested ? "nested" : "root"} duplicate empty tool end: preserve media-only result`, () => {
+			configureEvidence({ media_tool: { showRawResultEvidence: true } });
+			const owned = nested ? owner() : undefined;
+			const send = owned?.raw ?? event;
+			const id = `late-media-${++sequence}`;
+			const key = owned ? `${owned.id}:${id}` : id;
+			send({ type: "tool_execution_end", toolCallId: id, toolName: "media_tool", isError: true, result: { content: [image] } });
+			const current = card(key);
+			const original = element<HTMLImageElement>(".tool-output img", current);
+			send({ type: "tool_execution_end", toolCallId: id, toolName: "media_tool", result: { content: [], details: { stderr: "late image diagnostic" } } });
+			equal(element(".tool-output img", current), original, "Empty duplicate completion discarded received media node");
+			equal(original.getAttribute("src"), `data:image/png;base64,${imageData}`, "Empty duplicate completion discarded media bytes");
+			equal(current.dataset.status, "error", "Empty duplicate completion erased media-tool failure");
+			check(element(".tool-structured pre", current).textContent?.includes("late image diagnostic"), "Late media diagnostic lost");
+		});
+
+		run(`${nested ? "nested" : "root"} xdev execute: effective identity, arguments and complete inner diagnostics`, () => {
+			configureEvidence({ eval: allEvidence });
+			const owned = nested ? owner() : undefined;
+			const send = owned?.raw ?? event;
+			const id = `device-${++sequence}`;
+			const key = owned ? `${owned.id}:${id}` : id;
+			const args = { code: large };
+			send({ type: "tool_execution_start", toolCallId: id, toolName: "write", args: { path: "xd://eval", content: JSON.stringify(args) } });
+			send({ type: "tool_execution_end", toolCallId: id, toolName: "write", result: { content: [{ type: "text", text: large }], details: { xdev: { mode: "execute", tool: "eval", args, inner: { stderr: large, status: "complete" } } } } });
+			const current = card(key);
+			equal(element(".tname", current).textContent, "eval", "Device-dispatch effective tool identity");
+			equal(element(".args", current).textContent, JSON.stringify(args, null, 2), "Device-dispatch effective arguments");
+			equal(element(".tool-structured pre", current).textContent, JSON.stringify({ stderr: large, status: "complete" }, null, 2), "Device-dispatch inner diagnostics");
+			copy(element(".tool-output", current), large);
+		});
+
+		for (const effectiveName of ["edit", "ast_edit", "write"] as const) {
+			run(`${nested ? "nested" : "root"} xd://${effectiveName}: inner diff never exposes filesystem controls across reconnect`, () => {
+				configureEvidence({ [effectiveName]: allEvidence });
+				const owned = nested ? owner() : undefined;
+				const send = owned?.raw ?? event;
+				const id = `device-edit-${++sequence}`;
+				const key = owned ? `${owned.id}:${id}` : id;
+				const innerArgs = { path: "/workspace/not-a-local-edit.ts", input: "device request", content: "device payload" };
+				const transportArgs = { path: `xd://${effectiveName}`, content: JSON.stringify(innerArgs) };
+				const inner = { path: innerArgs.path, diff: "-1 old\n+1 new", firstChangedLine: 1, diagnosticsSummary: "device diagnostic" };
+				const start = { type: "tool_execution_start", toolCallId: id, toolName: "write", args: transportArgs };
+				const end = { type: "tool_execution_end", toolCallId: id, toolName: "write", result: { content: [{ type: "text", text: "Complete device result" }], details: { xdev: { mode: "execute", tool: effectiveName, args: innerArgs, inner } } } };
+				send(start);
+				send(end);
+				const current = card(key);
+				function assertDeviceOnly(): void {
+					equal(element(".tname", current).textContent, effectiveName, "Effective device identity must remain visible");
+					check(!current.querySelector(".file-block, .file-head, .diffview"), "Device inner diff became a filesystem mutation view");
+					check(!Array.from(current.querySelectorAll("vscode-button")).some(button => /^(?:Diff|Open|Revert)$/.test(button.textContent?.trim() ?? "")), "Device result exposed filesystem Diff/Open/Revert controls");
+					equal(element(".outer-dispatch-arguments pre", current).textContent, JSON.stringify(transportArgs, null, 2), "Original device transport arguments must remain complete");
+					equal(element(".tool-structured pre", current).textContent, JSON.stringify(inner, null, 2), "Complete device inner diff must remain inspectable as data");
+					copy(element(".tool-output", current), "Complete device result");
+				}
+				assertDeviceOnly();
+				const subagents = owned ? [{ type: "subagent_progress", payload: { id: owned.id, progress: { id: owned.id, status: "running" }, transcript: { entries: [{ id: `tool:${id}`, kind: "tool", toolName: effectiveName, args: innerArgs, transportArgs, result: { content: end.result.content, details: inner }, done: true }] } } }] : [];
+				resetFixture({ subagents, runtimeEvents: owned ? [] : [start, end] });
+				equal(card(key), current, "Reconnect must preserve the original device card");
+				assertDeviceOnly();
+			});
+		}
+
+		for (const shape of ["text", "object", "image", "failure", "empty"] as const) {
+			run(`${nested ? "nested" : "root"} safe generic fallback: ${shape}`, () => {
+				const owned = nested ? owner() : undefined;
+				const send = owned?.raw ?? event;
+				const id = `generic-${++sequence}`;
+				const key = owned ? `${owned.id}:${id}` : id;
+				const hostile = '<img src="https://invalid.example/secret" onerror="window.executed = true"><script>window.executed = true</script>';
+				const payload = shape === "text" || shape === "failure" ? [{ type: "text", text: `${hostile}${large}` }] : shape === "object" ? { arbitrary: hostile, payload: large, renderer: "window.executed = true" } : shape === "image" ? [image, { type: "image", url: "https://invalid.example/private.png" }, { type: "image", mimeType: "image/svg+xml", data: btoa(hostile) }] : undefined;
+				send({ type: "tool_execution_end", toolCallId: id, toolName: "unregistered_hostile_renderer", isError: shape === "failure", result: { content: payload } });
+				const current = card(key);
+				const output = element(".tool-output", current);
+				if (shape === "text" || shape === "failure") {
+					equal(element("pre", output).textContent, `${hostile}${large}`, "Safe complete unknown-tool text");
+					copy(output, `${hostile}${large}`);
+				} else if (shape === "object") equal(element("pre", output).textContent, JSON.stringify(payload, null, 2), "Safe complete unknown-tool object");
+				else if (shape === "image") {
+					equal(element<HTMLImageElement>("img", output).getAttribute("src"), `data:image/png;base64,${imageData}`, "Safe complete unknown-tool image");
+					check(element(".md-img-load", output).textContent?.includes("private.png"), "Remote image requires explicit consent");
+					check(output.textContent?.includes("Image bytes unavailable or unsupported media type"), "Unsupported media needs an explanation");
+				} else check(output.textContent?.includes("no output received"), "Empty output must be explicit");
+				if (shape === "failure") equal(current.dataset.status, "error", "Unknown-tool failure must remain failed");
+				check(!output.querySelector('script, img[src^="http"], [onerror]'), "Untrusted output became active markup or fetched remote media");
+				check(Reflect.get(window, "executed") !== true, "Untrusted renderer code executed");
+			});
+		}
+	}
+
+	for (const terminal of ["tool_execution_end", "toolResult"] as const) {
+		run(`root preview without a start: ${terminal} completes the original Read card`, () => {
+			const id = `preview-only-${++sequence}`;
+			const tool = { toolCallId: id, toolName: "read" };
+			const preview = "provisional read output";
+			const final = "settled read output";
+			const content = [{ type: "text", text: final }];
+			event({ type: "tool_stream_update", ...tool, update: { content: [{ type: "text", text: preview }] } });
+			const original = card(id);
+			toolStatus(original, "partial", "Provisional");
+			check(!original.querySelector(":scope > summary .status-pill.warning"), "A provisional preview alone does not prove truncation");
+			function completed(): void {
+				equal(document.querySelectorAll(`[data-tool-call-id="${id}"]`).length, 1, "Terminal result duplicated the preview card");
+				equal(card(id), original, "Terminal result replaced the original preview card");
+				toolStatus(original, "done", "Completed");
+				equal(element(".tool-output pre", original).textContent, final, "Terminal result did not render as final output");
+				equal(element(".tool-preview:not(.hidden) .preview-content pre", original).textContent, preview, "Terminal result discarded the provisional preview");
+			}
+			if (terminal === "tool_execution_end") {
+				event({ type: terminal, ...tool, result: { content } });
+				completed();
+			}
+			event({ type: "message_end", messageId: `result-${++sequence}`, message: { role: "toolResult", ...tool, content, timestamp: sequence } });
+			completed();
+		});
+	}
+
+	run("read, grep, todo and user cards show their standard leading identities", () => {
+		const shapes = new Set<string>();
+		for (const [name, glyph] of [["read", "book"], ["grep", "search"], ["todo", "edit"], ["unregistered_tool", "tool"]] as const) {
+			const id = `identity-${name}`;
+			event({ type: "tool_execution_start", toolCallId: id, toolName: name, args: {} });
+			const current = card(id);
+			toolStatus(current, "running", "Running");
+			const leading = element(":scope > summary .card-icon", current);
+			equal(leading.dataset.icon, glyph, `${name} uses its identity glyph while busy`);
+			const svg = leading.querySelector("svg");
+			check(svg && svg.getBBox().width > 0, `${name} has a drawn silhouette`);
+			shapes.add(svg.innerHTML);
+			event({ type: "tool_execution_end", toolCallId: id, toolName: name, result: { content: [{ type: "text", text: "Result retained" }] } });
+			toolStatus(current, "done", "Completed");
+		}
+		equal(shapes.size, 4, "Read, grep, todo and unknown tools are visually distinguishable");
+		event({ type: "message_end", messageId: "person-icon-prompt", message: { role: "user", timestamp: ++sequence, content: "A person's prompt" } });
+		const person = element('.msg.user .card-icon[data-icon="person"]');
+		equal(person.dataset.tone, "neutral", "A human prompt does not claim a tool lifecycle");
+	});
+
+	run("truncation is conveyed by the icon tooltip without replacing the error or exit status", () => {
+		const text = "Retained prefix";
+		const meta = { truncation: { direction: "head", truncatedBy: "lines" } };
+		for (const isError of [false, true]) {
+			const tool = { toolCallId: `upstream-partial-${++sequence}`, toolName: "bash" };
+			event({ type: "tool_execution_end", ...tool, isError, result: { content: [{ type: "text", text }], details: { meta, ...(isError ? { exitCode: 1 } : {}) } } });
+			const current = card(tool.toolCallId);
+			current.open = false;
+			toolStatus(current, isError ? "error" : "warning", isError ? "Error · Truncated" : "Truncated");
+			equal([...current.querySelectorAll(":scope > summary .status-pill")].map(badge => badge.textContent).join(","), isError ? "exit 1" : "", "The collapsed header has no truncation badge and retains any exit status");
+			equal(element(".tool-output", current).textContent, text, "Partial status preserves received output");
+		}
+	});
+
+	run("recovered interrupted tool warns and retains partial output without claiming success", () => {
+		const tool = { toolCallId: `interrupted-${++sequence}`, toolName: "unknown_tool" };
+		const text = "Partial output before recovery";
+		event({ type: "tool_execution_update", ...tool, replayInterrupted: true, partialResult: { content: [{ type: "text", text }] } });
+		const current = card(tool.toolCallId);
+		toolStatus(current, "warning", "Interrupted · partial retained");
+		equal(element(".tool-output", current).textContent, text, "Interrupted tool lost its partial output");
+	});
+
+	run("a turn ending without a final tool result does not complete the preview", () => {
+		const tool = { toolCallId: `no-final-result-${++sequence}`, toolName: "unknown_tool" };
+		event({ type: "tool_stream_update", ...tool, update: { content: [{ type: "text", text: "Preview without a result" }] } });
+		event({ type: "agent_end", messages: [], isTerminal: true });
+		toolStatus(card(tool.toolCallId), "warning", "No final result received");
+	});
+
+	run("Read ending without a result warns and retains partial output", () => {
+		const tool = { toolCallId: `read-missing-result-${++sequence}`, toolName: "read" };
+		const text = "Partial read before execution ended";
+		event({ type: "tool_execution_start", ...tool, args: { path: "partial.txt" } });
+		event({ type: "tool_execution_update", ...tool, partialResult: { content: [{ type: "text", text }] } });
+		const original = card(tool.toolCallId);
+		equal(element(".tool-output", original).textContent, text, "Partial read did not render before execution ended");
+		event({ type: "tool_execution_end", ...tool });
+		equal(card(tool.toolCallId), original, "Resultless end replaced the Read card");
+		toolStatus(original, "warning", "No final result received");
+		equal(element(".tool-output", original).textContent, text, "Resultless end discarded partial output");
+	});
+
+	run("shell outcome pills show the actual exit code or a neutral outcome", () => {
+		for (const [exitCode, cancelled, label, tone] of [
+			[0, false, "Exited · 0", ".success"],
+			[7, false, "Exited · 7", ".error"],
+			[7, true, "Cancelled", ":not(.success, .error, .warning)"],
+			[undefined, false, "Outcome unavailable", ":not(.success, .error, .warning)"],
+		] as const) {
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "bashResult", command: "demo command", output: "", exitCode, cancelled } }));
+			flush();
+			const shell = [...document.querySelectorAll('.transcript > .user-bash')].at(-1)!;
+			equal(element(`.tool-outcome.status-pill${tone}`, shell).textContent, label, "Shell outcome");
+		}
+	});
+
+	for (const type of ["message_start", "message_update", "message_end"] as const) {
+		run(`nested ${type}: stable role-aware owned message`, () => {
+			const owned = owner();
+			const message = assistant(large);
+			const id = `owned-message-${++sequence}`;
+			owned.raw({ type, messageId: id, message, ...(type === "message_update" ? { assistantMessageEvent: { type: "text_delta", delta: "redundant", partial: message, contentIndex: 0 } } : {}) });
+			equal(element(`${owned.rows} .blocks > .md > p`).textContent, large, "Complete nested message");
+			equal(document.querySelectorAll(owned.rows).length, 1, "Exactly one owned message entry");
+		});
+	}
+
+	for (const contentKind of ["string", "blocks"] as const) {
+		for (const display of [true, false]) {
+			run(`nested custom message ${contentKind} display:${display}: ownership and visibility`, () => {
+				const owned = owner();
+				owned.raw({ type: "message_end", messageId: `custom-${++sequence}`, message: { role: "custom", customType: "owned-notice", timestamp: sequence, display, content: contentKind === "string" ? large : [{ type: "text", text: large }] } });
+				const entry = document.querySelector(owned.rows);
+				if (display) {
+					check(entry, "Visible custom message must mount under its owner");
+					equal(element(".note .md > p", entry).textContent, large, "Complete custom message content");
+				} else check(!entry, "Hidden custom message must not mount");
+			});
+		}
+	}
+
+	run("nested cache_warming_end error: complete owned stop reason without root notice", () => {
+		const owned = owner();
+		const rootNotices = document.querySelectorAll(".transcript > .notice").length;
+		owned.raw({ type: "cache_warming_start", phase: "idle", provider: "test-provider", model: "test-model" });
+		owned.raw({ type: "cache_warming_end", phase: "idle", provider: "test-provider", model: "test-model", outcome: "error", warmingStopReason: large });
+		check(element(owned.rows).textContent?.includes(large), "Native cache failure lost complete stop reason");
+		equal(document.querySelectorAll(".transcript > .notice").length, rootNotices, "Nested cache failure leaked into root transcript");
+	});
+
+	run("nested agent_pause preserves child output and does not change sibling or root status", () => {
+		event({ type: "agent_start" });
+		const owned = owner();
+		const sibling = owner();
+		const message = assistant("original child output");
+		owned.raw({ type: "agent_start" });
+		owned.raw({ type: "message_end", message });
+		const original = element(owned.rows);
+		const root = element(".footer").textContent;
+		const siblingStatus = sibling.launch.dataset.status;
+		owned.raw({ type: "agent_pause", messages: [message], yielded: false, awaiting: false });
+		owned.raw({ type: "agent_start" });
+		owned.raw({ type: "agent_pause", messages: [message], yielded: true, awaiting: false });
+		const wait = { type: "agent_pause", messages: [message], yielded: true, awaiting: true };
+		owned.raw(wait);
+		equal(owned.launch.dataset.status, "running", "A pause ended the child task");
+		check(!owned.launch.open && original.checkVisibility(), "A pause opened the launch or hid child output");
+		equal(element(owned.rows), original, "A pause replaced the existing message row");
+		equal(document.querySelectorAll(owned.rows).length, 1, "A pause duplicated existing output");
+		equal(element(".footer").textContent, root, "A pause changed root controls");
+		equal(sibling.launch.dataset.status, siblingStatus, "A pause changed another child's status");
+		owned.raw({ type: "agent_end", messages: [message] });
+		event({ type: "subagent_lifecycle", payload: { id: owned.id, status: "completed" } });
+		owned.raw(wait);
+		equal(owned.launch.dataset.status, "completed", "A late pause reopened a completed task");
+		check(!owned.launch.open && original.checkVisibility(), "A late pause opened the settled launch or hid child output");
+		event({ type: "agent_end", messages: [], isTerminal: true, yielded: true });
+	});
+
+	const operational: { type: string; payload: Data; text?: string }[] = [
+		{ type: "agent_start", payload: {} },
+		{ type: "agent_end", payload: { messages: [], isTerminal: false, yielded: true, awaitingAsyncWork: true } },
+		{ type: "turn_start", payload: {} },
+		{ type: "turn_end", payload: { message: assistant("retained turn"), toolResults: [] } },
+		{ type: "auto_compaction_start", payload: { reason: "threshold", action: "context-full" }, text: "threshold" },
+		{ type: "auto_compaction_end", payload: { action: "context-full", aborted: false, willRetry: false, errorMessage: `compaction diagnostic ${large}` }, text: `compaction diagnostic ${large}` },
+		{ type: "manual_compaction_start", payload: { mode: "custom-mode" }, text: "custom-mode" },
+		{ type: "manual_compaction_end", payload: { aborted: true, errorMessage: `manual diagnostic ${large}` }, text: `manual diagnostic ${large}` },
+		{ type: "auto_retry_start", payload: { attempt: 2, maxAttempts: 4, delayMs: 3000, errorMessage: `retry diagnostic ${large}` }, text: `retry diagnostic ${large}` },
+		{ type: "auto_retry_end", payload: { attempt: 4, success: false, finalError: `exhausted ${large}`, retryErrors: [{ message: "original retry error" }] }, text: `exhausted ${large}` },
+		{ type: "cache_warming_start", payload: { phase: "streaming", provider: "test-provider", model: "test-model" } },
+		{ type: "cache_warming_end", payload: { phase: "streaming", provider: "test-provider", model: "test-model", outcome: "hit", warmingStopReason: "complete" } },
+		{ type: "retry_fallback_applied", payload: { from: "old-model", to: "new-model", role: "advisor", reason: `fallback reason ${large}` }, text: `fallback reason ${large}` },
+		{ type: "retry_fallback_succeeded", payload: { model: "new-model", role: "advisor" } },
+		{ type: "model_changed", payload: {} },
+		{ type: "thinking_level_changed", payload: { thinkingLevel: "high", configured: "auto", resolved: "high" }, text: "high" },
+		{ type: "config_warnings_changed", payload: {}, text: "config_warnings_changed" },
+		{ type: "goal_updated", payload: { goal: null } },
+		{ type: "queue_update", payload: { steering: [large], followUp: ["follow-up"], liveSteered: 1 } },
+		{ type: "advisor_cost_changed", payload: {} },
+		{ type: "advisor_yielded", payload: {} },
+		{ type: "ttsr_triggered", payload: { rules: [{ name: "complete-rule", path: "/rules/full.md", content: `rule content ${large}` }] }, text: `rule content ${large}` },
+		{ type: "todo_reminder", payload: { todos: [{ id: "task", content: `todo content ${large}`, status: "in_progress" }], attempt: 2, maxAttempts: 5 }, text: `todo content ${large}` },
+		{ type: "todo_auto_clear", payload: {} },
+		{ type: "irc_message", payload: { message: { role: "custom", customType: "irc", timestamp: ++sequence, display: true, content: `IRC delivery ${large}` } }, text: `IRC delivery ${large}` },
+		{ type: "notice", payload: { level: "error", source: "nested-source", message: `notice diagnostic ${large}` }, text: `notice diagnostic ${large}` },
+	];
+	for (const fixture of operational) {
+		run(`nested ${fixture.type}: ${fixture.text ? "complete owned operational output" : "status isolation without duplicate output"}`, () => {
+			const owned = owner();
+			owned.raw({ type: "message_end", messageId: `before-${++sequence}`, message: assistant("original owned output") });
+			const original = element(owned.rows);
+			const rootCount = document.querySelectorAll(".transcript > .note, .transcript > .notice").length;
+			const rootFooter = document.querySelector(".footer")?.textContent;
+			const priorStatus = owned.launch.dataset.status;
+			owned.raw({ type: fixture.type, ...fixture.payload });
+			check(original.isConnected && original.textContent?.includes("original owned output"), "Operational event replaced original output");
+			equal(document.querySelectorAll(".transcript > .note, .transcript > .notice").length, rootCount, "Nested event leaked to root transcript");
+			const rows = Array.from(document.querySelectorAll(owned.rows));
+			if (!fixture.text) {
+				equal(rows.length, 1, "Internal event duplicated transcript output");
+				equal(owned.launch.dataset.status, priorStatus, "Internal event changed task status");
+				equal(document.querySelector(".footer")?.textContent, rootFooter, "Nested internal event changed root activity");
+			} else {
+				check(rows.some(row => row.textContent?.includes(fixture.text!)), "Operational event lost complete owned diagnostic/content");
+				if (fixture.type === "notice") check(document.querySelector(`${owned.rows} :is(.error, .notice-error)`), "Notice lost severity");
+				if (fixture.type === "thinking_level_changed") {
+					equal(rows.length, 2, "Supplied thinking change owns one compact historical record");
+					owned.raw({ type: fixture.type, ...fixture.payload });
+					equal(document.querySelectorAll(owned.rows).length, 2, "Replayed thinking change must not duplicate history");
+				}
+			}
+		});
+	}
+
+	for (const type of ["message_start", "message_end"] as const) {
+		run(`root ${type}: complete assistant message on production listener`, () => {
+			const id = `root-${++sequence}`;
+			event({ type, messageId: id, message: assistant(large) });
+			const scope = Array.from(document.querySelectorAll<HTMLElement>(".transcript > .msg.assistant:not(.sa-entry)")).at(-1);
+			check(scope, "Root message did not render");
+			equal(element(".blocks > .md > p", scope).textContent, large, "Complete root message");
+			if (type === "message_end") copy(scope, large, "Copy response");
+		});
+	}
+	for (const type of ["subagent_lifecycle", "subagent_progress", "subagent_event"]) {
+		run(`${type}: preserves a closed launch and changes only the original task status`, () => {
+			const owned = owner();
+			event({ type: "subagent_progress", payload: { progress: { id: owned.id, status: "running", toolCount: 7, currentTool: "bash", currentToolIntent: "building exact output", currentToolArgs: large } } });
+			if (type === "subagent_event") owned.raw({ type: "message_end", messageId: `frame-${++sequence}`, message: assistant(large) });
+			else event({ type, payload: { id: owned.id, status: "running", progress: { id: owned.id, status: "running", toolCount: 7, currentTool: "bash", currentToolIntent: "building exact output", currentToolArgs: large } } });
+			equal(owned.launch.dataset.status, "running", "Frame lost active task status");
+			check(!owned.launch.open, "Active frames opened the launch");
+			event({ type: "subagent_lifecycle", payload: { id: owned.id, status: "completed" } });
+			check(owned.launch.dataset.status === "completed" && !owned.launch.open, "Completion did not update status on the closed launch");
+			owned.launch.open = true;
+			event({ type: "subagent_progress", payload: { progress: { id: owned.id, status: "completed", toolCount: 7 } } });
+			equal(owned.launch.open, true, "Progress closed the manually opened launch");
+			equal(document.querySelector(`.transcript > .subagent[data-agent-id="${owned.id}"]`), owned.launch, "Frame replaced the original launch row");
+		});
+	}
+	run("nested goal_updated: scoped complete create/change/clear without root mutation", () => {
+		const owned = owner();
+		const root = document.querySelector(".footer")?.textContent;
+		for (const text of [large, `Changed ${large}`]) {
+			const goal = { id: "nested-goal", objective: text, status: "active" };
+			owned.raw({ type: "goal_updated", goal });
+			equal(element(".sa-goal pre", owned.launch).textContent, JSON.stringify(goal, null, 2), "Complete scoped goal");
+			check(!element(".sa-goal", owned.launch).classList.contains("hidden"), "Current nested goal hidden");
+		}
+		owned.raw({ type: "goal_updated", goal: null });
+		check(element(".sa-goal", owned.launch).classList.contains("hidden"), "Cleared scoped goal still displayed");
+		equal(document.querySelector(".footer")?.textContent, root, "Nested goal mutated root goal");
+	});
+	run("nested queue_update: complete scoped queue and liveSteered without root mutation", () => {
+		const owned = owner();
+		const root = document.querySelector(".queue")?.textContent;
+		const queue = { steering: [large, "still queued"], followUp: [`follow ${large}`], liveSteered: 1 };
+		owned.raw({ type: "queue_update", ...queue });
+		equal(element(".sa-queue pre", owned.launch).textContent, JSON.stringify(queue, null, 2), "Complete scoped queue/liveSteered");
+		equal(document.querySelector(".queue")?.textContent, root, "Nested queue mutated root queue");
+	});
+	run("nested todo_auto_clear: current scoped todos clear while historical reminder remains", () => {
+		const owned = owner();
+		const root = document.querySelector(".todos")?.textContent;
+		const todos = [{ content: large, status: "in_progress" }];
+		owned.raw({ type: "todo_reminder", todos, attempt: 2, maxAttempts: 4 });
+		equal(element(".sa-todos pre", owned.launch).textContent, JSON.stringify(todos, null, 2), "Complete scoped todo plan");
+		const reminder = element(owned.rows);
+		owned.raw({ type: "todo_auto_clear" });
+		check(element(".sa-todos", owned.launch).classList.contains("hidden"), "Cleared current plan still displayed");
+		check(reminder.isConnected && reminder.textContent?.includes(large), "Plan clear erased historical reminder");
+		equal(document.querySelector(".todos")?.textContent, root, "Nested todo clear mutated root plan");
+	});
+	for (const type of invalidNestedTypes) {
+		run(`invalid nested ${type}: isolated from root controls, composer and owned output`, () => {
+			const owned = owner();
+			owned.raw({ type: "message_end", messageId: `isolation-${++sequence}`, message: assistant("owned isolation output") });
+			const composer = element<VscodeTextarea>("vscode-textarea.input");
+			composer.value = "unsent local draft";
+			composer.dispatchEvent(new Event("input", { bubbles: true }));
+			const original = element(owned.rows);
+			const before = original.innerHTML;
+			const footer = document.querySelector(".footer")?.textContent;
+			const dialogs = document.querySelectorAll(".dialog").length;
+			const posts = posted.length;
+			owned.raw({ type, id: "invalid-request", method: "set_editor_text", text: "MUST NOT OVERWRITE DRAFT", phase: "speaking", role: "assistant", turn: 1, input: 1, record: { id: "foreign-question", answer: "foreign answer" }, payload: { id: "foreign-agent", status: "started", event: { type: "notice", message: "foreign note" } }, toolCallId: "foreign-call", toolName: "bash", uri: "file:///private", command: "private", args: { command: "private" }, error: "foreign error" });
+			check(element(owned.rows) === original && original.innerHTML === before && document.querySelectorAll(owned.rows).length === 1, "Invalid nested frame mutated owned transcript");
+			equal(composer.value, "unsent local draft", "Invalid nested frame mutated draft");
+			equal(document.querySelector(".footer")?.textContent, footer, "Invalid nested frame mutated root status");
+			equal(document.querySelectorAll(".dialog").length, dialogs, "Invalid nested frame opened root UI");
+			equal(posted.length, posts, "Invalid nested frame caused host side effect");
+			check(!document.querySelector('[data-agent-id="foreign-agent"]'), "Invalid nested frame created a foreign agent");
+		});
+	}
+
+	run("nested failed agent: late output and structured diagnostics enrich the original flat tool row", () => {
+		configureEvidence({ late_tool: { showRawResultEvidence: true } });
+		const owned = owner();
+		const id = `late-tool-${++sequence}`;
+		owned.raw({ type: "tool_execution_start", toolCallId: id, toolName: "late_tool", args: {} });
+		owned.raw({ type: "tool_execution_end", toolCallId: id, toolName: "late_tool", isError: true, result: { content: [{ type: "text", text: "useful partial output" }], details: { stderr: "original stderr" } } });
+		event({ type: "subagent_lifecycle", payload: { id: owned.id, status: "failed", error: "agent failure" } });
+		equal(owned.launch.open, false, "Terminal failure should leave the launch closed");
+		const current = card(`${owned.id}:${id}`);
+		owned.raw({ type: "tool_execution_end", toolCallId: id, toolName: "late_tool", result: { details: { lateDiagnostic: large } } });
+		equal(card(`${owned.id}:${id}`), current, "Late diagnostic moved the original tool");
+		check(element(".tool-output", current).textContent?.includes("useful partial output"), "Late diagnostic erased useful partial output");
+		const diagnostics = element(".tool-structured pre", current).textContent ?? "";
+		check(diagnostics.includes("original stderr") && diagnostics.includes(large), "Late diagnostics did not merge completely");
+		equal(current.dataset.status, "error", "Late success-shaped diagnostic erased tool failure");
+		equal(owned.launch.open, false, "Late diagnostic reopened failed launch");
+		owned.launch.open = true;
+		event({ type: "subagent_progress", payload: { progress: { id: owned.id, status: "completed", toolCount: 1 } } });
+		equal(owned.launch.open, true, "Late progress closed the manually opened launch");
+		equal(element(':scope > summary .card-icon[data-tone="error"]', owned.launch).title, "Failed", "Late progress changed failed agent into success");
+	});
+
+	run("presentation hierarchy, lazy evidence, exact copy and late diagnostic promotion", async () => {
+		configureEvidence({ bash: allEvidence });
+		const id = `presentation-${++sequence}`;
+		event({ type: "message_end", messageId: id, message: { role: "assistant", phase: "commentary", content: [{ type: "text", text: "Quiet explicit commentary" }] } });
+		const commentary = element(".assistant-commentary");
+		equal(commentary.getAttribute("aria-label"), "Assistant commentary", "Explicit commentary accessibility");
+		event({ type: "message_end", messageId: `${id}-final`, message: { role: "assistant", channel: "final", content: [{ type: "text", text: "Primary final answer" }] } });
+		check(element(".assistant-final").textContent?.includes("Primary final answer"), "Explicit final answer hierarchy missing");
+		const tid = `${id}-tool`;
+		event({ type: "tool_execution_start", toolCallId: tid, toolName: "bash", args: { command: "exit 1", note: "lazy-only-search-needle" } });
+		event({ type: "tool_execution_end", toolCallId: tid, toolName: "bash", isError: true, result: { content: [{ type: "text", text: "Useful failure output" }], details: { exitCode: 1, stderr: "Command failed" } } });
+		const tool = card(tid);
+		const args = element<HTMLDetailsElement>(".tool-input", tool);
+		const evidence = element<HTMLDetailsElement>(".tool-structured", tool);
+		check(!args.open && !args.querySelector("pre")?.textContent && !evidence.open && !evidence.querySelector("pre")?.textContent, "Raw evidence eagerly materialized or initially opened");
+		check(!!(element(".tool-output", tool).compareDocumentPosition(args) & Node.DOCUMENT_POSITION_FOLLOWING), "Arguments precede useful output");
+		toolStatus(tool, "error", "Error");
+		equal(element(".tbadges .status-pill.error", tool).textContent, "exit 1", "Exit status is distinct from the invocation outcome");
+		window.dispatchEvent(new MessageEvent("message", { data: { type: "notice", text: "Intervening transcript activity", level: "info" } }));
+		flush();
+		const notice = element(".transcript .notice");
+		check(tool.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING, "New transcript activity should start after the tool");
+		tool.open = false;
+		event({ type: "tool_execution_end", toolCallId: tid, toolName: "bash", result: { details: { lateDiagnostic: "late complete diagnostic" } } });
+		check(card(tid) === tool && !tool.open && !args.open && !evidence.open, "Late diagnostics replace/reopen disclosures");
+		check(notice.compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING, "Accepted live diagnostics must promote the existing standalone tool");
+		copy(element(".tool-output", tool), "Useful failure output");
+		evidence.open = true; evidence.dispatchEvent(new Event("toggle"));
+		check(evidence.textContent?.includes("late complete diagnostic"), "Late raw diagnostics unavailable on demand");
+		const search = element<VscodeTextfield>(".find-input");
+		window.getSelection()?.removeAllRanges();
+		search.value = "lazy-only-search-needle";
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+		await settle();
+		check(!document.querySelector("mark.current"), "Raw arguments must not be searchable");
+		document.querySelector<HTMLElement>('.find-bar [aria-label="Close find"]')?.click();
+		search.value = "";
+	});
+	run("open Find excludes raw evidence even when it can be inspected", async () => {
+		const needle = "raw result visible only while opted in";
+		configureEvidence();
+		event({ type: "message_end", messageId: `result-${++sequence}`, message: { role: "toolResult", toolCallId: "find-opt-in", toolName: "bash", content: "Normal output", details: { diagnostic: needle }, timestamp: sequence } });
+		const tool = card("find-opt-in");
+		const search = element<VscodeTextfield>(".find-input");
+		window.getSelection()?.removeAllRanges();
+		search.value = needle;
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+		await settle();
+		equal(element(".find-status").textContent, "No matches", "Disabled raw evidence is not searchable");
+		configureEvidence({ bash: { showRawResultEvidence: true } });
+		await settle();
+		equal(element(".find-status").textContent, "No matches", "Enabled raw evidence is not searchable");
+		const evidence = element<HTMLDetailsElement>(".tool-structured", tool);
+		check(!tool.open && !evidence.open, "Searching must not expand the card or evidence");
+		tool.open = evidence.open = true;
+		evidence.dispatchEvent(new Event("toggle"));
+		element<VscodeButton>('.find-bar vscode-button[aria-label="Next match"]').click();
+		await settle();
+		check(evidence.textContent?.includes(needle) && !evidence.querySelector("mark"), "Open raw evidence remains inspectable but unmarked");
+		element<VscodeButton>('.find-bar vscode-button[aria-label="Close find"]').click();
+		search.value = "";
+		configureEvidence();
+	});
+	run("eval canonical view renders once while distinct aggregate survives", () => {
+		const details = { cells: [{ index: 0, code: "print(1)", status: "complete", output: "**cell result**", views: [{ text: "**cell result**", view: { kind: "markdown", text: "**cell result**" } }] }] };
+		for (const [suffix, aggregate] of [["equivalent", "**cell result**"], ["distinct", "Distinct diagnostic aggregate"]]) {
+			const id = `eval-presentation-${suffix}`;
+			event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { content: [{ type: "text", text: aggregate }], details } });
+			const tool = card(id);
+			check(element(".tool-eval-output strong", tool).textContent === "cell result", "Known eval view not formatted");
+			equal(element(".tool-output", tool).classList.contains("hidden"), suffix === "equivalent", "Distinct aggregate was deduplicated");
+			copy(tool, "**cell result**", "Copy raw cell output");
+		}
+	});
+	run("identical structured running waits compact without losing original calls", () => {
+		const details = { op: "wait", jobs: [{ id: "job-presentation", type: "bash", status: "running", durationMs: 3_661_234 }] };
+		for (const id of ["wait-presentation-one", "wait-presentation-two"]) event({ type: "tool_execution_end", toolCallId: id, toolName: "wait", result: { content: [{ type: "text", text: "Still running" }], details } });
+		const second = card("wait-presentation-two");
+		check(element(".wait-state", second).textContent === "Running · 1h1m1s", "Wait job duration uses the shared elapsed format");
+		check(element(".wait-summary", second).textContent === "Wait ended · 1 job still running", "Wait settlement was confused with job settlement");
+		check(second.closest(".wait-repeat"), "Identical adjacent structured wait not compacted");
+		copy(element(".tool-output", second), "Still running");
+		event({ type: "tool_execution_end", toolCallId: "wait-presentation-three", toolName: "wait", result: { content: [{ type: "text", text: "New diagnostic" }], details: { ...details, interrupted: true } } });
+		check(!card("wait-presentation-three").closest(".wait-repeat"), "Diagnostic wait incorrectly grouped");
+		check(element(".wait-summary", card("wait-presentation-three")).textContent === "Interrupted", "Wait interruption not visible collapsed");
+		event({ type: "tool_execution_end", toolCallId: "wait-presentation-two", toolName: "wait", result: { details: { lateDiagnostic: "Late wait diagnostic" } } });
+		check(!second.closest(".wait-repeat"), "Late diagnostics remain labeled unchanged");
+		check(card("wait-presentation-two") === second, "Late wait diagnostic replaced stable call");
+	});
+	run("live wait uses the job snapshot without an empty copy strip", () => {
+		const call = { toolCallId: "live-wait-presentation", toolName: "wait" };
+		const details = { op: "wait", jobs: [{ id: "bg_13", type: "bash", status: "running", label: "make test-long >local://test.log 2>&1", durationMs: 68_000 }] };
+		event({ ...call, type: "tool_execution_start", args: {} });
+		event({ ...call, type: "tool_execution_update", partialResult: { content: [{ type: "text", text: "" }], details } });
+		const wait = card(call.toolCallId);
+		equal(element(".wait-summary", wait).textContent, "Waiting on 1 job", "Collapsed wait lacks live job count");
+		equal(element(".wait-state", wait).textContent, "Running · 1m8s", "Wait and job clocks were conflated");
+		check(!wait.querySelector(".tool-output pre, .tool-output vscode-button"), "Empty partial content produced an output strip");
+		event({ ...call, type: "tool_execution_end", result: { content: [{ type: "text", text: "Wait limit reached" }], details } });
+		equal(element(".wait-summary", wait).textContent, "Wait ended · 1 job still running", "Wait completion dropped the live job state");
+		copy(element(".tool-output", wait), "Wait limit reached");
+	});
+	run("deep explicit ancestry retains full width, own IDs and stable placement", () => {
+		let previous: HTMLElement | undefined;
+		for (let depth = 0; depth < 7; depth++) {
+			const id = `DeepPresentation${depth}`;
+			event({ type: "subagent_lifecycle", payload: { id, status: "started", parentAgentId: depth ? `DeepPresentation${depth - 1}` : undefined, description: `Depth ${depth}` } });
+			const agent = element<HTMLDetailsElement>(`[data-agent-id="${id}"]`);
+			check(element(".task-name-pill", agent).textContent === `Task: ${id}`, "Task pill contains ancestry");
+			if (previous) {
+				check(element(".sa-ancestry", agent).textContent?.includes(`Parent agent: DeepPresentation${depth - 1}`), "Explicit parent not retained");
+				check(agent.clientWidth >= previous.clientWidth - 8, "Deep relationships progressively crush content width");
+			}
+			const parent = agent.parentElement;
+			event({ type: "subagent_progress", payload: { id, progress: { id, status: "running", toolCount: 1 } } });
+			check(agent === element(`[data-agent-id="${id}"]`) && agent.parentElement === parent, "Progress moved stable owner placement");
+			previous = agent;
+		}
+	});
+	run("many tool updates do not serialize closed payload evidence", () => {
+		configureEvidence({ bash: allEvidence });
+		const stringify = JSON.stringify;
+		let serializations = 0;
+		JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => { serializations++; return Reflect.apply(stringify, JSON, args); }) as typeof JSON.stringify;
+		try {
+			const id = "serialization-presentation";
+			const args = { command: "stream large output", retained: large };
+			event({ type: "tool_execution_start", toolCallId: id, toolName: "bash", args });
+			for (let index = 0; index < 40; index++) event({ type: "tool_execution_update", toolCallId: id, toolName: "bash", partialResult: { content: [{ type: "text", text: `${large}\nupdate ${index}` }], details: { diagnostic: large, index } } });
+			const tool = card(id);
+			check(!tool.querySelector(".tool-input pre")?.textContent && !tool.querySelector(".tool-structured pre")?.textContent, "Closed evidence was serialized into DOM");
+			equal(serializations, 0, "Streaming serialized full payloads");
+			const argumentsDisclosure = element<HTMLDetailsElement>(".tool-input", tool);
+			argumentsDisclosure.open = true; argumentsDisclosure.dispatchEvent(new Event("toggle"));
+			check(argumentsDisclosure.textContent?.includes(large), "Complete lazy arguments unavailable");
+			equal(serializations, 1, "Arguments should serialize once on explicit inspection");
+		} finally { JSON.stringify = stringify; }
+	});
+	run("upstream partial and transformed output exposes source facts without fetching", () => {
+		const id = "availability-presentation";
+		const source = "https://invalid.test/never-fetch-availability";
+		const meta = { truncation: { direction: "head", truncatedBy: "lines", totalLines: 100, outputLines: 10, totalBytes: 2000, outputBytes: 200, artifactId: "artifact://partial", artifactElidedBytes: 50 }, source: { type: "url", value: source }, pagedSource: true, artifactError: "write" };
+		event({ type: "tool_execution_end", toolCallId: id, toolName: "read", result: { content: [{ type: "text", text: "Complete received page" }], details: { meta } } });
+		const tool = card(id);
+		const notice = element(".tool-availability", tool);
+		check(notice.textContent?.includes("10 of 100 lines") && notice.textContent.includes(source) && notice.textContent.includes("partial capture") && notice.textContent.includes("capture unavailable"), "Upstream availability facts missing");
+		toolStatus(tool, "warning", "Partial upstream output · Truncated");
+		check(!tool.querySelector(":scope > summary .status-pill"), "Partial read does not have a separate truncation badge");
+		check(!notice.querySelector("img, iframe, video, audio"), "Source availability caused resource loading");
+		copy(element(".tool-output", tool), "Complete received page");
+		const raw = element<HTMLDetailsElement>(".tool-structured", tool);
+		check(raw.classList.contains("hidden"), "Raw read evidence should be opt-in");
+		configureEvidence(undefined, { showRawResultEvidence: true, showOriginalOutput: false, showCompleteArguments: false });
+		try {
+			raw.open = true;
+			raw.dispatchEvent(new Event("toggle"));
+			equal(element("pre", raw).textContent, JSON.stringify({ meta }, null, 2), "Original source metadata not retained");
+		} finally { configureEvidence(); }
+		event({ type: "tool_execution_end", toolCallId: "transformed-presentation", toolName: "bash", result: { content: "Transformed received text", details: { meta: { minimized: { filter: "git", inputBytes: 1000, outputBytes: 20, artifactId: "artifact://raw" } } } } });
+		check(element(".tool-availability", card("transformed-presentation")).textContent?.includes("Raw capture: artifact://raw"), "Transformed source recovery unavailable");
+	});
+	run("unknown text fields and object blocks stay lazy, excluded from Find and exactly copyable", async () => {
+		const id = "unknown-evidence-presentation";
+		const text = { type: "text", text: "ordinary output", vendorFact: "unique-text-evidence", signature: "opaque-signature" };
+		event({ type: "tool_execution_end", toolCallId: id, toolName: "future", result: { content: [text] } });
+		const block = element(".tool-output > .content-block", card(id));
+		const evidence = element<HTMLDetailsElement>(".block-evidence", block);
+		check(!evidence.open && !evidence.querySelector("pre")?.textContent, "Unknown text evidence eagerly rendered");
+		event({ type: "message_end", messageId: "unknown-object-presentation", message: { role: "assistant", content: { type: "future", payload: "unique-object-evidence" } } });
+		const search = element<VscodeTextfield>(".find-input");
+		event({ type: "message_end", messageId: "provider-block-presentation", message: { role: "assistant", content: [{ type: "redactedThinking", data: "encrypted-hidden-payload" }, { type: "text", text: "Visible assistant result" }] } });
+		check(!document.body.textContent?.includes("encrypted-hidden-payload"), "Encrypted thinking leaked into readable unknown fallback");
+		for (const query of ["unique-text-evidence", "unique-object-evidence"]) {
+			window.getSelection()?.removeAllRanges(); search.value = query;
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			await settle();
+			equal(element(".find-status").textContent, "No matches", `Raw evidence became searchable: ${query}`);
+		}
+		copy(evidence, JSON.stringify({ vendorFact: "unique-text-evidence" }, null, 2), "Copy structured evidence (JSON)");
+		copy(block, "ordinary output");
+		check(!evidence.textContent?.includes("opaque-signature"), "Provider signature leaked as meaningful evidence");
+	});
+	for (const kind of ["root tool", "child tool", "child message"] as const) {
+		run(`${kind} prior diagnostics keep open JSON and selection through appends and removals`, () => {
+			const owned = kind === "root tool" ? undefined : owner();
+			if (owned) owned.launch.open = true;
+			const id = `prior-evidence-${++sequence}`;
+			const { content, ...metadata } = assistant("Unchanged result text");
+			const url = "https://example.invalid/evidence";
+			const evidence = (mark: string) => ({
+				...(kind === "child message" ? metadata : {}),
+				details: { vendor: { mark, context: ["  whitespace  ", "two\nlines", url] } },
+			});
+			const update = (mark: string) => {
+				const result = { ...evidence(mark), content };
+				if (kind === "child message") owned!.raw({ type: "message_end", messageId: id, message: result });
+				else (owned?.raw ?? event)({ type: "tool_execution_end", toolCallId: id, toolName: "unregistered_diagnostics", result });
+			};
+			const [a, b, c, d] = ["evidence-alpha", "evidence-beta", "evidence-gamma", "evidence-delta"];
+			update(a);
+			update(b);
+			const scope = kind === "child message" ? element(`${owned!.rows}[data-entry-id="message:assistant:${id}"]`) : card(owned ? `${owned.id}:${id}` : id);
+			if (scope instanceof HTMLDetailsElement) scope.open = true;
+			const history = element<HTMLDetailsElement>(".tool-output-history, .message-output-history", scope);
+			history.open = true;
+			const disclosure = element<HTMLDetailsElement>(".prior-diagnostics", history);
+			const pre = disclosure.querySelector("pre")!;
+			update(c);
+			equal(pre.textContent, "", "Closed diagnostics must stay lazy when updated");
+			disclosure.open = true;
+			disclosure.dispatchEvent(new Event("toggle"));
+			const json = (...marks: string[]) => JSON.stringify(marks.map(evidence), null, 2);
+			equal(pre.textContent, json(a, b), "Open diagnostics must show the latest received JSON");
+			const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+			let candidate = walker.nextNode();
+			while (candidate && !candidate.textContent?.includes(b)) candidate = walker.nextNode();
+			check(candidate instanceof Text, "Retained diagnostic text is missing");
+			const node = candidate;
+			const selectedText = node.data;
+			const start = selectedText.indexOf(b);
+			const selection = window.getSelection()!;
+			selection.setBaseAndExtent(node, start, node, start + b.length);
+			const expect = (...marks: string[]) => {
+				equal(disclosure.querySelector("pre"), pre, "Live diagnostics replaced the disclosure body");
+				equal(pre.textContent, json(...marks), "Live diagnostics must stay byte-for-byte JSON");
+				check(node.isConnected && selection.anchorNode === node && selection.focusNode === node, "Live diagnostics replaced the selected text node");
+				equal(node.data, selectedText, "Live diagnostics changed retained text");
+				equal(selection.toString(), b, "Live diagnostics lost the selected text");
+			};
+			update(d); expect(a, b, c);
+			update(a); expect(b, c, d);
+			update(d); expect(b, c, a);
+			update(c); expect(b, a, d);
+			copy(disclosure, json(b, a, d), "Copy structured evidence (JSON)");
+			if (kind !== "child message") equal(pre.querySelector(".ext-link")?.textContent, url, "Tool diagnostic links remain available");
+			disclosure.open = false;
+			disclosure.dispatchEvent(new Event("toggle"));
+			update(d);
+			equal(pre.textContent, "", "Closing must discard the rendered history");
+			disclosure.open = true;
+			disclosure.dispatchEvent(new Event("toggle"));
+			equal(pre.textContent, json(b, a, c), "Reopening must draw the latest history");
+		});
+	}
+	run("eval reconnect and independent cell change preserve historical interaction", async () => {
+		const id = "eval-stability-presentation";
+		const output = Array.from({ length: 80 }, (_, index) => `${index}: ${large.slice(0, 80)}`).join("\n");
+		const cells = [{ index: 0, code: "print(1)", status: "complete", output, views: [] }, { index: 1, code: "print(2)", status: "complete", output: "second cell", views: [] }];
+		const result = { content: [{ type: "text", text: `${output}\n\nsecond cell` }], details: { cells } };
+		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result });
+		const tool = card(id); tool.open = true;
+		const section = element(".eval-cell", tool);
+		const pane = element("pre.out", section);
+		const button = element<VscodeButton>('vscode-button[title="Copy raw cell output"]', section);
+		await button.updateComplete;
+		button.focus();
+		pane.scrollTop = 48;
+		equal(pane.scrollTop, 48, "Fixture must have scrollable eval output");
+		const range = document.createRange(); range.selectNodeContents(pane); window.getSelection()?.removeAllRanges(); window.getSelection()?.addRange(range);
+		resetFixture({ messages: [{ role: "toolResult", toolCallId: id, toolName: "eval", ...structuredClone(result) }] });
+		equal(element(".eval-cell", tool), section, "Reconnect rebuilt eval cell");
+		equal(document.activeElement, button, "Reconnect lost eval focus");
+		equal(window.getSelection()?.toString(), output, "Reconnect lost eval selection");
+		equal(pane.scrollTop, 48, "Reconnect lost eval local scroll");
+		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells: [structuredClone(cells[0]), { ...cells[1], output: "changed second cell" }] } } });
+		equal(element(".eval-cell", tool), section, "Independent cell update rebuilt historical cell");
+		equal(window.getSelection()?.toString(), output, "Independent cell update lost historical selection");
+		equal(document.activeElement, button, "Independent cell update lost historical focus");
+	});
+	run("unchanged structured returns and yields avoid repeated serialization", () => {
+		const payload = { payload: large };
+		for (const variant of ["structured", "yield"]) {
+			const id = `structured-perf-${variant}`;
+			const fields = variant === "structured" ? { result: { structuredOutput: { data: payload } } } : { progress: { id, status: "completed", extractedToolData: { yield: [{ data: payload }] } } };
+			event({ type: "subagent_lifecycle", payload: { id, status: "completed", ...fields } });
+			const result = [...document.querySelectorAll(`.transcript > .sa-entry[data-agent-id="${id}"] .sa-entry-content`)].find(body => body.textContent?.includes(large));
+			check(result, "Missing the task output row");
+			const stringify = JSON.stringify;
+			let calls = 0;
+			JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => { calls++; return Reflect.apply(stringify, JSON, args); }) as typeof JSON.stringify;
+			try {
+				for (let index = 0; index < 40; index++) event({ type: "subagent_progress", payload: { id, ...structuredClone(fields), progress: { ...("progress" in fields ? fields.progress : {}), id, status: "completed", toolCount: index } } });
+				equal(calls, 0, "Unchanged structured returns serialized per progress update");
+				check(result.isConnected && result.textContent?.includes(large), "Progress lost full structured output");
+			} finally { JSON.stringify = stringify; }
+		}
+	});
+	run("native wait result spans reference one owned delivery and retain new diagnostics", () => {
+		const id = "CanonicalWaitOwner";
+		event({ type: "subagent_lifecycle", payload: { id, status: "started" } });
+		const delivered = "UNIQUE NATIVE WAIT DELIVERED OUTPUT";
+		const nativeEnvelope = [`<task-result id="${id}" agent="task" status="completed" duration="1.0s">`, "", "<output>", delivered, "</output>", "</task-result>"].join("\n");
+		const job = { id: "canonical-job", type: "task", status: "completed", label: "Canonical output", agentUrlId: id, resultText: nativeEnvelope };
+		const text = ["## Completed (1)", "", "### canonical-job [task] — completed", "Label: Canonical output", `Agent: agent://${id}, history://${id}`, "Delivery: delivered directly to wait.", "```", nativeEnvelope, "```"].join("\n");
+		for (const [callId, suffix] of [["canonical-wait-one", ""], ["canonical-wait-two", "\nNew wait diagnostic remains distinct"]]) {
+			event({ type: "tool_execution_end", toolCallId: callId, toolName: "wait", result: { content: [{ type: "text", text: text + suffix }], details: { op: "wait", jobs: [job] } } });
+			const tool = card(callId);
+			check(element(".tool-output", tool).classList.contains("hidden"), "Canonical wait envelope duplicated owned output");
+			check(element(".tool-wait-output", tool).querySelector('[data-agent-target="CanonicalWaitOwner"]'), "Wait delivery owner reference absent");
+			check(!tool.querySelector(".wait-raw-evidence:not(.hidden)"), "Raw wait disclosure and copy are off by default");
+			check(!element(".tool-wait-output", tool).textContent?.includes(delivered), "Owned output repeated in readable wait view");
+			if (suffix) check(element(".tool-wait-output", tool).textContent?.includes("New wait diagnostic remains distinct"), "New wait diagnostic was deduplicated");
+		}
+		const owner = element<HTMLDetailsElement>('.transcript > .subagent[data-agent-id="CanonicalWaitOwner"]');
+		const deliveredParagraphs = [...document.querySelectorAll('.transcript > .sa-entry[data-agent-id="CanonicalWaitOwner"] .sa-entry-content p')].filter(node => node.textContent === delivered);
+		equal(deliveredParagraphs.length, 1, "Repeated wait must retain exactly one complete owned delivery");
+		const wait = card("canonical-wait-two");
+		wait.open = true;
+		element<HTMLButtonElement>('.tool-wait-output [data-agent-target="CanonicalWaitOwner"]', wait).click();
+		check(!owner.open && document.activeElement === deliveredParagraphs[0].closest(".sa-entry"), "Canonical delivery link did not focus the flat delivery independently of its launch");
+		check(!owner.querySelector(".sa-result-evidence:not([hidden])"), "Redundant agent envelope is off by default");
+		configureEvidence({ wait: { showCompleteArguments: true }, task: { showRawResultEvidence: true } });
+		check(!wait.querySelector(".wait-raw-evidence:not(.hidden)"), "Wait arguments or task raw evidence do not enable raw wait output");
+		owner.open = true;
+		const rawDelivery = element<HTMLDetailsElement>(".sa-result-evidence:not([hidden])", owner);
+		check(!rawDelivery.open && !rawDelivery.querySelector("pre")?.textContent, "Enabled raw agent envelope remains lazy until inspection");
+		copy(rawDelivery, nativeEnvelope, "Copy exact received text");
+		configureEvidence({ wait: { showRawResultEvidence: true } });
+		check(rawDelivery.hidden, "Wait raw evidence does not enable the redundant task envelope");
+		const waitRaw = element<HTMLDetailsElement>(".wait-raw-evidence:not(.hidden) .wait-raw-output", wait);
+		check(waitRaw.checkVisibility() && !waitRaw.open && !waitRaw.querySelector("pre")?.textContent, "Raw wait disclosure is visible but lazy after opt-in");
+		const completeWaitText = text + "\nNew wait diagnostic remains distinct";
+		equal(element("pre", waitRaw).textContent, JSON.stringify([{ type: "text", text: completeWaitText }], null, 2), "Raw disclosure retains the complete wait result");
+		copy(wait, completeWaitText, "Copy raw wait output");
+		check(deliveredParagraphs[0].isConnected && deliveredParagraphs[0].checkVisibility(), "Toggling evidence must not disturb the normal agent delivery");
+		event({ type: "tool_execution_end", toolCallId: "wait-without-owned-delivery", toolName: "wait", result: { content: "Fallback wait result", details: { op: "wait" } } });
+		const fallback = card("wait-without-owned-delivery");
+		check(!fallback.querySelector(".wait-raw-evidence:not(.hidden)"), "Fallback wait output does not need a duplicate raw disclosure");
+		copy(element(".tool-output:not(.hidden)", fallback), "Fallback wait result");
+		configureEvidence();
+		check(!wait.querySelector(".wait-raw-evidence:not(.hidden)"), "Clearing the raw wait option hides disclosure and copy again");
+		const laterEnvelope = nativeEnvelope.replace(delivered, "A later result for the same owner");
+		const laterJob = { ...job, resultText: laterEnvelope };
+		event({ type: "tool_execution_end", toolCallId: "later-native-delivery", toolName: "wait", result: {
+			content: [{ type: "text", text: text.replace(nativeEnvelope, laterEnvelope) }], details: { op: "wait", jobs: [laterJob] },
+		} });
+		check(!owner.querySelector(".sa-result-evidence:not([hidden])"), "A later delivery must not expose an earlier redundant envelope");
+		configureEvidence({ task: { showRawResultEvidence: true } });
+		const envelopes = owner.querySelectorAll<HTMLDetailsElement>(".sa-result-evidence:not([hidden])");
+		equal(envelopes.length, 2, "Both distinct deliveries remain inspectable on opt-in");
+		copy(envelopes[1], laterEnvelope, "Copy exact received text");
+		configureEvidence();
+		const rawOnly = "An unprojectable agent delivery diagnostic";
+		event({ type: "subagent_lifecycle", payload: { id: "RawOnlyWaitOwner", status: "failed", result: { rawEnvelope: rawOnly } } });
+		const fallbackOwner = element<HTMLDetailsElement>('[data-agent-id="RawOnlyWaitOwner"]');
+		fallbackOwner.open = true;
+		const fallbackEnvelope = element<HTMLDetailsElement>(".sa-result-evidence", fallbackOwner);
+		check(fallbackEnvelope.checkVisibility(), "An irreplaceable agent envelope remains available with raw evidence off");
+		copy(fallbackEnvelope, rawOnly, "Copy exact received text");
+	});
+	run("native running poll duration changes remain compact without hiding diagnostics", () => {
+		for (const [id, durationMs, duration] of [["native-poll-one", 1000, "1.0s"], ["native-poll-two", 2000, "2.0s"]] as const) {
+			const text = `## Still Running (1)\n\n- \`native-poll-job\` [task] — Native worker — ${duration} · 1 req`;
+			event({ type: "tool_execution_end", toolCallId: id, toolName: "wait", result: { content: [{ type: "text", text }], details: { op: "wait", jobs: [{ id: "native-poll-job", type: "task", status: "running", label: "Native worker", durationMs, requests: 1 }] } } });
+		}
+		const second = card("native-poll-two");
+		check(second.closest(".wait-repeat"), "Native timing-only poll was not compacted");
+		copy(element(".tool-output", second), "## Still Running (1)\n\n- `native-poll-job` [task] — Native worker — 2.0s · 1 req");
+		event({ type: "tool_execution_end", toolCallId: "native-poll-two", toolName: "wait", result: { details: { lateDiagnostic: "New poll diagnostic" } } });
+		check(!second.closest(".wait-repeat"), "Late native poll diagnostic remains labeled unchanged");
+	});
+	run("historical reading position stays fixed during a new tail update", async () => {
+		event({ type: "message_end", messageId: "historical-reader-fixture", message: assistant("Historical evidence.\n\n".repeat(60)) });
+		const transcript = element(".transcript");
+		const oldHeight = transcript.style.height;
+		transcript.style.height = "240px"; transcript.style.flex = "none";
+		await settle();
+		transcript.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 }));
+		transcript.scrollTop = 0; transcript.dispatchEvent(new Event("scroll"));
+		flush();
+		check(transcript.scrollHeight - transcript.clientHeight > 80, "Historical fixture must exceed follow threshold");
+		const top = transcript.scrollTop;
+		event({ type: "message_update", messageId: "tail-follow-presentation", message: { role: "assistant", content: [{ type: "text", text: `New streaming tail ${large}` }] } });
+		equal(transcript.scrollTop, top, "New tail pulled historical reader away");
+		transcript.style.height = oldHeight; transcript.style.flex = "";
+	});
+	run("Follow output survives earlier reflow and resumes only through the toggle", async () => {
+		const transcript = element(".transcript");
+		const follow = element<HTMLButtonElement>('button[aria-label="Follow output"]');
+		const { height, flex } = transcript.style;
+		const pressed = () => follow.getAttribute("aria-pressed");
+		const tailGap = () => transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop;
+		const append = (label: string) => {
+			const message = assistant(Array.from({ length: 20 }, (_, i) => `${label} paragraph ${i + 1}.`).join("\n\n"));
+			event({ type: "message_end", messageId: `follow-output-${label}`, message });
+		};
+		try {
+			transcript.style.height = "240px";
+			transcript.style.flex = "none";
+			if (pressed() === "false") follow.click();
+			append("Initial output");
+			check(transcript.scrollTop > 0 && tailGap() <= 1, "Fixture must start following at a scrollable tail");
+			const earlier = transcript.querySelector<HTMLElement>(".msg.assistant")!;
+			const beforeClamp = transcript.scrollTop;
+			const beforeHeight = transcript.scrollHeight;
+			earlier.style.display = "none";
+			check(transcript.scrollTop < beforeClamp, "Fixture must clamp the viewport upward");
+			earlier.style.display = "";
+			earlier.style.height = `${beforeHeight + 500}px`;
+			check(transcript.scrollHeight > beforeHeight, "Fixture must grow the earlier row beyond its original height");
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			equal(pressed(), "true", "An earlier row reflow must not pause follow");
+			check(tailGap() <= 1, "Follow restores the tail after reflow");
+			earlier.style.height = "";
+			append("Output after reflow");
+			await settle();
+
+			const pausedTop = transcript.scrollTop;
+			follow.click();
+			transcript.dispatchEvent(new Event("scroll"));
+			equal(pressed(), "false", "Clicking at the tail must pause follow");
+			append("Output while paused");
+			equal(transcript.scrollTop, pausedTop, "Appended output must not move a paused viewport");
+			check(tailGap() > 1, "The paused output must extend past the viewport");
+			equal(pressed(), "false", "Appending output must not resume follow");
+
+			transcript.scrollTop = transcript.scrollHeight;
+			transcript.dispatchEvent(new Event("scroll"));
+			equal(pressed(), "false", "Scrolling to the end must leave follow paused");
+			follow.click();
+			flush();
+			equal(pressed(), "true", "The toggle resumes follow");
+			const resumedTop = transcript.scrollTop;
+			append("Output after resuming");
+			check(transcript.scrollTop > resumedTop && tailGap() <= 1, "After resuming, the viewport must follow appended output");
+			const priorExtent = transcript.scrollHeight;
+			const newest = [...transcript.querySelectorAll<HTMLElement>(".msg.assistant")].at(-1)!;
+			newest.style.display = "none";
+			check(transcript.scrollHeight < priorExtent && tailGap() <= 1, "Temporarily removing a row clamps the tail");
+			newest.style.display = "";
+			equal(transcript.scrollHeight, priorExtent, "The layout restores the same scroll extent");
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			equal(pressed(), "true", "A late clamp after a new live extent must not pause Follow");
+			equal(tailGap(), 0, "Follow corrects the late clamp");
+			transcript.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 }));
+			transcript.scrollTop -= 100;
+			transcript.dispatchEvent(new Event("scroll"));
+			equal(pressed(), "false", "Scrolling up still pauses follow");
+		} finally {
+			transcript.style.height = height;
+			transcript.style.flex = flex;
+		}
+	});
+	run("formatted section copy remains distinct from exact raw ANSI output", () => {
+		const raw = "\u001b[31mraw colored section\u001b[0m";
+		const formatted = "**Readable section**";
+		event({ type: "tool_execution_end", toolCallId: "formatted-copy-presentation", toolName: "eval", result: { content: [{ type: "text", text: raw }], details: { cells: [{ index: 0, code: "print(section)", status: "complete", output: raw, views: [{ text: raw, view: { kind: "markdown", text: formatted } }] }] } } });
+		const tool = card("formatted-copy-presentation");
+		copy(tool, formatted, "Copy formatted output (Markdown)");
+		copy(tool, raw, "Copy raw cell output");
+		equal(element(".tool-eval-output strong", tool).textContent, "Readable section", "Formatted section must render Markdown");
+	});
+	for (const nested of [false, true]) {
+		run(`${nested ? "nested" : "root"} native edit shows one proposed changes disclosure and replaces only matching file diffs`, () => {
+			const owned = nested ? owner() : undefined;
+			const send = owned?.raw ?? event;
+			const id = `native-mixed-edit-${++sequence}`;
+			const call = { toolCallId: id, toolName: "edit" };
+			const key = owned ? `${owned.id}:${id}` : id;
+			const numberedPatch = [" 8|context", "-9|previous text", "+9|numbered proposal", " 10|after"].join("\n");
+			const rawPatch = ["@@ -1 +1 @@", "-before", "+  raw proposed text\t ", "\\ No newline at end of file", ""].join("\n");
+			const error = "Cannot match the anchor in error.ts";
+			const files = [
+				{ path: "numbered.ts", diff: numberedPatch, firstChangedLine: 9, op: "update" },
+				{ path: "uncommitted.ts", diff: rawPatch, firstChangedLine: 1, op: "update" },
+				{ path: "error.ts", error },
+			];
+			send({ type: "tool_stream_update", ...call, update: { generation: 3, streaming: true, files } });
+			const original = card(key);
+			original.open = false;
+			const summaryOutcome = element(":scope > summary .tool-outcome", original);
+			check(!summaryOutcome.hidden, "A closed edit must expose the provisional outcome");
+			equal(summaryOutcome.textContent, "Provisional", "A closed edit must identify provisional evidence in text");
+			check(!original.querySelector(".tool-diffs .dl") && !original.querySelector(".tool-output")?.textContent, "A preview-only batch must not be presented as a final result");
+			const preview = element<HTMLDetailsElement>(".tool-preview:not(.hidden)", original);
+			equal(element("summary", preview).textContent, "Proposed changes", "Native disclosure label");
+			check(!preview.open, "Preview receipt must not open its own disclosure");
+			equal(element('[aria-label="numbered.ts"] .dl.add .tx', preview).textContent, "numbered proposal", "Numbered diff content");
+			equal(element('[aria-label="uncommitted.ts"] .edit-patch', preview).textContent, rawPatch, "Unnumbered patch preserves headers, whitespace and trailing newline");
+			check(element('[aria-label="error.ts"] .error', preview).textContent?.includes(error), "Native per-file errors must remain readable");
+			send({ type: "tool_execution_start", ...call, args: { path: "numbered.ts" } });
+			const finalRaw = ["@@ -1 +1 @@", "-old", "+final raw patch"].join("\n");
+			send({ type: "tool_execution_end", ...call, result: { content: [{ type: "text", text: "Confirmed final output" }], details: { perFileResults: [
+				{ path: "./numbered.ts", diff: ["-9|previous text", "+9|final numbered result"].join("\n") },
+				{ path: "error.ts", diff: finalRaw },
+			] } } });
+			equal(card(key), original, "Completion must use the original card");
+			check(!original.open && !preview.open, "Completion must not open closed disclosures");
+			equal(element(".tool-preview:not(.hidden)", original), preview, "Completion must retain the original preview disclosure");
+			equal(document.querySelectorAll(`[data-tool-call-id="${key}"]`).length, 1, "Edit must produce one owned card");
+			check(!summaryOutcome.hidden, "A closed edit must expose the completed outcome");
+			equal(summaryOutcome.textContent, "Completed", "A closed edit must identify completion in text");
+			equal(element(".tool-diffs .dl.add .tx", original).textContent, "final numbered result", "Final diff is separate");
+			equal(element(".tool-diffs .edit-patch", original).textContent, finalRaw, "Unnumbered final patch must not be discarded");
+			equal(element(".tool-output", original).textContent, "Confirmed final output", "Final output is separate");
+			check(!preview.querySelector('[aria-label="numbered.ts"]') && preview.textContent?.includes(error), "Matching final diff removes its provisional patch, not another file's patch or a unique diagnostic");
+			equal(element('[aria-label="uncommitted.ts"] .edit-patch', preview).textContent, rawPatch, "Unmatched patch must remain");
+		});
+	}
+	run("same-conversation edit replay replaces existing previews with newer batches without reopening settled cards", () => {
+		const conversationId = `native-preview-reconnect-${++sequence}`;
+		const root = { toolCallId: "root-edit-reconnect", toolName: "edit" };
+		const child = "child-edit-reconnect";
+		const agent = "ReconnectEditWorker";
+		const earlier = { generation: 4, streaming: true, files: [{ path: "reconnect.ts", diff: "+1|earlier proposed content" }] };
+		const latest = { generation: 5, streaming: false, files: [{ path: "reconnect.ts", diff: "+1|latest proposed content" }] };
+		const rootResult = [{ type: "text", text: "Root final result without a diff" }];
+		const childResult = { content: [{ type: "text", text: "Nested final result with an error" }] };
+		function reset(update: typeof earlier, childDone: boolean, fromRunning = false): void {
+			const frame = { type: "tool_stream_update", ...root, update };
+			const entry = { id: `tool:${child}`, kind: "tool", toolName: "edit", transportToolName: "edit", done: childDone, preview: update,
+				...(childDone ? { isError: true, result: childResult } : {}) };
+			const subagents = [{ type: "subagent_progress", payload: { id: agent, status: "running", transcript: { entries: [entry] } } }];
+			const messages = [{ role: "toolResult", ...root, content: rootResult, timestamp: sequence }];
+			const runningTools = fromRunning ? [{ ...root, preview: frame }] : [];
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "reset", conversationId, messages, state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools, presentation: { statuses: {}, widgets: {} }, subagents, runtimeEvents: fromRunning ? [] : [frame] } }));
+			flush();
+		}
+		reset(earlier, true);
+		const originals = [card(root.toolCallId), card(`${agent}:${child}`)];
+		const previews = originals.map(original => element<HTMLDetailsElement>(".tool-preview:not(.hidden)", original));
+		for (const original of originals) original.open = false;
+		for (const preview of previews) equal(element(".dl.add .tx", preview).textContent, "earlier proposed content", "Initial preview was restored");
+		reset(latest, false);
+		reset(earlier, false, true);
+		for (const [index, original] of originals.entries()) {
+			const preview = element<HTMLDetailsElement>(".tool-preview:not(.hidden)", original);
+			equal(card(original.dataset.toolCallId!), original, "Reconnect must preserve card identity");
+			equal(preview, previews[index], "Reconnect must preserve disclosure identity");
+			check(!original.open && !preview.open, "Reconnect must not reopen a settled card or preview");
+			equal(element(".dl.add .tx", preview).textContent, "latest proposed content", "Older replay must not replace the latest authoritative preview");
+			equal(element(".tool-output", original).textContent, index ? childResult.content[0].text : rootResult[0].text, "Latest provisional evidence must not alter the terminal output");
+			equal(element(":scope > summary .tool-outcome", original).textContent, index ? "Error" : "Completed", "Reconnect must not change a terminal outcome");
+		}
+	});
+	run("reset restores a retained preview on the completed Read card", () => {
+		const id = `read-replay-preview-${++sequence}`;
+		const tool = { toolCallId: id, toolName: "read" };
+		const preview = "Retained provisional read";
+		const final = "Terminal read output";
+		const messages = [{ role: "toolResult", ...tool, content: [{ type: "text", text: final }], timestamp: sequence }];
+		const previewFrame = { type: "tool_stream_update", ...tool, update: { delta: preview } };
+		function reset(runtimeEvents: Data[]): void {
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "reset", conversationId: id, messages, state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], runtimeEvents } }));
+			flush();
+		}
+		reset([]);
+		const original = card(id);
+		toolStatus(original, "done", "Completed");
+		equal(element(".tool-output", original).textContent, final, "The retained toolResult should supply final output");
+		function assertRetainedPreview(): void {
+			equal(card(id), original, "Preview replay replaced the completed Read card");
+			equal(document.querySelectorAll(`[data-tool-call-id="${id}"]`).length, 1, "Preview replay duplicated the completed Read card");
+			toolStatus(original, "done", "Completed");
+			equal(element(".tool-output", original).textContent, final, "Preview replay changed terminal output");
+			const disclosure = element<HTMLDetailsElement>(".tool-preview:not(.hidden)", original);
+			check(!disclosure.open, "Retained preview must stay collapsed");
+			equal(element(".preview-content", disclosure).textContent, preview, "Separate preview should contain the retained text exactly once");
+		}
+		reset([previewFrame]);
+		assertRetainedPreview();
+		reset([previewFrame]);
+		assertRetainedPreview();
+		event({ ...previewFrame, update: { content: [{ type: "text", text: "Stale live preview" }] } });
+		assertRetainedPreview();
+	});
+	run("reset defers retained tool cards until their earlier turn is shown", () => {
+		const older = { toolCallId: "hidden-retained-read", toolName: "read" };
+		const tail = { toolCallId: "tail-retained-read", toolName: "read" };
+		const runtimeOnly = { toolCallId: "runtime-only-read", toolName: "read" };
+		const preview = "Retained provisional output\n  with indentation";
+		const runtimeOutput = "Earlier result";
+		const final = `${runtimeOutput} from retained history`;
+		const messages: Data[] = [
+			{ role: "user", timestamp: 1, content: "Earlier request" },
+			{ role: "assistant", timestamp: 2, content: [{ type: "text", text: "Earlier reply" }, { type: "toolCall", id: older.toolCallId, name: older.toolName, arguments: { path: "earlier.txt" } }] },
+			{ role: "toolResult", ...older, timestamp: 3, content: [{ type: "text", text: final }] },
+		];
+		for (let index = 0; index < 170; index++) messages.push({ role: "user", timestamp: index + 4, content: `Later request ${index}` });
+		messages.push({ role: "toolResult", ...tail, timestamp: 174, content: [{ type: "text", text: "Tail result" }] });
+		const runtimeEvents = [
+			{ type: "tool_execution_start", ...older, args: { path: "earlier.txt" } },
+			{ type: "tool_stream_update", ...older, update: { delta: preview } },
+			{ type: "tool_execution_end", ...older, result: { content: [{ type: "text", text: runtimeOutput }] } },
+			{ type: "tool_execution_end", ...runtimeOnly, result: { content: [{ type: "text", text: "Runtime-only result" }] } },
+		];
+		function reset(): void {
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "reset", conversationId: "hidden-tool-replay", messages, state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], runtimeEvents } }));
+			flush();
+		}
+		const olderSelector = `[data-tool-call-id="${older.toolCallId}"]`;
+		reset();
+		equal(document.querySelector(olderSelector), null, "Reset mounted a card for a hidden turn");
+		equal(element(".tool-output", card(tail.toolCallId)).textContent, "Tail result", "The visible tail lost its tool result");
+		equal(element(".tool-output", card(runtimeOnly.toolCallId)).textContent, "Runtime-only result", "Runtime-only tools should not be deferred");
+		reset();
+		equal(document.querySelector(olderSelector), null, "Same-conversation refresh mounted a card for a hidden turn");
+		element(".transcript > .earlier-btn").click();
+		flush();
+		element(".transcript").dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+		flush();
+		equal(document.querySelectorAll(olderSelector).length, 1, "Show Earlier must mount exactly one historical card");
+		const olderCard = element<HTMLDetailsElement>(`.transcript > .msg.assistant ${olderSelector}`);
+		const reply = olderCard.closest(".msg.assistant")!;
+		equal(element(".blocks > .md > p", reply).textContent, "Earlier reply", "The tool belongs to the original assistant reply");
+		check(!document.querySelector(`[data-tool-call-id="${tail.toolCallId}"]`), "Earlier evidence must mount without mounting the tail");
+		toolStatus(olderCard, "done", "Completed");
+		equal(element(".tool-output", olderCard).textContent, final, "Retained history should supply the canonical result");
+		equal(element(".tool-preview:not(.hidden) .preview-content", olderCard).textContent, preview, "The retained preview must survive exactly once");
+		check(!document.querySelector(".transcript details.tool-events"), "Restored tool cards must not disclose raw event history");
+		check(!document.querySelector(".transcript .notice"), "Tool replay must not create transcript notices");
+	});
+	run("hidden task replay projects the child without mounting its parent, even with a detached receipt", () => {
+		const task = { toolCallId: "earlier-task-parent", toolName: "task" };
+		const child = { id: "EarlierTaskChild", status: "running", task: "Reconstruct inline task state" };
+		const messages: Data[] = [
+			{ role: "user", timestamp: 1, content: "Earlier task request" },
+			assistant("", [{ type: "toolCall", id: task.toolCallId, name: task.toolName, arguments: { tasks: [{ name: child.id, task: child.task }] } }]),
+		];
+		for (let index = 0; index < 162; index++) messages.push({ role: "user", timestamp: 10 + index, content: `Later request ${index}` });
+		const runtimeEvents = [
+			{ type: "tool_execution_update", ...task, pilotPlacement: { transcriptIndex: 1, receipt: 1 }, partialResult: { content: [{ type: "text", text: "Latest progress" }], details: { progress: [child] } } },
+		];
+		window.dispatchEvent(new MessageEvent("message", { data: { type: "reset", conversationId: "hidden-task-projection", messages, state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], runtimeEvents } }));
+		flush();
+		check(document.querySelector(`.subagent[data-agent-id="${child.id}"]`), "Hidden launch did not restore its subagent state");
+		const selector = `[data-tool-call-id="${task.toolCallId}"]`;
+		check(!document.querySelector(selector), "Hidden task mounted its parent at the tail");
+		element(".transcript > .earlier-btn").click();
+		flush();
+		element(".transcript").dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+		flush();
+		equal(document.querySelectorAll(selector).length, 1, "Earlier task parent did not mount exactly once");
+		const parent = element<HTMLDetailsElement>(`.transcript > .msg.assistant ${selector}`);
+		check(parent.closest(".blocks"), "Earlier task did not mount in its owning assistant message");
+		toolStatus(parent, "running", "Running");
+		equal(element(".tool-output .md p", parent).textContent, "Latest progress", "Earlier task lost its current progress");
+	});
+	run("live root and task tools keep previews and results without an event disclosure", () => {
+		const task = owner();
+		const call = { toolCallId: `live-tool-${++sequence}`, toolName: "sample" };
+		const start = { type: "tool_execution_start", ...call, args: { id: "root input" } };
+		const update = { type: "tool_execution_update", ...call, partialResult: { content: "Progress so far" } };
+		const stream = { type: "tool_stream_update", ...call, update: { delta: "Uncommitted preview" } };
+		const end = { type: "tool_execution_end", ...call, result: { content: "Final tool output", details: { stderr: "Final diagnostic" } } };
+		const late = { ...update, partialResult: { content: "Late diagnostic" } };
+		event(start);
+		const root = card(call.toolCallId);
+		root.open = true;
+		task.raw({ ...start, args: { id: "task input" } });
+		for (const frame of [update, stream, end, late]) event(frame);
+		task.raw({ ...stream, update: { content: [{ type: "text", text: "Task-only preview" }] } });
+		task.raw({ ...end, result: { content: "Task-only result" } });
+		check(root === card(call.toolCallId) && root.open, "Settling must not replace or close the root tool card");
+		equal(element(".tool-output", root).textContent, "Final tool output", "Late progress must not replace final output");
+		equal(element(".tool-result-diagnostics", root).textContent, "Final diagnostic", "Final diagnostics remain available");
+		equal(element(".tool-preview:not(.hidden) .preview-content", root).textContent, "Uncommitted preview", "The provisional preview remains separate");
+		toolStatus(root, "done", "Completed");
+		check(!root.querySelector(".tool-events"), "The root tool must not disclose raw event history");
+		const nested = card(`${task.id}:${call.toolCallId}`);
+		check(nested.closest(task.rows) && !task.launch.open, "The nested tool stays in the task transcript, not under the launch");
+		equal(element(".tool-preview:not(.hidden) .preview-content", nested).textContent, "Task-only preview", "The task preview stays on its own card");
+		equal(element(".tool-output", nested).textContent, "Task-only result", "The task result stays on its own card");
+		check(!nested.querySelector(".tool-events"), "The task tool must not disclose raw event history");
+	});
+	run("live event batches use a time budget and keep later control messages ordered", () => {
+		const dispatch = (data: Data) => window.dispatchEvent(new MessageEvent("message", { data }));
+		const receipt = 9876;
+		const acknowledged = (id: number) => posted.find(message => message.type === "eventBatchApplied" && message.receipt === id);
+		const update = { type: "queue_update", steering: [], followUp: [] };
+		const originalClock = performance.now;
+		let clock = originalClock.call(performance);
+		try {
+			performance.now = () => clock;
+			dispatch({ type: "events", receipt, events: Array.from({ length: 128 }, () => update) });
+			equal(acknowledged(receipt)?.handled, 128, "Cheap events drain past the old count limit in one slice");
+
+			performance.now = () => clock += 3;
+			const tail = "Budgeted batch tail";
+			const notice = "Control after the budgeted batch";
+			const transcript = element(".transcript");
+			dispatch({ type: "eventDiagnostics", enabled: true });
+			dispatch({ type: "events", receipt: receipt + 1, scalePostedAt: Date.now(), events: [update, update, update, update, { type: "message_end", messageId: "budget-tail", message: { role: "assistant", content: tail } }] });
+			dispatch({ type: "notice", text: notice });
+			check(!acknowledged(receipt + 1) && !transcript.textContent?.includes(notice), "A later control message must wait behind the yielded batch");
+			equal(posted.filter(message => message.receipt === receipt + 1).map(message => message.stage ?? message.type).join(","), "received", "Dispatch reports receipt before a yielded batch finishes");
+			flush();
+			equal(acknowledged(receipt + 1)?.handled, 5, "Acknowledge only after all events are applied");
+			equal(posted.filter(message => message.receipt === receipt + 1).map(message => message.stage ?? message.type).join(","), "received,applied,eventBatchApplied", "Application is reported before the acknowledgement");
+			const text = transcript.textContent ?? "";
+			check(text.includes(tail) && text.indexOf(tail) < text.indexOf(notice), "Draining keeps the final batch event ahead of the control notice");
+		} finally {
+			performance.now = originalClock;
+			dispatch({ type: "eventDiagnostics", enabled: false });
+			flush();
+		}
+	});
+	run("task replay yields between card batches and cancels abandoned renders on reset", () => {
+		const calls = Array.from({ length: 12 }, (_, index) => ({ toolCallId: `replay-task-${index}`, toolName: "task" }));
+		const runtimeEvents = [
+			...calls.map(call => ({ type: "tool_execution_start", ...call, args: { tasks: [{ name: call.toolCallId, task: "Work" }] } })),
+			...calls.map(call => ({ type: "tool_stream_update", ...call, update: { delta: `Preview of ${call.toolCallId}` } })),
+			...[...calls].reverse().map(call => ({ type: "tool_execution_end", ...call, result: { content: [{ type: "text", text: `Result of ${call.toolCallId}` }] } })),
+		];
+		function reset(conversationId: string): void {
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "reset", conversationId, messages: [], state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], runtimeEvents } }));
+		}
+		const renderedCards = () => Array.from(document.querySelectorAll<HTMLDetailsElement>(".transcript .tool-task[data-tool-call-id]"));
+		const transcript = element<HTMLElement>(".transcript");
+		const previousMinHeight = transcript.style.minHeight;
+		// Replay scheduling is independent of eviction; keep all twelve cards in this fixture's window.
+		transcript.style.minHeight = "1600px";
+		try {
+			reset("abandoned-task-replay");
+			advanceFrame();
+			advanceFrame();
+			const mounted = renderedCards();
+			const painted = mounted.filter(tool => tool.dataset.status === "done");
+			check(painted.length > 0 && painted.length < mounted.length, "One frame must paint some task cards and leave others pending");
+			equal(painted.map(tool => tool.dataset.toolCallId).join(","), calls.slice(0, painted.length).map(call => call.toolCallId).join(","), "Task evidence paints in receipt order");
+			const abandoned = mounted.find(tool => tool.dataset.status !== "done")!;
+			const status = abandoned.dataset.status;
+			reset("continued-task-replay");
+			check(!abandoned.isConnected, "Conversation replacement must evict pending task DOM");
+			flush();
+			equal(abandoned.dataset.status, status, "Queued work must not paint the evicted card after reset");
+			equal(renderedCards().map(tool => tool.dataset.toolCallId).join(","), calls.map(call => call.toolCallId).join(","), "Replacement task cards preserve receipt order");
+			check(card(abandoned.dataset.toolCallId!) !== abandoned, "A different conversation must not adopt the old card");
+			for (const { toolCallId } of calls) {
+				const task = card(toolCallId);
+				equal(task.dataset.status, "done", "The final status supersedes queued intermediate states");
+				equal(element(".task-name-pill", task).textContent, `Task: ${toolCallId}`, "Task input evidence survived replay");
+				equal(element(".tool-preview:not(.hidden) .preview-content", task).textContent, `Preview of ${toolCallId}`, "The retained preview survived replay");
+				equal(element(".tool-output .md > p", task).textContent, `Result of ${toolCallId}`, "Final task output survived replay");
+			}
+		} finally {
+			transcript.style.minHeight = previousMinHeight;
+		}
+	});
+	run("snapshot replay yields before consuming newer live events", () => {
+		const call = { toolCallId: "yielding-task", toolName: "task" };
+		const snapshot = {
+			type: "reset", conversationId: "yielding-snapshot", messages: Array.from({ length: 256 }, (_, index) => ({ role: "user", timestamp: 9001 + index, content: `Retained request ${index}` })),
+			state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [],
+			runtimeEvents: [{ type: "tool_execution_start", ...call, args: { tasks: [{ name: "Yielding", task: "Work" }] } }],
+		};
+		const dispatch = (data: Data) => window.dispatchEvent(new MessageEvent("message", { data }));
+		dispatch(snapshot);
+		dispatch({ type: "event", ev: { type: "tool_execution_end", ...call, result: { content: [{ type: "text", text: "Live completion after snapshot" }] } } });
+		dispatch({ type: "notice", text: "Notice after live completion", level: "info" });
+		check(!document.querySelector(`[data-tool-call-id="${call.toolCallId}"]`), "Snapshot and live frame both ran before yielding");
+		check(!document.querySelector(".transcript")?.textContent?.includes("Notice after live completion"), "A newer message overtook partial snapshot replay");
+		flush();
+		const tool = card(call.toolCallId);
+		equal(tool.dataset.status, "done", "Retained start must not overtake the live completion");
+		equal(element(".tool-output .md > p", tool).textContent, "Live completion after snapshot", "Completion must survive the restore boundary");
+		check(tool.compareDocumentPosition(element(".transcript .notice")) & Node.DOCUMENT_POSITION_FOLLOWING, "Later notice did not preserve wire order");
+	});
+	run("find excludes raw unknown evidence on earlier pages", async () => {
+		const query = "HIDDEN-UNKNOWN-EVIDENCE-EXACT";
+		const messages: Data[] = [{ role: "user", timestamp: 1, content: "Earlier request" }, { role: "assistant", timestamp: 2, content: { type: "future", payload: query } }];
+		for (let index = 0; index < 170; index++) messages.push({ role: "user", timestamp: index + 3, content: `Later request ${index}` });
+		window.dispatchEvent(new MessageEvent("message", { data: { type: "reset", conversationId: "hidden-evidence-new-conversation", messages, state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], runtimeEvents: [] } }));
+		flush();
+		const search = element<VscodeTextfield>(".find-input");
+		window.getSelection()?.removeAllRanges();
+		search.value = query;
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+		await updated();
+		check(element('.find-bar vscode-button[title="Render earlier messages so their matches can be shown"]').classList.contains("hidden"), "Raw payload must not offer an earlier match");
+		check(!document.querySelector("mark.find-hit"), "Raw payload must not be highlighted");
+	});
+	run("task launch keeps only briefs not available in its owned child disclosures", () => {
+		const call = { toolCallId: "task-brief-ownership", toolName: "task" };
+		const owned = { id: "TaskBriefOwned", status: "running", agent: "task", assignment: "Verify the first tenant." };
+		const missing = { id: "TaskBriefMissing", assignment: "Verify the second tenant." };
+		event({ type: "tool_execution_start", ...call, args: { tasks: [{ name: owned.id, task: owned.assignment }, { name: missing.id, task: missing.assignment }] } });
+		const launch = card(call.toolCallId);
+		const briefs = () => [...launch.querySelectorAll(".task-brief-text")].map(node => node.textContent);
+		event({ type: "subagent_progress", payload: { progress: { ...owned, ...missing }, parentToolCallId: "other-launch" } });
+		equal(briefs().join("|"), `${owned.assignment}|${missing.assignment}`, "Unrelated child's assignment cannot replace the launch brief");
+		event({ type: "subagent_progress", payload: { progress: owned, parentToolCallId: call.toolCallId } });
+		equal(briefs().join("|"), missing.assignment, "The owned child supplies only its own brief");
+		check(launch.querySelector(`.tool-agent-link[data-agent-target="${owned.id}"]`), "Launch must still point to the child brief");
+	});
+	run("visible owned assignment replaces its task start without losing diagnostics or launch navigation", () => {
+		const call = { toolCallId: "canonical-assignment", toolName: "task" };
+		const owned = owner();
+		const assignment = "Verify the connection labels.";
+		event({ type: "tool_execution_start", ...call, args: { name: owned.id, task: assignment } });
+		event({ type: "subagent_progress", payload: { parentToolCallId: call.toolCallId, detached: false, progress: { id: owned.id, status: "running", assignment, description: "Check the labels" } } });
+		owned.launch.open = true;
+		check(element(".sa-task", owned.launch).checkVisibility(), "Keep the assignment fallback before its actual prompt arrives");
+		const launch = card(call.toolCallId);
+		launch.open = true;
+		const launchLink = element<HTMLElement>(".tool-agent-link", launch);
+		const message = { role: "user", timestamp: ++sequence, content: [{ type: "text", text: `Complete assignment thoroughly:\n\n${assignment}` }] };
+		owned.raw({ type: "message_start", message });
+		owned.raw({ type: "message_end", message });
+		check(!owned.launch.checkVisibility(), "Matching prompt must replace the duplicate start row");
+		const prompt = element<HTMLElement>(owned.rows);
+		check(element(".msg.user .bubble", prompt).checkVisibility(), "Canonical owned user bubble is visible");
+		equal(document.querySelectorAll(owned.rows).length, 1, "Start and end receipts produce one prompt");
+		launchLink.click();
+		equal(document.activeElement, prompt, "Launch link must focus the visible assignment");
+		check(!launch.querySelector(".task-brief-text"), "Launch card must not restore its own duplicate brief");
+		owned.raw({ type: "goal_updated", goal: { id: "distinct-goal", objective: "Inspect stale labels", status: "active" } });
+		check(owned.launch.checkVisibility() && owned.launch.open && element(".sa-goal", owned.launch).checkVisibility(), "Distinct diagnostics restore the same disclosure and preserve its open state");
+		check(!element(".sa-task", owned.launch).checkVisibility() && element(".sa-desc", owned.launch).textContent === "Task details", "Diagnostics do not repeat the prompt or its description");
+		owned.raw({ type: "goal_updated", goal: null });
+		check(!owned.launch.checkVisibility(), "Clearing diagnostics leaves only the canonical prompt");
+		event({ type: "subagent_lifecycle", payload: { id: owned.id, status: "completed", result: { structuredOutput: { data: { finding: "Label verified" } } } } });
+		check(!owned.launch.checkVisibility(), "Hidden raw evidence does not make a duplicate start visible");
+		configureEvidence({ task: { showRawResultEvidence: true } });
+		check(element(".sa-result-evidence", owned.launch).checkVisibility(), "Opting into raw evidence restores access to it");
+		configureEvidence();
+		check(!owned.launch.checkVisibility(), "Disabling raw evidence restores the prompt-only view");
+		event({ type: "subagent_progress", payload: { parentAgentId: "ExplicitParent", parentToolCallId: "nested-launch", progress: { id: owned.id, status: "completed", assignment } } });
+		check(element(".sa-ancestry", owned.launch).checkVisibility(), "Explicit parent evidence keeps task details visible on its own");
+		equal(element(".sa-ancestry", owned.launch).textContent, "Parent agent: ExplicitParent · Launch call: nested-launch", "Retain the supplied nested launch relationship");
+	});
+	run("detached running task keeps compact details after its assignment and launch settle", () => {
+		const id = "DetachedAssignment";
+		const assignment = "Verify the detached worker retains its place.";
+		const call = { toolCallId: "detached-assignment", toolName: "task" };
+		const selector = `.transcript > .subagent[data-agent-id="${id}"]`;
+		const progress = { id, status: "running", assignment, description: "Keep this compact", durationMs: 0 };
+		event({ type: "tool_execution_start", ...call, args: { name: id, task: assignment } });
+		event({ type: "subagent_lifecycle", payload: { id, status: "started", agent: "task", parentToolCallId: call.toolCallId, detached: true } });
+		event({ type: "subagent_progress", payload: { progress } });
+		const start = element<HTMLDetailsElement>(selector);
+		const message = { role: "user", content: assignment };
+		event({ type: "subagent_event", payload: { id, event: { type: "message_end", messageId: "detached-prompt", message } } });
+		const prompt = element(`.transcript > .sa-entry[data-agent-id="${id}"]`);
+		check(start.checkVisibility() && !start.open, "The assignment must leave the running details visible and collapsed");
+		event({ type: "tool_execution_end", ...call, result: { content: "Started background task", details: { progress: [progress], async: { jobId: id, type: "task", state: "running" } } } });
+		equal(element(selector), start, "Finishing the launch call must keep the original child disclosure");
+		check(start.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING, "Task details must stay before the assignment");
+		check(start.checkVisibility() && !start.open, "Finishing the launch call must not hide or expand the running details");
+		toolStatus(start, "running", "Running");
+		equal(element(".sa-desc", start).textContent, "Task details", "The running summary must not repeat the description");
+		const duration = element(".tool-duration", start);
+		check(!duration.checkVisibility(), "A launch does not supply a measured child duration");
+		event({ type: "subagent_progress", payload: { progress: { ...progress, durationMs: 2_000 } } });
+		equal(duration.textContent, "2s", "Reported elapsed progress updates the inline duration");
+		check(duration.checkVisibility() && !start.open, "The elapsed slot is visible without opening the disclosure");
+		element(":scope > summary", start).click();
+		check(start.open && element(".sa-ancestry", start).checkVisibility(), "The compact row still opens to the received launch relationship");
+		check(!element(".sa-task", start).checkVisibility() && !card(call.toolCallId).querySelector(".task-brief-text"), "Only the owned prompt shows the assignment");
+		event({ type: "subagent_lifecycle", payload: { id, status: "completed" } });
+		check(!start.checkVisibility() && prompt.checkVisibility(), "Terminal status suppresses the duplicate details without removing the assignment");
+		event({ type: "subagent_progress", payload: { progress } });
+		check(!start.checkVisibility(), "Late running progress must not restore terminal assignment-only details");
+	});
+	run("only a visible initial owned prompt can replace the assignment fallback", () => {
+		const owned = owner();
+		const assignment = "Review retry behavior.";
+		event({ type: "subagent_progress", payload: { progress: { id: owned.id, status: "running", assignment } } });
+		owned.raw({ type: "message_end", messageId: "hidden-prompt", message: { role: "user", display: false, content: assignment } });
+		check(owned.launch.checkVisibility(), "A hidden prompt cannot replace the fallback");
+		owned.raw({ type: "message_end", messageId: "distinct-prompt", message: { role: "user", content: "Review retry behavior. Report any errors." } });
+		owned.raw({ type: "message_end", messageId: "later-prompt", message: { role: "user", content: assignment } });
+		check(owned.launch.checkVisibility(), "An unrelated initial prompt or later exact match cannot replace the fallback");
+	});
+	run("open Find keeps one assignment match through progress and prompt arrival without a launch card", async () => {
+		const owned = owner();
+		const assignment = "Locate the undispatched retry guard.";
+		const progress = { id: owned.id, status: "running", assignment, description: "Inspect retries" };
+		event({ type: "subagent_progress", payload: { detached: true, progress } });
+		owned.raw({ type: "message_end", messageId: "hidden-history", message: { role: "user", display: false, content: "Unrelated hidden prompt" } });
+		owned.raw({ type: "message_end", messageId: "steering-history", message: { role: "user", content: "Keep this concise", parentIrc: { from: "Parent", body: "Keep this concise" } } });
+		check(element(`${owned.rows} .parent-steering-card`).checkVisibility(), "Parent steering stays visible in its own card");
+		owned.launch.open = true;
+		const fallback = element(".sa-task", owned.launch);
+		check(fallback.checkVisibility() && fallback.textContent === assignment, "The fallback is visible before Find opens");
+		const search = element<VscodeTextfield>(".find-input");
+		window.getSelection()?.removeAllRanges();
+		search.value = assignment;
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+		await settle();
+		equal(element(".find-status").textContent, "1/1", "Find indexes the visible fallback once");
+		check(element(".sa-task mark.current", owned.launch).checkVisibility(), "Find reveals the assignment fallback");
+		event({ type: "subagent_progress", payload: { progress: { ...progress, toolCount: 1 } } });
+		equal(fallback.textContent, assignment, "Unchanged progress must not duplicate marked assignment text");
+		owned.raw({ type: "message_end", messageId: "canonical-unbound", message: { role: "user", content: assignment } });
+		await settle();
+		check(owned.launch.checkVisibility() && !fallback.checkVisibility(), "The first visible owned prompt replaces only the assignment text for a running detached task");
+		const ancestry = element(".sa-ancestry", owned.launch);
+		check(ancestry.checkVisibility() && ancestry.textContent === "Parent relationship unavailable", "Missing relationship evidence does not leave an empty disclosure");
+		equal(element(".find-status").textContent, "1/1", "Only the canonical assignment is searchable");
+		check(element(`${owned.rows} .msg.user mark.current`).checkVisibility(), "Open Find follows the match to its bubble without a launch card");
+		element<VscodeButton>('.find-bar vscode-button[aria-label="Close find"]').click();
+		search.value = "";
+	});
+	run("find opens earlier failed peer messages with evidence disabled", async () => {
+		const query = "Check the earlier peer send";
+		const toolCallId = "hidden-peer-send";
+		const messages: Data[] = [
+			{ role: "user", timestamp: 1, content: "Earlier request" },
+			{ role: "assistant", timestamp: 2, content: [{ type: "toolCall", id: toolCallId, name: "write", arguments: { path: "agent://Unavailable", content: query } }] },
+			{ role: "toolResult", timestamp: 3, toolCallId, toolName: "write", content: [{ type: "text", text: "Recipient was unavailable" }], isError: true },
+		];
+		for (let index = 0; index < 170; index++) messages.push({ role: "user", timestamp: index + 4, content: `Later request ${index}` });
+		window.dispatchEvent(new MessageEvent("message", { data: { type: "reset", conversationId: "hidden-peer-send-conversation", messages, state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], runtimeEvents: [] } })); flush();
+		check(!document.querySelector(`[data-tool-call-id="${toolCallId}"]`), "Earlier peer card must start unmounted");
+		const search = element<VscodeTextfield>(".find-input"); window.getSelection()?.removeAllRanges(); search.value = query;
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+		await settle();
+		const load = element<VscodeButton>('.find-bar vscode-button[title="Render earlier messages so their matches can be shown"]');
+		check(!load.classList.contains("hidden"), "Earlier peer content missing from Find");
+		load.click(); flush();
+		await settle();
+		const current = card(toolCallId);
+		check(current.open, "Find did not expand the owning card");
+		equal(element(".tool-message-body mark.current", current).textContent, query, "Find must reveal the attempted message");
+		equal(element(".tool-message-status", current).textContent, "Delivery failed", "Failed attempt must not read as delivered");
+	});
+	run("same-conversation root restart replaces in-flight content and clears stale activity", () => {
+		const conversationId = `restart-snapshot-${++sequence}`;
+		const messageId = `${conversationId}-live`;
+		const tool = { toolCallId: `${messageId}-pending`, toolName: "edit", args: { path: "draft.ts" } };
+		const history = assistant("Settled history");
+		const prefix = assistant("", [{ type: "text", text: "Starting obsolete output" }, { type: "thinking", thinking: "Obsolete work", summary: true }, { type: "toolCall", id: tool.toolCallId, name: tool.toolName, arguments: tool.args }]);
+		const base = { conversationId, messages: [history], state: { model: { provider: "test", id: "test" }, thinkingLevel: "medium", isStreaming: true }, changes: [], diffGeneration: 0, inlineDiffSources: [], presentation: { statuses: {}, widgets: {} }, subagents: [] };
+		function snapshot(message: Data, runningTools: Data[] = [], init = false): void {
+			const shared = { ...base, inflight: { messageId, message }, runningTools };
+			const data = init ? { ...shared, type: "init", meta: { id: conversationId, cwd: "/project", title: "Snapshot restart", status: "working", pid: 1, socket: "", createdAt: 0, updatedAt: 0, changedFiles: 0 }, commands: [], pendingUi: [], connected: true, home: "/home/test", queue: { tasks: [{ id: "queued-root", title: "Queued root work", status: "running", startedAt: 0 }], autoRun: true } } : { ...shared, type: "reset" };
+			window.dispatchEvent(new MessageEvent("message", { data }));
+			flush();
+		}
+		const working = ".transcript-activity .pilot-spinner > span:last-child";
+		const task = ".active-task-activity";
+		const preview = { type: "tool_stream_update", ...tool, update: { generation: 1, streaming: true, files: [{ path: "draft.ts", diff: "+1|Obsolete proposal" }] } };
+		snapshot(prefix, [{ ...tool, previewOnly: true, preview }], true);
+		equal(element(".tool-preview .dl.add .tx", card(tool.toolCallId)).textContent, "Obsolete proposal", "Initial snapshot restored the edit preview");
+		const rows = ".transcript > .msg.assistant:has(> .blocks)";
+		const [settled, live] = document.querySelectorAll(rows);
+		check(settled && live, "Expected settled and in-flight assistant rows");
+		equal(element(working).textContent, "Obsolete work...", "Initial snapshot restored its working summary");
+		equal(element(task).textContent, "Obsolete work", "Initial snapshot restored queued root thinking");
+		const restarted = { ...prefix, pilotStreamAttempt: 1, content: [{ type: "text", text: "Starting" }] };
+		snapshot(restarted);
+		check(document.querySelectorAll(rows)[0] === settled && document.querySelectorAll(rows)[1] === live, "Same-conversation refresh replaced existing rows");
+		equal(element(":scope > .blocks > .md > p", live).textContent, "Starting", "Refresh retained the abandoned prefix");
+		check(!document.querySelector(`[data-tool-call-id="${tool.toolCallId}"]`), "Refresh retained a preview-only running tool");
+		equal(element(working).textContent, "Working...", "Refresh kept the old working summary");
+		equal(element(task).textContent, "Working…", "Refresh kept the old queued root thinking");
+
+		const current = { ...restarted, content: [...restarted.content, { type: "thinking", thinking: "New work", summary: true }] };
+		event({ type: "message_update", messageId, message: current });
+		snapshot(prefix);
+		equal(element(working).textContent, "New work...", "A stale same-conversation snapshot regressed working activity");
+		equal(element(task).textContent, "New work", "A stale same-conversation snapshot regressed queued root activity");
+		event({ type: "message_update", messageId, message: { ...restarted, pilotStreamAttempt: 2, content: [] }, assistantMessageEvent: { type: "start" } });
+		equal(element(working).textContent, "Working...", "A live restart kept the previous attempt's working summary");
+		equal(element(task).textContent, "Working…", "A live restart kept the previous attempt's queued thinking");
+		event({ type: "session_settled" });
+	});
+	run("pinned strip recovers owned live task progress until authoritative evidence supersedes it", () => {
+		const conversationId = `pinned-fallback-${++sequence}`;
+		const meta = { id: conversationId, cwd: "/project", title: "Background task", status: "working", pid: 1, socket: "", createdAt: 0, updatedAt: 0, changedFiles: 0 };
+		const snapshot = { type: "init", conversationId, messages: [], state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], meta, commands: [], pendingUi: [], connected: true, home: "/home/test" };
+		const send = (data: Data): void => { window.dispatchEvent(new MessageEvent("message", { data })); flush(); };
+		const id = "FallbackWorker";
+		const call = { toolCallId: `${conversationId}-task`, toolName: "task" };
+		const task = { id, agent: "task", task: "Review the change" };
+		const result = (status: string, stage?: string, jobId = "owned-job", durationMs?: number) => ({ details: { async: { jobId, state: "running" }, progress: [{ ...task, status, stage, durationMs }] } });
+		const update = (stage: string, jobId?: string, durationMs?: number) => ({ type: "tool_execution_update", ...call, partialResult: result("running", stage, jobId, durationMs) });
+		send(snapshot);
+		const bar = element<HTMLDetailsElement>(".active-tasks");
+		event({ type: "tool_execution_end", ...call, result: result("pending") });
+		event(update("Wrong job", "other-job"));
+		event({ ...update("Wrong owner"), toolCallId: `${call.toolCallId}-other` });
+		event({ type: "subagent_event", payload: { id, event: { type: "agent_start" } } });
+		check(bar.hidden, "Pending work, another tool's progress or a bare child event opened the strip");
+
+		event(update("Reviewing"));
+		check(!bar.hidden, "Live owned progress did not show the strip without native lifecycle/progress");
+		equal(element(".active-task-count", bar).textContent, "1 running", "Fallback did not add exactly one running child");
+		const row = element(".active-task-list > li", bar);
+		equal(element(".active-task-name", row).textContent, id, "Fallback did not retain the child name");
+		equal(element(".active-task-brief", row).textContent, task.task, "Fallback did not retain its own task prompt");
+		equal(element(".active-task-activity", row).textContent, "Reviewing", "Fallback lost the reported stage");
+		const elapsed = element(".active-task-elapsed", row);
+		equal(elapsed.textContent, "—", "Fallback invented a total with no reported duration");
+		event(update("Reviewing", undefined, 0));
+		equal(elapsed.textContent, "—", "An initialized zero was treated as measured duration");
+		event({ type: "subagent_event", payload: { id, event: { type: "message_update", messageId: "fallback-thinking", message: assistant("", [{ type: "thinking", thinking: "Checking the changes" }]) } } });
+		event(update("Reporting", undefined, 4_000));
+		equal(element(".active-task-list > li", bar), row, "Repeated task updates replaced the pinned row");
+		equal(element(".active-task-activity", row).textContent, "Checking the changes", "Task progress erased native activity");
+		check(elapsed.textContent !== "—", "Fallback ignored a positive reported duration");
+
+		event({ type: "message_end", messageId: "fallback-delivery", message: { role: "custom", customType: "async-result", display: false, details: { jobs: [{ type: "task", jobId: "owned-job", agentId: id, status: "completed" }] } } });
+		check(bar.hidden && !row.isConnected, "Terminal delivery left a fallback-only row pinned");
+		event(update("Late progress"));
+		check(bar.hidden, "Tool progress reopened the delivered child");
+
+		event({ type: "subagent_lifecycle", payload: { id, status: "started", parentToolCallId: call.toolCallId } });
+		check(!bar.hidden, "A new native start did not reopen the child");
+		event({ type: "subagent_progress", payload: { progress: { ...task, status: "running", stage: "Native stage" } } });
+		event(update("Older tool stage"));
+		equal(element(".active-task-activity", bar).textContent, "Native stage", "Tool progress took precedence over native progress");
+		event({ type: "subagent_progress", payload: { id, registryInactive: true } });
+		event(update("Stale after registry removal"));
+		check(bar.hidden, "Tool progress reopened a registry-inactive child");
+
+		const recovery = (childId: string) => ({ type: "tool_execution_update", toolCallId: `${conversationId}-recovered`, toolName: "task", partialResult: { details: { progress: [{ ...task, id: childId, status: "running" }] } } });
+		event(recovery("ReconnectWorker"));
+		check(!bar.hidden, "Live progress did not establish the second fallback row");
+		send({ type: "connection", connected: false });
+		check(bar.hidden, "An inferred row stayed visible during connection loss");
+		send({ ...snapshot, runtimeEvents: [recovery("ReplayOnlyWorker")] });
+		check(bar.hidden, "A fallback row survived reconnect on replay-only evidence");
+	});
+	run("detached tool cards keep their first receipt among root and child rows on reconnect", () => {
+		const conversationId = `detached-order-${++sequence}`;
+		const placement = (transcriptIndex: number, receipt: number) => ({ transcriptIndex, receipt });
+		const detached = { toolCallId: `${conversationId}-detached`, toolName: "sample", pilotPlacement: placement(2, 3) };
+		const updated = { toolCallId: `${conversationId}-update`, toolName: "sample", pilotPlacement: placement(3, 5) };
+		const started = { toolCallId: `${conversationId}-start`, toolName: "sample", pilotPlacement: placement(3, 7) };
+		const attached = { toolCallId: `${conversationId}-attached`, toolName: "sample" };
+		const call = (tool: typeof attached) => ({ type: "toolCall", id: tool.toolCallId, name: tool.toolName, arguments: {} });
+		const first = { ...assistant("Root before tools"), messageId: `${conversationId}-first`, pilotPlacement: placement(1, 1) };
+		const last = { ...assistant("", [{ type: "text", text: "Root after preview" }, call(detached), call(attached)]), messageId: `${conversationId}-last`, pilotPlacement: placement(2, 4) };
+		const childId = "DetachedOrderWorker";
+		const child = (id: string, text: string, transcriptIndex: number, receipt: number) => ({ id: `message:assistant:${id}`, kind: "message", done: true, message: assistant(text), placement: placement(transcriptIndex, receipt) });
+		const firstChild = child("early", "Child before preview", 2, 2);
+		const lastChild = child("late", "Child after missed update", 3, 6);
+		const ownerFrame = (...entries: Array<typeof firstChild>) => ({ type: "subagent_progress", payload: { id: childId, transcriptIndex: 2, transcript: { raw: true, entries } } });
+		const rootUser = { role: "user", messageId: `${conversationId}-user`, content: "Order these tools" };
+		const meta = { id: conversationId, cwd: "/project", title: "Detached order", status: "working", pid: 1, socket: "", createdAt: 0, updatedAt: 0, changedFiles: 0 };
+		const snapshot = { type: "init", conversationId, messages: [rootUser, first], state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [ownerFrame(firstChild)], meta, commands: [], pendingUi: [], connected: true, home: "/home/test" };
+		const dispatch = (data: Data): void => { window.dispatchEvent(new MessageEvent("message", { data })); flush(); };
+		dispatch(snapshot);
+		event({ type: "tool_stream_update", ...detached, update: { delta: "First preview" } });
+		const original = card(detached.toolCallId);
+		original.open = true;
+		event({ type: "message_end", messageId: last.messageId, message: last });
+		event({ type: "tool_execution_start", ...attached, args: {} });
+		event(ownerFrame(lastChild));
+		const lastChildRow = () => element(`.transcript > [data-agent-id="${childId}"][data-entry-id="${lastChild.id}"]`);
+		const originalChild = lastChildRow();
+		const resumed = { ...snapshot, messages: [rootUser, first, last], subagents: [ownerFrame(firstChild, lastChild)],
+			runningTools: [{ ...updated, args: {}, partialResult: { content: "Update without a start" } }, { ...started, args: {} }],
+			runtimeEvents: [
+				{ type: "tool_execution_start", ...attached, args: {} },
+				{ type: "tool_execution_start", ...detached, args: {} },
+				{ type: "tool_execution_update", ...updated, partialResult: { content: "Update without a start" } },
+				{ type: "tool_execution_start", ...started, args: {} },
+				// Coalescing moved the later preview to the end of retained preview history.
+				{ type: "tool_stream_update", ...detached, update: { delta: "Later preview" } },
+				{ type: "tool_execution_end", ...detached, result: { content: "Detached terminal evidence" } },
+			],
+		};
+		function assertOrder(): void {
+			const root = (text: string) => [...document.querySelectorAll(".transcript > .msg.assistant > .blocks")]
+				.find(blocks => blocks.querySelector(".md p")?.textContent === text)?.parentElement;
+			const lastRoot = root("Root after preview");
+			const rows = [root("Root before tools"), element(`.transcript > [data-agent-id="${childId}"][data-entry-id="${firstChild.id}"]`),
+				card(detached.toolCallId).closest(".msg.assistant"), lastRoot, card(updated.toolCallId).closest(".msg.assistant"),
+				lastChildRow(), card(started.toolCallId).closest(".msg.assistant")];
+			for (let index = 1; index < rows.length; index++) {
+				const earlier = rows[index - 1];
+				const later = rows[index];
+				check(earlier && later && (earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING), `Mixed transcript order broke between rows ${index - 1} and ${index}`);
+			}
+			equal(card(attached.toolCallId).closest(".msg.assistant"), lastRoot, "The attached call must stay in its assistant message");
+			equal(document.querySelectorAll(`[data-tool-call-id="${detached.toolCallId}"]`).length, 1, "The detached call must not gain another copy");
+			equal(element(".tool-output", card(detached.toolCallId)).textContent, "Detached terminal evidence", "Detached terminal result survives ordinary runtime replay");
+		}
+		dispatch(resumed);
+		assertOrder();
+		check(card(detached.toolCallId) === original && original.open && lastChildRow() === originalChild, "Reconnect replaced existing rows or closed an open tool");
+		dispatch({ ...resumed, conversationId: `${conversationId}-cold` });
+		assertOrder();
+		check(card(detached.toolCallId) !== original, "Cold replay reused the previously mounted tool");
+	});
+	run("reconnecting to a retry preserves previews backed by missed executions", () => {
+		const conversationId = `missed-execution-${++sequence}`;
+		const messageId = `${conversationId}-live`;
+		const call = (name: string) => ({ toolCallId: `${messageId}-${name}`, toolName: "sample", args: { name } });
+		const running = call("running");
+		const retained = call("retained");
+		const canonical = call("canonical");
+		const abandoned = call("abandoned");
+		const calls = [running, retained, canonical, abandoned];
+		const messages = Array.from({ length: 70 }, (_, index) => ({ role: "user", timestamp: index + 1, content: `Prior request ${index}` }));
+		const meta = { id: conversationId, cwd: "/project", title: "Reconnect retry", status: "working", pid: 1, socket: "", createdAt: 0, updatedAt: 0, changedFiles: 0 };
+		const snapshot = { type: "init", conversationId, messages, state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], meta, commands: [], pendingUi: [], connected: true, home: "/home/test" };
+		const dispatch = (data: Data): void => { window.dispatchEvent(new MessageEvent("message", { data })); };
+		dispatch(snapshot);
+		flush();
+		const prefix = assistant("", [{ type: "text", text: "Abandoned output" }, ...calls.map(tool => ({ type: "toolCall", id: tool.toolCallId, name: tool.toolName, arguments: tool.args }))]);
+		event({ type: "message_update", messageId, message: prefix });
+		const originals = calls.map(tool => {
+			event({ type: "tool_stream_update", ...tool, update: { delta: `Preview for ${tool.args.name}` } });
+			const original = card(tool.toolCallId);
+			original.open = true;
+			original.dispatchEvent(new Event("toggle"));
+			return original;
+		});
+		dispatch({ type: "connection", connected: false });
+		const retry = { ...prefix, messageId, pilotStreamAttempt: 1, content: [{ type: "text", text: "Retry output" }] };
+		dispatch({ ...snapshot, messages: [...messages, retry, { role: "toolResult", ...canonical, content: "Canonical result" }],
+			runningTools: [running], runtimeEvents: [{ type: "tool_execution_end", ...retained, result: { content: "Retained result" } }] });
+		const notice = "After reconnect snapshot";
+		dispatch({ type: "notice", text: notice, level: "info" });
+		check(!element(".transcript").textContent?.includes(notice), "Newer work overtook the sliced reconnect snapshot");
+		flush();
+		for (const [index, tool] of [running, retained, canonical].entries()) {
+			const current = card(tool.toolCallId);
+			equal(current, originals[index], `Reconnect replaced the ${tool.args.name} tool card`);
+			check(current.open, "Reconnect closed an open card");
+			equal(element(".tool-preview:not(.hidden) .preview-content", current).textContent, `Preview for ${tool.args.name}`, "Reconnect discarded its previous preview");
+		}
+		check(!originals[3].isConnected && !document.querySelector(`[data-tool-call-id="${abandoned.toolCallId}"]`), "Reconnect failed to retract the unexecuted tool");
+		toolStatus(originals[0], "running", "Running");
+		equal(element(".tool-output", originals[1]).textContent, "Retained result", "Reconnect lost the retained terminal receipt");
+		equal(element(".tool-output", originals[2]).textContent, "Canonical result", "Reconnect lost the canonical terminal receipt");
+		check(element(".transcript").textContent?.includes(notice), "Queued work did not run after reconnect");
+	});
+	run("child restart retracts only that child's unexecuted tool previews", () => {
+		const child = owner();
+		const sibling = owner();
+		const messageId = `child-restart-${++sequence}`;
+		const inline = `${messageId}-inline`;
+		const abandoned = `${messageId}-abandoned`;
+		const executed = `${messageId}-executed`;
+		const row = (id: string) => `${child.rows}[data-entry-id="tool:${id}"]`;
+		const prefix = assistant("", [
+			{ type: "text", text: "Checking the discarded draft" },
+			{ type: "toolCall", id: inline, name: "edit", arguments: { path: "draft.ts" } },
+		]);
+		const preview = { type: "tool_stream_update", toolCallId: abandoned, toolName: "edit", pilotPreviewStream: { messageId, attempt: 0 }, update: { generation: 1, streaming: true, files: [{ path: "draft.ts", diff: "+1|Abandoned preview" }] } };
+		child.raw({ type: "message_update", messageId, message: prefix });
+		child.raw(preview);
+		sibling.raw(preview);
+		child.raw({ type: "tool_execution_start", toolCallId: executed, toolName: "read", args: { path: "evidence.ts" } });
+		const output = element(`${child.rows}[data-entry-id="message:assistant:${messageId}"]`);
+		const actualTool = element(row(executed));
+		element(row(inline));
+		element(row(abandoned));
+		child.raw({ type: "message_update", messageId, message: { ...prefix, content: [{ type: "text", text: "Checking" }], pilotStreamAttempt: 1 } });
+		equal(element(".blocks > .md > p", output).textContent, "Checking", "Restart replaces the child prefix in place");
+		check(!document.querySelector(row(inline)) && !document.querySelector(row(abandoned)), "Abandoned child previews remained visible");
+		check(actualTool.isConnected, "Restart retracted real child execution");
+		element(`${sibling.rows}[data-entry-id="tool:${abandoned}"]`);
+	});
+	run("mixed transcript window evicts rows and preserves paused reader state", async () => {
+		const dispatch = (data: Data) => window.dispatchEvent(new MessageEvent("message", { data }));
+		const rows = (start: number, count: number) => Array.from({ length: count }, (_, i) => {
+			const n = start + i;
+			return { role: "user", messageId: `window-${n}`, timestamp: 20_000 + n, content: `Window content ${n}. ${"Mixed height ".repeat(n % 6 * 11)}` };
+		});
+		const retainedTool = { type: "tool_execution_end", toolCallId: "window-tool", toolName: "bash", args: { command: "window tool" }, pilotPlacement: { transcriptIndex: 41, receipt: 1 }, result: { content: [{ type: "text", text: Array.from({ length: 50 }, (_, i) => `Evidence line ${i}`).join("\n") }] } };
+		const page = { generation: 61, watermark: 12, anchor: "fixture/61/40/0/40", before: null, after: null, offset: 40, rootCount: 160, messages: rows(40, 120), subagents: [], runtimeEvents: [retainedTool] };
+		const transcript = element(".transcript");
+		const follow = element<HTMLButtonElement>(".follow-output");
+		const mounted = () => transcript.querySelectorAll(":scope > [data-row-key]").length;
+		const nav = (key: string) => { transcript.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); flush(); };
+		const paint = Reflect.get(window, "testPaint") as (callback: FrameRequestCallback) => void;
+		const measure = async () => {
+			for (let i = 0; i < 2; i++) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				paint(() => resolve());
+				await promise;
+				flush();
+			}
+		};
+		transcript.style.cssText = "height: 320px; flex: 0 0 320px; inline-size: 390px;";
+		try {
+			dispatch({ type: "reset", conversationId, messages: [], state: null, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], transcriptPage: page });
+			flush();
+			await measure();
+			check(mounted() < 80 && transcript.textContent?.includes("Window content 159."), "Follow must mount only the mixed tail");
+			nav("Home");
+			const history = card("window-tool");
+			history.open = true;
+			history.dispatchEvent(new Event("toggle"));
+			const output = element<HTMLPreElement>(".out", history);
+			output.style.maxHeight = "48px";
+			output.scrollTop = 24;
+			check(output.scrollTop === 24, "Fixture output must scroll");
+			await measure();
+			for (let i = 0; i < 4; i++) {
+				nav("End"); await measure();
+				check(!history.isConnected && mounted() < 80, "History traversal must evict old tool DOM and keep bounded mounts");
+				nav("Home"); await measure();
+				check(card("window-tool").open, "Remounted evidence lost its disclosure");
+			}
+			check(card("window-tool") !== history && element(".out", card("window-tool")).scrollTop === 24, "Remounted evidence lost its scroll position");
+			nav("End"); await measure();
+			const firstUser = element<HTMLElement>(':scope > .msg.user[data-row-key]', transcript);
+			const nextKey = `root:window-${Number(firstUser.dataset.rowKey!.split('-').at(-1)) - 1}`;
+			check(!transcript.querySelector(`[data-row-key="${nextKey}"]`), "Keyboard target must start unmounted");
+			const restore = element<VscodeButton>('.msg-actions > vscode-button', firstUser);
+			await restore.updateComplete;
+			restore.focus({ preventScroll: true });
+			const tab = new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+			restore.dispatchEvent(tab);
+			await measure();
+			const focusedKey = document.activeElement?.closest('[data-row-key]')?.getAttribute('data-row-key');
+			check(tab.defaultPrevented && focusedKey === nextKey, `Shift+Tab did not mount and focus ${nextKey}; focused ${focusedKey ?? document.activeElement?.tagName}`);
+			element<VscodeTextarea>(".input").focus();
+			const anchor = element(`[data-row-key="${nextKey}"]`);
+			const anchorNumber = Number(nextKey.split('-').at(-1));
+			transcript.scrollTop += anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top + 5;
+			transcript.dispatchEvent(new Event("scroll"));
+			await measure();
+			const top = anchor.getBoundingClientRect().top;
+			for (const key of [`root:window-${anchorNumber - 1}`, `root:window-${anchorNumber + 1}`]) {
+				const neighbor = element(`[data-row-key="${key}"]`);
+				neighbor.style.minHeight = `${neighbor.offsetHeight + 85}px`;
+				await measure();
+				check(Math.abs(anchor.getBoundingClientRect().top - top) <= 1, `Resizing ${key} moved the paused anchor`);
+				neighbor.style.minHeight = "";
+				await measure();
+			}
+			const composer = element<VscodeTextarea>(".input");
+			composer.focus();
+			event({ type: "message_end", message: { role: "assistant", content: "New live tail" }, messageId: "window-live" });
+			await measure();
+			check(Math.abs(anchor.getBoundingClientRect().top - top) <= 1 && document.activeElement === composer, "Live append moved a paused anchor or composer focus");
+			follow.click(); flush(); await measure();
+			check(follow.ariaPressed === "true" && transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight <= 1, "Follow did not resume at tail");
+		} finally { transcript.removeAttribute("style"); }
+	});
+	const historySize = 1_500;
+	const pageSize = 100;
+	const token = (generation: number, row: number) => `regression/${generation}/${row}/0/${row + 1}`;
+	const marker = (row: number) => `Retained transcript evidence ${row}.`;
+	function pagedHistory(generation: number, offset: number) {
+		return {
+			generation, watermark: 0, offset, rootCount: historySize, anchor: token(generation, offset), supportsOldest: true,
+			before: offset ? token(generation, offset) : null,
+			after: offset + pageSize < historySize ? token(generation, offset + pageSize - 1) : null,
+			messages: Array.from({ length: pageSize }, (_, i) => ({ role: "user", messageId: `retained-${offset + i}`, content: marker(offset + i) })),
+			subagents: [], runtimeEvents: [],
+		};
+	}
+	function openPagedHistory(generation: number, offset: number, drain = true): void {
+		resetFixture({
+			type: "init", meta: { id: conversationId, cwd: "/project", title: "Transcript paging fixture", status: "idle", pid: 1, socket: "", createdAt: 0, updatedAt: 0, changedFiles: 0 },
+			commands: [], pendingUi: [], connected: true, home: "/home/test", queue: null, transcriptPage: pagedHistory(generation, offset),
+		}, drain);
+	}
+	function pageRequests(generation: number): Data[] {
+		return posted.filter(post => post.type === "requestTranscriptPage" && post.generation === generation);
+	}
+	function replyPage(request: Data, offset: number | null): void {
+		const generation = Number(request.generation);
+		const page = offset === null ? null : pagedHistory(generation, offset);
+		window.dispatchEvent(new MessageEvent("message", { data: { type: "transcriptPage", generation, requestId: request.requestId, page } }));
+		flush();
+	}
+	async function nextPaint(): Promise<void> {
+		const paint = Reflect.get(window, "testPaint") as (callback: FrameRequestCallback) => void;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		paint(() => resolve());
+		await promise;
+		flush();
+	}
+	async function observe<T>(what: string, read: () => T | undefined | false): Promise<T> {
+		for (let i = 0; i < 90; i++) {
+			const value = read();
+			if (value !== undefined && value !== false) return value;
+			await nextPaint();
+		}
+		throw new Error(`Did not observe ${what}`);
+	}
+	function firstVisible(transcript: HTMLElement): HTMLElement | undefined {
+		const viewport = transcript.getBoundingClientRect();
+		return [...transcript.querySelectorAll<HTMLElement>(":scope > .msg:not(.transcript-pinned)")].find(row => {
+			const bounds = row.getBoundingClientRect();
+			return bounds.bottom > viewport.top && bounds.top < viewport.bottom;
+		});
+	}
+	const atTail = (transcript: HTMLElement) => transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop <= 1;
+	const mountedRows = (transcript: HTMLElement) => transcript.querySelectorAll(":scope > [data-row-key]").length;
+
+	for (const input of ["header buttons", "Home and End keys"] as const) {
+		run(`${input} reach both real transcript endpoints without stepping through cursor pages`, async () => {
+			const transcript = element(".transcript");
+			const follow = element<HTMLButtonElement>('.header button[aria-label="Follow output"]');
+			const start = element<VscodeButton>('.header [aria-label="Jump to start"]');
+			const latest = element<VscodeButton>('.header [aria-label="Jump to latest"]');
+			const generation = input === "header buttons" ? 71 : 72;
+			check(start.parentElement === follow.parentElement && latest.parentElement === follow.parentElement, "Endpoint controls belong with Follow output");
+			const activate = (key: "Home" | "End", button: VscodeButton) => {
+				if (input === "header buttons") button.click();
+				else {
+					transcript.focus({ preventScroll: true });
+					equal(document.activeElement, transcript, "Transcript needs a keyboard focus target");
+					const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+					transcript.dispatchEvent(event);
+					check(event.defaultPrevented, `${key} was left to the browser's local scrolling`);
+				}
+				flush();
+			};
+			transcript.style.cssText = "height: 320px; flex: 0 0 320px; inline-size: 390px;";
+			try {
+				openPagedHistory(generation, historySize - pageSize);
+				await observe("initial follow at the latest evidence", () => follow.ariaPressed === "true" && atTail(transcript) && transcript.textContent?.includes(marker(historySize - 1)) === true);
+				for (const button of [start, latest]) {
+					await button.updateComplete;
+					check(button.checkVisibility() && button.tabIndex === 0 && button.role === "button" && !button.disabled && !button.closest('[aria-hidden="true"]'), "Endpoint must be a visible, keyboard-accessible button");
+					check(button.querySelector("svg") && !button.textContent?.trim(), "Endpoint control must be icon-only with an accessible name");
+				}
+				let offset = pageRequests(generation).length;
+				activate("End", latest);
+				equal(follow.ariaPressed, "true", "Jumping to the already visible tail must not disable Follow output");
+				check(!pageRequests(generation).slice(offset).some(request => request.before === null), "Jumping to a loaded endpoint requested it again");
+				offset = pageRequests(generation).length;
+				activate("Home", start);
+				const oldest = await observe("direct oldest request", () => pageRequests(generation).slice(offset).find(request => request.direction === "oldest"));
+				equal(oldest.before, null, "Start must not walk older cursors");
+				equal(pageRequests(generation).length - offset, 1, "Start must request a single page before reaching the endpoint");
+				replyPage(oldest, 0);
+				await observe("paused viewport showing the actual first evidence", () => follow.ariaPressed === "false" && firstVisible(transcript)?.textContent?.includes(marker(0)) === true);
+				check(mountedRows(transcript) < pageSize && !transcript.textContent?.includes(marker(historySize - 1)), "Jumping to start must not leave the full transcript mounted");
+				offset = pageRequests(generation).length;
+				activate("End", latest);
+				await observe("return to the already loaded tail while still paused", () => follow.ariaPressed === "false" && atTail(transcript) && transcript.textContent?.includes(marker(historySize - 1)) === true);
+				check(!pageRequests(generation).slice(offset).some(request => request.before === null), "Returning to known tail evidence must not request it again");
+				conversationId += "-paused";
+				resetFixture();
+				follow.click();
+				const pausedGeneration = generation + 10;
+				resetFixture({ transcriptPage: pagedHistory(pausedGeneration, 0) });
+				check(follow.ariaPressed === "false" && !transcript.textContent?.includes(marker(historySize - 1)), "The paused fixture must not load the tail before navigation");
+				offset = pageRequests(pausedGeneration).length;
+				activate("End", latest);
+				const tail = await observe("direct tail request", () => pageRequests(pausedGeneration).slice(offset).find(request => request.before === null && request.direction === undefined));
+				equal(pageRequests(pausedGeneration).length - offset, 1, "Latest must request only the tail, not intermediate pages");
+				replyPage(tail, historySize - pageSize);
+				await observe("actual latest evidence without turning on Follow output", () => follow.ariaPressed === "false" && atTail(transcript) && transcript.textContent?.includes(marker(historySize - 1)) === true);
+				check(mountedRows(transcript) < pageSize, "Jumping to latest mounted an unbounded number of rows");
+			} finally { transcript.removeAttribute("style"); }
+		});
+	}
+	run("idle tail prefetch warms a neighborhood, not the full retained history", async () => {
+		const generation = 77;
+		const transcript = element(".transcript");
+		const follow = element<HTMLButtonElement>(".follow-output");
+		const newest = historySize - pageSize;
+		transcript.style.cssText = "height: 320px; flex: 0 0 320px; inline-size: 390px;";
+		try {
+			openPagedHistory(generation, newest);
+			let served = 0;
+			for (let frame = 0; frame < 16; frame++) {
+				for (const request of pageRequests(generation).slice(served)) {
+					equal(request.before, token(generation, newest - served * pageSize), "An idle tail must warm contiguous earlier evidence");
+					check(request.direction === undefined && ++served <= 5, "Idle prefetch must stop before fetching the entire history");
+					replyPage(request, newest - served * pageSize);
+				}
+				await nextPaint();
+				check(follow.ariaPressed === "true" && atTail(transcript) && mountedRows(transcript) < pageSize, "Idle prefetch disturbed Follow output or mounted the warm buffer");
+			}
+			check(served >= 2 && pageRequests(generation).length === served, "Idle prefetch did not settle with several pages of nearby history ready");
+		} finally { transcript.removeAttribute("style"); }
+	});
+	run("cursor prefetch warms and refills the virtual transcript without moving the viewport", async () => {
+		const generation = 73;
+		const transcript = element(".transcript");
+		const follow = element<HTMLButtonElement>(".follow-output");
+		const newest = historySize - pageSize;
+		const warm = (cursor: number, newer = false) => observe(`${newer ? "newer" : "older"} prefetch at ${cursor}`, () =>
+			pageRequests(generation).find(request => request.before === token(generation, cursor) && request.direction === (newer ? "newer" : undefined)));
+		const scroll = (top: number) => {
+			transcript.scrollTop = top;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+		};
+		transcript.style.cssText = "height: 320px; flex: 0 0 320px; inline-size: 390px;";
+		try {
+			openPagedHistory(generation, newest, false);
+			for (let i = 0; i < 12 && !transcript.textContent?.includes(marker(historySize - 1)); i++) advanceFrame();
+			check(transcript.textContent?.includes(marker(historySize - 1)), "The initial tail page did not paint");
+			equal(pageRequests(generation).length, 0, "Cursor prefetch started before the initial tail was painted");
+			const older = await warm(newest);
+			check(follow.ariaPressed === "true" && atTail(transcript), "The initial tail is usable without waiting for prefetch replies");
+			follow.click();
+			flush();
+			const anchor = firstVisible(transcript);
+			check(anchor?.dataset.rowKey, "Expected a visible reader anchor");
+			const key = anchor.dataset.rowKey;
+			const top = anchor.getBoundingClientRect().top;
+			replyPage(older, newest - pageSize);
+			replyPage(await warm(newest - pageSize), newest - 2 * pageSize);
+			await nextPaint();
+			const restored = firstVisible(transcript);
+			check(restored?.dataset.rowKey === key && Math.abs(restored.getBoundingClientRect().top - top) <= 1, "Older prefetch moved the paused reader anchor");
+			check(mountedRows(transcript) < pageSize, "Merging warm pages mounted the entire loaded range");
+			const refill = await warm(newest - 2 * pageSize);
+			replyPage(refill, newest - 3 * pageSize);
+			scroll(transcript.clientHeight * 2);
+			await observe("scrolling into warmed older evidence before reaching the fallback", () => {
+				const row = Number(/evidence (\d+)\./.exec(firstVisible(transcript)?.textContent ?? "")?.[1]);
+				return row >= newest - 3 * pageSize && row < newest - 2 * pageSize && transcript.scrollTop > transcript.clientHeight;
+			});
+			const nearStart = firstVisible(transcript);
+			check(nearStart, "Missing reader anchor during older refill");
+			const startTop = nearStart.getBoundingClientRect().top;
+			replyPage(await warm(newest - 3 * pageSize), newest - 4 * pageSize);
+			await nextPaint();
+			check(firstVisible(transcript)?.dataset.rowKey === nearStart.dataset.rowKey && Math.abs(nearStart.getBoundingClientRect().top - startTop) <= 1, "Older refill shifted the viewport");
+
+			element<VscodeButton>('.header [aria-label="Jump to start"]').click();
+			const oldest = await observe("oldest request before newer prefetch", () => pageRequests(generation).find(request => request.direction === "oldest"));
+			replyPage(oldest, 0);
+			// A request issued by the previous scroll may still be in flight; finish it to unblock the new direction.
+			const pendingOlder = pageRequests(generation).find(request => request.before === token(generation, newest - 4 * pageSize));
+			if (pendingOlder) replyPage(pendingOlder, newest - 5 * pageSize);
+			const newer = await warm(pageSize - 1, true);
+			const first = firstVisible(transcript);
+			check(first && first.textContent?.includes(marker(0)), "Missing oldest evidence before newer prefetch");
+			const firstTop = first.getBoundingClientRect().top;
+			replyPage(newer, pageSize);
+			replyPage(await warm(2 * pageSize - 1, true), 2 * pageSize);
+			replyPage(await warm(3 * pageSize - 1, true), 3 * pageSize);
+			await nextPaint();
+			check(firstVisible(transcript)?.dataset.rowKey === first.dataset.rowKey && Math.abs(first.getBoundingClientRect().top - firstTop) <= 1, "Newer prefetch moved the paused reader anchor");
+			await observe("scrolling into warmed newer evidence without using the fallback button", () => {
+				if (/evidence 3\d\d\./.test(firstVisible(transcript)?.textContent ?? "")) return true;
+				scroll(transcript.scrollTop + transcript.clientHeight * 1.5);
+				return false;
+			});
+			const nearEnd = firstVisible(transcript);
+			check(nearEnd, "Missing reader anchor during newer refill");
+			const endTop = nearEnd.getBoundingClientRect().top;
+			replyPage(await warm(4 * pageSize - 1, true), 4 * pageSize);
+			await nextPaint();
+			check(firstVisible(transcript)?.dataset.rowKey === nearEnd.dataset.rowKey && Math.abs(nearEnd.getBoundingClientRect().top - endTop) <= 1, "Newer refill shifted the viewport");
+			check(mountedRows(transcript) < pageSize, "Traversing both directions mounted the whole buffered range");
+			const stale = await warm(5 * pageSize - 1, true);
+			conversationId += "-replacement";
+			resetFixture({ messages: [{ role: "user", messageId: "replacement", content: "Replacement transcript." }] });
+			const replacementHeight = transcript.scrollHeight;
+			replyPage(stale, 5 * pageSize);
+			check(transcript.textContent?.includes("Replacement transcript.") && transcript.scrollHeight === replacementHeight, "A pending prefetch page crossed a conversation reset");
+		} finally { transcript.removeAttribute("style"); }
+	});
+	run("Find searches retained evidence beyond the warmed cursor range without mounting it", async () => {
+		const generation = 74;
+		const transcript = element(".transcript");
+		const search = element<VscodeTextfield>(".find-input");
+		const saved = search.value;
+		const replies = new Set<unknown>();
+		const match = marker(43);
+		const fallback = '.find-bar [title="Render earlier messages so their matches can be shown"]';
+		const answerPages = () => {
+			for (const request of pageRequests(generation)) {
+				if (typeof request.before !== "string" || replies.has(request.requestId)) continue;
+				replies.add(request.requestId);
+				replyPage(request, Number(request.before.split("/")[2]) - pageSize);
+			}
+		};
+		transcript.style.cssText = "height: 320px; flex: 0 0 320px; inline-size: 390px;";
+		try {
+			openPagedHistory(generation, historySize - pageSize);
+			search.value = match;
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			await observe("Find identifies a match outside the loaded transcript", () => {
+				answerPages();
+				return element(".find-status").textContent === "Matches in earlier messages";
+			});
+			check(pageRequests(generation).some(request => request.before === token(generation, pageSize)), "Find must walk cursors to the oldest evidence even when that page is not warmed");
+			check(element(fallback).checkVisibility() && !transcript.textContent?.includes(match) && mountedRows(transcript) < pageSize, "Find mounted the retained match before it was revealed");
+			const earlier = element<HTMLButtonElement>(fallback);
+			for (let i = 0; i < historySize / pageSize && earlier.checkVisibility(); i++) {
+				earlier.click();
+				await observe("Find reveals the next page of matching history", () => {
+					answerPages();
+					return !earlier.disabled && !/^(Searching|Showing)/.test(element(".find-status").textContent ?? "");
+				});
+			}
+			check(transcript.querySelector("mark.current")?.textContent === match && mountedRows(transcript) < pageSize, "Find could not reveal and select the deferred match within the DOM bound");
+		} finally {
+			element('.find-bar [aria-label="Close find"]').click();
+			search.value = saved;
+			transcript.removeAttribute("style");
+		}
+	});
+	for (const newer of [false, true]) {
+		run(`the ${newer ? "later" : "earlier"}-page fallback can retry an unavailable warm cursor`, async () => {
+			const generation = newer ? 76 : 75;
+			const offset = newer ? 0 : historySize - pageSize;
+			const transcript = element(".transcript");
+			const follow = element<HTMLButtonElement>(".follow-output");
+			const cursor = token(generation, newer ? pageSize - 1 : offset);
+			const direction = newer ? "newer" : undefined;
+			const revealFallback = () => {
+				transcript.scrollTop = newer ? transcript.scrollHeight : 0;
+				transcript.dispatchEvent(new Event("scroll"));
+				flush();
+			};
+			transcript.style.cssText = "height: 320px; flex: 0 0 320px; inline-size: 390px;";
+			try {
+				if (newer) follow.click();
+				openPagedHistory(generation, offset);
+				const first = await observe("automatic cursor request", () => pageRequests(generation).find(request => request.before === cursor && request.direction === direction));
+				replyPage(first, null);
+				await nextPaint();
+				if (!newer) follow.click();
+				revealFallback();
+				const selector = newer ? ".transcript > .earlier-btn[data-row-key]" : ".transcript > .earlier-btn:not([data-row-key])";
+				const fallback = element<VscodeButton>(selector);
+				check(fallback.checkVisibility() && !fallback.disabled, "An unavailable transcript page must leave a usable fallback");
+				const previous = pageRequests(generation).length;
+				fallback.click();
+				const retry = await observe("fallback retries the same missing page", () => pageRequests(generation).slice(previous).find(request => request.before === cursor && request.direction === direction));
+				const adjacent = offset + (newer ? pageSize : -pageSize);
+				replyPage(retry, adjacent);
+				revealFallback();
+				await observe("retained evidence after retry", () => transcript.textContent?.includes(marker(newer ? adjacent + pageSize - 1 : adjacent)) === true);
+			} finally { transcript.removeAttribute("style"); }
+		});
+	}
+	run("production streaming renderer has no uncaught browser errors", () => {
+		const errors = Reflect.get(window, "testErrors") as string[];
+		equal(errors.length, 0, errors.join("; "));
+	});
+	await updated();
+	for (const { name, scenario } of cases) {
+		try {
+			// Cases share the production runtime, not an accumulated scroll position.
+			conversationId = `streaming-scenario-${++sequence}`;
+			window.getSelection()?.removeAllRanges();
+			document.querySelector<HTMLElement>('.find-bar:not(.hidden) [aria-label="Close find"]')?.click();
+			element<VscodeTextfield>(".find-input").value = "";
+			resetFixture();
+			configureEvidence();
+			await scenario();
+			await updated();
+			results.push({ name });
+		} catch (error) {
+			results.push({ name, error: error instanceof Error ? error.stack : String(error) });
+		}
+	}
+	document.getElementById("test-result")!.textContent = JSON.stringify(results);
+	document.querySelector(".transcript")?.replaceChildren();
+}
+
+/** A small production-renderer surface retained only on explicit acceptance runs. */
+function visualFixture(fixture: TranscriptPresentationFixture): void {
+	const frames = Reflect.get(window, "testFrames") as Map<number, FrameRequestCallback>;
+	function event(ev: Record<string, unknown>): void {
+		window.dispatchEvent(new MessageEvent("message", { data: { type: "event", ev } }));
+		while (frames.size) { const callbacks = [...frames.values()]; frames.clear(); for (const callback of callbacks) callback(0); }
+	}
+	fixture.messages.forEach((message, index) => event({ type: "message_end", messageId: `visual-${index}`, message }));
+	for (const frame of fixture.subagents) event(frame);
+	for (let depth = 0; depth < 7; depth++) {
+		const id = `ExplicitDepth${depth}`;
+		event({ type: "subagent_lifecycle", payload: { id, status: "completed", ...(depth ? { parentAgentId: `ExplicitDepth${depth - 1}` } : {}), description: `Explicit relationship level ${depth}`, result: { output: "Flat readable width; explicit parent label retains actual ancestry." } } });
+	}
+	for (const agent of document.querySelectorAll<HTMLDetailsElement>(".subagent")) agent.open = true;
+	for (const tool of document.querySelectorAll<HTMLDetailsElement>(".tool")) tool.open = true;
+	for (const [name, value] of Object.entries({ "--vscode-font-family": "system-ui, sans-serif", "--vscode-font-size": "13px", "--vscode-editor-background": "#1e1e1e", "--vscode-foreground": "#dddddd", "--vscode-descriptionForeground": "#aaaaaa", "--vscode-textLink-foreground": "#58a6ff", "--vscode-button-background": "#0e639c", "--vscode-button-foreground": "#ffffff", "--vscode-errorForeground": "#f85149", "--vscode-focusBorder": "#58a6ff" })) document.documentElement.style.setProperty(name, value);
+	const theme = new URLSearchParams(location.search).get("theme");
+	if (theme === "light") {
+		document.documentElement.style.setProperty("--vscode-editor-background", "#ffffff");
+		document.documentElement.style.setProperty("--vscode-foreground", "#222222");
+		document.documentElement.style.setProperty("--vscode-descriptionForeground", "#555555");
+	}
+	if (new URLSearchParams(location.search).has("narrow")) {
+		const app = document.getElementById("app")!;
+		app.style.width = "340px"; app.style.maxWidth = "100%";
+	}
+	const controls = document.createElement("nav");
+	controls.setAttribute("aria-label", "Visual acceptance variants");
+	for (const [label, query] of [["Dark", ""], ["Light", "?theme=light"], ["Narrow dark", "?narrow=1"], ["Narrow light", "?theme=light&narrow=1"]]) {
+		const link = document.createElement("a"); link.href = `visual.html${query}`; link.textContent = label; link.style.marginRight = "16px"; controls.append(link);
+	}
+	document.body.prepend(controls);
+	document.getElementById("app")!.style.height = "calc(100vh - 32px)";
+	controls.style.height = "32px"; controls.style.padding = "6px 12px";
+	document.getElementById("test-result")?.remove();
+}
+
+test("production streaming and nested RpcAgentEvent browser coverage", async t => {
+	const executable = chromium();
+	const dir = process.env.PRESENTATION_BROWSER_DIR ? path.resolve(process.env.PRESENTATION_BROWSER_DIR) : fs.mkdtempSync(path.join(os.tmpdir(), "omp-streaming-browser-"));
+	fs.mkdirSync(dir, { recursive: true });
+	if (!process.env.PRESENTATION_BROWSER_DIR) t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
+	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
+	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
+	fs.writeFileSync(path.join(dir, "assertions.js"), [
+		`(${browserAssertions.toString()})(${JSON.stringify(rpcFrameNames)})`,
+		".catch(error => {",
+		'  document.getElementById("test-result").textContent = JSON.stringify([{ name: "browser fixture setup", error: error.stack ?? String(error) }]);',
+		"});",
+		"",
+	].join("\n"));
+	if (process.env.PRESENTATION_BROWSER_DIR) {
+		fs.writeFileSync(path.join(dir, "visual.js"), `(${visualFixture.toString()})(${JSON.stringify(representativeTranscriptFixture())})`);
+	}
+	const html = [
+		"<!doctype html>",
+		'<meta charset="utf-8">',
+		'<link rel="stylesheet" href="webview.css">',
+		'<div id="app"></div><pre id="test-result">PENDING</pre>',
+		"<script>",
+		"window.testErrors = []; window.testPosted = []; window.addEventListener('error', event => window.testErrors.push(event.message));",
+		"window.acquireVsCodeApi = () => ({ postMessage(message) { window.testPosted.push(message); }, getState() {}, setState() {} });",
+		"window.testFrames = new Map(); let frameId = 0;",
+		"window.testPaint = window.requestAnimationFrame.bind(window);",
+		"window.requestAnimationFrame = callback => { const id = ++frameId; window.testFrames.set(id, callback); return id; };",
+		"window.cancelAnimationFrame = id => window.testFrames.delete(id);",
+		"</script>",
+		'<script src="webview.js"></script>',
+		'<script src="assertions.js"></script>',
+		"",
+	].join("\n");
+	const file = path.join(dir, "index.html");
+	fs.writeFileSync(file, html);
+	if (process.env.PRESENTATION_BROWSER_DIR) fs.writeFileSync(path.join(dir, "visual.html"), html.replace('src="assertions.js"', 'src="visual.js"'));
+	const resultText = await readBrowserResult(executable, pathToFileURL(file).href, path.join(dir, "profile"), "#test-result");
+	const results = JSON.parse(resultText) as { name: string; error?: string }[];
+	assert.ok(results.length > 0, "Browser must report runnable named cases");
+	for (const result of results) await t.test(result.name, () => assert.equal(result.error, undefined, result.error));
+});

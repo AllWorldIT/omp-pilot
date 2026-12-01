@@ -1,0 +1,1643 @@
+// Copyright 2026, AllWorldIT
+// SPDX-License-Identifier: MIT
+
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
+import * as vscode from "vscode";
+import { INLINE_DIFF_TEXT_LIMIT, inlineDiffTexts } from "../shared/diff";
+import { parseModels, resolveModelSelector } from "../shared/models";
+import { archivedTranscriptPath, locateTranscript } from "../shared/omp-paths";
+import { planCommandProblem } from "../shared/native-policy";
+import { PLAN_PROMPT_PREFIX, permissionModeInArgs, permissionModeOf } from "../shared/permissions";
+import type { ChatTranscriptPage, FileChange, HostToClient, OmpFrame, SessionMeta, TaskQueue } from "../shared/protocol";
+import { DIALOG_METHODS, EMPTY_BLOB, blobPath, sessionDir } from "../shared/protocol";
+import { loadRecordedSubagents } from "../shared/recorded-subagents";
+import { newSessionLaunch, readFlags } from "../shared/session-config";
+import { parseConfigList, runOmp } from "../shared/session-discovery";
+import { type PromptSnippet, expandPlaceholders, matchSnippetCommand } from "../shared/snippets";
+import { TranscriptPageIndex } from "../shared/transcript-page";
+import { parseTranscriptLine, scanLines } from "../shared/transcript-files";
+import type { ChatSettingDefaults, ComposerContext, DiffsByPath, FileAttachment, FromWebview, ImageAttachment, InlineDiffSource, ModelOption, PanelCommand, SlashCommand, SlimState, ToolEvidenceSettings, ToWebview, TranscriptReceipt, WebviewEventBatch } from "../shared/webview";
+import { modelDefaultThinkingLevel, THINKING_LEVELS } from "../shared/thinking";
+import { expandContextMentions, placeholderValues } from "./chat-context";
+import type { HostClient } from "./client";
+import { type DialogSurface, type SessionConnection } from "./dialogs";
+import { LifecycleLog } from "./lifecycle-log";
+import { boundedString, integer, messageId, messageRecord, parseFromWebview, WEBVIEW_LIMITS } from "../shared/webview-message";
+import { prepareDirtyContext } from "./dirty-context";
+import { Checkpoints } from "./checkpoints";
+import { type CommandContext, LOCAL_COMMANDS, handleComposerInput, runSessionAction } from "./commands";
+import { readLauncherSettings, setSessionPermissionMode } from "../shared/launch";
+import { parseTaskInput } from "./tasks";
+import { chatSymbolInfo, openChatSymbol } from "./bridge";
+import { type SnapshotProvider, openFile, openTextDiff, openToolDiff } from "./diff";
+import { openLink } from "./links";
+import { pickSessionFiles } from "./file-picker";
+import { canReplacePanelMessage } from "./panel-outbox";
+import type { SessionManager } from "./sessions";
+import { resolveOmpPath } from "./sessions";
+import { loadSnippets, promptsDir, snippetCommands } from "./prompt-snippets";
+import { slimFrame, slimMessage, slimRunningTool } from "./slim";
+import { chatPage } from "./views/chat-page";
+
+const STARRED_MODELS_KEY = "ompPilot.starredModels";
+
+export const VIEW_TYPE = "ompPilot.chat";
+
+/** Where a chat renders: an editor tab or the side bar view. */
+export interface ChatSurface {
+	readonly webview: vscode.Webview;
+	readonly visible: boolean;
+	/** Editor column of the chat (undefined in the side bar: files open in the active column). */
+	readonly viewColumn: vscode.ViewColumn | undefined;
+	title: string;
+	reveal(): void;
+	readonly onDidDispose: vscode.Event<void>;
+	readonly onDidChangeVisibility: vscode.Event<unknown>;
+	/** Called when the controller is done: editor tabs close, the side bar view stays. */
+	release(): void;
+	/** Per-session chrome: tab icon (editor tabs) or a header mark (side bar). */
+	decorate(d: ChatDecoration | undefined): void;
+}
+
+/** Session chrome supplied by a feature module (Organize: the session's color). */
+export interface ChatDecoration {
+	/** Editor tab icon. */
+	icon?: vscode.Uri;
+	/** Short prefix of the side bar header (e.g. a colored emoji dot). */
+	mark?: string;
+}
+
+let chatDecorator: (sessionId: string) => ChatDecoration | undefined = () => undefined;
+const decorationEmitter = new vscode.EventEmitter<void>();
+
+/** Installs the decoration source of all chats; call again (same function is fine) when its answers change. */
+export function setChatDecorator(fn: (sessionId: string) => ChatDecoration | undefined): void {
+	chatDecorator = fn;
+	decorationEmitter.fire();
+}
+
+export function panelSurface(panel: vscode.WebviewPanel, icon: vscode.Uri): ChatSurface {
+	panel.iconPath = icon;
+	let shown = icon.toString();
+	return {
+		get webview() {
+			return panel.webview;
+		},
+		get visible() {
+			return panel.visible;
+		},
+		get viewColumn() {
+			return panel.viewColumn;
+		},
+		get title() {
+			return panel.title;
+		},
+		set title(t: string) {
+			panel.title = t;
+		},
+		reveal: () => panel.reveal(undefined, false),
+		onDidDispose: panel.onDidDispose,
+		onDidChangeVisibility: panel.onDidChangeViewState,
+		release: () => panel.dispose(),
+		decorate: d => {
+			const next = d?.icon ?? icon;
+			if (next.toString() === shown) return;
+			shown = next.toString();
+			panel.iconPath = next;
+		},
+	};
+}
+
+export function viewSurface(view: vscode.WebviewView, release: () => void): ChatSurface {
+	let base = "";
+	let mark = "";
+	return {
+		get webview() {
+			return view.webview;
+		},
+		get visible() {
+			return view.visible;
+		},
+		viewColumn: undefined,
+		get title() {
+			return base;
+		},
+		set title(t: string) {
+			base = t;
+			view.description = mark + t;
+		},
+		reveal: () => view.show(false),
+		onDidDispose: view.onDidDispose,
+		onDidChangeVisibility: view.onDidChangeVisibility,
+		release,
+		decorate: d => {
+			const next = d?.mark ? `${d.mark} ` : "";
+			if (next === mark) return;
+			mark = next;
+			view.description = mark + base;
+		},
+	};
+}
+
+const IMAGE_MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
+
+function rec(v: unknown): Record<string, unknown> | undefined {
+	// JSON objects from omp frames; arrays/primitives excluded.
+	return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+}
+
+/** Disk is only a source for an explicitly stopped, read-only session. */
+async function readTranscript(file: string | undefined): Promise<unknown[]> {
+	if (!file) return [];
+	const messages: unknown[] = [];
+	const read = (candidate: string) => scanLines(candidate, 0, line => {
+		const entry = parseTranscriptLine(line);
+		if (entry?.type === "message" && entry.message) messages.push(entry.message);
+	});
+	try {
+		await read(file);
+	} catch {
+		const archived = archivedTranscriptPath(file);
+		if (!messages.length && archived) await read(archived).catch(() => {});
+	}
+	return messages;
+}
+
+const INLINE_FILES = 12;
+const INLINE_QUEUE = 32;
+const WEBVIEW_EVENT_BATCH = 512;
+type DiffRequest = Extract<FromWebview, { type: "requestDiff" }>;
+type TranscriptPageRequest = Extract<FromWebview, { type: "requestTranscriptPage" }>;
+type EditText = { path: string; oldText: string; newText: string };
+
+function mergeCommands(server: SlashCommand[], snippets: PromptSnippet[]): SlashCommand[] {
+	const available = server.filter(c => c.name.toLowerCase() !== "export");
+	const names = new Set(available.map(c => c.name));
+	return [...available, ...LOCAL_COMMANDS.filter(c => !names.has(c.name)), ...snippetCommands(snippets)];
+}
+
+export class ChatPanel implements vscode.Disposable {
+	private static filePicker: { panel: ChatPanel; source: vscode.CancellationTokenSource } | undefined;
+	private get client(): HostClient | undefined { return this.connection.client; }
+	private readonly dialogSurface: DialogSurface;
+	private readonly subs: vscode.Disposable[] = [];
+	private webviewReady = false;
+	private followOutputId: string | undefined;
+	private get snapshot(): Extract<HostToClient, { t: "snapshot" }> | undefined { return this.connection.mirror.current; }
+	private state: SlimState | null = null;
+	private serverCommands: SlashCommand[] = [];
+	private settingDefaults: ChatSettingDefaults = {};
+	private settingDefaultsCwd: string | undefined;
+	private settingDefaultsLoad: Promise<void> | undefined;
+	private settingDefaultsRefreshPending = false;
+	/** Prompt snippets offered as `/p:<name>` (settings + the session folder's .omp/prompts). */
+	private snippets: PromptSnippet[] = [];
+	private changes: FileChange[] = [];
+	private readonly pickedAttachments = new Set<string>();
+	/** Full edit details (with oldText/newText) by toolCallId, for diffs of history the host did not snapshot. */
+	private readonly editTexts = new Map<string, EditText[]>();
+	private readonly changesByTool = new Map<string, FileChange>();
+	private readonly inlineDiffSources = new Map<string, InlineDiffSource>();
+	private readonly diffQueue = new Map<string, DiffRequest>();
+	private activeDiff: DiffRequest | undefined;
+	private diffGeneration = 0;
+	private diffRevision = 0;
+	private authoritativeTranscript = false;
+	private stoppedRestore: object | undefined;
+	private stoppedTranscript: TranscriptPageIndex | undefined;
+	private transcriptGeneration = 0;
+	private scaleGeneration = 0;
+	private scaleConversation: string | undefined;
+	private hostTranscriptGeneration: number | undefined;
+	private transcriptAnchor: string | undefined;
+	private pendingTranscriptHead: object | undefined;
+	private outbox: (ToWebview | undefined)[] = [];
+	private outboxIndex = 0;
+	/** Notices to show once the host replaces the transcript (fork / new / switch). */
+	private readonly afterReset: ToWebview[] = [];
+	private resetGeneration = 0;
+	private composerGeneration = 0;
+	private modelOptionsGeneration = 0;
+	private modelChangeGeneration = 0;
+	private modelChange: Promise<void> = Promise.resolve();
+	private modelStateGeneration = 0;
+	private flushTimer: NodeJS.Timeout | undefined;
+	private disposed = false;
+	private lastClient: HostClient | undefined;
+	private lastStatus: SessionMeta["status"] | undefined;
+	private readonly lifecycle: LifecycleLog;
+	private eventReceipt = 0;
+	private pendingEventBatch: { receipt: number; logged: boolean; postedAt?: number; receivedAt?: number; appliedAt?: number } | undefined;
+	private readonly scaleSurface = {
+		visible: () => this.surface.visible,
+		stats: () => {
+			const batch = this.pendingEventBatch;
+			const now = Date.now();
+			const age = (at: number | undefined) => at === undefined ? undefined : Math.max(0, now - at);
+			return { generation: this.scaleGeneration, outboxDepth: this.outbox.length - this.outboxIndex,
+				inFlightBatches: Number(!!batch), pendingBatchReceipt: batch?.receipt,
+				pendingBatchPostedMs: age(batch?.postedAt), pendingBatchReceivedMs: age(batch?.receivedAt),
+				pendingBatchAppliedMs: age(batch?.appliedAt), editEntries: this.editTexts.size,
+				diffEntries: this.inlineDiffSources.size, pendingDiffs: this.diffQueue.size,
+				pageEntries: this.stoppedTranscript?.rowCount, outboxSlots: this.outbox.length,
+				changeEntries: this.changesByTool.size, pickedAttachments: this.pickedAttachments.size,
+				afterReset: this.afterReset.length, activeDiffs: Number(this.activeDiff !== undefined),
+				pendingTranscriptHead: Number(this.pendingTranscriptHead !== undefined),
+				serverCommands: this.serverCommands.length, promptSnippets: this.snippets.length,
+			};
+		},
+		request: (id: number) => this.webviewReady ? this.postDiagnostic({ type: "scaleSample", id }) : Promise.resolve(false),
+	};
+	private readonly disposeEmitter = new vscode.EventEmitter<void>();
+	readonly onDidDispose = this.disposeEmitter.event;
+	private readonly checkpoints: Checkpoints;
+
+	constructor(
+		readonly sessionId: string,
+		readonly surface: ChatSurface,
+		private readonly sessions: SessionManager,
+		private readonly snapshots: SnapshotProvider,
+		private readonly extensionUri: vscode.Uri,
+		private readonly globalState: vscode.Memento,
+		private readonly connection: SessionConnection,
+		pilotLog: vscode.LogOutputChannel,
+	) {
+		this.lifecycle = new LifecycleLog(pilotLog, sessionId, "chat");
+		surface.webview.options = {
+			enableScripts: true,
+			localResourceRoots: [vscode.Uri.joinPath(extensionUri, "out"), vscode.Uri.joinPath(extensionUri, "docs", "images")],
+		};
+		this.dialogSurface = {
+			available: () => !this.disposed && this.webviewReady && this.surface.visible,
+			assign: requests => this.post({ type: "dialogs", requests }),
+		};
+		const panel = this;
+		this.checkpoints = new Checkpoints({
+			sessionId,
+			get client() {
+				return panel.client;
+			},
+			get filesDisabled() { return panel.meta?.reviewRestore === true; },
+			get state() {
+				return panel.state;
+			},
+			get changes() {
+				return panel.changes;
+			},
+			get resetGeneration() {
+				return panel.resetGeneration;
+			},
+			transcript: () => this.transcriptMessages(),
+			findUserEntry: text => this.findUserEntry(text),
+			insertText: text => this.insertText(text),
+			post: msg => this.post(msg),
+			postAfterReset: (msg, generation) => {
+				if (generation !== undefined && this.resetGeneration > generation) this.post(msg);
+				else this.afterReset.push(msg);
+			},
+		});
+		surface.webview.html = chatPage(surface.webview, extensionUri);
+		this.subs.push(
+			surface.webview.onDidReceiveMessage((raw: unknown) => {
+				try {
+					const message = parseFromWebview(raw);
+					if (message) void this.onWebviewMessage(message).catch(error => this.post({ type: "error", message: `Action failed: ${error instanceof Error ? error.message : String(error)}` }));
+					else if (messageRecord(raw) && (raw.type === "prompt" || raw.type === "abort") && integer(raw.requestId)) this.post({ type: raw.type === "prompt" ? "promptResult" : "abortResult", requestId: raw.requestId, accepted: false, message: "Invalid action payload; draft and attachments were not sent." });
+					else if (messageRecord(raw) && raw.type === "uiResponse" && messageRecord(raw.res) && messageId(raw.res.id)) {
+						this.post({ type: "uiRejected", id: raw.res.id, message: "Invalid or oversized dialog answer; review it and try again." });
+					}
+				} catch (error) { this.post({ type: "error", message: `Invalid action: ${error instanceof Error ? error.message : String(error)}` }); }
+			}),
+			pilotLog.onDidChangeLogLevel(() => { if (this.webviewReady) void this.postDiagnostic({ type: "eventDiagnostics", enabled: this.lifecycle.debugEnabled }); }),
+			surface.onDidChangeVisibility(() => {
+				if (surface.visible && this.webviewReady) {
+					this.connection.scale?.surfaceRevealed(this.scaleSurface);
+					void this.postDiagnostic({ type: "eventDiagnostics", enabled: this.lifecycle.debugEnabled });
+				}
+				this.connection.dialogs.refresh();
+			}),
+			surface.onDidDispose(() => this.dispose(false)),
+			sessions.onDidChange(() => this.onSessionsChanged()),
+			decorationEmitter.event(() => this.updateTitle()),
+			vscode.workspace.onDidChangeConfiguration(e => {
+				if (e.affectsConfiguration("ompPilot.chat.snippets")) this.reloadSnippets();
+				if (e.affectsConfiguration("ompPilot.chat.toolCardsCollapsed") || e.affectsConfiguration("ompPilot.chat.read") || e.affectsConfiguration("ompPilot.chat.evidence") || e.affectsConfiguration("ompPilot.sendWhileBusy")) this.postChatConfig();
+				if (e.affectsConfiguration("ompPilot.path") || e.affectsConfiguration("ompPilot.extraArgs")) this.refreshSettingDefaults();
+			}),
+		);
+		if (connection.scale) this.subs.push(connection.scale.register(this.scaleSurface));
+		const cwd = this.meta?.cwd;
+		if (cwd) {
+			const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(promptsDir(cwd)), "*.md"));
+			this.subs.push(watcher, watcher.onDidCreate(() => this.reloadSnippets()), watcher.onDidChange(() => this.reloadSnippets()), watcher.onDidDelete(() => this.reloadSnippets()));
+		}
+		this.updateTitle();
+		this.lastStatus = this.meta?.status;
+		const unregister = this.connection.dialogs.register(this.dialogSurface);
+		this.lastClient = this.client;
+		this.subs.push({ dispose: unregister }, connection.onMessage(message => this.onHostMessage(message)), connection.onConnection(connected => {
+			this.cancelFilePicker();
+			this.composerGeneration++;
+			this.postComposerContext();
+			this.post({ type: "connection", connected });
+			if (connected && this.webviewReady) this.refreshSettingDefaults();
+		}));
+	}
+
+	private starredModels(): string[] {
+		const v = this.globalState.get<unknown>(STARRED_MODELS_KEY);
+		return Array.isArray(v) ? v.filter((k): k is string => typeof k === "string") : [];
+	}
+
+	private async postModels(selection?: { provider: string; id: string }, changeGeneration = this.modelChangeGeneration): Promise<string[] | undefined> {
+		const client = this.client;
+		if (!client) return;
+		const generation = this.resetGeneration;
+		const modelGeneration = this.modelStateGeneration;
+		const request = ++this.modelOptionsGeneration;
+		const model = this.state?.model;
+		const [models, levels, state] = await Promise.all([client.rpc({ type: "get_available_models" }), client.rpc({ type: "get_available_thinking_levels" }), client.rpc({ type: "get_state" })]);
+		// Ordinary option refreshes must not cancel the selected model's compatibility check.
+		if (this.disposed || this.client !== client || this.resetGeneration !== generation || this.modelChangeGeneration !== changeGeneration || (!selection && (this.modelOptionsGeneration !== request || this.modelStateGeneration !== modelGeneration))) return;
+		const current = rec(state.data);
+		const selected = rec(current?.model);
+		const expected = selection ?? model;
+		if (!models.success || !levels.success || !state.success) {
+			this.post({ type: "models", models: [], levels: [], starred: this.starredModels() });
+			this.post({ type: "error", message: String(models.error ?? levels.error ?? state.error ?? "Could not refresh model thinking options.") });
+			return;
+		}
+		if (expected && (selected?.provider !== expected.provider || selected?.id !== expected.id)) {
+			if (selection) this.post({ type: "error", message: "Model changed before its thinking options could be refreshed." });
+			return;
+		}
+		const latestModel = this.state?.model;
+		if (latestModel && latestModel !== model && (latestModel.provider !== selected?.provider || latestModel.id !== selected?.id)) return;
+		const list = rec(models.data)?.models;
+		const catalogueModel = Array.isArray(list) ? list.map(rec).find(model => model?.provider === selected?.provider && model?.id === selected?.id) : undefined;
+		if (current) {
+			this.state = { ...this.state, ...(selected && typeof selected.provider === "string" && typeof selected.id === "string" ? { model: { provider: selected.provider, id: selected.id, name: typeof selected.name === "string" ? selected.name : undefined, reasoning: typeof selected.reasoning === "boolean" ? selected.reasoning : undefined, contextWindow: typeof selected.contextWindow === "number" ? selected.contextWindow : undefined, thinkingDefaultLevel: modelDefaultThinkingLevel(catalogueModel) } } : {}), effectiveThinkingLevel: typeof current.effectiveThinkingLevel === "string" ? current.effectiveThinkingLevel : typeof current.thinkingLevel === "string" ? current.thinkingLevel : undefined, resolvedThinkingLevel: typeof current.resolvedThinkingLevel === "string" ? current.resolvedThinkingLevel : undefined };
+			this.post({ type: "state", state: this.state });
+		}
+		const lv = rec(levels.data)?.levels;
+		const available = Array.isArray(lv) ? lv.filter((level): level is string => typeof level === "string" && THINKING_LEVELS.some(known => known === level)) : [];
+		this.post({
+			type: "models",
+			models: (Array.isArray(list) ? list : []).flatMap((raw): ModelOption[] => {
+				const model = rec(raw);
+				if (!model || typeof model.provider !== "string" || typeof model.id !== "string") return [];
+				return [{
+					provider: model.provider,
+					id: model.id,
+					name: typeof model.name === "string" ? model.name : undefined,
+					reasoning: typeof model.reasoning === "boolean" ? model.reasoning : undefined,
+					thinkingDefaultLevel: modelDefaultThinkingLevel(model),
+					input: Array.isArray(model.input) ? model.input.filter((value): value is string => typeof value === "string") : undefined,
+					contextWindow: model.contextWindow === null || (typeof model.contextWindow === "number" && Number.isFinite(model.contextWindow)) ? model.contextWindow : undefined,
+				}];
+			}),
+			levels: available,
+			model: this.state?.model,
+			starred: this.starredModels(),
+		});
+		return available;
+	}
+
+	/** omp's realtime voice (`live_start`): the microphone and speaker of the machine omp runs on. */
+	private async startVoice(): Promise<void> {
+		const client = this.client;
+		if (!client?.connected) {
+			this.post({ type: "notice", level: "warning", text: "Resume the session first: voice talks to the running omp." });
+			return;
+		}
+		if (vscode.env.remoteName) {
+			const ok = await vscode.window.showWarningMessage(
+				"Start voice on the remote machine?",
+				{ modal: true, detail: `omp runs on the ${vscode.env.remoteName} side, so voice uses that machine's microphone and speaker, which a server usually lacks. Voice works best in a local window.` },
+				"Start Anyway",
+			);
+			if (ok !== "Start Anyway") return;
+		}
+		const voice = vscode.workspace.getConfiguration("ompPilot").get<string>("voice.name");
+		const res = await client.rpc({ type: "live_start", ...(voice ? { voice } : {}) }, 60_000);
+		// Native voice failures and cancellations are already handled by the host.
+		if (res.success || res.voiceFailureReported === true || res.voiceStartCancelled === true || this.client !== client) return;
+		const error = String(res.error ?? "live_start failed");
+		// A retiring controller can reject a retry too; this reply does not prove it is listening.
+		if (/already active/i.test(error)) return;
+		const hint = /unknown command|unsupported/i.test(error)
+			? "This omp has no realtime voice: update it (OMP Pilot: Update omp)."
+			: /auth|login|credential|token|401|403/i.test(error)
+				? "Voice uses OpenAI's realtime model through a ChatGPT login: run /login and pick OpenAI (ChatGPT)."
+				: "";
+		this.post({ type: "notice", level: "error", text: `Voice could not start: ${error}${hint ? `\n${hint}` : ""}` });
+	}
+
+	get meta(): SessionMeta | undefined {
+		return this.sessions.get(this.sessionId);
+	}
+
+	get isVisible(): boolean {
+		return this.surface.visible;
+	}
+
+	reveal(): void {
+		this.surface.reveal();
+	}
+
+	followOutput(): void {
+		this.transcriptAnchor = undefined;
+		this.followOutputId = crypto.randomUUID();
+		if (this.webviewReady) this.post({ type: "followOutput", id: this.followOutputId });
+	}
+
+	/** Telemetry controls do not consume delivery credit or wait behind transcript work. */
+	private postDiagnostic(message: Extract<ToWebview, { type: "eventDiagnostics" | "scaleSample" }>): Thenable<boolean> {
+		return this.surface.webview.postMessage(message).then(accepted => accepted, () => false);
+	}
+
+	post(msg: ToWebview): void {
+		if (this.disposed || !this.webviewReady) {
+			if (msg.type === "event") this.lifecycle.dropEvent(this.disposed ? "panel-disposed" : "webview-not-ready", msg.ev);
+			return;
+		}
+		const last = this.outbox.length - 1;
+		if (canReplacePanelMessage(this.outbox[last], msg)) {
+			if (msg.type === "event") this.lifecycle.dropEvent("superseded-adjacent", msg.ev);
+			this.outbox[last] = msg;
+		}
+		else this.outbox.push(msg);
+		this.scheduleFlush(40);
+	}
+
+	private scheduleFlush(delay: number): void {
+		if (this.disposed || this.outboxIndex === this.outbox.length || this.pendingEventBatch) return;
+		this.flushTimer ??= setTimeout(() => this.flush(), delay);
+	}
+
+	private releaseEventBatch(receipt: number): typeof this.pendingEventBatch {
+		const batch = this.pendingEventBatch;
+		if (batch?.receipt !== receipt) return;
+		this.pendingEventBatch = undefined;
+		this.scheduleFlush(0);
+		return batch;
+	}
+
+	private flush(): void {
+		this.flushTimer = undefined;
+		const startedAt = this.connection.scale?.startTiming();
+		const post = (message: Exclude<ToWebview, { type: "event" }> | WebviewEventBatch, summary?: string) => {
+			const posted = this.surface.webview.postMessage(message);
+			const receipt = message.type === "events" ? message.receipt : undefined;
+			if (summary || receipt !== undefined) void posted.then(accepted => {
+				if (summary) this.lifecycle.write(`post=${accepted ? "accepted" : "not-delivered"} ${summary}`);
+				if (!accepted && receipt !== undefined && message.type === "events") {
+					this.releaseEventBatch(receipt);
+					this.lifecycle.drop(`webview-rejected batch=${receipt} count=${message.events.length}`);
+				}
+			}, () => {
+				if (summary) this.lifecycle.write(`post=failed ${summary}`);
+				if (receipt !== undefined && message.type === "events") {
+					this.releaseEventBatch(receipt);
+					this.lifecycle.drop(`webview-post-failed batch=${receipt} count=${message.events.length}`);
+				}
+			});
+		};
+		let events: OmpFrame[] | undefined;
+		let transcriptReceipts: (TranscriptReceipt | null)[] | undefined;
+		let samples: string[] | undefined;
+		const flushEvents = () => {
+			if (!events) return;
+			const receipt = ++this.eventReceipt;
+			const logged = !!samples || this.lifecycle.debugEnabled;
+			const batchSummary = logged ? this.lifecycle.batch(receipt, events) : undefined;
+			const postedAt = this.lifecycle.debugEnabled ? Date.now() : undefined;
+			this.pendingEventBatch = { receipt, logged, postedAt };
+			post({ type: "events", events, receipt, transcriptReceipts,
+				...(postedAt !== undefined ? { scalePostedAt: postedAt } : {}),
+			}, samples && `${batchSummary} ${samples.join("; ")}`);
+			events = undefined;
+			transcriptReceipts = undefined;
+			samples = undefined;
+		};
+		while (this.outboxIndex < this.outbox.length && !this.pendingEventBatch) {
+			const m = this.outbox[this.outboxIndex]!;
+			// A control boundary belongs after the preceding batch has been applied.
+			if (m.type !== "event" && events) break;
+			this.outbox[this.outboxIndex++] = undefined;
+			if (m.type === "followOutput" && m.id !== this.followOutputId) continue;
+			if (m.type !== "event") {
+				let summary: string | undefined;
+				switch (m.type) {
+					case "connection": summary = `connected=${m.connected}`; break;
+					case "meta": summary = this.lifecycle.meta(m.meta); break;
+					case "state": summary = this.lifecycle.state(m.state); break;
+					case "init":
+					case "reset":
+						this.lifecycle.resetSampling();
+						summary = `${m.type} subagents=${m.transcriptPage?.subagents.length ?? m.subagents.length}`;
+						break;
+				}
+				post(m, summary);
+				continue;
+			}
+			const ev = slimFrame(m.ev);
+			if (ev) {
+				(events ??= []).push(ev);
+				if (m.transcriptReceipt && !transcriptReceipts) transcriptReceipts = Array(events.length - 1).fill(null);
+				transcriptReceipts?.push(m.transcriptReceipt ?? null);
+				const summary = this.lifecycle.event(ev);
+				if (summary) (samples ??= []).push(summary);
+				if (events.length === WEBVIEW_EVENT_BATCH) flushEvents();
+			} else this.lifecycle.dropEvent("no-webview-projection", m.ev);
+		}
+		if (this.outboxIndex === this.outbox.length) {
+			this.outbox = [];
+			this.outboxIndex = 0;
+		} else if (this.outboxIndex > 16_384 && this.outboxIndex * 2 >= this.outbox.length) {
+			this.outbox = this.outbox.slice(this.outboxIndex);
+			this.outboxIndex = 0;
+		}
+		flushEvents();
+		this.connection.scale?.finishTiming("panelFlush", startedAt);
+	}
+
+	private postComposerContext(): void {
+		this.post({ type: "composerContext", context: { sessionId: this.sessionId, generation: this.composerGeneration } });
+	}
+
+	/** Identifies the panel before the host transcript exists, without replacing browser state. */
+	private bootstrap(meta: SessionMeta): void {
+		this.postComposerContext();
+		this.postChatConfig();
+		this.post({ type: "bootstrap", meta, connected: meta.status !== "stopped" && !!this.client?.connected, home: os.homedir(), commands: mergeCommands(this.serverCommands, this.snippets) });
+	}
+
+	private onSessionsChanged(): void {
+		if (this.disposed) return;
+		const meta = this.meta;
+		if (!meta) return;
+		this.updateTitle();
+		const previous = this.lastStatus;
+		this.lastStatus = meta.status;
+		const client = this.client;
+		const transportChanged = this.lastClient !== client;
+		this.lastClient = client;
+		if (meta.status === "stopped" && previous !== "stopped") {
+			this.post({ type: "connection", connected: false });
+			this.post({ type: "meta", meta });
+			this.pendingTranscriptHead = undefined;
+			this.authoritativeTranscript = false;
+			this.restoreStopped(meta);
+		} else if (meta.status !== "stopped" && (previous === "stopped" || transportChanged)) {
+			this.cancelFilePicker();
+			this.composerGeneration++;
+			this.stoppedRestore = undefined;
+			this.stoppedTranscript = undefined;
+			this.pendingTranscriptHead = undefined;
+			this.transcriptGeneration++;
+			this.hostTranscriptGeneration = undefined;
+			this.authoritativeTranscript = false;
+			this.bootstrap(meta);
+		} else if (previous === undefined) {
+			this.bootstrap(meta);
+		} else if (meta.status === "starting" && !this.snapshot) {
+			this.post({ type: "meta", meta });
+		}
+	}
+
+	private updateTitle(): void {
+		if (this.disposed) return;
+		const meta = this.meta;
+		if (!meta) return;
+		const mark = meta.status === "working" ? "● " : meta.status === "waiting" ? "◆ " : "";
+		this.surface.title = `${mark}${meta.title}`;
+		this.surface.decorate(chatDecorator(this.sessionId));
+	}
+
+	private reloadSnippets(): void {
+		this.snippets = loadSnippets(this.meta?.cwd);
+		this.post({ type: "commands", commands: mergeCommands(this.serverCommands, this.snippets) });
+	}
+
+	private postChatConfig(): void {
+		const chat = vscode.workspace.getConfiguration("ompPilot.chat");
+		this.post({
+			type: "chatConfig",
+			toolCardsCollapsed: chat.get<boolean>("toolCardsCollapsed", true),
+			sendWhileBusy: vscode.workspace.getConfiguration("ompPilot").get<string>("sendWhileBusy") === "followUp" ? "followUp" : "steer",
+			settingDefaults: this.settingDefaults,
+			readEvidence: {
+				showOriginalOutput: chat.get<boolean>("read.showOriginalOutput", false),
+				showCompleteArguments: chat.get<boolean>("read.showCompleteArguments", false),
+				showRawResultEvidence: chat.get<boolean>("read.showRawResultEvidence", false),
+			},
+			toolEvidence: chat.get<ToolEvidenceSettings>("evidence", {}),
+		});
+	}
+
+	/** Query only folder config, never capabilities or the active session's overlay/flags. */
+	private refreshSettingDefaults(): void {
+		const cwd = this.meta?.cwd;
+		if (!cwd || this.disposed) return;
+		if (this.settingDefaultsLoad) {
+			this.settingDefaultsRefreshPending = true;
+			return;
+		}
+		this.settingDefaultsRefreshPending = false;
+		this.settingDefaultsCwd = cwd;
+		this.settingDefaults = {};
+		this.postChatConfig();
+		this.settingDefaultsLoad = this.loadSettingDefaults(cwd).catch(() => {
+			// Missing/failing config discovery leaves unknown defaults neutral.
+		}).finally(() => {
+			this.settingDefaultsLoad = undefined;
+			if (this.disposed) return;
+			if (this.settingDefaultsRefreshPending) this.refreshSettingDefaults();
+			else this.postChatConfig();
+		});
+	}
+
+	private async loadSettingDefaults(cwd: string): Promise<void> {
+		const launcher = readLauncherSettings();
+		const extraArgs = vscode.workspace.getConfiguration("ompPilot").get<string[]>("extraArgs") ?? [];
+		const args = newSessionLaunch(cwd, extraArgs).ompArgs;
+		const flags = readFlags(args);
+		const omp = resolveOmpPath();
+		const output = omp ? await runOmp(omp, ["config", "list", "--json"], cwd) : undefined;
+		if (this.disposed || this.meta?.cwd !== cwd || this.settingDefaultsRefreshPending) return;
+		const config = output === undefined ? new Map<string, unknown>() : parseConfigList(output);
+		const thinking = config.get("defaultThinkingLevel");
+		const roles = config.get("modelRoles");
+		const selector = flags.model ?? launcher.model ?? (messageRecord(roles) ? roles.default : undefined);
+		let model: ChatSettingDefaults["model"];
+		let modelThinkingLevel: string | undefined;
+		if (omp && typeof selector === "string" && selector) {
+			const listing = await runOmp(omp, ["models", "--json"], cwd);
+			if (this.disposed || this.meta?.cwd !== cwd || this.settingDefaultsRefreshPending) return;
+			if (listing !== undefined) {
+				try {
+					// Resolve only the selected launch/default selector, never another role sharing its model.
+					const match = resolveModelSelector(selector, parseModels(listing));
+					if (match) {
+						model = { provider: match.model.provider, id: match.model.id };
+						modelThinkingLevel = match.thinkingLevel;
+					}
+				} catch {
+					// Unsupported model discovery leaves this default unknown, without losing the others.
+				}
+			}
+		}
+		this.settingDefaults = {
+			model,
+			thinkingLevel: typeof thinking === "string" && thinking ? thinking : undefined,
+			launchThinkingLevel: flags.thinking,
+			modelThinkingLevel,
+			permissionMode: permissionModeInArgs(args) ?? launcher.mode ?? permissionModeOf(config.get("tools.approvalMode")),
+		};
+	}
+
+	// ---------- diffs ----------
+	private async readInlineBlob(hash: string | null): Promise<string | undefined> {
+		if (hash === null || hash === EMPTY_BLOB) return "";
+		if (!/^[\da-f]{40}$/.test(hash)) return;
+		try {
+			const file = await fs.promises.open(blobPath(this.sessionId, hash), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+			try {
+				const stat = await file.stat();
+				if (!stat.isFile() || stat.size > INLINE_DIFF_TEXT_LIMIT) return;
+				const bytes = Buffer.alloc(stat.size + 1);
+				let offset = 0;
+				while (offset < bytes.length) {
+					const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+					if (!bytesRead) break;
+					offset += bytesRead;
+				}
+				if (offset === stat.size) return bytes.toString("utf8", 0, offset);
+			} finally {
+				await file.close();
+			}
+		} catch {
+			// A missing or unreadable blob leaves the file row and received OMP evidence intact.
+		}
+	}
+
+	private setDiffSource(toolCallId: string, paths: string[]): InlineDiffSource {
+		const source = { toolCallId, paths, revision: ++this.diffRevision };
+		this.inlineDiffSources.set(toolCallId, source);
+		this.diffQueue.delete(toolCallId);
+		return source;
+	}
+
+	private resetDiffSources(changes: readonly FileChange[], messages: unknown[]): void {
+		this.diffGeneration++;
+		this.diffQueue.clear();
+		this.inlineDiffSources.clear();
+		this.changesByTool.clear();
+		this.editTexts.clear();
+		this.changes = [...changes];
+		for (const change of changes) {
+			this.changesByTool.set(change.toolCallId, change);
+			this.setDiffSource(change.toolCallId, change.files.map(file => file.path));
+		}
+		this.indexEdits(messages);
+	}
+
+	private currentDiff(request: DiffRequest): boolean {
+		return !this.disposed && this.webviewReady && request.generation === this.diffGeneration && this.inlineDiffSources.get(request.toolCallId)?.revision === request.revision;
+	}
+
+	private enqueueDiff(request: DiffRequest): void {
+		if (!this.currentDiff(request)) return;
+		const { generation, toolCallId, revision } = request;
+		const active = this.activeDiff;
+		if (active?.generation === generation && active.toolCallId === toolCallId && active.revision === revision) return;
+		const queued = this.diffQueue.get(toolCallId);
+		if (queued?.generation === generation && queued.revision === revision) return;
+		if (this.diffQueue.size >= INLINE_QUEUE) {
+			this.postDiff(request, {});
+			return;
+		}
+		this.diffQueue.set(request.toolCallId, request);
+		if (!this.activeDiff) void this.drainDiffQueue();
+	}
+
+	private postDiff({ generation, toolCallId, revision }: DiffRequest, diffs: DiffsByPath): void {
+		this.post({ type: "diffs", generation, toolCallId, revision, diffs });
+	}
+
+	private async drainDiffQueue(): Promise<void> {
+		for (const request of this.diffQueue.values()) {
+			this.diffQueue.delete(request.toolCallId);
+			this.activeDiff = request;
+			try {
+				const diffs = await this.computeDiffs(request);
+				if (this.currentDiff(request)) this.postDiff(request, diffs);
+			} catch {
+				if (this.currentDiff(request)) this.postDiff(request, {});
+			} finally {
+				this.activeDiff = undefined;
+			}
+		}
+	}
+
+	private async computeDiffs(request: DiffRequest): Promise<DiffsByPath> {
+		const out: DiffsByPath = Object.create(null);
+		const files = this.changesByTool.get(request.toolCallId)?.files ?? this.editTexts.get(request.toolCallId) ?? [];
+		let remaining = INLINE_DIFF_TEXT_LIMIT;
+		for (const file of files.slice(0, INLINE_FILES)) {
+			await yieldToLoop();
+			if (!this.currentDiff(request)) break;
+			const before = "oldText" in file ? file.oldText : await this.readInlineBlob(file.before);
+			if (before === undefined || before.length > remaining || !this.currentDiff(request)) continue;
+			const after = "newText" in file ? file.newText : await this.readInlineBlob(file.after);
+			if (after === undefined || before.length + after.length > remaining || !this.currentDiff(request)) continue;
+			remaining -= before.length + after.length;
+			const diff = inlineDiffTexts(before, after);
+			if (diff) out[file.path] = diff;
+		}
+		return out;
+	}
+
+	private indexEdits(messages: unknown[], notify = false, keepExisting = false): void {
+		const startedAt = messages.length ? this.connection.scale?.startTiming() : undefined;
+		for (const m of messages) {
+			const r = rec(m);
+			if (r?.role !== "toolResult" || typeof r.toolCallId !== "string") continue;
+			if (keepExisting && this.editTexts.has(r.toolCallId)) continue;
+			const d = rec(r.details);
+			if (!d) continue;
+			if (rec(d.xdev)) continue;
+			const files: EditText[] = [];
+			const add = (x: Record<string, unknown> | undefined) => {
+				if (x && typeof x.path === "string" && !/^[a-z][a-z0-9+.-]*:\/\//i.test(x.path) && typeof x.oldText === "string" && typeof x.newText === "string") files.push({ path: x.path, oldText: x.oldText, newText: x.newText });
+			};
+			add(d);
+			if (Array.isArray(d.perFileResults)) for (const f of d.perFileResults) add(rec(f));
+			if (!files.length) continue;
+			this.editTexts.set(r.toolCallId, files);
+			if (this.changesByTool.has(r.toolCallId)) continue;
+			const source = this.setDiffSource(r.toolCallId, files.map(file => file.path));
+			if (notify) this.post({ type: "diffSource", source });
+		}
+		this.connection.scale?.finishTiming("editIndex", startedAt);
+	}
+
+	// ---------- host -> webview ----------
+	private onHostMessage(m: HostToClient): void {
+		if (this.disposed) return;
+		if (m.t === "snapshot") {
+			this.stoppedRestore = undefined;
+			this.stoppedTranscript = undefined;
+			this.pendingTranscriptHead = undefined;
+			this.authoritativeTranscript = m.meta.status !== "starting" && m.meta.status !== "stopped";
+			this.cancelFilePicker();
+			this.composerGeneration++;
+			this.sendSnapshot(m);
+			return;
+		}
+		if (!this.webviewReady) {
+			if (m.t === "event") this.lifecycle.dropEvent("webview-not-ready", m.ev);
+			return;
+		}
+		switch (m.t) {
+			case "event": {
+				const ev = m.ev;
+				if (ev.type === "message_end") this.indexEdits([ev.message], true);
+				if (ev.type === "available_commands_update") {
+					this.serverCommands = Array.isArray(ev.commands) ? (ev.commands as SlashCommand[]) : [];
+					this.post({ type: "commands", commands: mergeCommands(this.serverCommands, this.snippets) });
+					return;
+				}
+				if (ev.type === "extension_ui_request" && typeof ev.method === "string" && (Object.hasOwn(DIALOG_METHODS, ev.method) || ev.method === "cancel")) return;
+				if (this.pendingTranscriptHead && m.transcriptReceipt) return;
+				const receipt = m.transcriptReceipt;
+				const transcriptReceipt = receipt && receipt.generation === this.hostTranscriptGeneration ? { ...receipt, generation: this.transcriptGeneration } : undefined;
+				// Compare raw snapshots before discarding redundant deltas so restart markers still fence the outbox.
+				this.post({ type: "event", ev, transcriptReceipt });
+				return;
+			}
+			case "state":
+				if (this.state?.model?.provider !== rec(rec(m.state)?.model)?.provider || this.state?.model?.id !== rec(rec(m.state)?.model)?.id) ++this.modelStateGeneration;
+				this.state = (m.state as SlimState) ?? null;
+				this.post({ type: "state", state: this.state });
+				return;
+			case "meta":
+				this.post({ type: "meta", meta: m.meta });
+				return;
+			case "change": {
+				const previous = this.changesByTool.get(m.change.toolCallId);
+				if (previous) this.changes[this.changes.indexOf(previous)] = m.change;
+				else this.changes.push(m.change);
+				this.changesByTool.set(m.change.toolCallId, m.change);
+				const source = this.setDiffSource(m.change.toolCallId, m.change.files.map(file => file.path));
+				this.post({ type: "change", change: m.change, source });
+				return;
+			}
+			case "ui_resolved":
+				this.post({ type: "uiResolved", id: m.id });
+				return;
+			case "ui_rejected":
+				this.post({ type: "uiRejected", id: m.id, message: m.message });
+				return;
+			case "queue":
+				this.post({ type: "queue", queue: m.queue });
+				return;
+			case "reset": {
+				if (!this.authoritativeTranscript) return;
+				const finishingHead = !!this.pendingTranscriptHead;
+				this.pendingTranscriptHead = undefined;
+				this.resetGeneration++;
+				this.cancelFilePicker();
+				this.composerGeneration++;
+				const snap = finishingHead ? this.snapshot : undefined;
+				if (snap) this.sendSnapshot(snap);
+				else {
+					const page = this.bindTranscript(m.transcriptPage, true, m.conversationId || this.meta?.ompSessionId || this.sessionId);
+					this.postComposerContext();
+					this.state = (m.state as SlimState) ?? null;
+					this.resetDiffSources(this.connection.mirror.changes ?? this.changes, page?.messages ?? m.messages);
+					this.post({ type: "reset", messages: page ? [] : m.messages.map(x => slimMessage(x)), state: this.state, changes: [...this.changes], diffGeneration: this.diffGeneration, inlineDiffSources: [...this.inlineDiffSources.values()], inflight: m.inflight ? { messageId: m.inflight.messageId, message: slimMessage(m.inflight.message) } : null, runningTools: m.runningTools.map(slimRunningTool), presentation: m.presentation, subagents: page ? [] : m.subagents, runtimeEvents: page ? undefined : m.runtimeEvents, transcriptPage: page, conversationId: m.conversationId });
+				}
+				for (const msg of this.afterReset.splice(0)) this.commandContext.post(msg);
+				return;
+			}
+			case "response":
+				return;
+		}
+	}
+
+	private sendSnapshot(snap: NonNullable<ChatPanel["snapshot"]>, refreshPage = false): void {
+		if (!this.webviewReady) return;
+		const { meta, transcriptPage } = snap;
+		if (meta.status === "starting") {
+			// The host's initial handshake provides metadata and dialogs, not an authoritative transcript.
+			this.bootstrap(meta);
+			return;
+		}
+		const anchor = this.transcriptAnchor;
+		this.transcriptAnchor = undefined;
+		const client = this.client;
+		if (transcriptPage && client?.connected && (refreshPage || anchor)) {
+			const pending = this.pendingTranscriptHead = {};
+			client.readTranscriptPage(transcriptPage.generation, null, reply => {
+				if (this.disposed || this.pendingTranscriptHead !== pending || client !== this.client) return;
+				this.pendingTranscriptHead = undefined;
+				const current = this.snapshot;
+				if (!current || current.transcriptPage?.generation !== transcriptPage.generation) return;
+				const page = reply?.page ?? current.transcriptPage;
+				const control = reply?.page ? { ...current, inflight: reply.inflight === undefined ? current.inflight : reply.inflight, runningTools: reply.runningTools ?? current.runningTools } : current;
+				this.sendInit(current.meta, [], current.changes, current.queue ?? null, [], control, page);
+			}, anchor);
+			return;
+		}
+		this.sendInit(meta, snap.messages, snap.changes, snap.queue ?? null, snap.subagents, snap, transcriptPage);
+	}
+
+	private bindTranscript(page: ChatTranscriptPage | undefined, fromHost: boolean, conversation: string): ChatTranscriptPage | undefined {
+		if (conversation !== this.scaleConversation) {
+			this.scaleConversation = conversation;
+			this.scaleGeneration++;
+		}
+		this.transcriptGeneration++;
+		this.hostTranscriptGeneration = fromHost ? page?.generation : undefined;
+		return page && { ...page, generation: this.transcriptGeneration };
+	}
+
+	private relayTranscriptPage({ generation, requestId, before, anchor, direction }: TranscriptPageRequest): void {
+		if (generation !== this.transcriptGeneration || this.pendingTranscriptHead) return;
+		const finish = (page?: ChatTranscriptPage | null, error?: string) => {
+			if (this.disposed || generation !== this.transcriptGeneration || this.pendingTranscriptHead) return;
+			if (!page) this.post({ type: "transcriptPage", generation, requestId, error: error ?? "This transcript page is no longer available." });
+			else {
+				this.indexEdits(page.messages, true, true);
+				this.post({ type: "transcriptPage", generation, requestId, page: { ...page, generation } });
+			}
+		};
+		const recorded = this.stoppedTranscript;
+		if (recorded) {
+			const startedAt = this.connection.scale?.startTiming();
+			const page = recorded.page(0, before, anchor, direction);
+			this.connection.scale?.finishTiming("stoppedPage", startedAt);
+			finish(page);
+			return;
+		}
+		const client = this.client;
+		const hostGeneration = this.hostTranscriptGeneration;
+		if (!client?.connected || hostGeneration === undefined) {
+			finish(null, "Transcript history is unavailable while the session host is disconnected.");
+			return;
+		}
+		client.readTranscriptPage(hostGeneration, before, (reply, error) => {
+			if (client === this.client) finish(reply?.page?.generation === hostGeneration ? reply.page : null, error);
+		}, anchor, direction);
+	}
+
+	private restoreStopped(meta: SessionMeta): void {
+		if (!this.webviewReady || meta.status !== "stopped" || this.stoppedRestore) return;
+		const restore = this.stoppedRestore = {};
+		const root = meta.ompSessionFile ? locateTranscript(meta.ompSessionFile) : undefined;
+		const recorded = root && meta.ompSessionId ? loadRecordedSubagents(root, meta.ompSessionId) : [];
+		void Promise.all([readTranscript(meta.ompSessionFile), recorded]).then(([messages, frames]) => {
+			const current = this.meta;
+			if (this.disposed || restore !== this.stoppedRestore || current?.status !== "stopped") return;
+			if (current.ompSessionFile !== meta.ompSessionFile || current.ompSessionId !== meta.ompSessionId) {
+				this.stoppedRestore = undefined;
+				this.restoreStopped(current);
+				return;
+			}
+			let queue: TaskQueue | null = null;
+			let queueError = current.queueError;
+			try {
+				queue = this.sessions.queue(this.sessionId);
+			} catch (error) {
+				queueError = `Task queue unavailable; automatic dispatch is blocked: ${error instanceof Error ? error.message : String(error)}`;
+			}
+			const startedAt = this.connection.scale?.startTiming();
+			const index = new TranscriptPageIndex(`recorded:${encodeURIComponent(current.ompSessionId ?? this.sessionId)}`);
+			index.rebuildRoot(messages);
+			for (const frame of frames) index.replaceSubagent({ ...frame, payload: { ...rec(frame.payload), registryInactive: true } });
+			const retained = !messages.length && !frames.length ? this.snapshot?.transcriptPage : undefined;
+			this.stoppedTranscript = retained ? undefined : index;
+			const page = retained ? { ...retained, activeSubagents: undefined, supportsOldest: undefined } : index.page(0, null, this.transcriptAnchor) ?? undefined;
+			this.connection.scale?.finishTiming("stoppedIndex", startedAt);
+			this.transcriptAnchor = undefined;
+			this.sendInit(current, [], this.sessions.changes(this.sessionId), queue, [], undefined, page);
+			this.stoppedRestore = undefined;
+			if (queueError && queueError !== current.queueError) this.post({ type: "error", message: queueError });
+		}).catch(error => {
+			if (this.disposed || this.stoppedRestore !== restore) return;
+			this.stoppedRestore = undefined;
+			this.post({ type: "error", message: `Could not restore the stopped transcript: ${error instanceof Error ? error.message : String(error)}` });
+		});
+	}
+
+	private sendInit(meta: SessionMeta, messages: unknown[], changes: readonly FileChange[], queue: TaskQueue | null, subagents: OmpFrame[], snap?: NonNullable<ChatPanel["snapshot"]>, transcriptPage?: ChatTranscriptPage): void {
+		const start = performance.now();
+		this.state = (snap?.state as SlimState) ?? null;
+		this.serverCommands = (snap?.commands as SlashCommand[]) ?? [];
+		const conversationId = snap?.conversationId ?? meta.ompSessionId;
+		const page = this.bindTranscript(transcriptPage, meta.status !== "stopped", conversationId || meta.id);
+		this.resetDiffSources(changes, page?.messages ?? messages);
+		this.snippets = loadSnippets(meta.cwd);
+		this.postChatConfig();
+		this.postComposerContext();
+		this.post({
+			type: "init",
+			meta,
+			messages: page ? [] : messages.map(x => slimMessage(x)),
+			inflight: snap?.inflight ? { messageId: snap.inflight.messageId, message: slimMessage(snap.inflight.message, true) } : null,
+			runningTools: (snap?.runningTools ?? []).map(slimRunningTool),
+			pendingUi: meta.status === "stopped" ? [] : this.connection.dialogs.assigned(this.dialogSurface),
+			presentation: snap?.presentation ?? { statuses: {}, widgets: {} },
+			subagents: page ? [] : subagents,
+			runtimeEvents: page ? undefined : snap?.runtimeEvents ?? [],
+			transcriptPage: page,
+			conversationId,
+			state: this.state,
+			commands: mergeCommands(this.serverCommands, this.snippets),
+			changes: [...this.changes],
+			diffGeneration: this.diffGeneration,
+			inlineDiffSources: [...this.inlineDiffSources.values()],
+			connected: meta.status !== "stopped" && !!this.client?.connected,
+			home: os.homedir(),
+			queue,
+		});
+		if (meta.queueError) this.post({ type: "error", message: meta.queueError });
+		this.post({ type: "checkpoints", redo: this.checkpoints.redoCount });
+		performance.clearMeasures("omp-pilot:panel:init");
+		performance.measure("omp-pilot:panel:init", { start });
+		this.connection.scale?.finishTiming("panelInit", start);
+		if (this.settingDefaultsCwd !== meta.cwd) this.refreshSettingDefaults();
+	}
+
+	/** Send a prompt as if typed in the composer (used by editor integrations). */
+	async sendPrompt(text: string): Promise<void> {
+		this.reveal();
+		await this.onWebviewMessage({ type: "prompt", text });
+	}
+
+	insertText(text: string): void {
+		this.post({ type: "insertText", text });
+	}
+
+	focusComposer(): void {
+		this.post({ type: "focusComposer" });
+	}
+
+	private resolveCandidate(candidate: string): string | undefined {
+		const cwd = this.meta?.cwd ?? os.homedir();
+		const expanded = candidate.startsWith("~/") ? path.join(os.homedir(), candidate.slice(2)) : candidate;
+		const abs = path.resolve(cwd, expanded);
+		return fs.existsSync(abs) ? abs : undefined;
+	}
+
+	/** Writes pasted/dropped files next to the session; returns prompt lines describing every attachment. */
+	private storeAttachments(files: FileAttachment[]): string[] {
+		if (files.some(file => file.path && !this.pickedAttachments.has(file.path))) throw new Error("Attachment was not selected in this chat.");
+		const dir = path.join(sessionDir(this.sessionId), "attachments");
+		fs.mkdirSync(dir, { recursive: true });
+		const fmt = (n?: number) => (n === undefined ? "" : n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+		return files.map(f => {
+			let file = f.path;
+			if (!file && f.data !== undefined) {
+				const safe = f.name.replace(/[^\w.@+-]+/g, "_").slice(-120) || "attachment";
+				file = path.join(dir, `${crypto.randomUUID()}-${safe}`);
+				fs.writeFileSync(file, Buffer.from(f.data, "base64"));
+			}
+			const info = [f.name !== path.basename(file ?? "") ? f.name : "", f.mimeType ?? "", fmt(f.size)].filter(Boolean).join(", ");
+			return `${file}${info ? ` (${info})` : ""}`;
+		});
+	}
+
+
+	private get commandContext(): CommandContext {
+		return {
+			client: this.client,
+			meta: this.meta,
+			state: this.state,
+			post: msg => {
+				this.post(msg);
+				if (msg.type === "notice") this.client?.write({ t: "note", level: msg.level, message: msg.text, markdown: msg.markdown });
+			},
+			insertText: text => this.insertText(text),
+			postAfterReset: msg => this.afterReset.push(msg),
+		};
+	}
+
+	private assertComposerContext(context?: ComposerContext): void {
+		if (this.disposed || (context && (context.sessionId !== this.sessionId || context.generation !== this.composerGeneration))) throw new Error("The active conversation changed. Review the current draft and choose again.");
+	}
+
+	/** Query native state after every asynchronous preparation/picker, never infer delivery policy. */
+	private async deliveryState(context: ComposerContext, client: HostClient, busyRequired: boolean): Promise<{ state: Record<string, unknown>; meta: SessionMeta }> {
+		this.assertComposerContext(context);
+		if (client !== this.client || !client.connected) throw new Error("Session is disconnected. Nothing was sent or changed; review its state before retrying.");
+		const result = await client.rpc({ type: "get_state" });
+		this.assertComposerContext(context);
+		if (client !== this.client || !client.connected) throw new Error("The session connection changed. Choose again after reconnecting.");
+		if (!result.success) throw new Error(String(result.error ?? "Cannot read current session delivery state."));
+		const state = rec(result.data);
+		if (!state || typeof state.isStreaming !== "boolean") throw new Error("OMP did not report current session activity; the action is unavailable.");
+		// Use metadata from the same host stream as chat, not the debounced Sessions index.
+		const meta = this.snapshot?.meta;
+		if ((typeof state.sessionId === "string" && meta?.ompSessionId && state.sessionId !== meta.ompSessionId) || (typeof state.sessionFile === "string" && meta?.ompSessionFile && state.sessionFile !== meta.ompSessionFile)) throw new Error("The active OMP conversation changed. Choose again on the current conversation.");
+		if (busyRequired && !state.isStreaming) throw new Error("The agent is no longer working. Choose an action for the current session state.");
+		if (meta?.permissionState?.status !== "ready" || !meta.permissionMode) throw new Error("Session permission policy is not ready; nothing was sent or changed.");
+		return { state, meta };
+	}
+
+	private async submitPrompt(m: Extract<FromWebview, { type: "prompt" }>): Promise<void> {
+		try {
+			this.assertComposerContext(m.context);
+			const context = m.context ?? { sessionId: this.sessionId, generation: this.composerGeneration };
+			const client = this.client;
+			const images = m.images ?? [];
+			const files = m.files ?? [];
+			const attached = images.length + files.length > 0;
+			if (!m.text.trim() && !attached) throw new Error("Enter a message before sending.");
+			if (m.delivery && /^\s*[/!$]/.test(m.text)) throw new Error("Busy-send choices apply to messages, not commands. Send this draft normally to preserve its command parsing and policy.");
+			const queued = /^\/(queue|task)\s+([\s\S]+)$/.exec(m.text.trim());
+			if (queued || m.delivery === "task") {
+				if (attached) throw new Error("Background tasks are text-only. Remove the attachments or choose message delivery; nothing was discarded.");
+				const delivery = m.delivery && client ? await this.deliveryState(context, client, true) : undefined;
+				const [first, ...rest] = (queued?.[2] ?? m.text).trim().split("\n");
+				const { title, subtasks } = parseTaskInput(first);
+				if (!title.trim()) throw new Error("A background task needs a title.");
+				this.assertComposerContext(context);
+				if (!client?.connected) {
+					if (m.delivery || this.meta?.status !== "stopped") throw new Error("Resume the session before queuing this draft.");
+					await this.sessions.editQueue(this.sessionId, [{ op: "add", title, subtasks, notes: rest.join("\n").trim() || undefined }]);
+				} else {
+					const result = await client.editQueue([{ op: "add", title, subtasks, notes: rest.join("\n").trim() || undefined }], delivery && { sessionId: delivery.meta.ompSessionId, sessionFile: delivery.meta.ompSessionFile, busy: true });
+					if (!result.success) throw new Error(String(result.error ?? "Task queue rejected the draft."));
+				}
+				this.commandContext.post({ type: "notice", level: "info", text: `Queued task: ${title}` });
+			} else {
+				if (/^\s*[/!$]/.test(m.text) && attached && !matchSnippetCommand(m.text, this.snippets)) throw new Error("Command drafts cannot carry attachments. Remove them or send a message; nothing was discarded.");
+				let text = m.text;
+				const snippet = matchSnippetCommand(text, this.snippets);
+				if (snippet) text = [this.fillSnippet(snippet.snippet.prompt), snippet.rest].filter(Boolean).join("\n\n");
+				if (/^\s*\/export(?:\s|$)/i.test(text)) throw new Error("Conversation export is not available in Pilot.");
+				if (attached && /^\s*[/!$]/.test(text)) throw new Error("Expanded command drafts cannot carry attachments; nothing was discarded.");
+				let commandError: string | undefined;
+				const commandContext: CommandContext = { ...this.commandContext, post: msg => {
+					this.commandContext.post(msg);
+					if (msg.type === "error") commandError = msg.message;
+					if (msg.type === "notice" && (msg.level === "error" || msg.level === "warning")) commandError = msg.text;
+				} };
+				if (/^\/tasks\s*$/.test(text.trim())) await vscode.commands.executeCommand("ompPilot.tasks.focus");
+				else if (!attached && await handleComposerInput(text, commandContext, name => this.runCommand(name, commandContext))) {
+					if (commandError) throw new Error(commandError);
+				} else {
+					if (!client?.connected) throw new Error("Session is not running. Resume it first.");
+					const cwd = this.meta?.cwd;
+					const dirtyContext = cwd ? await prepareDirtyContext(cwd) : "";
+					const expansion = await expandContextMentions(text, cwd);
+					for (const u of expansion.unavailable) this.post({ type: "notice", level: "warning", text: `@${u.kind}: ${u.reason}` });
+					let message = expansion.text;
+					if (dirtyContext) message += `${message ? "\n\n" : ""}${dirtyContext}`;
+					const { state, meta } = await this.deliveryState(context, client, m.delivery !== undefined);
+					const type = m.delivery === "interrupt" ? "abort_and_prompt" : "prompt";
+					if (meta.permissionMode === "plan") {
+						const problem = planCommandProblem({ type, message });
+						if (problem) throw new Error(problem);
+					}
+					if (files.length) message += `${message ? "\n\n" : ""}Attached files (read them with your read tool):\n${this.storeAttachments(files).map(file => `- ${file}`).join("\n")}`;
+					if (!message.trim() && images.length) message = images.length === 1 ? "(see attached image)" : "(see attached images)";
+					const behavior = m.delivery ?? (vscode.workspace.getConfiguration("ompPilot").get<string>("sendWhileBusy") === "followUp" ? "followUp" : "steer");
+					const result = await client.rpc({ type, message, ...(images.length ? { images: images.map(image => ({ type: "image", data: image.data, mimeType: image.mimeType })) } : {}), ...(type === "prompt" && state.isStreaming ? { streamingBehavior: behavior } : {}) }, 60_000, { sessionId: meta.ompSessionId, sessionFile: meta.ompSessionFile, ...(m.delivery ? { busy: true } : {}) });
+					if (!result.success) throw new Error(String(result.error ?? "OMP rejected the prompt."));
+					this.checkpoints.clearRedo();
+				}
+			}
+			if (m.requestId !== undefined) this.post({ type: "promptResult", requestId: m.requestId, accepted: true });
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (m.requestId !== undefined) this.post({ type: "promptResult", requestId: m.requestId, accepted: false, message });
+			else this.post({ type: "error", message });
+		}
+	}
+
+	private async deliverySettings(context: ComposerContext): Promise<void> {
+		const client = this.client;
+		if (!client?.connected) throw new Error("Resume the session before changing Delivery settings.");
+		let { state, meta } = await this.deliveryState(context, client, true);
+		const definitions = [
+			{ label: "Steering queue", key: "steeringMode", command: "set_steering_mode", values: ["all", "one-at-a-time"], detail: "all drains the queue; one-at-a-time drains one delivery group with its hidden companions." },
+			{ label: "Follow-up queue", key: "followUpMode", command: "set_follow_up_mode", values: ["all", "one-at-a-time"], detail: "Delivered when the agent would otherwise stop; not when background jobs finish." },
+			{ label: "Cooperative interruption", key: "interruptMode", command: "set_interrupt_mode", values: ["immediate", "wait"], detail: "immediate signals foreground tools; wait allows side-effecting work to finish. Neither hard-kills; both may cancel interruptible waits." },
+		];
+		if (meta.permissionMode === "plan") throw new Error("Delivery settings are unavailable in Plan mode: native policy denies session delivery setters. Draft and attachments are unchanged.");
+		for (const definition of definitions) if (!definition.values.includes(String(state[definition.key]))) throw new Error(`OMP did not report ${definition.key}; Delivery settings are unavailable.`);
+		const setting = await vscode.window.showQuickPick(definitions.map(definition => ({ ...definition, description: String(state[definition.key]) })), { title: "Session Delivery settings", placeHolder: "Session only; does not send the draft or change Enter delivery" });
+		if (!setting) return;
+		({ state, meta } = await this.deliveryState(context, client, true));
+		if (meta.permissionMode === "plan") throw new Error("Permission mode changed to Plan; Delivery settings were not changed.");
+		const current = state[setting.key];
+		if (!setting.values.includes(String(current))) throw new Error("Current delivery policy is unavailable; nothing was changed.");
+		const choice = await vscode.window.showQuickPick(setting.values.map(mode => ({ label: mode, description: mode === current ? "Current session value" : undefined, mode })), { title: `Session Delivery: ${setting.label}`, placeHolder: setting.detail });
+		if (!choice) return;
+		({ state, meta } = await this.deliveryState(context, client, true));
+		if (state[setting.key] !== current) throw new Error("The session delivery setting changed while the picker was open. Open Delivery settings again.");
+		const command = { type: setting.command, mode: choice.mode };
+		if (meta.permissionMode === "plan") throw new Error("Permission mode changed to Plan; native policy denies Delivery setters.");
+		const result = await client.rpc(command, 60_000, { sessionId: meta.ompSessionId, sessionFile: meta.ompSessionFile, busy: true });
+		if (!result.success) throw new Error(String(result.error ?? "Delivery setting rejected."));
+		this.post({ type: "notice", level: "info", text: `${setting.label}: ${choice.mode} (this session only). Draft and attachments are unchanged.` });
+	}
+
+	private cancelFilePicker(): void {
+		if (ChatPanel.filePicker?.panel === this) ChatPanel.filePicker.source.cancel();
+	}
+
+	private async pickAttachments({ operationId, target }: Extract<FromWebview, { type: "pickFiles" }>): Promise<void> {
+		const cwd = this.meta?.cwd;
+		const generation = this.composerGeneration;
+		const source = new vscode.CancellationTokenSource();
+		ChatPanel.filePicker?.source.cancel();
+		ChatPanel.filePicker = { panel: this, source };
+		const current = () => ChatPanel.filePicker?.source === source && !source.token.isCancellationRequested && !this.disposed &&
+			this.webviewReady && this.composerGeneration === generation && this.meta?.cwd === cwd;
+		let result: { images: ImageAttachment[]; files: FileAttachment[] } | undefined;
+		try {
+			const picked = await pickSessionFiles(cwd, source.token, operationId !== undefined);
+			if (!current() || !picked?.length || operationId !== undefined && picked.length !== 1) return;
+			const images: ImageAttachment[] = [];
+			const files: (FileAttachment & { path: string })[] = [];
+			for (const uri of picked) {
+				const name = path.basename(uri.fsPath);
+				const mimeType = IMAGE_MIME[path.extname(name).toLowerCase()];
+				const stat = await vscode.workspace.fs.stat(uri);
+				if (!current()) return;
+				if (target !== "reference" && mimeType && stat.size < WEBVIEW_LIMITS.attachmentBytes) {
+					const bytes = await vscode.workspace.fs.readFile(uri);
+					if (!current()) return;
+					images.push({ data: Buffer.from(bytes).toString("base64"), mimeType, name });
+				} else {
+					if (operationId !== undefined && (!boundedString(uri.fsPath, WEBVIEW_LIMITS.path, 1) || /[\r\n]/.test(uri.fsPath))) throw new Error("The selected path cannot be used in the composer.");
+					files.push({ name, path: uri.fsPath, size: stat.size });
+				}
+			}
+			if (target !== "reference") for (const file of files) this.pickedAttachments.add(file.path);
+			result = { images, files };
+		} catch (error) {
+			if (current()) throw error;
+		} finally {
+			if (current()) {
+				if (operationId !== undefined) this.post({ type: "attachFiles", operationId, ...(result ?? { images: [], files: [] }) });
+				else {
+					if (result) this.post({ type: "attachFiles", ...result });
+					this.focusComposer();
+				}
+			}
+			if (ChatPanel.filePicker?.source === source) ChatPanel.filePicker = undefined;
+			source.dispose();
+		}
+	}
+
+	// ---------- webview -> host ----------
+	private async onWebviewMessage(m: FromWebview): Promise<void> {
+		if (this.disposed) return;
+		const client = this.client;
+		switch (m.type) {
+			case "scaleSample":
+				this.connection.scale?.webviewSample(this.scaleSurface, m);
+				return;
+			case "eventBatchStage": {
+				const batch = this.pendingEventBatch;
+				if (batch?.receipt !== m.receipt || batch.postedAt === undefined || !this.lifecycle.debugEnabled) return;
+				if (m.stage === "received" && batch.receivedAt === undefined) {
+					batch.receivedAt = m.at;
+					this.connection.scale?.recordTiming("batchPostToReceive", m.at - batch.postedAt);
+				} else if (m.stage === "applied" && batch.appliedAt === undefined) {
+					batch.appliedAt = m.at;
+					if (batch.receivedAt !== undefined) this.connection.scale?.recordTiming("batchReceiveToApply", m.at - batch.receivedAt);
+				}
+				return;
+			}
+			case "eventBatchApplied": {
+				const batch = this.releaseEventBatch(m.receipt);
+				if (!batch) return;
+				if (batch.appliedAt !== undefined) this.connection.scale?.recordTiming("batchApplyToAck", Date.now() - batch.appliedAt);
+				if (batch.logged) this.lifecycle.write(`applied batch=${m.receipt} handled=${m.handled}`);
+				if (m.drops && this.lifecycle.debugEnabled) for (const [reason, count] of Object.entries(m.drops)) this.lifecycle.drop(`webview ${reason} batch=${m.receipt} count=${count}`);
+				return;
+			}
+			case "eventDrop":
+				if (this.lifecycle.debugEnabled) this.lifecycle.drop(`webview ${m.reason}`);
+				return;
+			case "ready": {
+				this.webviewReady = true;
+				// A reloaded webview cannot acknowledge deliveries to the previous instance.
+				this.pendingEventBatch = undefined;
+				this.scheduleFlush(0);
+				// A reload may have captured its state before the explicit open reached the webview.
+				const followOutputId = this.followOutputId;
+				if (followOutputId && followOutputId !== m.followOutputId) {
+					this.transcriptAnchor = undefined;
+					this.post({ type: "followOutput", id: followOutputId });
+				} else this.transcriptAnchor = m.anchor;
+				this.connection.scale?.surfaceReloaded(this.scaleSurface);
+				if (this.lifecycle.debugEnabled) void this.postDiagnostic({ type: "eventDiagnostics", enabled: true });
+				this.lifecycle.write("webview-ready");
+				this.connection.dialogs.refresh();
+				const meta = this.meta;
+				if (!meta) return;
+				this.bootstrap(meta);
+				const snap = this.snapshot;
+				if (meta.status === "stopped") this.restoreStopped(meta);
+				else if (snap) {
+					this.authoritativeTranscript = snap.meta.status !== "starting";
+					this.sendSnapshot(snap, true);
+				}
+				return;
+			}
+			case "requestTranscriptPage":
+				this.relayTranscriptPage(m);
+				return;
+			case "prompt":
+				await this.submitPrompt(m);
+				return;
+			case "deliverySettings":
+				try { await this.deliverySettings(m.context); }
+				catch (error) { this.post({ type: "error", message: error instanceof Error ? error.message : String(error) }); }
+				return;
+			case "abort": {
+				try {
+					this.assertComposerContext(m.context);
+					if (!client?.connected) throw new Error("Session is disconnected; interruption outcome is unknown.");
+					const result = await client.rpc({ type: "abort" });
+					if (!result.success) throw new Error(String(result.error ?? "Interruption request rejected."));
+					if (m.requestId !== undefined) this.post({ type: "abortResult", requestId: m.requestId, accepted: true });
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					if (m.requestId !== undefined) this.post({ type: "abortResult", requestId: m.requestId, accepted: false, message });
+					else this.post({ type: "error", message });
+				}
+				return;
+			}
+			case "uiResponse": {
+				const error = this.connection.dialogs.answer(this.dialogSurface, m.res);
+				if (error) this.post({ type: "uiRejected", id: m.res.id, message: error });
+				return;
+			}
+			case "openFile": {
+				const abs = this.resolveCandidate(m.path) ?? path.resolve(this.meta?.cwd ?? "", m.path);
+				await openFile(abs, m.line, m.column, this.surface.viewColumn);
+				return;
+			}
+			case "openLink":
+				await openLink(m.url, this.meta, this.surface.viewColumn);
+				return;
+			case "openDiff":
+				await this.openDiff(m.toolCallId, m.path);
+				return;
+			case "requestDiff":
+				this.enqueueDiff(m);
+				return;
+			case "copy":
+				await vscode.env.clipboard.writeText(m.text);
+				void vscode.window.setStatusBarMessage("$(copy) Copied", 2000);
+				return;
+			case "expandSnippet": {
+				const snippet = this.snippets.find(s => s.name === m.name);
+				if (snippet) this.insertText(this.fillSnippet(snippet.prompt));
+				return;
+			}
+			case "pickFiles":
+				await this.pickAttachments(m);
+				return;
+			case "symbolInfo":
+				this.post({ type: "symbolInfo", name: m.name, ...(await chatSymbolInfo(m.name, this.meta?.cwd)) });
+				return;
+			case "openSymbol":
+				await openChatSymbol(m.name, this.meta?.cwd, this.surface.viewColumn);
+				return;
+			case "resolvePaths": {
+				const resolved: Record<string, string> = {};
+				for (const c of m.candidates.slice(0, 500)) {
+					const abs = this.resolveCandidate(c);
+					if (abs) resolved[c] = abs;
+				}
+				this.post({ type: "pathsResolved", reqId: m.reqId, resolved });
+				return;
+			}
+			case "suggestFiles": {
+				const cwd = this.meta?.cwd;
+				if (!cwd) return;
+				const q = m.query.replace(/[[\]{}*?!]/g, "");
+				const found = await vscode.workspace.findFiles(new vscode.RelativePattern(vscode.Uri.file(cwd), `**/*${q}*`), "**/{node_modules,.git,dist,out,build,__pycache__,.venv}/**", 40);
+				const files = found.map(u => path.relative(cwd, u.fsPath)).sort((a, b) => a.length - b.length);
+				this.post({ type: "fileSuggestions", reqId: m.reqId, files });
+				return;
+			}
+			case "getModels":
+				await this.modelChange;
+				await this.postModels();
+				return;
+			case "setModel": {
+				const generation = ++this.modelChangeGeneration;
+				const binding = this.resetGeneration;
+				++this.modelOptionsGeneration;
+				this.post({ type: "models", models: [], levels: [], starred: this.starredModels() });
+				const change = async () => {
+					if (!client || this.disposed || this.client !== client || this.resetGeneration !== binding) return;
+					const res = await client.rpc({ type: "set_model", provider: m.provider, modelId: m.id });
+					if (!res.success) { this.post({ type: "error", message: String(res.error) }); return; }
+					if (this.disposed || this.client !== client || this.resetGeneration !== binding || this.modelChangeGeneration !== generation) return;
+					const levels = await this.postModels(m, generation);
+					if (!levels || this.modelChangeGeneration !== generation) return;
+					const configured = this.state?.thinkingLevel;
+					if (!configured || configured === "off" || configured === "auto" || levels.includes(configured)) return;
+					const reset = await client.rpc({ type: "set_thinking_level", level: "auto" });
+					if (!reset.success) { this.post({ type: "error", message: String(reset.error) }); return; }
+					if (this.disposed || this.client !== client || this.resetGeneration !== binding || this.modelChangeGeneration !== generation || this.state?.model?.provider !== m.provider || this.state.model.id !== m.id) return;
+					this.state = { ...this.state, thinkingLevel: "auto", effectiveThinkingLevel: undefined, resolvedThinkingLevel: undefined };
+					this.post({ type: "state", state: this.state });
+					await this.postModels(m, generation);
+				};
+				const pending = this.modelChange.then(change);
+				this.modelChange = pending.catch(() => {});
+				await pending;
+				return;
+			}
+			case "setThinking": {
+				const res = await client?.rpc({ type: "set_thinking_level", level: m.level });
+				if (res && !res.success) this.post({ type: "error", message: String(res.error) });
+				return;
+			}
+			case "prewalk":
+			case "skillful":
+			case "advisor": {
+				if (!client?.connected) {
+					this.post({ type: "error", message: "Session is not running. Resume it first." });
+					return;
+				}
+				if (m.type === "prewalk" && !this.serverCommands.some(command => command.name === "prewalk" && command.source === "builtin")) {
+					this.post({ type: "error", message: "This OMP session does not offer the built-in /prewalk command." });
+					return;
+				}
+				const message = m.type === "prewalk" ? (m.action === "arm" ? "/prewalk" : "/prewalk off") : `/${m.type} ${m.action}`;
+				const res = await client.rpc({ type: "prompt", message });
+				if (!res.success) this.post({ type: "error", message: String(res.error) });
+				return;
+			}
+			case "removeQueued":
+				await client?.rpc({ type: "remove_queued_message", message: m.text, queue: m.queue });
+				return;
+			case "rewindTo":
+			case "forkFrom": {
+				const entryId = await this.findUserEntry(m.text);
+				if (!client || !entryId) {
+					this.post({ type: "notice", level: "warning", text: "Could not locate that message on the current branch." });
+					return;
+				}
+				if (m.type === "rewindTo") {
+					const res = await client.rpc({ type: "branch", entryId });
+					const data = rec(res.data) ?? {};
+					if (!res.success) this.post({ type: "error", message: String(res.error) });
+					else if (!data.cancelled) this.insertText(String(data.text ?? m.text).replace(PLAN_PROMPT_PREFIX, ""));
+				} else {
+					const res = await client.rpc({ type: "fork", entryId });
+					if (!res.success) this.post({ type: "error", message: String(res.error) });
+					else this.afterReset.push({ type: "notice", level: "info", text: "Forked: continuing from that message in a new transcript." });
+				}
+				return;
+			}
+			case "command":
+				await this.runCommand(m.name);
+				return;
+			case "setMode":
+				if (this.meta && !(await setSessionPermissionMode(this.meta, m.mode))) this.post({ type: "notice", level: "warning", text: "Could not switch the permission mode: the session host is unreachable." });
+				return;
+			case "restoreCheckpoint":
+				await this.checkpoints.restore(m.text);
+				return;
+			case "starModel": {
+				const key = `${m.provider}/${m.id}`;
+				const starred = this.starredModels();
+				await this.globalState.update(STARRED_MODELS_KEY, starred.includes(key) ? starred.filter(k => k !== key) : [...starred, key]);
+				await this.postModels();
+				return;
+			}
+		}
+	}
+
+	private async runCommand(name: PanelCommand, context = this.commandContext): Promise<void> {
+		if (this.disposed) return;
+		if (name === "closeSession") {
+			this.dispose();
+			return;
+		}
+		if (await runSessionAction(name, context)) return;
+		const meta = this.meta;
+		switch (name) {
+			case "undoTurn":
+				await this.checkpoints.restore();
+				return;
+			case "redoTurn":
+				await this.checkpoints.redo();
+				return;
+			case "voiceStart":
+				await this.startVoice();
+				return;
+			case "voiceStop": {
+				const res = await this.client?.rpc({ type: "live_stop" });
+				if (res && !res.success) this.post({ type: "error", message: String(res.error) });
+				return;
+			}
+			case "voiceMute": {
+				const res = await this.client?.rpc({ type: "live_mute" });
+				if (res && !res.success) this.post({ type: "error", message: String(res.error) });
+				return;
+			}
+			case "openDashboard":
+				await vscode.commands.executeCommand("ompPilot.dashboard");
+				return;
+			case "openBoard":
+				await vscode.commands.executeCommand("ompPilot.board");
+				return;
+			case "openTui":
+				await vscode.commands.executeCommand("ompPilot.continueInTerminal", this.sessionId);
+				return;
+			case "compact": {
+				const res = await this.client?.rpc({ type: "compact" }, 15 * 60_000);
+				if (res && !res.success) this.post({ type: "error", message: String(res.error) });
+				return;
+			}
+			case "newSession":
+				await vscode.commands.executeCommand("ompPilot.newSession", meta?.cwd);
+				return;
+			case "stopSession":
+				await vscode.commands.executeCommand("ompPilot.stopSession", this.sessionId);
+				return;
+			case "resumeSession":
+				await vscode.commands.executeCommand("ompPilot.resumeSession", this.sessionId);
+				return;
+			case "rename":
+				await vscode.commands.executeCommand("ompPilot.renameSession", this.sessionId);
+				return;
+			case "sessionChanges":
+				await vscode.commands.executeCommand("ompPilot.showChanges", this.sessionId);
+				return;
+			case "reviewChanges":
+				await vscode.commands.executeCommand("ompPilot.reviewChanges", this.sessionId);
+				return;
+		}
+	}
+
+	/** Snippet text with `{{selection}}` / `{{file}}` filled in from the editor the user last used. */
+	private fillSnippet(prompt: string): string {
+		const { text, missing } = expandPlaceholders(prompt, placeholderValues(this.meta?.cwd));
+		if (missing.length) this.post({ type: "notice", level: "warning", text: `Snippet placeholder ${missing.map(k => `{{${k}}}`).join(", ")} left empty: ${missing.includes("selection") ? "nothing is selected" : "no editor is open"}.` });
+		return text;
+	}
+
+	/** Read the current branch from OMP; the displayed transcript can be a partial page. */
+	private async transcriptMessages(): Promise<unknown[]> {
+		const client = this.client;
+		if (!client?.connected) throw new Error("Reconnect to the session host to use checkpoints.");
+		const response = await client.rpc({ type: "get_messages" });
+		if (!response.success) throw new Error(String(response.error ?? "Could not read the current branch."));
+		const messages = rec(response.data)?.messages;
+		if (!Array.isArray(messages)) throw new Error("OMP did not return the current branch messages.");
+		return messages;
+	}
+
+	private async findUserEntry(text: string): Promise<string | undefined> {
+		const res = await this.client?.rpc({ type: "get_branch_messages" });
+		const msgs = Array.isArray(rec(res?.data)?.messages) ? (rec(res?.data)?.messages as unknown[]).map(x => rec(x) ?? {}) : [];
+		const want = text.trim();
+		const hit = [...msgs].reverse().find(x => String(x.text ?? "").trim() === want) ?? [...msgs].reverse().find(x => String(x.text ?? "").trim().startsWith(want.slice(0, 200)));
+		return hit ? String(hit.entryId) : undefined;
+	}
+
+	private async openDiff(toolCallId: string, file?: string): Promise<void> {
+		const change = this.changesByTool.get(toolCallId);
+		if (change) {
+			const target = file ? path.resolve(this.meta?.cwd ?? "", file) : undefined;
+			const entry = target ? change.files.find(entry => path.resolve(this.meta?.cwd ?? "", entry.path) === target) : change.files[0];
+			if (!entry) return;
+			await openToolDiff(this.snapshots, this.sessionId, change, entry.path, this.surface.viewColumn);
+			return;
+		}
+		const texts = this.editTexts.get(toolCallId);
+		const t = file ? texts?.find(entry => path.resolve(this.meta?.cwd ?? "", entry.path) === path.resolve(this.meta?.cwd ?? "", file)) : texts?.[0];
+		if (t) {
+			await openTextDiff(this.snapshots, t.path, t.oldText, t.newText, `${path.basename(t.path)} (omp edit)`, this.surface.viewColumn);
+			return;
+		}
+	}
+
+	dispose(releaseSurface = true): void {
+		if (this.disposed) return;
+		this.disposed = true;
+		this.webviewReady = false;
+		this.cancelFilePicker();
+		this.stoppedRestore = undefined;
+		this.pendingTranscriptHead = undefined;
+		this.stoppedTranscript = undefined;
+		this.diffQueue.clear();
+		clearTimeout(this.flushTimer);
+		if (this.lifecycle.debugEnabled) {
+			let dropped = 0;
+			for (const message of this.outbox) if (message?.type === "event") dropped++;
+			if (dropped) this.lifecycle.drop(`panel-disposed count=${dropped}`);
+		}
+		this.outbox = [];
+		this.pendingEventBatch = undefined;
+		try {
+			for (const subscription of this.subs) subscription.dispose();
+		} finally {
+			// Remove controller registries before any physical surface release can throw.
+			this.disposeEmitter.fire();
+			this.disposeEmitter.dispose();
+			if (releaseSurface) this.surface.release();
+		}
+	}
+}

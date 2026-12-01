@@ -1,0 +1,220 @@
+# Tasks and reviews
+
+Use **Tasks** to decide what OMP runs next, the **Sessions Board** to see which
+sessions are working or waiting, and chat to inspect what OMP actually did.
+Review file changes separately: a task marked **Done** is not a code review,
+and a file marked **Reviewed** has not been restored or merged.
+
+## Queue work in VS Code
+
+1. Start a session in the intended folder. For edits you want to keep out of your
+   main checkout, [start in a Git worktree](#work-in-a-git-worktree) first. For
+   setup, see [Getting started](getting-started.md).
+2. In the **OMP Pilot** activity view, open **Tasks** and choose **Add Task…**
+   on the session row. Enter a title, or enter
+   `Summarize the test layout :: find test folders; list the test commands` to
+   add a checklist. Right-click the task and choose **Edit Details…** for scope
+   and acceptance criteria.
+3. Check the session name, task order and approval mode before running. Drag to
+   reorder within the queue or use **Move Up** and **Move Down**. Dragging a
+   non-running task to another session creates a pending task in that session;
+   it does not move the previous run's chat history or files.
+4. Choose **Start Queue** on the session row, or **Run Now** on a task to put
+   it first and enable the queue. **Run Now** is not a one-shot run: later tasks
+   can follow. Adding a task to an already enabled queue can make it eligible
+   immediately; pause the queue before preparing work you do not want to start
+   yet.
+5. Use **Open Chat** from the task to inspect the session's response and tool
+   output. Review the relevant diff before accepting edits or starting work
+   that depends on them.
+
+From chat, `/queue <task>` or **Alt+Enter** (**Option+Return** on macOS) also
+adds a task to the session's queue. While OMP is busy, **Queue background task**
+is the same text-only destination; **Queue follow-up** instead goes to OMP's
+conversation follow-up queue. Background tasks cannot carry attachments.
+`/tasks` focuses the **Tasks** view. See [Sessions and chat](sessions-and-chat.md)
+for delivery choices and approval modes.
+
+**Task Options…** sets a model, thinking level, fresh context, automatic
+retries or a time limit for a task. Fresh context starts a new OMP conversation,
+not a fresh checkout. A time limit requests interruption; it does not undo
+anything already done. Use retries only when another attempt is safe.
+
+## Control dispatch and inspect the board
+
+- Each session feeds one queued task at a time to OMP. Work must be due, the
+  session must be ready and idle with its approval policy applied, and the
+  scheduler must allow a start. Neither queue admission nor **Run Now**
+  bypasses approvals or frees a slot.
+- **Pause Queue** stops future automatic dispatch in that session and clears
+  its scheduled start; it does not interrupt the current task. Right-click the
+  session row in **Tasks** for **Schedule Queue Start…**. Enter `+30m` or a date
+  and time to set when the queue becomes eligible, not when it is guaranteed to
+  start.
+- **OMP Pilot: Pause / Resume Queued Tasks** applies to the shared scheduler on
+  the workspace host. It prevents new queued tasks from starting while letting
+  running tasks finish. **OMP Pilot: Set Max Concurrent Queued Tasks…** limits
+  how many sessions can run queued work at once (`0` is unlimited across
+  sessions). Neither control gates ordinary chat messages or caps parallel work
+  launched by other means.
+- There is no dependency graph between tasks or sessions. Subtasks are a
+  checklist sent with the parent prompt, not separate jobs or prerequisites.
+  Queue order is not a verification gate. If one task needs a reviewed result
+  from another, leave the dependent task out of an enabled queue until you have
+  verified that result.
+
+Run **OMP Pilot: Open Sessions Board** from the Command Palette, or use the
+layout icon in the chat header. This Kanban board shows **session** cards, not
+individual tasks. Use **Status** for **Needs input**, **Working**, **Queued**,
+**Idle** and **Stopped**; **Queued** shows active sessions waiting for a scheduler
+slot, not every session with pending tasks. **Lanes**, **Groups** and **Priority**
+organize the same sessions. Reordering waiting sessions within **Queued** can
+change their scheduler rank and priority, not the ordering inside their task
+queues. Lane and group membership does not create dependencies or separate
+checkouts. Check capacity in the board toolbar or VS Code status bar, then open
+chat to inspect a session that needs input.
+In **Groups** view, collapse a group to hide its cards and nested sections
+without changing assignments or hiding cards in other groups.
+
+![The Tasks sidebar lists individual work items; the Sessions Board shows four sessions grouped by status, with one running slot in use and one session waiting.](screenshots/sessions-board.png)
+
+When a run fails and any configured retries are exhausted, OMP Pilot marks the task
+failed and stops automatic dispatch for that queue. Inspect chat and any side
+effects before choosing **Run Now** on the task or **Retry Failed Tasks** from
+the session row's context menu. The latter returns failed entries to pending;
+it does not start a paused queue. If a crash, reboot or storage failure leaves
+an outcome uncertain, **Start Queue** alone does not authorize replay. An
+interrupted task at the head of the pending work blocks dispatch past it. Review
+its effects, then explicitly choose **Run Now** on that task or schedule a new
+start for the queue. There is no exactly-once guarantee for external side
+effects. Preserve any reported recovery markers and repair storage before
+restarting dispatch; see [Troubleshooting](troubleshooting.md).
+
+Closing VS Code does not stop a detached session. A reboot does stop its
+processes. The private scheduler can launch stopped sessions with runnable work
+when it is running. By default VS Code starts it on open; this does not install
+anything to run at login. See [How it works](how-it-works.md) for background
+scheduling and the optional Linux/macOS login service. Windows starts on demand.
+
+## Inspect evidence and choose the right diff
+
+The **Tasks** view tracks your queue, including status and available result
+summaries. Checking a task, marking it **Done** or choosing **Skip** changes
+queue state, not files. Chat's **Background tasks** disclosure shows live work,
+including active subagents; an OMP `task` tool card and its child output are
+evidence of work within a conversation, not queue entries. The **omp's plan**
+checklist, when present in **Tasks**, is also separate from your queue. Neither a
+status nor an assistant summary proves that edits are correct or that every side
+effect was captured.
+
+|To see|Use|What is compared|
+|---|---|---|
+|What a particular tool call reported|**Diff** on the tool card, when available|Historical evidence for that call, not a live-file comparison.|
+|How a tracked session file looks now|`/changes` in chat, **OMP Pilot: Review Changes**, or **OMP Pilot: Show Changed Files…** for one file|The captured content before the session first touched the file versus the current file. This is not all repository changes or a rollback.|
+|What OMP recorded for a specific change|**OMP Pilot: Review Recorded Changes…** → **Compare Recorded Change**|That journal entry's recorded before and after, independently of the current file.|
+|What is in a worktree compared with its Git base|**OMP Pilot: Compare Worktree Branch with Base**|Committed, uncommitted and untracked changes in that checkout, not just OMP's edits.|
+
+For a single file, run **OMP Pilot: Show Changed Files…**, then pick the session
+and file. The **Session Start vs. Current** editor puts the captured version on
+the left and the live file on the right.
+
+![VS Code diff for the Weather Notes README: the old quick-start line on the left, and the new install and start commands on the right.](screenshots/review-diff.png)
+
+### Review recorded changes
+
+With system-installed OMP 19 or newer on the workspace host:
+
+1. Run **OMP Pilot: Review Recorded Changes…** from the Command Palette or
+   the session's context menu. Choose the session if prompted, then select
+   a recording. In an eligible editor, **Review Recorded File…** or **Review
+   Hunk…** CodeLens opens the same review actions. Use the command if CodeLens
+   is not shown.
+2. Choose **Compare Recorded Change** to inspect the historical pair in the
+   VS Code Diff editor. Choose **Open File** or select a recorded row in
+   **Sessions** to open the live file when available. The live file can differ
+   from the recording. A recording without its before/after content cannot
+   supply a comparison.
+3. When connected to the session, use **Mark File Reviewed** or select a hunk
+   and choose **Mark Hunk Reviewed**. These change only review metadata. They
+   do not save, edit, stage, commit or restore the file.
+
+## Work in a Git worktree
+
+Use **OMP Pilot: New Session in Git Worktree…** in a Git repository. Enter the
+brief, choose a base, and select **Start working on it** to send the brief as the
+first chat prompt or **Just open the chat** to name the session and branch without
+sending it. On hosts with a fourth step, keep **Review only** unless you need
+[guarded recorded restore](#restore-a-recorded-hunk-or-file). The worktree is a
+separate checkout, not a sandbox or a backup for shell, network, database or
+other external effects. **Best-of-N: Same Task in Parallel Worktrees…** starts
+independent alternatives from one base, without recorded restore.
+
+In **Sessions**, use **Open Worktree in New Window** to inspect the checkout or
+**Compare Worktree Branch with Base** to open all changes or a selected file.
+Check the worktree diff and stop work before merging. **Merge Worktree Branch
+into Main Checkout…** targets the branch currently checked out in the main
+checkout and requires explicit merge confirmation. If the worktree has
+uncommitted changes, **Commit and Merge** commits them all, including untracked
+files, before the final merge prompt; review and commit only the intended files
+yourself if you do not want that. Commit or stash local changes in the main
+checkout before merging.
+
+**Remove Worktree and Session…** is a separate confirmed cleanup action. Preserve
+wanted files first. OMP Pilot waits for known sessions sharing the checkout and their
+processes to exit before removal. The branch is kept unless you separately
+confirm deletion. OMP Pilot does not automatically clean up adopted user resources;
+on Windows, unverifiable launcher descendants prevent automatic removal. Check
+for remaining processes before any manual cleanup. OMP Pilot cannot account for
+unrelated external writers.
+
+## Restore a recorded hunk or file
+
+This is an opt-in editor operation, not a general undo. Only a **new**
+OMP Pilot-managed worktree created through **New Session in Git Worktree…** can opt
+in: on a supported workspace host, choose **Enable recorded restore** at step
+**4 of 4** and use system-installed OMP 19 or newer. Existing sessions, shared
+checkouts and Best-of-N cannot opt in. On Windows extension hosts the wizard has
+three steps; new sessions are review only, and checkpoint file **Restore** and
+**Redo** are unchanged.
+
+1. Pause the queue and let the session settle. Open the live file in a visible
+   normal text editor. Return to its review actions and choose **Restore Hunk…**
+   for just that hunk, or **Restore File…** for the complete recorded before
+   image, including Reviewed hunks.
+2. Inspect the native Diff editor's proposed change to the live buffer. With
+   that preview active, choose **Confirm Restore…** from the notification (or
+   **OMP Pilot: Confirm Recorded Restore…** from the Command Palette), then
+   **Restore in Editor**. If the file or session changes or the preview
+   expires, start over with a new preview. Use **OMP Pilot: Cancel Recorded
+   Restore** to abandon the preview without an edit.
+3. Inspect the edited buffer before saving. OMP Pilot does not save it, but VS Code
+   Auto Save still applies. Ordinary editor Undo can undo the edit. If OMP Pilot
+   reports an uncertain outcome, inspect both the buffer and disk; it will not
+   retry the edit automatically.
+
+Restore requires a complete, eligible recording of the latest supported edit
+and an existing UTF-8 file whose live buffer and on-disk baseline still match.
+It does not recreate, delete, move or restore binary files. Older recordings
+and entries imported on startup are for inspection, not restore. OMP Pilot refuses
+restore if it cannot verify exclusive access among its own sessions and writers,
+or if the session is busy, disconnected or in Plan mode. Work such as shell
+commands, delegation or switching conversations can disable later restores for
+that session because OMP Pilot can no longer establish a safe baseline. Do not use
+recorded restore as a substitute for reviewing or backing up a worktree.
+
+**OMP Pilot: Disable Recorded Restore for Session…** permanently disables
+recorded restores after confirmation. Let any in-progress restore settle first;
+resume the session if it is stopped. Comparisons and Reviewed state remain.
+Checkpoint file **Restore** and **Redo** are unavailable in opted-in sessions,
+even after disabling recorded restore. In other sessions, prompt checkpoints
+(`/undo`, `/redo` or the chat controls) restore only captured file snapshots and
+the conversation branch. They preserve conflicting newer edits and can report
+partial results; they are not a filesystem transaction or a rollback of
+arbitrary external effects. **Clean Up File Snapshots…** can remove the data
+needed for historical diffs and checkpoint restores, not just a disposable cache.
+
+Upgrade OMP Pilot and reload VS Code; use **OMP Pilot: Upgrade Session Host** for a
+running older host or **OMP Pilot: Resume Session** for a stopped one. Upgrading
+does not opt existing sessions in. Never reopen an opted-in session's data or
+checkout with an older OMP Pilot build, even after disabling recorded restore: an
+older build can bypass the restore safeguards.

@@ -1,0 +1,99 @@
+# Copyright 2026, AllWorldIT
+# SPDX-License-Identifier: MIT
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  NPM_VERSION: '12.2.1'
+
+jobs:
+  verify:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: lint
+            command: make lint
+          - check: unit
+            command: npm run test:unit
+          - check: host
+            command: npm run test:host
+          - check: desktop
+            command: npm run test:e2e:desktop
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - name: Install desktop dependencies
+        if: matrix.check == 'desktop'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            xauth xvfb libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 \
+            libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libexpat1 \
+            libgbm1 libglib2.0-0t64 libgtk-3-0t64 libnspr4 libnss3 libpango-1.0-0 \
+            libudev1 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+            libxfixes3 libxkbcommon0 libxkbfile1 libxrandr2 xdg-utils
+      - name: Install npm dependencies
+        run: |
+          npm install --global "npm@$NPM_VERSION"
+          npm ci --include=dev
+      - name: Run ${{ matrix.check }}
+        env:
+          OMP_E2E_VSCODE_VERSION: stable
+          OMP_E2E_ARTIFACTS: ${{ runner.temp }}/omp-pilot-desktop
+        run: ${{ matrix.command }}
+      - uses: actions/upload-artifact@v6
+        if: failure() && matrix.check == 'desktop'
+        with:
+          name: desktop-diagnostics
+          path: ${{ runner.temp }}/omp-pilot-desktop/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  commitlint:
+    if: github.event_name == 'pull_request' || (github.ref_type == 'branch' && !github.ref_protected)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - name: Lint commit messages
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA=$(git merge-base "$HEAD_SHA" "refs/remotes/origin/$DEFAULT_BRANCH")
+          fi
+          options=(--from "$BASE_SHA" --to "$HEAD_SHA")
+          if [[ "$BASE_SHA" == "$HEAD_SHA" ]]; then
+            options=(--last)
+          fi
+          npm exec --ignore-scripts --yes \
+            --package=@commitlint/cli@21.3.0 --package=@commitlint/config-conventional@21.3.0 \
+            -- bash -e -s -- "${options[@]}" <<'BASH'
+          bin=$(dirname "$(command -v commitlint)")
+          exec commitlint --extends "$bin/../@commitlint/config-conventional/lib/index.js" "$@"
+          BASH

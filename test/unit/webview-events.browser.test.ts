@@ -1,0 +1,2861 @@
+// Copyright 2026, AllWorldIT
+// SPDX-License-Identifier: MIT
+
+// Requires Chromium: CHROMIUM_BIN=/path/to/chromium TEST_FILTER=webview-events.browser npm run test:unit
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+import { readBrowserResult } from "../browser-result";
+import type * as Esbuild from "esbuild";
+import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
+import type { ToolEvidenceSettings } from "../../src/shared/webview";
+import type { createSpinner as createSpinnerType, Spinner } from "../../src/webview/spinner";
+
+function chromium(): string {
+	if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
+	const names = process.platform === "win32" ? ["chrome.exe", "chromium.exe"] : ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"];
+	const candidates = (process.env.PATH ?? "").split(path.delimiter).flatMap(dir => names.map(name => path.join(dir, name)));
+	candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium");
+	for (const base of [process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA]) {
+		if (base) candidates.push(path.join(base, "Google", "Chrome", "Application", "chrome.exe"));
+	}
+	const executable = candidates.find(candidate => {
+		try { fs.accessSync(candidate, fs.constants.X_OK); return true; } catch { return false; }
+	});
+	assert.ok(executable, "Chromium is required; set CHROMIUM_BIN to its executable (no test skip).");
+	return executable;
+}
+
+/** Run DOM checks against the real webview and its controls in Chromium. */
+async function browserAssertions(createSpinner: typeof createSpinnerType): Promise<void> {
+	const results: Array<{ name: string; error?: string }> = [];
+	const frames = Reflect.get(window, "testFrames") as Map<number, FrameRequestCallback>;
+	const posts = Reflect.get(window, "testPosts") as Array<Record<string, unknown>>;
+	const errors = Reflect.get(window, "testErrors") as string[];
+	const bannerSelector = ".transcript img.empty-banner";
+	const bannerVisible = () => document.querySelector(bannerSelector)?.checkVisibility() === true;
+	const bannerVisibleAtBoot = bannerVisible();
+	function check(condition: unknown, message: string): asserts condition {
+		if (!condition) throw new Error(message);
+	}
+	function element<T extends HTMLElement = HTMLElement>(selector: string): T {
+		const found = document.querySelector<T>(selector);
+		check(found, `Missing ${selector}`);
+		return found;
+	}
+	function text(selector: string): string { return element(selector).textContent ?? ""; }
+	function includes(selector: string, expected: string): void {
+		check(text(selector).includes(expected), `${selector} must contain ${JSON.stringify(expected)}; got ${JSON.stringify(text(selector))}`);
+	}
+	function assertDivider(rule: HTMLElement, label: string, width: string, lineStyle: string, color: string): void {
+		check(rule.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && rule.innerText === label &&
+			rule.getAttribute("role") === "separator" && rule.getAttribute("aria-label") === label, `Expected a visible separator labelled ${label}`);
+		const probe = document.createElement("span");
+		probe.style.color = color;
+		rule.append(probe);
+		const expectedColor = getComputedStyle(probe).color;
+		probe.remove();
+		for (const side of ["::before", "::after"]) {
+			const style = getComputedStyle(rule, side);
+			check(style.borderTopWidth === width && style.borderTopStyle === lineStyle && style.borderTopColor === expectedColor &&
+				parseFloat(style.width) > 0, `${label} ${side}: expected ${width} ${lineStyle} ${expectedColor}, got ${style.borderTop}`);
+		}
+	}
+	async function updated(): Promise<void> {
+		await Promise.all([...document.querySelectorAll<VscodeButton | VscodeTextarea | VscodeTextfield>("vscode-button, vscode-textarea, vscode-textfield")].map(control => control.updateComplete));
+		await Promise.resolve();
+	}
+	function flush(): void {
+		while (frames.size) {
+			const callbacks = [...frames.values()];
+			frames.clear();
+			for (const callback of callbacks) callback(0);
+		}
+	}
+	function send(message: Record<string, unknown>): void {
+		window.dispatchEvent(new MessageEvent("message", { data: message }));
+		flush();
+	}
+	function event(ev: Record<string, unknown>): void { send({ type: "event", ev }); }
+	function toolEvidence(settings?: ToolEvidenceSettings): void {
+		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {}, toolEvidence: settings });
+	}
+	function ui(method: string, fields: Record<string, unknown> = {}): void {
+		event({ type: "extension_ui_request", id: `request-${method}`, method, ...fields });
+	}
+	const meta = { id: "", cwd: "/project", title: "Root session", status: "idle", pid: 1, socket: "", createdAt: 0, updatedAt: 0, changedFiles: 0 };
+	const baseState = { model: { provider: "test", id: "original", name: "Original model", thinkingDefaultLevel: "medium" }, thinkingLevel: "medium", isStreaming: false };
+	let caseNumber = 0;
+	let currentId = "";
+	function init(runtimeEvents: Array<Record<string, unknown>> = [], extra: Record<string, unknown> = {}, contextSessionId: string | null = currentId): void {
+		// Match ChatPanel.sendInit: context is delivered before the session snapshot.
+		if (contextSessionId !== null) send({ type: "composerContext", context: { sessionId: contextSessionId, generation: caseNumber } });
+		send({ type: "init", meta: { ...meta, id: currentId }, conversationId: currentId, state: baseState, commands: [], messages: [], inflight: null, runningTools: [], pendingUi: [], presentation: { statuses: {}, widgets: {} }, subagents: [], changes: [], diffGeneration: 0, inlineDiffSources: [], connected: true, home: "/home/test", queue: null, runtimeEvents, ...extra });
+	}
+	function draft(value: string): void {
+		const input = element<VscodeTextarea>("vscode-textarea.input");
+		input.wrappedElement.value = value;
+		input.wrappedElement.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true }));
+		flush();
+	}
+	function rows(): number { return document.querySelectorAll(".transcript > :is(.msg, .note, .notice, .subagent, .sa-entry, .side-q, .command-output, .pilot-voice, .pilot-question, .compaction-summary)").length; }
+	function noSubmission(): void {
+		check(!posts.some(post => post.type === "prompt"), "Draft-only activity submitted a prompt");
+	}
+	const readyDivider = ".transcript > .divider-ready";
+	const contextColor = "color-mix(in srgb, var(--vscode-charts-orange) 50%, transparent)";
+	function assertReadyDivider(): void {
+		const rule = element(readyDivider);
+		assertDivider(rule, "Ready", "2px", "solid", "color-mix(in srgb, var(--vscode-testing-iconPassed) 50%, transparent)");
+		check(rule === element(".transcript").lastElementChild && document.querySelectorAll(readyDivider).length === 1, "Ready must be the sole Ready divider at the transcript tail");
+	}
+	const cases: Array<{ name: string; body: () => void | Promise<void>; initialize: boolean }> = [];
+	function run(name: string, body: () => void | Promise<void>, initialize = true): void { cases.push({ name, body, initialize }); }
+	const complete = `BEGIN ${"complete output ".repeat(12_000)} END`;
+
+	// Run before any initial snapshot so restoration also covers a brand-new webview runtime.
+	run("first snapshot preserves a pause after reopening and restores the saved draft", async () => {
+		const restoredId = currentId;
+		Reflect.set(window, "testSavedState", { sessionId: restoredId, composerDrafts: { [restoredId]: { text: "Saved before window reload", selectedBusySendAction: "followUp" } } });
+		event({ type: "ready" }); // Live events can reach the webview before its first snapshot.
+		send({ type: "followOutput", id: "explicit-open" });
+		const follow = element<HTMLButtonElement>('button[aria-label="Follow output"]');
+		follow.click();
+		check(follow.getAttribute("aria-pressed") === "false", "Could not pause while the transcript loaded");
+		init([], { meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
+		check(follow.getAttribute("aria-pressed") === "false", "The snapshot undid the user's pause");
+		check(element<VscodeTextarea>(".input").value === "Saved before window reload", "Reload did not restore the session draft");
+		await updated();
+		check(!element<VscodeButton>(".send").disabled, "Restored session lost its admission context during init");
+		element<VscodeButton>(".send").click();
+		let prompt = posts.find(post => post.type === "prompt");
+		check(prompt?.text === "Saved before window reload" && JSON.stringify(prompt.context) === JSON.stringify({ sessionId: restoredId, generation: caseNumber }), "Restored draft did not use the host-issued context");
+		check(element<VscodeTextarea>(".input").value === "Saved before window reload", "Submission cleared the draft before admission");
+		element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
+		check(posts.filter(post => post.type === "prompt").length === 1, "Pending admission allowed a duplicate send");
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		check(element<VscodeTextarea>(".input").value === "", "Accepted restored draft was not cleared");
+		draft("Keep the restored session separate");
+		currentId = `${restoredId}-another`;
+		init([], { meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
+		check(element<VscodeTextarea>(".input").value === "", "Another session inherited the restored draft");
+		draft("Send from another already-open session");
+		await updated();
+		element<VscodeButton>(".send").click();
+		prompt = posts.filter(post => post.type === "prompt").at(-1);
+		check(prompt?.text === "Send from another already-open session" && JSON.stringify(prompt.context) === JSON.stringify({ sessionId: currentId, generation: caseNumber }), "Another session lost or reused the previous admission context");
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		currentId = restoredId;
+		init([], { meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
+		check(element<VscodeTextarea>(".input").value === "Keep the restored session separate", "Session switching overwrote the restored draft");
+	}, false);
+	run("a live burst yields to input without letting later output overtake it", () => {
+		const dispatch = (data: Record<string, unknown>) => window.dispatchEvent(new MessageEvent("message", { data }));
+		const notice = (message: string) => ({ type: "notice", message });
+		const events = Array.from({ length: 256 }, (_, index) => notice(`Live burst ${index}`));
+		const last = events.at(-1)!.message;
+		const originalNow = performance.now;
+		let now = originalNow.call(performance);
+		try {
+			performance.now = () => ++now;
+			dispatch({ type: "events", events });
+			dispatch({ type: "event", ev: notice("After live burst") });
+			const pending = [...frames.values()];
+			frames.clear();
+			for (const paint of pending) paint(0);
+			includes(".transcript", "Live burst 0");
+		} finally {
+			performance.now = originalNow;
+		}
+		check(!text(".transcript").includes(last) && !text(".transcript").includes("After live burst"), "Live batch monopolized its message callback or reordered later output");
+		draft("Input while the event queue drains");
+		check(element<VscodeTextarea>("vscode-textarea.input").wrappedElement.value === "Input while the event queue drains", "Draft input was lost");
+		const transcript = text(".transcript");
+		check(transcript.indexOf(last) !== -1 && transcript.indexOf("After live burst") > transcript.indexOf(last), "Live batch did not drain in order");
+	});
+	run("active task disclosure stays pinned and scrolls to the last named task", () => {
+		const bar = element<HTMLDetailsElement>(".active-tasks");
+		check(bar.hidden, "An idle session showed a background task bar");
+		const startedAt = Date.now() - 12_000;
+		const queueTask = { id: "parent", title: "Recheck the docs", status: "running", startedAt };
+		const pending = { id: "next", title: "Pending queue work", status: "pending" };
+		const queue = (...tasks: Record<string, unknown>[]): void => send({ type: "queue", queue: { tasks, autoRun: true } });
+		queue(queueTask, pending);
+		for (let i = 1; i <= 5; i++) event({ type: "subagent_lifecycle", payload: { id: `worker-${i}`, status: "started", description: `Review section ${i}` } });
+		event({ type: "subagent_event", payload: { id: "worker-1", event: { type: "message_update", messageId: "thinking", assistantMessageEvent: { type: "thinking_delta" }, message: { role: "assistant", content: [{ type: "thinking", thinking: "Checking the reference links" }] } } } });
+		check(!bar.hidden && !bar.open, "Live tasks did not show a collapsed bar");
+		check(text(".active-task-count") === "6 running", "The summary did not count running tasks");
+		const preview = element(".active-task-preview");
+		check(preview.checkVisibility() && preview.textContent === queueTask.title, "The collapsed summary did not show the queue task name");
+		element(".active-tasks > summary").click();
+		check(bar.open && !preview.checkVisibility(), "Opening the task list did not replace the collapsed preview");
+		const list = element(".active-task-list");
+		check(list.children.length === 6 && !list.textContent?.includes(pending.title), "The expanded list was not limited to running tasks");
+		check(list.clientHeight <= Math.ceil(Math.min(176, innerHeight * 0.3)) && list.scrollHeight > list.clientHeight, "The expanded strip did not cap the scrollable list height");
+		const child = list.children[1];
+		check(child.querySelector(".active-task-name")?.textContent === "worker-1"
+			&& child.querySelector(".active-task-brief")?.textContent === "Review section 1"
+			&& child.querySelector(".active-task-activity")?.textContent === "Checking the reference links",
+		"The child row did not distinguish its name, brief, and streamed thinking");
+		queue(queueTask, pending);
+		check(/^\d+s$/.test(element(".active-task-elapsed").textContent ?? ""), "The running queue task did not show elapsed time");
+		const transcript = element(".transcript");
+		const top = bar.getBoundingClientRect().top;
+		list.scrollTop = list.scrollHeight;
+		check(list.scrollTop > 0 && bar.getBoundingClientRect().top === top && bar.getBoundingClientRect().bottom <= transcript.getBoundingClientRect().top, "The expanded list did not scroll independently above the transcript");
+		const last = list.lastElementChild!;
+		check(last.querySelector(".active-task-name")?.textContent === "worker-5"
+			&& last.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 1,
+		"Scrolling did not reveal the last running task");
+		for (let i = 1; i <= 5; i++) event({ type: "subagent_lifecycle", payload: { id: `worker-${i}`, status: "completed" } });
+		check(bar.open && Number(list.children.length) === 1, "Finished subagents stayed listed or collapsed the remaining task");
+		queue({ ...queueTask, status: "done" }, pending);
+		check(bar.hidden, "The bar stayed visible with only pending and finished tasks");
+	});
+	run("queued work and two child tasks keep independent live thinking in the pinned strip", () => {
+		const queued = { id: "running-queue", title: "Check the documentation", status: "running", startedAt: Date.now() - 10_000 };
+		send({ type: "queue", queue: { tasks: [queued], autoRun: true } });
+		send({ type: "state", state: { ...baseState, isStreaming: true } });
+		event({ type: "agent_start" });
+		for (const id of ["LinksWorker", "ExamplesWorker"]) event({ type: "subagent_lifecycle", payload: { id, status: "started" } });
+		element(".active-tasks > summary").click();
+		const taskRows = Array.from(document.querySelectorAll<HTMLElement>(".active-task-list > li"));
+		const [root, links, examples] = [queued.title, "LinksWorker", "ExamplesWorker"].map(title => taskRows.find(row => row.querySelector(".active-task-name")?.textContent === title));
+		check(root && links && examples && taskRows.length === 3, "Expected distinct queue and child task rows");
+		const thinking = (summary: string) => ({ type: "message_update", messageId: "thinking", assistantMessageEvent: { type: "thinking_delta" }, message: { role: "assistant", content: [{ type: "thinking", thinking: summary, summary: true }] } });
+		event(thinking("Reviewing the documentation"));
+		event({ type: "subagent_event", payload: { id: "LinksWorker", event: thinking("Verifying reference URLs") } });
+		event({ type: "subagent_event", payload: { id: "ExamplesWorker", event: thinking("Checking example commands") } });
+		for (const [row, summary] of [[root, "Reviewing the documentation"], [links, "Verifying reference URLs"], [examples, "Checking example commands"]] as const) {
+			check(row.isConnected && row.querySelector(".active-task-activity")?.textContent === summary, `Pinned row lost its own thinking: ${summary}`);
+			check(row.querySelector(".active-task-elapsed")?.textContent?.trim(), "Pinned row did not show elapsed time");
+		}
+		check(!root.textContent?.includes("Verifying reference URLs") && !links.textContent?.includes("Checking example commands") && !examples.textContent?.includes("Reviewing the documentation"), "Thinking leaked into another task row");
+		event({ type: "subagent_lifecycle", payload: { id: "LinksWorker", status: "completed" } });
+		check(!links.isConnected && root.isConnected && examples.isConnected, "One child finishing removed unrelated running tasks");
+	});
+
+	run("background timers reset only for activity owned by that row", () => {
+		const originalNow = Date.now;
+		let now = originalNow();
+		Date.now = () => now;
+		try {
+			const queued = { id: "root-timer", title: "Root timer", status: "running", startedAt: now - 10_000 };
+			const queue = { tasks: [queued], autoRun: true };
+			send({ type: "queue", queue });
+			const id = "TimedChild";
+			const progress = (durationMs: number, recentOutput?: string[]) => event({ type: "subagent_progress", payload: { progress: { id, status: "running", durationMs, recentOutput } } });
+			progress(3_000);
+			const summary = element(".active-tasks > summary");
+			summary.click();
+			check(!summary.querySelector(".active-task-timers"), "Timers appeared in the disclosure summary");
+			const [root, child] = document.querySelectorAll(".active-task-list > li");
+			const timers = (row: Element) => [row.querySelector(".active-task-last-activity")?.textContent, row.querySelector(".active-task-elapsed")?.textContent].join(" / ");
+			check(timers(root) === "— / 10s" && timers(child) === "— / 3s", "No live activity should be reported on first receipt");
+			progress(3_000, ["One finding"]);
+			now += 4_000;
+			progress(7_000, ["One finding"]);
+			check(timers(child) === "4s / 7s", "A repeat snapshot reset the child activity timer");
+			event({ type: "tool_execution_update", toolCallId: "root-clock-tool", toolName: "read", partialResult: { content: "more output" } });
+			check(timers(root) === "0s / 14s" && timers(child) === "4s / 7s", "Root tool activity changed the wrong timer");
+			now += 2_000;
+			const output = { type: "assistant", role: "assistant", content: [{ type: "text", text: "New finding" }] };
+			const childMessage = { type: "message_update", messageId: "child-finding", message: output };
+			event({ type: "subagent_event", payload: { id, event: childMessage } });
+			send({ type: "queue", queue });
+			check(timers(root) === "2s / 16s" && timers(child) === "0s / 9s", "Child output should reset its own activity age without changing either start time");
+			now += 2_000;
+			event({ type: "subagent_event", payload: { id, event: { ...childMessage, message: { ...output, content: [...output.content, { type: "thinking", thinking: "Hidden", display: false }] } } } });
+			progress(11_000);
+			check(timers(child) === "2s / 11s", "A snapshot with unchanged output and hidden thinking reset the timer");
+		} finally {
+			Date.now = originalNow;
+		}
+	});
+
+	run("reconnect restores active subagents without promoting replay-only work", () => {
+		const retained = { type: "subagent_progress", payload: { progress: { id: "retained", status: "running", description: "Retained active task", durationMs: 3_000 } } };
+		const historical = { type: "subagent_lifecycle", payload: { id: "historical", status: "started", description: "Historical start" } };
+		init([historical], { subagents: [retained] });
+		const bar = element<HTMLDetailsElement>(".active-tasks");
+		check(text(".active-task-count") === "1 running" && text(".active-task-preview") === "retained", "Reconnect did not restore the task name in the collapsed summary");
+		element(".active-tasks > summary").click();
+		check(text(".active-task-name") === "retained" && text(".active-task-brief") === "Retained active task", "Reconnect did not restore the separate task name and brief");
+		send({ type: "connection", connected: false });
+		check(bar.hidden, "Disconnected chat reported current background work");
+		init([retained, historical]);
+		check(bar.hidden, "A replayed running frame revived work missing from the reconnect snapshot");
+	});
+
+	run("live bootstrap shows the SVG banner only for a confirmed empty transcript", async () => {
+		check(!bannerVisibleAtBoot, "Chat showed the banner before the first host message");
+		currentId += "-bootstrap";
+		const starting = { ...meta, id: currentId, status: "starting" };
+		send({ type: "bootstrap", meta: starting, connected: false, home: "/home/test", commands: [] });
+		includes(".banner", "Connecting to OMP…");
+		check(element(".starters").classList.contains("hidden"), "Unknown history showed empty-session starters");
+		check(!bannerVisible(), "Unknown history showed the empty chat banner");
+		send({ type: "connection", connected: true });
+		send({ type: "meta", meta: { ...starting, historyLoad: { phase: "reading", received: 100, total: 120 } } });
+		includes(".banner", "100 of 120 messages");
+		send({ type: "meta", meta: { ...starting, status: "idle", historyLoad: { phase: "restoring" } } });
+		includes(".banner", "Restoring transcript…");
+		check(!bannerVisible(), "Restoring history showed the empty chat banner");
+		init();
+		check(!element(".starters").classList.contains("hidden"), "Confirmed empty transcript did not restore starters");
+		const banner = element<HTMLImageElement>(bannerSelector);
+		check(bannerVisible(), "Confirmed empty transcript did not show the banner");
+		await banner.decode();
+		check(banner.getAttribute("src") === "pilot-banner.svg", "Confirmed empty transcript did not use the SVG banner");
+		check(banner.alt === "Put OMP in the pilot seat!", "Empty chat banner did not have the expected alt text");
+		check(banner.naturalWidth === 1160 && banner.naturalHeight === 240, "Empty chat banner did not have the expected intrinsic size");
+		draft("An unsent prompt");
+		await updated();
+		check(element<VscodeTextarea>(".input").value === "An unsent prompt" && bannerVisible(),
+			"An unsent draft should not hide the empty chat banner");
+		draft("");
+		send({ type: "meta", meta: { ...meta, id: currentId, status: "stopped" } });
+		check(!bannerVisible(), "Stopped empty chat still showed the banner");
+		const prompt = "A restored prompt";
+		init([], { messages: [{ role: "user", content: prompt }] });
+		includes(".transcript .msg.user .bubble", prompt);
+		check(!bannerVisible(), "Restored conversation showed the empty chat banner alongside its prompt");
+	}, false);
+	run("inline diffs keep native actions before loading and expose remaining rows on demand", () => {
+		const toolCallId = "lazy-edit";
+		const file = "/project/large.ts";
+		init([], { diffGeneration: 2, inlineDiffSources: [{ toolCallId, revision: 1, paths: [file] }] });
+		event({ type: "tool_execution_start", toolCallId, toolName: "edit", args: { path: file } });
+		event({ type: "tool_stream_update", toolCallId, toolName: "edit", update: { delta: "Proposed edit: const value99 = 99;" } });
+		check(text(`[data-tool-call-id="${toolCallId}"] .tool-preview:not(.hidden)`).includes("Proposed edit"), "Running edit lost its preview");
+		event({ type: "tool_execution_end", toolCallId, toolName: "edit", result: { content: [] } });
+		const card = element(`[data-tool-call-id="${toolCallId}"]`);
+		const nativeDiff = card.querySelector<VscodeButton>('vscode-button[title="Open in VS Code\'s diff editor"]');
+		check(nativeDiff, "Inline diff demand blocked the native Diff action");
+		nativeDiff.click();
+		check(posts.some(post => post.type === "openDiff" && post.toolCallId === toolCallId && post.path === file), "Native Diff did not address the correct file");
+		const lines = Array.from({ length: 100 }, (_, i) => ({ t: "+", n: i + 1, s: `const value${i} = ${i};` }));
+		const patch = { type: "diffs", toolCallId, revision: 1, diffs: { [file]: { hunks: [{ oldStart: 1, newStart: 1, skipped: 0, lines }], added: 100, removed: 0, trailing: 0 } } };
+		send({ ...patch, generation: 1 });
+		check(!card.querySelector(".dl"), "A stale diff reply hydrated the current transcript");
+		check(card.querySelector(".tool-preview:not(.hidden)"), "Preview disappeared before the inline diff arrived");
+		send({ ...patch, generation: 2 });
+		check(!card.querySelector(".tool-preview:not(.hidden)") && !card.textContent?.includes("Proposed edit"), "Final inline diff left a duplicate preview");
+		check(card.querySelectorAll(".dl").length === 80 && !card.textContent?.includes("value99"), "Large inline diff exceeded its initial preview");
+		element<VscodeButton>(`[data-tool-call-id="${toolCallId}"] .show-more`).click();
+		check(card.textContent?.includes("value99"), "Expanding the diff did not expose its last line");
+	});
+	for (const suffix of ["#CD34", ""]) {
+		run(`edit results deduplicate OMP's ${suffix ? "tagged" : "tagless"} file excerpt`, () => {
+			const toolCallId = "file-edit";
+			const path = "/project/src/status.ts";
+			const header = `[src/status.ts${suffix}]`;
+			const excerpt = [header, "18:const status = 'ready';", "…", "25:export { status };"].join("\n");
+			const fallback = [`[src/other.ts${suffix}]`, "7:const other = true;"].join("\n");
+			const warning = "Warnings:\nThe file was reformatted on save.";
+			const content = [{ type: "text", text: [excerpt, fallback, warning].join("\n\n") }];
+			const details = { path, firstChangedLine: 18, diff: ["-18|const status = 'loading';", "+18|const status = 'ready';"].join("\n") };
+			event({ type: "tool_execution_end", toolCallId, toolName: "edit", result: { content, details } });
+			const selector = `[data-tool-call-id="${toolCallId}"]`;
+			includes(`${selector} .tool-diffs .dl.add`, "const status = 'ready';");
+			const output = text(`${selector} .tool-output`);
+			check(!output.includes(header) && !output.includes("const status = 'ready';"), "The duplicate code remained in the final tool output");
+			check(output.includes(fallback) && output.includes(warning), "Unmatched file output or warning disappeared");
+			toolEvidence({ edit: { showRawResultEvidence: true } });
+			const raw = element<HTMLDetailsElement>(`${selector} .tool-structured:not(.hidden)`);
+			raw.open = true;
+			raw.dispatchEvent(new Event("toggle"));
+			check(raw.textContent?.includes(header), "Raw evidence lost the original edit excerpt");
+		});
+	}
+	for (const unavailable of ["missing-context", "stale-context", "policy"] as const) {
+		run(`initialization retains drafts and blocks ${unavailable}`, async () => {
+			const previousId = currentId;
+			currentId = `${previousId}-unavailable`;
+			init([], { meta: { ...meta, id: currentId, permissionState: { status: unavailable === "policy" ? "initializing" : "ready" } } }, unavailable === "missing-context" ? null : unavailable === "stale-context" ? previousId : currentId);
+			draft("Retain this unavailable draft");
+			await updated();
+			check(element<VscodeButton>(".send").disabled, "Unavailable session enabled Send");
+			element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
+			noSubmission();
+			check(element<VscodeTextarea>(".input").value === "Retain this unavailable draft", "Unavailable session lost its draft");
+		});
+	}
+
+	for (const status of ["idle", "working", "stopped"] as const) {
+		run(`Close session: final menu action remains keyboard reachable while ${status}`, async () => {
+			send({ type: "meta", meta: { ...meta, id: currentId, status } });
+			const disclosure = element<HTMLDetailsElement>(".session-menu");
+			disclosure.open = true;
+			disclosure.dispatchEvent(new Event("toggle"));
+			const menu = element(".menu");
+			await updated();
+			const buttons = [...menu.querySelectorAll<VscodeButton>("vscode-button")];
+			const close = buttons.at(-1)!;
+			check(close.textContent === "Close session", "Close session must end the menu");
+			check(!buttons.some(button => button.textContent === "Open host log"), "diagnostic file action must not appear");
+			menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+			check(document.activeElement === buttons[0], "Home must focus the first menu action");
+			buttons[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+			check(document.activeElement === close, "ArrowUp from the first menu action must wrap to Close session");
+			menu.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+			check(document.activeElement === close, "End must focus Close session");
+			close.click();
+			check(!document.querySelector(".menu"), "Selecting Close session must dismiss the menu");
+			check(posts.length === 1 && posts[0]?.type === "command" && posts[0]?.name === "closeSession", "Close must request only chat closure, not stop or deletion");
+		});
+	}
+
+	const activityRow = ".transcript > .transcript-activity";
+	const workingLabel = `${activityRow} .pilot-spinner > span:last-child`;
+	function workingLabelsAre(...expected: string[]): boolean {
+		const labels = document.querySelectorAll(workingLabel);
+		return labels.length === expected.length && expected.every((label, index) => labels[index].textContent === label);
+	}
+	const thinkingMessage = (thinking: string) => ({ role: "assistant", content: [{ type: "thinking", summary: true, thinking }] });
+	run("agent_start: Working stays at the transcript tail and elapsed appears in the footer only after a start time", () => {
+		send({ type: "state", state: { ...baseState, isStreaming: true } });
+		check(!document.querySelector(".footer .elapsed"), "Busy state without a start time showed elapsed time");
+		event({ type: "agent_start" });
+		const activity = element(activityRow);
+		check(activity === element(".transcript").lastElementChild && document.querySelectorAll(".transcript-activity").length === 1, "Expected one activity row at the transcript tail");
+		check(text(workingLabel) === "Working...", "The activity row did not show Working");
+		check(element(".footer .elapsed").checkVisibility() && /^\d+s$/.test(text(".footer .elapsed")), "The footer did not show elapsed time in seconds");
+		check(!document.querySelector(".transcript .elapsed"), "Elapsed time appeared in the transcript");
+		check(!document.querySelector(".footer .pilot-spinner") && !text(".footer").includes("Working..."), "Working remained in the footer");
+		check(rows() === 0, "Agent start duplicated transcript output");
+		send({ type: "connection", connected: false });
+		check(!document.querySelector(".footer .elapsed"), "Elapsed time remained visible after disconnecting during work");
+	});
+	run("Late assistant, tool and notice evidence stays above the only activity row", () => {
+		const transcript = element(".transcript");
+		event({ type: "agent_start" });
+		const activity = element(activityRow);
+		const assertTail = () => check(transcript.lastElementChild === activity && document.querySelectorAll(".transcript-activity").length === 1, "Activity was replaced, duplicated or moved above evidence");
+		const reply = { role: "assistant", content: [{ type: "text", text: "Retain this streamed prefix." }] };
+		event({ type: "message_update", messageId: "tail-reply", message: reply });
+		const prose = element(".transcript > .msg.assistant");
+		assertTail();
+
+		const tool = { toolCallId: "tail-tool", toolName: "bash", args: { command: "echo tail" } };
+		event({ type: "tool_execution_start", ...tool });
+		assertTail();
+		const toolSelector = '[data-tool-call-id="tail-tool"]';
+		const disclosure = element<HTMLDetailsElement>(toolSelector);
+		const toolRow = disclosure.closest("[data-row-key]");
+		check(toolRow?.parentElement === transcript, "Running tool did not have a standalone transcript row");
+		if (!disclosure.open) element(`${toolSelector} > summary`).click();
+		flush();
+
+		const { width, maxWidth } = transcript.style;
+		try {
+			transcript.style.width = "1200px";
+			transcript.style.maxWidth = "none";
+			const card = disclosure.getBoundingClientRect();
+			const glyph = element(`${activityRow} .pilot-spinner-frame`).getBoundingClientRect();
+			check(card.width > 980, "The card must be wider than the centered composer");
+			check(Math.abs(glyph.left - card.left) < 1 && Math.abs(glyph.left - prose.getBoundingClientRect().left) < 1, "The spinner must start at the tool and assistant card edge in a wide transcript");
+		} finally {
+			Object.assign(transcript.style, { width, maxWidth });
+		}
+
+		event({ type: "notice", level: "warning", message: "Late warning" });
+		const notice = element(".transcript > .notice.warning");
+		check(notice.compareDocumentPosition(activity) & Node.DOCUMENT_POSITION_FOLLOWING && notice.textContent?.includes("Late warning"), "Late notice was not inserted before activity");
+		check(toolRow.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING, "The notice must follow the still-running tool");
+		event({ type: "message_end", messageId: "tail-reply", message: reply });
+		event({ type: "tool_execution_end", ...tool, result: { content: [{ type: "text", text: "Retained tool output" }] } });
+		check(notice.compareDocumentPosition(toolRow) & Node.DOCUMENT_POSITION_FOLLOWING, "Completed standalone tool did not move below the intervening notice");
+		assertTail();
+		event({ type: "session_settled" });
+		check(!document.querySelector(activityRow) && [...transcript.querySelectorAll(':scope > [data-row-key]')].at(-1) === toolRow, "Settlement removed or displaced the promoted tool");
+		check(element(".transcript > .msg.assistant") === prose && prose.textContent?.includes("Retain this streamed prefix."), "Late evidence or settlement replaced the streamed reply");
+		check(element(toolSelector) === disclosure && disclosure.open, "Late evidence or settlement replaced the reader's open tool disclosure");
+		includes(`${toolSelector} .tool-output`, "Retained tool output");
+	});
+	for (const following of [true, false]) {
+		run(`Activity appearance, reflow and disappearance ${following ? "keep following the tail" : "preserve a paused viewport"}`, () => {
+			const transcript = element(".transcript");
+			const follow = element<HTMLButtonElement>('button[aria-label="Follow output"]');
+			const { height, flex, width } = transcript.style;
+			const tailGap = () => transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop;
+			try {
+				transcript.style.height = "180px";
+				transcript.style.width = "300px";
+				transcript.style.flex = "none";
+				const history = Array.from({ length: 24 }, (_, i) => `Historical paragraph ${i + 1}.`).join("\n\n");
+				event({ type: "message_end", messageId: "scroll-history", message: { role: "assistant", content: [{ type: "text", text: history }] } });
+				check(transcript.scrollTop > 100 && tailGap() <= 1, "Fixture must start with a scrollable followed transcript");
+				if (!following) {
+					follow.click();
+					transcript.scrollTop = 40;
+					transcript.dispatchEvent(new Event("scroll"));
+				}
+				const pausedTop = transcript.scrollTop;
+				const assertViewport = (change: string) => {
+					check(follow.getAttribute("aria-pressed") === String(following), `${change} changed the Follow output setting`);
+					check(following ? tailGap() <= 1 : transcript.scrollTop === pausedTop && tailGap() > 1, `${change} moved the viewport incorrectly`);
+				};
+				const idleHeight = transcript.scrollHeight;
+				event({ type: "agent_start" });
+				check(element(activityRow).checkVisibility() && transcript.scrollHeight > idleHeight, "Working did not extend the transcript");
+				assertViewport("Activity appearance");
+
+				send({ type: "state", state: { ...baseState, isStreaming: true, isCompacting: true } });
+				const summary = "Checking the retained project evidence. ".repeat(12).trimEnd();
+				event({ type: "message_update", messageId: "wrapping-summary", message: thinkingMessage(summary) });
+				const compactHeight = document.querySelector<HTMLElement>(activityRow)?.offsetHeight ?? 0;
+				const maskedHeight = transcript.scrollHeight;
+				// Unmask the summary without appending or changing any evidence.
+				send({ type: "state", state: { ...baseState, isStreaming: true, isCompacting: false } });
+				check(text(workingLabel) === `${summary}..` && element(activityRow).offsetHeight > compactHeight && transcript.scrollHeight > maskedHeight, "The revealed summary did not wrap and extend activity");
+				assertViewport("Activity reflow");
+
+				event({ type: "session_settled" });
+				check(!document.querySelector(activityRow) && transcript.scrollHeight < maskedHeight, "Settlement did not remove the activity height");
+				assertViewport("Activity disappearance");
+			} finally {
+				Object.assign(transcript.style, { height, width, flex });
+			}
+		});
+	}
+	run("Follow output preserves a reader's position when off and tracks new flat task rows when on", () => {
+		const transcript = element(".transcript");
+		const follow = element<HTMLButtonElement>('button[aria-label="Follow output"]');
+		const { height, flex, width } = transcript.style;
+		const atTail = () => transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop <= 1;
+		const history = Array.from({ length: 24 }, (_, i) => `Historical paragraph ${i + 1}.`).join("\n\n");
+		const rows = '.transcript > .sa-entry[data-agent-id="ScrollWorker"]';
+		try {
+			Object.assign(transcript.style, { height: "180px", width: "300px", flex: "none" });
+			event({ type: "message_end", messageId: "reader-history", message: { role: "assistant", content: [{ type: "text", text: history }] } });
+			event({ type: "subagent_lifecycle", payload: { id: "ScrollWorker", status: "started" } });
+			check(atTail() && transcript.scrollTop > 100, "Fixture must start with a scrollable followed transcript");
+			follow.click();
+			transcript.scrollTop = 40;
+			transcript.dispatchEvent(new Event("scroll"));
+			const pausedTop = transcript.scrollTop;
+			const pausedHeight = transcript.scrollHeight;
+			event({ type: "subagent_event", payload: { id: "ScrollWorker", event: { type: "message_end", messageId: "paused", message: { role: "assistant", content: [{ type: "text", text: "Background output while the reader is above the tail" }] } } } });
+			check(element(`${rows}[data-entry-id="message:assistant:paused"]`).checkVisibility() && transcript.scrollHeight > pausedHeight, "Paused transcript did not receive a new visible task row");
+			check(follow.getAttribute("aria-pressed") === "false" && transcript.scrollTop === pausedTop && !atTail(), "A new task row moved the reader while Follow was off");
+			follow.click();
+			flush();
+			check(atTail(), "Turning Follow back on did not return to the tail");
+			const followedTop = transcript.scrollTop;
+			event({ type: "subagent_event", payload: { id: "ScrollWorker", event: { type: "message_end", messageId: "followed", message: { role: "assistant", content: [{ type: "text", text: "More background output at the followed tail" }] } } } });
+			check(element(`${rows}[data-entry-id="message:assistant:followed"]`).checkVisibility() && follow.getAttribute("aria-pressed") === "true" && transcript.scrollTop > followedTop && atTail(), "Follow did not track an appended task row");
+		} finally {
+			Object.assign(transcript.style, { height, width, flex });
+		}
+	});
+	run("Find counts transcript evidence but not the live Working label", async () => {
+		event({ type: "agent_start" });
+		const query = text(workingLabel);
+		const search = element<VscodeTextfield>(".find-input");
+		const previous = search.value;
+		const openFind = async () => {
+			window.getSelection()?.removeAllRanges();
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			flush();
+			await settleFind();
+		};
+		try {
+			search.value = query;
+			await openFind();
+			check(text(".find-status") === "No matches", "Find counted transient Working activity as evidence");
+			event({ type: "message_end", messageId: "working-find-evidence", message: { role: "assistant", content: [{ type: "text", text: query }] } });
+			await openFind();
+			check(text(".find-status") === "1/1" && text(".transcript > .msg.assistant mark.current") === query, "Find did not count the matching transcript evidence exactly once");
+			check(!element(activityRow).querySelector("mark") && text(workingLabel) === query, "Find highlighted or rewrote the Working label");
+		} finally {
+			element('.find-bar [aria-label="Close find"]').click();
+			search.value = previous;
+		}
+	});
+	const findEarlierButton = '.find-bar vscode-button[title="Render earlier messages so their matches can be shown"]';
+	async function settleFind(): Promise<void> {
+		for (let i = 0; i < 100; i++) {
+			// A browser timer turn lets Find's own timer slices run; completion is checked below.
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, 0);
+			await promise;
+			flush();
+			const button = element<VscodeButton>(findEarlierButton);
+			if (!/^(Searching|Showing)/.test(text('.find-status')) && (!button.disabled || button.classList.contains('hidden'))) return;
+		}
+		throw new Error('Find did not settle');
+	}
+	async function searchTranscript(query: string): Promise<void> {
+		window.getSelection()?.removeAllRanges();
+		element<VscodeTextfield>(".find-input").value = query;
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+		flush();
+		await settleFind();
+	}
+	run("Find pages to deferred tool evidence without mounting the rest of history", async () => {
+		const read = { toolCallId: "earlier-find-read", toolName: "read" };
+		const sample = { toolCallId: "earlier-find-sample", toolName: "sample" };
+		const preview = "retained provisional read needle";
+		const final = "canonical read result needle";
+		const result = "runtime result needle";
+		const diagnostic = "retained diagnostic needle";
+		const optOutArgs = "hidden tool argument needle";
+		const optOutRaw = "hidden raw result needle";
+		const receipt = "receipt metadata needle";
+		const obsolete = "obsolete partial needle";
+		const resultMessage = { role: "toolResult", ...read, content: [{ type: "text", text: final }] };
+		toolEvidence();
+		init([
+			{ type: "tool_execution_start", ...read, args: { path: "earlier.txt" } },
+			{ type: "tool_execution_update", ...read, partialResult: { content: [{ type: "text", text: obsolete }] } },
+			{ type: "tool_stream_update", ...read, update: { delta: preview }, receipt },
+			{ type: "tool_execution_end", ...read, result: { content: resultMessage.content } },
+			{ type: "tool_execution_end", ...sample, isError: true, result: { content: [{ type: "text", text: result }], details: { errorMessage: diagnostic, raw: optOutRaw } } },
+		], { messages: [
+			...Array.from({ length: 170 }, (_, i) => ({ role: "user", content: `Old prompt ${i}` })),
+			{ role: "user", content: "Find request" },
+			{ role: "assistant", content: [
+				{ type: "toolCall", id: read.toolCallId, name: read.toolName, arguments: { path: "earlier.txt", internal: optOutArgs } },
+				{ type: "toolCall", id: sample.toolCallId, name: sample.toolName, arguments: {} },
+			] },
+			resultMessage,
+			...Array.from({ length: 325 }, (_, i) => ({ role: "user", content: `Later prompt ${i}` })),
+		] });
+		const readCard = `[data-tool-call-id="${read.toolCallId}"]`;
+		const sampleCard = `[data-tool-call-id="${sample.toolCallId}"]`;
+		try {
+			for (const excluded of [optOutArgs, optOutRaw, receipt, obsolete]) {
+				await searchTranscript(excluded);
+				check(text(".find-status") === "No matches" && !element(findEarlierButton).checkVisibility(), `Find counted noncanonical evidence: ${excluded}`);
+			}
+			for (const needle of [result, diagnostic, final, preview]) {
+				await searchTranscript(needle);
+				check(text(".find-status") === "Matches in earlier messages" && text(findEarlierButton) === "Show earlier page", `Find missed earlier tool evidence: ${needle}`);
+				check(!document.querySelector(`${readCard}, ${sampleCard}, mark.find-hit`), "Searching mounted or highlighted an unrevealed page");
+			}
+			element<VscodeButton>(findEarlierButton).click();
+			await settleFind();
+			check(!document.querySelector(readCard), "Find loaded more than one earlier page");
+			check(text(".find-status") === "Matches in earlier messages" && text(findEarlierButton) === "Show earlier matches", "Find lost the remaining match after paging");
+			element<VscodeButton>(findEarlierButton).click();
+			await settleFind();
+			const disclosure = element<HTMLDetailsElement>(`${readCard} .tool-preview:not(.hidden)`);
+			check(disclosure.open && text(`${readCard} .tool-preview mark.current`) === preview, "Revealing the page did not select and disclose the matching preview");
+			check(element(".earlier-btn").checkVisibility() && !element(findEarlierButton).checkVisibility(), "Find consumed unrelated earlier history or left an action for the mounted match");
+			for (const [needle, selector] of [[final, `${readCard} .tool-output`], [result, `${sampleCard} .tool-output`], [diagnostic, `${sampleCard} .tool-result-diagnostics`]]) {
+				await searchTranscript(needle);
+				check(text(".find-status") === "1/1" && text(`${selector} mark.current`) === needle, `Find failed to highlight distinct displayed evidence once: ${needle}`);
+			}
+			check(!document.querySelector(".tool-events"), "Finding earlier output recreated a raw receipt disclosure");
+		} finally {
+			element('.find-bar [aria-label="Close find"]').click();
+			element<VscodeTextfield>(".find-input").value = "";
+		}
+	}, false);
+	run("Find searches the current output of a detached task parent", async () => {
+		const task = { toolCallId: "earlier-find-task", toolName: "task" };
+		const child = { id: "FindTaskChild", status: "running", task: "Restore inline progress" };
+		const obsolete = "superseded parent progress needle";
+		const current = "current detached parent needle";
+		init([obsolete, current].map(text => ({ type: "tool_execution_update", ...task, partialResult: { content: [{ type: "text", text }], details: { progress: [child] } } })), { messages: [
+			{ role: "user", content: "Earlier task request" },
+			{ role: "assistant", content: [{ type: "toolCall", id: task.toolCallId, name: task.toolName, arguments: { tasks: [{ name: child.id, task: child.task }] } }] },
+			...Array.from({ length: 162 }, (_, i) => ({ role: "user", content: `Later request ${i}` })),
+		] });
+		const card = `[data-tool-call-id="${task.toolCallId}"]`;
+		try {
+			check(document.querySelector(`.subagent[data-agent-id="${child.id}"]`) && !document.querySelector(card), "Task projection fixture did not leave the parent detached");
+			await searchTranscript(obsolete);
+			check(text(".find-status") === "No matches" && !element(findEarlierButton).checkVisibility(), "Find counted superseded task output");
+			await searchTranscript(current);
+			check(text(".find-status") === "Matches in earlier messages" && element(findEarlierButton).checkVisibility(), "Find missed the detached task parent's current output");
+			check(!document.querySelector(card), "Find mounted the task parent during discovery");
+			element<VscodeButton>(findEarlierButton).click();
+			await settleFind();
+			check(text(`.transcript ${card} .tool-output mark.current`) === current && text(".find-status") === "1/1", "Find did not select the current output on its earlier task parent");
+			check(document.querySelectorAll(card).length === 1, "Find duplicated the revealed task parent");
+		} finally {
+			element('.find-bar [aria-label="Close find"]').click();
+			element<VscodeTextfield>(".find-input").value = "";
+		}
+	}, false);
+	run("Working stacks all qualifying summary lines from the latest live snapshot until Ready", () => {
+		const update = (content: unknown[]) => event({ type: "message_update", messageId: "live", message: { role: "assistant", content } });
+		event({ type: "agent_start" });
+		const blank = { type: "thinking", summary: true, thinking: " " };
+		const markupOnly = { ...blank, thinking: "** **" };
+		update([{ type: "thinking", thinking: "Unmarked reasoning" }, { type: "thinking", summary: false, thinking: "Raw reasoning" }, blank, markupOnly]);
+		check(text(workingLabel) === "Working...", "Raw, blank or markup-only thinking replaced the working label");
+		const reasoning = "  **Checking** <files>......  ";
+		const expected = ["Planning. Checking scope...", "Reading the prompt...", "Choosing a tool...", "Checking <files>..."];
+		update([{ ...blank, thinking: "Planning. Checking scope…\r\n \nReading the prompt.\rChoosing a tool.." }, { type: "thinking", thinking: "Unmarked" }, { ...blank, thinking: reasoning }, blank, markupOnly]);
+		check(workingLabelsAre(...expected) && [...document.querySelectorAll(workingLabel)].every(node => !node.childElementCount), "Working did not show every nonblank summary line as literal text in order");
+		const glyphs = [...document.querySelectorAll(`${activityRow} .pilot-spinner-frame`)];
+		check(glyphs.length === expected.length && glyphs.every(node => node.checkVisibility() && node.nextElementSibling?.matches(workingLabel)), "Each summary line must have its own visible spinner");
+		check(glyphs.slice(1).every((glyph, index) => glyphs[index].getBoundingClientRect().bottom <= glyph.getBoundingClientRect().top), "Live summary lines did not stack vertically");
+		check(!text(activityRow).includes("·"), "Stacked summary lines must not have middle dots between them");
+		const evidence = [...document.querySelectorAll<HTMLElement>(".transcript .thinking > .md")].find(body => body.dataset.src === reasoning);
+		check(evidence?.querySelector("strong")?.textContent === "Checking" && evidence.textContent?.includes("......"), "Normalizing Working changed the transcript reasoning evidence");
+		update([blank, markupOnly]);
+		check(workingLabelsAre(...expected), "A blank or markup-only update displaced the last nonblank summary lines");
+
+		const tool = { toolCallId: "check-file", toolName: "read", args: { path: "src/example.ts" } };
+		event({ type: "message_end", messageId: "live", message: { role: "assistant", content: [{ type: "toolCall", id: tool.toolCallId, name: tool.toolName, arguments: tool.args }] } });
+		check(workingLabelsAre(...expected), "Finishing the assistant message cleared the summaries while still busy");
+		event({ type: "tool_execution_start", ...tool });
+		check(workingLabelsAre(...expected), "Starting the tool cleared the summaries");
+		event({ type: "tool_execution_end", ...tool, result: { content: [{ type: "text", text: "File contents" }] } });
+		event({ type: "agent_end", isTerminal: false });
+		check(workingLabelsAre(...expected), "Tool completion or a nonterminal agent end cleared the summaries");
+		event({ type: "agent_start" });
+		event({ type: "message_start", messageId: "next", message: { role: "assistant", content: [] } });
+		check(workingLabelsAre(...expected), "A busy continuation without a summary cleared the previous ones");
+		event({ type: "message_update", messageId: "next", message: thinkingMessage("Reviewing **the result**…") });
+		check(workingLabelsAre("Reviewing the result...") && glyphs.slice(1).every(glyph => !glyph.isConnected), "A single newer summary line did not replace the stack and remove the extra spinners");
+
+		event({ type: "session_settled" });
+		check(!document.querySelector(activityRow) && text('.footer [data-activity="ready"]') === "Ready", "Settling did not remove activity and return the footer to Ready");
+		event({ type: "message_update", messageId: "late", message: thinkingMessage("Late summary while idle") });
+		event({ type: "agent_start" });
+		check(text(workingLabel) === "Working...", "The next turn inherited a settled or idle summary");
+	});
+	for (const stopReason of ["aborted", "error"] as const) {
+		run(`Working clears the summary after a confirmed provider ${stopReason}`, () => {
+			event({ type: "agent_start" });
+			event({ type: "message_update", messageId: "live", message: thinkingMessage("Checking before stop") });
+			check(text(workingLabel) === "Checking before stop...", "Missing live summary before provider stop");
+			event({ type: "message_end", messageId: "live", message: { ...thinkingMessage("Checking before stop"), stopReason } });
+			check(!document.querySelector(activityRow), "The activity row survived a confirmed provider stop");
+			check(!document.querySelector(".footer .elapsed"), "Elapsed time survived a confirmed provider stop");
+			event({ type: "agent_end", isTerminal: true });
+			event({ type: "prompt_result", agentInvoked: true, status: stopReason, sessionSettled: true });
+			event({ type: "session_settled" });
+			check(!document.querySelector(readyDivider), `A provider ${stopReason} was marked Ready`);
+			event({ type: "agent_start" });
+			check(text(workingLabel) === "Working...", "The next turn inherited the stopped provider's summary");
+		});
+	}
+	run("Working restores only in-flight summary text as live activity and retains finalized summaries as static history", async () => {
+		const inFlight = "**Checking** https://example.com/status";
+		const retained = { role: "assistant", content: [
+			{ type: "thinking", summary: true, thinking: "Retained **plan**…\r\nContinuing the review." },
+			{ type: "thinking", summary: false, thinking: "Raw reasoning" },
+		] };
+		const retainedLabels = ["Retained plan...", "Continuing the review..."];
+		const snapshot = { conversationId: `${currentId}-restored`, meta: { ...meta, id: currentId, status: "working" }, messages: [retained], inflight: { messageId: "live", message: thinkingMessage(inFlight) } };
+		const replay = [{ type: "agent_start" }, { type: "message_update", messageId: "older", message: thinkingMessage("Replayed") }];
+		function retainedSummary(): HTMLElement {
+			const [marked, raw] = document.querySelectorAll<HTMLElement>(".transcript > .msg.assistant .thinking");
+			const heading = marked?.querySelector(":scope > div.thinking-summary-heading");
+			const lineGroup = marked?.querySelector(":scope > div.thinking-summary-lines");
+			check(marked?.matches("div.thinking") && marked.childElementCount === 2 && heading && lineGroup
+				&& heading.checkVisibility() && lineGroup.checkVisibility(), "Finalized provider summary did not show only a static heading and lines");
+			check(!marked.matches("[role=button], [aria-expanded], [tabindex]") && !marked.querySelector("details, summary, button, a, [role=button], [aria-expanded], [tabindex], .md"), "Retained summary had an interactive control or duplicate Markdown body");
+			const glyph = heading.querySelector<HTMLElement>(":scope > .card-icon");
+			check(glyph?.checkVisibility() && glyph.dataset.icon === "thought" && glyph.dataset.tone === "neutral" && glyph.getAttribute("aria-hidden") === "true", "Retained summary did not show a neutral decorative thought icon");
+			const title = heading.querySelector(":scope > .thinking-summary-title");
+			check(title && title.checkVisibility() && title.textContent === "Thinking summary", "Retained summary did not show its title");
+			const lines = [...lineGroup.querySelectorAll(":scope > span.thinking-summary-line")];
+			check(lines.length === retainedLabels.length, "Retained summary did not show every formatted line exactly once");
+			check(title.getBoundingClientRect().bottom <= lines[0].getBoundingClientRect().top, "Thinking summary title did not sit above the lines");
+			for (const [index, line] of lines.entries()) {
+				check(line.checkVisibility() && line.textContent === retainedLabels[index], "Retained summary lines were not formatted and visible in order");
+				if (index > 0) check(lines[index - 1].getBoundingClientRect().bottom <= line.getBoundingClientRect().top, "Retained summary lines did not stack vertically");
+			}
+			check(!marked.textContent?.includes("·"), "Retained summary lines must not have middle dots between them");
+			check(!marked.textContent?.includes("⠋") && marked.getAnimations({ subtree: true }).length === 0, "Retained summary showed Corner Roll frames or animation");
+			check(raw instanceof HTMLDetailsElement && raw.querySelector(":scope > summary > .thinking-label")?.textContent === "Thinking"
+				&& !raw.querySelector(".thinking-summary-title, .thinking-summary-line"), "Raw thinking lost its disclosure or gained summary lines");
+			return marked;
+		}
+
+		event({ type: "agent_start" });
+		event({ type: "message_end", messageId: "completion-only", message: retained });
+		check(workingLabelsAre(...retainedLabels), "A summary received only on message_end did not update Working while still busy");
+		retainedSummary();
+
+		init(replay, snapshot);
+		check(workingLabelsAre("Checking https://example.com/status..."), "Historical updates displaced the formatted current summary");
+		check(!element(workingLabel).querySelector("a"), "Restoring a summary turned the activity label into a link");
+		const restored = retainedSummary();
+		restored.querySelector<HTMLElement>(":scope > .thinking-summary-heading")!.click();
+		check(retainedSummary() === restored, "Clicking the retained summary heading changed its visible content");
+		const raw = element<HTMLDetailsElement>(".transcript > .msg.assistant details.thinking");
+		const rawHeading = raw.querySelector<HTMLElement>(":scope > summary");
+		const rawBody = raw.querySelector(":scope > .md");
+		check(rawHeading && rawHeading.checkVisibility() && rawBody && !raw.open && !rawBody.checkVisibility(), "Raw thinking was not collapsed initially");
+		rawHeading.click();
+		check(raw.open && rawBody.checkVisibility() && rawBody.textContent?.trim() === "Raw reasoning", "Opening raw thinking did not reveal its reasoning");
+		rawHeading.click();
+		check(!raw.open && !rawBody.checkVisibility(), "Raw thinking could not be collapsed again");
+		const findInput = element<VscodeTextfield>(".find-input");
+		const previousQuery = findInput.value;
+		try {
+			await searchTranscript("Thinking summary");
+			check(text(".find-status") === "No matches", "Find treated the retained summary title as evidence");
+			await searchTranscript("Continuing the review...");
+			const match = restored.querySelector(".thinking-summary-line mark.current");
+			check(text(".find-status") === "1/1" && match?.checkVisibility() && match.textContent === retainedLabels[1], "Find did not highlight the visible formatted line exactly once");
+		} finally {
+			element('.find-bar [aria-label="Close find"]').click();
+			findInput.value = previousQuery;
+		}
+		event({ type: "message_update", messageId: "live", message: thinkingMessage("Verifying returned status") });
+		check(workingLabelsAre("Verifying returned status..."), "The restored URL label prevented subsequent live summary updates");
+		check(restored.isConnected && retainedSummary() === restored, "Live activity replaced the visible retained summary");
+		init(replay, { ...snapshot, inflight: null });
+		check(workingLabelsAre("Working..."), "A reconnect without an in-flight message showed a stale or replayed summary");
+		event({ type: "message_update", messageId: "live", message: thinkingMessage("Previous conversation") });
+		check(workingLabelsAre("Previous conversation..."), "Missing live summary before conversation replacement");
+		send({ type: "reset", conversationId: `${currentId}-replacement`, messages: snapshot.messages, subagents: [], state: { ...baseState, isStreaming: true }, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, runtimeEvents: replay });
+		check(workingLabelsAre("Working..."), "The replacement conversation inherited a previous summary");
+	});
+	function spinnerCase(name: string, body: (fixture: {
+		spinner: Spinner;
+		glyph: HTMLSpanElement;
+		label: HTMLSpanElement;
+		visibleFrame: () => HTMLSpanElement;
+		seek: (time: number) => void;
+		setReducedMotion: (value: boolean) => void;
+	}) => void): void {
+		run(name, () => {
+			const { matchMedia } = window;
+			let reduced = false;
+			const motion = Object.defineProperty(new EventTarget(), "matches", { get: () => reduced }) as MediaQueryList;
+			window.matchMedia = () => motion;
+			const spinner = createSpinner({
+				frames: [{ text: "⠋", color: "red" }, { text: "⠙", color: "blue" }, { text: "⠸", color: "green" }],
+				interval: 135, message: "Working…", messageColor: "green",
+			});
+			const [glyph, label] = spinner.el.querySelectorAll<HTMLSpanElement>(":scope > span");
+			document.body.append(spinner.el);
+			try {
+				body({ spinner, glyph, label,
+					visibleFrame() {
+						const viewport = glyph.getBoundingClientRect();
+						const frame = [...glyph.querySelectorAll<HTMLSpanElement>("span > span")].find(candidate => {
+							const bounds = candidate.getBoundingClientRect();
+							return Math.abs(bounds.top - viewport.top) < 1 && Math.abs(bounds.bottom - viewport.bottom) < 1;
+						});
+						check(frame, "Expected one full frame in the glyph viewport");
+						return frame;
+					},
+					seek(time) {
+						const [animation] = glyph.getAnimations({ subtree: true });
+						check(animation, "Spinner playback is missing");
+						animation.currentTime = time;
+					},
+					setReducedMotion(value) { reduced = value; motion.dispatchEvent(new Event("change")); },
+				});
+			} finally {
+				spinner.stop();
+				spinner.el.remove();
+				window.matchMedia = matchMedia;
+			}
+		});
+	}
+	spinnerCase("spinner shows one colored glyph per step and loops", ({ spinner, glyph, seek, visibleFrame }) => {
+		check(glyph.getAttribute("aria-hidden") === "true", "Frames must not be spoken");
+		check(visibleFrame().textContent === "⠋", "An inactive spinner must show the first frame");
+		spinner.start();
+		for (const [time, text, color] of [[134, "⠋", "red"], [135, "⠙", "blue"], [270, "⠸", "green"], [405, "⠋", "red"]] as const) {
+			seek(time);
+			const frame = visibleFrame();
+			check(frame.textContent === text && frame.style.color === color, `Incorrect glyph or color at ${time} ms`);
+		}
+	});
+	spinnerCase("spinner updates its literal message and color without restarting", ({ spinner, label, seek, visibleFrame }) => {
+		check(label.textContent === "Working…" && label.style.color === "green", "Missing configured message or color");
+		spinner.start();
+		seek(150);
+		spinner.setMessage("<b>Still working…</b>", "purple");
+		check(String(label.textContent) === "<b>Still working…</b>" && String(label.style.color) === "purple" && !label.childElementCount, "Live message or color was not applied as text");
+		check(visibleFrame().textContent === "⠙", "Message update restarted the animation");
+		spinner.setMessage("Checking output…");
+		check(String(label.textContent) === "Checking output…" && label.style.color === "green", "Message did not return to its configured color");
+	});
+	spinnerCase("spinner pauses and holds the first frame under reduced motion", ({ spinner, glyph, seek, visibleFrame, setReducedMotion }) => {
+		spinner.start();
+		seek(150);
+		spinner.stop();
+		check(visibleFrame().textContent === "⠙" && glyph.getAnimations({ subtree: true })[0]?.playState === "paused", "Stopped spinner did not hold its current frame");
+		spinner.start();
+		seek(150);
+		setReducedMotion(true);
+		check(visibleFrame().textContent === "⠋" && !glyph.getAnimations({ subtree: true }).length, "Reduced motion did not hold the first frame");
+		setReducedMotion(false);
+		seek(150);
+		check(visibleFrame().textContent === "⠙", "Spinner did not resume after reduced motion was disabled");
+	});
+	run("agent_end: nonterminal work remains active, yielded async work is disclosed", () => {
+		event({ type: "agent_start" });
+		event({ type: "agent_end", isTerminal: false, yielded: false });
+		check(document.querySelector(activityRow) && !document.querySelector(readyDivider), "Nonterminal agent end falsely settled work");
+		const waitingMeta = { ...meta, id: currentId, status: "working", awaitingAsyncWork: true };
+		const waitingPill = '.footer [data-activity="awaiting-background"]';
+		function assertAwaiting(): void {
+			check(text(`${waitingPill} .pilot-spinner > :last-child`) === "Awaiting background work", "Background wait did not explain the activity phase");
+			const spinner = element(`${waitingPill} .pilot-spinner-frame`);
+			check(spinner.checkVisibility() && (matchMedia("(prefers-reduced-motion: reduce)").matches || spinner.getAnimations({ subtree: true }).some(animation => animation.playState === "running")), "Background wait did not show an active spinner");
+			check(!document.querySelector(`${activityRow}, .footer .elapsed, .footer .ready-state, ${readyDivider}`), "Background wait looked like active execution or a settled session");
+			check(element(".composer .stop").checkVisibility(), "A background wait cannot be interrupted");
+		}
+		event({ type: "agent_end", isTerminal: false, yielded: true, awaitingAsyncWork: true });
+		assertAwaiting();
+		send({ type: "meta", meta: waitingMeta });
+		send({ type: "state", state: { ...baseState, isSettled: false, hasPendingAsyncWork: true } });
+		assertAwaiting();
+		init([], { meta: waitingMeta });
+		assertAwaiting();
+		event({ type: "auto_compaction_start" });
+		check(workingLabelsAre("Compacting...") && !document.querySelector(waitingPill), "Background wait hid active compaction");
+		event({ type: "auto_compaction_end" });
+		assertAwaiting();
+		event({ type: "agent_start" });
+		check(workingLabelsAre("Working...") && element(".footer .elapsed").checkVisibility() && !document.querySelector(waitingPill), "Resumed work did not restore active execution");
+		event({ type: "agent_end", isTerminal: false, yielded: true, awaitingAsyncWork: true });
+		event({ type: "session_settled" });
+		check(text('.footer [data-activity="ready"]') === "Ready" && !document.querySelector(waitingPill), "Settlement left stale background activity");
+		assertReadyDivider();
+		check(rows() === 0, "Agent end created duplicate messages");
+	});
+	run("Ready is a live separator that clears as soon as the composer sends or work starts", async () => {
+		init([], { meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
+		check(!document.querySelector(readyDivider), "An initially idle transcript claimed a live turn had finished");
+		const started = { type: "agent_start" };
+		const reply = { role: "assistant", content: [{ type: "text", text: "Finished reply" }], stopReason: "stop" };
+		const ended = { type: "agent_end", isTerminal: true, messages: [reply] };
+		const result = { type: "prompt_result", agentInvoked: true, status: "completed", sessionSettled: true };
+		const settled = { type: "session_settled" };
+		event(started);
+		event({ type: "auto_compaction_start", reason: "threshold" });
+		event({ type: "auto_compaction_end", result: { summary: "Still waiting for canonical history", tokensBefore: 100 } });
+		event({ type: "message_end", messageId: "finished-reply", message: reply });
+		event(ended);
+		assertReadyDivider();
+		event(result);
+		event(settled);
+		assertReadyDivider();
+
+		draft("Start another turn");
+		await updated();
+		assertReadyDivider();
+		element<VscodeButton>(".send").click();
+		const prompt = posts.find(post => post.type === "prompt");
+		check(prompt?.text === "Start another turn", "The real Send control did not submit the draft");
+		check(!document.querySelector(readyDivider), "Ready remained after sending while still awaiting host admission");
+		includes(".transcript .divider-context", "Context compacted");
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		event(started);
+		event(result);
+		assertReadyDivider();
+		event(started);
+		check(!document.querySelector(readyDivider), "A host-started turn did not clear Ready");
+		init([started, ended, result, settled], { conversationId: `${currentId}-reopened`, messages: [reply] });
+		includes(".transcript .msg.assistant", "Finished reply");
+		check(!document.querySelector(readyDivider), "Replay fabricated a transient Ready divider");
+	});
+	run("invalid root agent_pause: raw child event is inert at the root boundary", () => {
+		event({ type: "agent_start" });
+		event({ type: "agent_pause", messages: [{ role: "assistant", content: complete }], yielded: true, awaiting: true });
+		check(text(workingLabel) === "Working...", "Raw child pause changed root activity");
+		check(!text(".footer").includes("Awaiting background work"), "Raw child pause changed root controls");
+		check(rows() === 0, "Raw child pause produced root output");
+	});
+	for (const type of ["turn_start", "turn_end", "advisor_yielded"]) {
+		run(`${type}: internal turn activity neither settles work nor duplicates output`, () => {
+			event({ type: "agent_start" });
+			event({ type, turnIndex: 1, message: { role: "assistant", content: complete }, toolResults: [] });
+			check(document.querySelector(activityRow), `${type} falsely settled work`);
+			check(rows() === 0, `${type} duplicated message-path output`);
+		});
+	}
+	run("Compacting masks the thinking summary until compaction ends while still busy", () => {
+		event({ type: "agent_start" });
+		event({ type: "message_update", messageId: "live", message: thinkingMessage("Checking context") });
+		check(text(workingLabel) === "Checking context...", "Missing live summary before compaction");
+		send({ type: "state", state: { ...baseState, isStreaming: true, isCompacting: true } });
+		event({ type: "auto_compaction_start", reason: "threshold", action: "snapcompact" });
+		check(text(workingLabel) === "Compacting...", "Thinking took precedence over active compaction");
+		check(element(".footer .elapsed").checkVisibility(), "Elapsed time disappeared from the footer during compaction");
+		check(!document.querySelector(".transcript .elapsed"), "Compaction moved elapsed time into the transcript");
+		send({ type: "state", state: { ...baseState, isStreaming: true, isCompacting: false } });
+		event({ type: "auto_compaction_end", aborted: false, willRetry: false });
+		check(text(workingLabel) === "Checking context...", "Compaction did not restore the summary while still busy");
+	});
+	for (const type of ["auto_compaction_start", "manual_compaction_start"]) {
+		run(`${type}: the progress card and dashed rule accompany the reported context status`, () => {
+			event(type === "manual_compaction_start" ? { type, mode: "handoff" } : { type, reason: "threshold", action: "snapcompact" });
+			includes(".footer", type === "manual_compaction_start" ? "Manual compaction" : "Compacting context");
+			includes(".footer", type === "manual_compaction_start" ? "handoff" : "threshold");
+			if (type === "auto_compaction_start") includes(".footer", "snapcompact");
+			check(!document.querySelector(".footer .elapsed"), "Compaction without a start time showed elapsed time");
+			const rule = element(".transcript > .compaction-active > .divider-context");
+			assertDivider(rule, "Context compaction", "2px", "dashed", contextColor);
+			const card = rule.nextElementSibling;
+			check(card?.checkVisibility() && card.textContent?.includes("Compacting..."), "The visible compaction progress card must sit below the rule");
+		});
+	}
+	for (const type of ["auto_compaction_end", "manual_compaction_end"]) {
+		for (const outcome of ["success", "skipped", "cancelled", "failed"] as const) {
+			run(`${type}: ${outcome} has a distinct terminal outcome`, () => {
+				event({ type: type.replace("_end", "_start"), reason: "overflow", action: "context-full" });
+				event({ type, aborted: outcome === "cancelled", skipped: outcome === "skipped", ...(outcome === "success" ? { result: { summary: "Completion payload only", tokensBefore: 100 } } : {}), ...(outcome === "failed" ? { errorMessage: complete } : {}), willRetry: false });
+				if (outcome === "success") check(!text(".footer").includes("Context compacted"), "Success duplicated the transcript divider in the footer");
+				else includes(".footer", { skipped: "Compaction skipped", cancelled: "Compaction cancelled", failed: "Compaction failed" }[outcome]);
+				check(!/Compacting context…|Manual compaction…/.test(text(".footer")), "Running compaction status survived termination");
+				if (outcome === "failed") includes(".notice.warning", complete);
+				check(!document.querySelector(".transcript > .compaction-active"), "Finished compaction still shows its progress card");
+				check(rows() === (outcome === "success" || outcome === "failed" ? 1 : 0), "Only a successful boundary or failure warning should remain");
+				if (outcome === "success") assertDivider(element(".transcript > .compaction-summary > .divider-context"), "Context compacted", "2px", "dashed", contextColor);
+				else check(!document.querySelector(".transcript .divider-context"), `${outcome} left a context separator`);
+				check(!document.querySelector(".transcript > .compaction-summary > details"), "Compaction outcome fabricated a summary card");
+			});
+		}
+	}
+	run("Automatic compaction reports a pending retry without repeating its success in the footer", () => {
+		event({ type: "auto_compaction_start", reason: "overflow", action: "context-full" });
+		event({ type: "auto_compaction_end", result: { summary: "Retained context", tokensBefore: 100 }, aborted: false, willRetry: true });
+		includes(".footer", "Retrying after compaction");
+		check(!text(".footer").includes("Context compacted"), "Retry duplicated compaction success in the footer");
+		includes(".transcript .divider-context", "Context compacted");
+	});
+	run("Canonical compaction cards render in transcript order on late refresh and history load without duplication", () => {
+		const before = { role: "assistant", timestamp: 1, content: [{ type: "text", text: "Previous reply" }] };
+		const record = { role: "compactionSummary", summary: "Retained **project context**.", tokensBefore: 100, timestamp: 2 };
+		const records = [record, { ...record, timestamp: 3 }];
+		const after = { role: "assistant", timestamp: 4, content: [{ type: "text", text: "Subsequent reply" }] };
+		const completion = { type: "auto_compaction_end", result: { summary: record.summary, tokensBefore: record.tokensBefore }, aborted: false, willRetry: false };
+		const liveConversation = `${currentId}-live`;
+		const refresh = (compactions: typeof records) => send({ type: "reset", conversationId: liveConversation, messages: [before, ...compactions, after], subagents: [], state: baseState, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, runtimeEvents: [completion] });
+		function cards(expected: number): HTMLDetailsElement[] {
+			const wrappers = [...document.querySelectorAll(".transcript > .compaction-summary")];
+			check(wrappers.length === expected && rows() === expected + 2, `Expected two replies and ${expected} canonical cards, got ${rows()} rows including ${wrappers.length} compaction cards`);
+			return wrappers.map(wrapper => {
+				const rule = wrapper.querySelector<HTMLElement>(":scope > .divider-context");
+				const card = wrapper.querySelector<HTMLDetailsElement>(":scope > .divider-context + details.note");
+				check(rule && card, "The compaction separator must immediately precede its disclosure");
+				assertDivider(rule, "Context compacted", "2px", "dashed", contextColor);
+				check(card.querySelector(":scope > summary")?.textContent === "Context compacted", "Missing compaction disclosure label");
+				check(card.querySelector(".md p")?.textContent === "Retained project context." && card.querySelector(".md strong")?.textContent === "project context", "Canonical summary Markdown was not rendered");
+				return card;
+			});
+		}
+
+		init([completion]);
+		check(!text(".footer").includes("Context compacted"), "Replaying compaction showed a success pill in the footer");
+		check(rows() === 0, "Replaying a completion without a canonical record fabricated a card");
+		init([], { conversationId: liveConversation });
+		event({ type: "message_end", messageId: "before", message: before });
+		event({ type: "auto_compaction_start", reason: "threshold" });
+		assertDivider(element(".transcript > .compaction-active > .divider-context"), "Context compaction", "2px", "dashed", contextColor);
+		event({ type: "message_end", messageId: "after", message: after });
+		const [previousReply, subsequentReply] = document.querySelectorAll(".transcript > .msg.assistant");
+		const progress = element(".transcript > .compaction-active");
+		check(progress === previousReply.nextElementSibling && progress === subsequentReply.previousElementSibling, "New output moved the active compaction to the transcript tail");
+		send({ type: "state", state: { ...baseState, isCompacting: false } });
+		event(completion);
+		const boundary = element(".transcript > .compaction-summary");
+		assertDivider(element(".transcript > .compaction-summary > .divider-context"), "Context compacted", "2px", "dashed", contextColor);
+		check(boundary === previousReply.nextElementSibling && boundary === subsequentReply.previousElementSibling, "Completion moved the compaction below later output");
+		check(rows() === 3 && !boundary.querySelector("details"), "Live completion fabricated a card before the canonical record arrived");
+
+		refresh([record]);
+		const [first] = cards(1);
+		check(first.parentElement === previousReply.nextElementSibling && first.parentElement === subsequentReply.previousElementSibling, "The late compaction card did not appear between the existing replies");
+		check(!first.open, "The new compaction disclosure was not collapsed");
+		first.querySelector("summary")!.click();
+		check(first.open, "The compaction disclosure could not be expanded");
+		refresh([record]);
+		check(cards(1)[0] === first && first.open, "Repeating a live refresh replaced the open compaction disclosure");
+		refresh(records);
+		const [firstAfterRefresh, second] = cards(2);
+		check(firstAfterRefresh === first && first.open, "A distinct compaction with identical summary text displaced the first one");
+		check(second.parentElement === first.parentElement?.nextElementSibling && second.parentElement === subsequentReply.previousElementSibling, "The later compaction appeared outside its transcript position");
+
+		init([completion], { conversationId: `${currentId}-history`, messages: [before, ...records, after] });
+		const [historicalFirst, historicalSecond] = cards(2);
+		check(!first.isConnected && !historicalFirst.open && !historicalSecond.open, "History did not load two fresh, collapsed canonical disclosures");
+		check(historicalFirst.parentElement?.previousElementSibling?.textContent?.includes("Previous reply") && historicalSecond.parentElement?.nextElementSibling?.textContent?.includes("Subsequent reply"), "History did not place the compactions between the two replies");
+
+		event({ type: "auto_compaction_start", reason: "threshold" });
+		event(completion);
+		check(document.querySelectorAll(".transcript .divider-context").length === 3, "A live compaction did not add a provisional separator beside the canonical ones");
+		event({ type: "agent_start" });
+		check(document.querySelectorAll(".transcript .divider-context").length === 3, "Starting the next turn removed the provisional compaction boundary");
+		const retainedCards = document.querySelectorAll(".transcript > .compaction-summary > details");
+		check(retainedCards[0] === historicalFirst && retainedCards[1] === historicalSecond, "Starting the next turn removed or replaced canonical compaction rows");
+	});
+	run("Markdown thematic breaks are labelled neutral section separators", () => {
+		event({ type: "message_end", messageId: "sections", message: { role: "assistant", content: [{ type: "text", text: "First section\n\n---\n\nSecond section" }] } });
+		const rule = element(".transcript .msg.assistant .md .divider-section");
+		assertDivider(rule, "Section break", "1px", "solid", "var(--vscode-panel-border)");
+		check(rule.previousElementSibling?.textContent === "First section" && rule.nextElementSibling?.textContent === "Second section", "The section separator did not stay between the Markdown paragraphs");
+		check(!document.querySelector(`.transcript .divider-context, ${readyDivider}`), "An authored section break was mistaken for a lifecycle divider");
+	});
+	run("auto_retry_start: attempt delay and full diagnostics reach updating status", () => {
+		event({ type: "auto_retry_start", attempt: 2, maxAttempts: 4, delayMs: 1500, errorMessage: complete, errorId: 9 });
+		includes(".footer", "Retrying (2/4) in 1.5s");
+		includes(".notice.warning", complete);
+	});
+	for (const success of [true, false]) {
+		run(`auto_retry_end: ${success ? "success" : "exhaustion"} clears active retry and preserves errors`, () => {
+			event({ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 1000, errorMessage: "first error" });
+			event({ type: "auto_retry_end", success, attempt: 2, finalError: complete, retryErrors: [{ message: "earlier diagnostic", errorId: 9 }] });
+			check(!text(".footer").includes("Retrying"), "Active retry survived terminal result");
+			if (!success) { includes(".notice.error", complete); includes(".notice.error", "earlier diagnostic"); }
+			else check(!document.querySelector(".notice.error"), "Successful retry reported exhaustion");
+		});
+	}
+	run("retry_fallback_applied: model role and full reason survive display and reconnect", () => {
+		const frame = { type: "retry_fallback_applied", from: "model-a", to: "model-b", role: "advisor", reason: complete };
+		event(frame);
+		includes(".footer", "Fallback advisor: model-b");
+		includes(".notice.warning", "model-a → model-b");
+		includes(".notice.warning", complete);
+		init([frame]);
+		check(document.querySelectorAll(".notice.warning").length === 1, "Reconnect duplicated model-switch history");
+	});
+	run("retry_fallback_succeeded: fallback status clears without an extra row", () => {
+		event({ type: "retry_fallback_applied", from: "a", to: "b", role: "main" });
+		const before = rows();
+		event({ type: "retry_fallback_succeeded", model: "b", role: "main" });
+		check(!text(".footer").includes("Fallback"), "Successful fallback remained active");
+		check(rows() === before, "Fallback success added redundant history");
+	});
+	run("cache_warming_start: background cache work stays out of transcript", () => {
+		event({ type: "cache_warming_start", phase: "idle", provider: "test", model: "original" });
+		includes(".footer", "Warming cache");
+		check(rows() === 0, "Cache warming produced transcript noise");
+	});
+	for (const outcome of ["hit", "miss", "aborted", "error"]) {
+		run(`cache_warming_end: ${outcome} clears background status${outcome === "error" ? " and preserves diagnostics" : " quietly"}`, () => {
+			event({ type: "cache_warming_start", phase: "idle", provider: "test", model: "original" });
+			event({ type: "cache_warming_end", phase: "idle", provider: "test", model: "original", outcome, ...(outcome === "error" ? { warmingStopReason: complete } : {}) });
+			check(!text(".footer").includes("Warming cache"), "Cache status did not clear");
+			if (outcome === "error") includes(".notice.warning", complete);
+			else check(rows() === 0, "Benign cache outcome created a transcript row");
+		});
+	}
+	for (const type of ["model_changed", "config_update"]) {
+		run(`${type}: refreshed state updates actual model and thinking controls`, () => {
+			event({ type, model: { provider: "new", id: "new-model", name: "New model" }, thinkingLevel: "high" });
+			send({ type: "state", state: { ...baseState, model: { provider: "new", id: "new-model", name: "New model" }, thinkingLevel: "high" } });
+			includes(".footer .model-btn", "New model");
+			includes(".thinking-btn", "high");
+			check(rows() === 0, "Configuration refresh duplicated transcript output");
+		});
+	}
+	run("missing configured thinking falls back to auto with a narrow independent selector", async () => {
+		const rootStyle = document.documentElement.style.cssText;
+		try {
+			document.documentElement.style.setProperty("--vscode-charts-orange", "rgb(220, 130, 50)");
+			document.documentElement.style.setProperty("--vscode-menu-foreground", "rgb(200, 200, 200)");
+			document.documentElement.style.setProperty("--vscode-menu-selectionForeground", "rgb(220, 130, 50)");
+			send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {} });
+			init([], { state: { model: baseState.model, effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" }, meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready" } } });
+			await updated();
+			includes(".thinking-setting", "Thinking: auto");
+			check(element(".thinking-setting").dataset.overridden === "false", "Fallback auto was marked as an override");
+			check(element(".thinking-btn").getAttribute("aria-label") === "Thinking level: auto", "Native auto acquired a default annotation");
+			check(element(".thinking-setting").nextElementSibling?.classList.contains("mode-setting"), "Thinking must remain immediately before mode");
+			send({ type: "models", models: [baseState.model], levels: ["off", "medium", "high"], starred: [] });
+			async function choices(): Promise<{ auto: VscodeButton; high: VscodeButton }> {
+				element<VscodeButton>(".thinking-btn").click();
+				await updated();
+				const buttons = [...document.querySelectorAll<VscodeButton>('.thinking-menu [role="menuitemradio"]')];
+				const auto = buttons.find(button => button.dataset.level === "auto");
+				const high = buttons.find(button => button.textContent === "high");
+				check(auto && high, "Thinking selector did not offer supplied levels");
+				check(element(".thinking-menu").getBoundingClientRect().width <= 140, "Thinking selector is not narrow");
+				check(buttons.every(button => button.dataset.overridden === "false"), "Thinking choices must all remain neutral");
+				check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem" && !element('.thinking-menu [data-level="default"]').hasAttribute("aria-checked"), "Resolved default is not a distinct action");
+				check(!element('.thinking-menu [data-level="default"]').hasAttribute("aria-checked"), "Default action must not claim selection intent");
+				for (const button of buttons) {
+					for (const property of ["--vscode-button-foreground", "--vscode-button-secondaryForeground"]) {
+						check(getComputedStyle(button).getPropertyValue(property).trim() === "rgb(200, 200, 200)", `Thinking option ${button.textContent} is not neutral`);
+					}
+				}
+				return { auto, high };
+			}
+			let options = await choices();
+			check(options.auto.getAttribute("aria-checked") === "true" && options.high.getAttribute("aria-checked") === "false", "Fallback auto is not the sole current choice");
+			options.high.click();
+			check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "high", "Thinking selection was not dispatched");
+			includes(".thinking-setting", "auto");
+			send({ type: "error", message: "Thinking change rejected" });
+			includes(".thinking-setting", "auto");
+			send({ type: "state", state: { ...baseState, thinkingLevel: "high" } });
+			await updated();
+			check(element(".thinking-setting").dataset.overridden === "true", "Acknowledged high was not marked non-default");
+			check(getComputedStyle(element(".thinking-setting .setting-value")).color === "rgb(220, 130, 50)", "Non-default footer thinking value is not orange");
+			options = await choices();
+			check(options.high.getAttribute("aria-checked") === "true" && options.auto.getAttribute("aria-checked") === "false", "Current thinking did not update independently of its default");
+			options.auto.click();
+			check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "auto", "Return to auto was not dispatched");
+			send({ type: "state", state: { ...baseState, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
+			element<VscodeButton>(".thinking-btn").click();
+			send({ type: "state", state: { ...baseState, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
+			check(document.querySelector('.thinking-menu [aria-checked="true"]')?.textContent === "auto", "Native auto did not remain selected");
+			check(element(".thinking-btn .setting-value").textContent === "auto", "Footer auto included a misleading effort");
+			check(element(".thinking-setting").dataset.overridden === "false", "Return to auto retained an override");
+			options = await choices();
+			check(options.auto.getAttribute("aria-checked") === "true", "Return to auto retained high as current");
+			send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { thinkingLevel: "high", launchThinkingLevel: "high" } });
+			send({ type: "state", state: { ...baseState, thinkingLevel: "high" } });
+			await updated();
+			check(element(".thinking-setting").dataset.overridden === "false", "Matching high default was marked as an override");
+			send({ type: "state", state: { ...baseState, thinkingLevel: "low" } });
+			await updated();
+			check(element(".thinking-setting").dataset.overridden === "true", "Low did not differ from the known high default");
+			check(getComputedStyle(element(".thinking-setting .setting-value")).color === "rgb(220, 130, 50)", "Low override is not orange against the high default");
+			options = await choices();
+			options.auto.click();
+			check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "auto", "Auto was not dispatched against the known high default");
+			send({ type: "state", state: { ...baseState, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
+			await updated();
+			check(element(".thinking-setting").dataset.overridden === "false", "Auto was marked as an override against the known high default");
+			check(getComputedStyle(element(".thinking-setting .setting-value")).color === getComputedStyle(element(".model-setting .setting-value")).color, "Auto is not neutral against the known high default");
+			options = await choices();
+			check(options.auto.getAttribute("aria-checked") === "true", "Auto did not remain current against the known high default");
+			element<VscodeButton>(".model-setting .model-btn").click();
+			await updated();
+			check(!document.querySelector('.picker .thinking-btn') && !document.querySelector('.picker .think-row'), "Model picker duplicated thinking controls");
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+		} finally {
+			document.documentElement.style.cssText = rootStyle;
+		}
+	}, false);
+	run("unknown defaults never use the initial configured state as a reset target", async () => {
+		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {} });
+		const model = { provider: "test", id: "unknown-default" };
+		init([], { state: { model, thinkingLevel: "low" } });
+		check(element(".thinking-btn").title.includes("Default: unknown"), "Initial selected effort invented a default");
+		send({ type: "state", state: { model, thinkingLevel: "high" } });
+		init([], { state: { model, thinkingLevel: "high" } });
+		check(element(".thinking-setting").dataset.overridden === "false", "Unknown baseline invented an override");
+		element<VscodeButton>(".thinking-btn").click();
+		await updated();
+		check(!document.querySelector('.thinking-menu [data-level="default"]'), "Unknown default exposed a bogus reset");
+		check(!text(".thinking-menu").includes("unknown"), "Unknown leaked into thinking choices");
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+	}, false);
+	run("thinking_level_changed: configured effective and resolved thinking remain distinct", () => {
+		event({ type: "thinking_level_changed", thinkingLevel: "high", configured: "auto", resolved: "medium" });
+		includes(".thinking-btn", "auto");
+		const control = element(".thinking-btn");
+		check(`${control.title} ${control.getAttribute("aria-label")}`.includes("high"), "Effective thinking level is not accessible");
+		check(`${control.title} ${control.getAttribute("aria-label")}`.includes("medium"), "Resolved thinking level is not accessible");
+		check(rows() === 0, "Thinking configuration created a transcript row");
+	});
+	run("thinking options use only the live model supplied levels and always retain off and auto", async () => {
+		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {} });
+		const first = { ...baseState.model, reasoning: true };
+		send({ type: "state", state: { model: first, thinkingLevel: "auto", effectiveThinkingLevel: "high" } });
+		send({ type: "models", models: [first], model: first, levels: ["high", "high"], starred: [] });
+		element<VscodeButton>(".thinking-btn").click();
+		await updated();
+		const options = (): string[] => [...document.querySelectorAll<HTMLElement>('.thinking-menu [role="menuitemradio"]')].map(button => button.dataset.level!);
+		check(JSON.stringify(options()) === JSON.stringify(["off", "auto", "high"]), "Selector inferred or duplicated levels outside the supplied options");
+		const second = { provider: "new", id: "no-efforts", reasoning: true };
+		send({ type: "state", state: { model: second, thinkingLevel: "auto" } });
+		await updated();
+		check(JSON.stringify(options()) === JSON.stringify(["off", "auto"]), "New model retained old model's thinking levels");
+		send({ type: "models", models: [second], model: first, levels: ["max"], starred: [] });
+		check(JSON.stringify(options()) === JSON.stringify(["off", "auto"]), "Stale model response restored unsupported levels");
+		send({ type: "models", models: [second], model: second, levels: [], starred: [] });
+		check(JSON.stringify(options()) === JSON.stringify(["off", "auto"]), "Empty supported levels must offer only off and auto");
+		check(!document.querySelector(".thinking-menu .dim:last-child")?.textContent?.includes("Loading"), "Empty levels were misrepresented as loading");
+		check(element(".thinking-btn .setting-value").textContent === "auto", "Missing model default must display plain auto");
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+	});
+	for (const model of [{ ...baseState.model, reasoning: true, thinkingDefaultLevel: "max" }, { ...baseState.model, reasoning: false }, { provider: "test", id: "no-default", reasoning: true }]) {
+		run(`native auto stays plain for model ${model.id}`, async () => {
+			send({ type: "state", state: { model, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "low" } });
+			check(element(".thinking-btn .setting-value").textContent === "auto", "Footer auto included model effort");
+			element<VscodeButton>(".thinking-btn").click();
+			await updated();
+			check(element('.thinking-menu [data-level="auto"]').textContent === "auto", "Menu auto included model effort");
+			check(element(".thinking-setting").dataset.overridden === "false", "Auto must stay neutral");
+			check(element(".thinking-btn").title.includes("Effective: high") && element(".thinking-btn").title.includes("Resolved: low"), "Tooltip lost supplied effort");
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+		});
+	}
+	run("Default applies configured medium while Auto enables native auto", async () => {
+		const model = { provider: "plexus", id: "openai-codex/gpt-6.1-sol", reasoning: true };
+		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { thinkingLevel: "medium" } });
+		init([], { state: { model, thinkingLevel: "high", effectiveThinkingLevel: "high" } });
+		send({ type: "models", models: [model], model, levels: ["low", "medium", "high", "unknown"], starred: [] });
+		element<VscodeButton>(".thinking-btn").click();
+		await updated();
+		const reset = element<VscodeButton>('.thinking-menu [data-level="default"]');
+		check(reset.textContent === "default (medium)" && reset.getAttribute("role") === "menuitem" && !reset.hasAttribute("aria-checked"), "Default is not a distinct non-radio action");
+		check(!document.querySelector('.thinking-menu [data-level="unknown"]'), "Unrecognized effort became selectable");
+		reset.click();
+		check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "medium", "Default did not apply actual medium");
+		check(element(".thinking-btn .setting-value").textContent === "high", "Default selection speculatively changed reported state");
+		send({ type: "error", message: "Default rejected" });
+		check(element(".thinking-btn .setting-value").textContent === "high", "Failed reset changed reported state");
+		event({ type: "thinking_level_changed", configured: "medium", thinkingLevel: "medium" });
+		check(element(".thinking-btn .setting-value").textContent === "medium" && element(".thinking-setting").dataset.overridden === "false", "Acknowledged default medium is not neutral");
+		element<VscodeButton>(".thinking-btn").click();
+		await updated();
+		check(document.querySelectorAll('.thinking-menu [aria-checked="true"]').length === 1 && element('.thinking-menu [data-level="medium"]').getAttribute("aria-checked") === "true", "Default plus explicit medium caused double selection");
+		element<VscodeButton>('.thinking-menu [data-level="auto"]').click();
+		check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "auto", "Native Auto did not send auto");
+		check(element(".thinking-btn .setting-value").textContent === "medium", "Auto selection speculatively changed reported state");
+		event({ type: "thinking_level_changed", configured: "auto", thinkingLevel: "high", resolved: "low" });
+		check(element(".thinking-btn .setting-value").textContent === "auto" && element(".thinking-setting").dataset.overridden === "false", "Native auto is not plain and neutral");
+		element<VscodeButton>(".thinking-btn").click();
+		await updated();
+		check(document.querySelectorAll('.thinking-menu [aria-checked="true"]').length === 1 && element('.thinking-menu [data-level="auto"]').getAttribute("aria-checked") === "true", "Auto did not become the sole selected native level");
+		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { thinkingLevel: "auto" } });
+		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem" && !element('.thinking-menu [data-level="default"]').hasAttribute("aria-checked"), "Configured auto did not retain separate action semantics");
+		element<VscodeButton>('.thinking-menu [data-level="default"]').click();
+		check(posts.at(-1)?.level === "auto", "Default auto did not apply native auto");
+		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {} });
+		element<VscodeButton>(".thinking-btn").click();
+		await updated();
+		check(!document.querySelector('.thinking-menu [data-level="default"]'), "Missing configured default inferred received effort");
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+	});
+	run("catalogue default is stable across effort events and unavailable defaults cannot dispatch", async () => {
+		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { thinkingLevel: "high" } });
+		const first = { ...baseState.model, reasoning: true, thinkingDefaultLevel: "medium" };
+		init([], { state: { model: first, thinkingLevel: "auto", effectiveThinkingLevel: "high" } });
+		send({ type: "models", models: [first], model: first, levels: ["low", "high"], starred: [] });
+		element<VscodeButton>(".thinking-btn").click();
+		await updated();
+		const unavailable = element<VscodeButton>('.thinking-menu [data-level="default"]');
+		check(unavailable.textContent === "default (medium)" && unavailable.disabled, "Unsupported catalogue default is enabled");
+		const before = posts.filter(post => post.type === "setThinking").length;
+		unavailable.click();
+		check(posts.filter(post => post.type === "setThinking").length === before, "Unsupported Default sent an RPC action");
+		event({ type: "thinking_level_changed", configured: "high", thinkingLevel: "high", resolved: "low" });
+		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Effort event changed catalogue default action role");
+		const second = { ...first, id: "second", thinkingDefaultLevel: "max" };
+		send({ type: "state", state: { model: second, thinkingLevel: "auto", effectiveThinkingLevel: "low" } });
+		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem" && element<VscodeButton>('.thinking-menu [data-level="default"]').disabled, "Model change retained stale default or availability");
+		send({ type: "models", models: [second], model: first, levels: ["max"], starred: [] });
+		check(element<VscodeButton>('.thinking-menu [data-level="default"]').disabled, "Stale model response enabled unsupported reset");
+		send({ type: "models", models: [second], model: second, levels: ["max"], starred: [] });
+		check(!element<VscodeButton>('.thinking-menu [data-level="default"]').disabled, "Current model options did not enable supported reset");
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+	});
+	run("default role medium stays stable and does not follow another selected model", async () => {
+		const model = { provider: "plexus", id: "openai-codex/gpt-6.1-sol", reasoning: true, thinkingDefaultLevel: "low" };
+		const defaults = { model: { provider: model.provider, id: model.id }, modelThinkingLevel: "medium", thinkingLevel: "off" };
+		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: defaults });
+		init([], { state: { model, thinkingLevel: "auto", effectiveThinkingLevel: "xhigh" } });
+		check(element(".thinking-btn").title.includes("Default: medium"), "Default role suffix lost to catalogue or task/slow effort");
+		send({ type: "models", models: [model], model, levels: ["medium", "high", "xhigh"], starred: [] });
+		element<VscodeButton>(".thinking-btn").click();
+		await updated();
+		element<VscodeButton>('.thinking-menu [data-level="high"]').click();
+		event({ type: "thinking_level_changed", configured: "high", thinkingLevel: "high", resolved: "xhigh" });
+		check(element(".thinking-setting").dataset.overridden === "true", "High did not differ from configured medium");
+		element<VscodeButton>(".thinking-btn").click();
+		await updated();
+		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Selected high changed default role action");
+		element<VscodeButton>('.thinking-menu [data-level="default"]').click();
+		check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "medium", "Role Default sent task, slow or catalogue effort instead of medium");
+		event({ type: "thinking_level_changed", configured: "medium", thinkingLevel: "medium" });
+		check(element(".thinking-setting").dataset.overridden === "false", "Role baseline medium was marked as an override");
+		element<VscodeButton>(".thinking-btn").click();
+		await updated();
+		event({ type: "thinking_level_changed", configured: "auto", thinkingLevel: "xhigh", resolved: "high" });
+		check(element(".thinking-btn").title.includes("Default: medium"), "Effective effort replaced role default");
+		const other = { ...model, id: "other", thinkingDefaultLevel: "max" };
+		send({ type: "state", state: { model: other, thinkingLevel: "auto" } });
+		check(element(".thinking-btn").title.includes("Default: max"), "Another selected model inherited role suffix");
+		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Open menu lost default action role");
+		send({ type: "state", state: { model: { provider: "other-provider", id: model.id, reasoning: true }, thinkingLevel: "auto" } });
+		check(element(".thinking-btn").title.includes("Default: off"), "Same id in another provider inherited role suffix instead of global fallback");
+		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { model: defaults.model, modelThinkingLevel: "medium" } });
+		check(!document.querySelector('.thinking-menu [data-level="default"]'), "Unknown model default retained a stale role default");
+		send({ type: "state", state: { model, thinkingLevel: "auto" } });
+		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Returning to configured model lost default role action");
+		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { ...defaults, launchThinkingLevel: "high" } });
+		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Explicit --thinking did not retain default action role");
+		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { ...defaults, launchThinkingLevel: "auto" } });
+		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Explicit auto did not retain default action role");
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+	});
+	run("config_warnings_changed: complete warnings replace and empty snapshot clears surface", () => {
+		event({ type: "config_warnings_changed", warnings: [{ source: "model", message: complete }] });
+		includes(".config-warnings", complete);
+		init([], { state: { ...baseState, configWarnings: [{ source: "model", message: complete }] } });
+		includes(".config-warnings", complete);
+		event({ type: "config_warnings_changed", warnings: [] });
+		check(!document.querySelector(".config-warnings") || !text(".config-warnings").includes(complete), "Cleared warnings remain displayed");
+	});
+	run("goal_updated: goal status and objective update the actual goal surface and clear", () => {
+		event({ type: "goal_updated", goal: { objective: complete, status: "active" } });
+		const pill = [...document.querySelectorAll<HTMLElement>(".footer .pill")].find(node => node.textContent?.includes("goal:"));
+		check(pill?.title === complete && pill.textContent?.includes("active"), "Goal surface lost objective/status");
+		event({ type: "goal_updated", goal: null });
+		check(!text(".footer").includes("goal:"), "Null goal did not clear goal surface");
+		check(rows() === 0, "Goal state duplicated transcript output");
+	});
+	run("advisor_cost_changed: refreshed cost is visible without duplicate messages", () => {
+		event({ type: "advisor_cost_changed" });
+		send({ type: "meta", meta: { ...meta, id: currentId, cost: 1.25 } });
+		element<VscodeButton>(".context-pill").click();
+		includes('[data-usage-section="cost"]', "$1.25");
+		send({ type: "meta", meta: { ...meta, id: currentId, cost: 2.5 } });
+		includes('[data-usage-section="cost"]', "$2.50");
+		check(!element("#usage-details").hidden && text(".footer .session-cost") === "Cost: $2.50", "Advisor refresh hid details or failed to update the footer cost");
+		check(rows() === 0, "Advisor cost refresh added transcript output");
+	});
+	run("Footer counts distinct executing tools, not previews or retained tool events", () => {
+		const counter = ".footer .tool-count";
+		const call = { toolName: "bash", toolCallId: "first", args: {} };
+		const second = { ...call, toolCallId: "second" };
+		const start = { ...call, type: "tool_execution_start" };
+		const end = { ...call, type: "tool_execution_end", isError: true };
+		check(!document.querySelector(counter)?.checkVisibility(), "The Tools pill was visible while idle");
+		event({ ...call, type: "tool_stream_update", update: {} });
+		check(!document.querySelector(counter)?.checkVisibility(), "A preview showed the Tools pill");
+		event(start);
+		event(start);
+		const pill = element(counter);
+		check(pill.checkVisibility() && pill.textContent === "Tools: 1", "Expected one visible tool after a duplicate start");
+		check(pill.getAttribute("title") === "Tool calls in-flight", "Missing Tools tooltip");
+		event({ ...second, type: "tool_execution_update", partialResult: {} });
+		check(text(counter) === "Tools: 2", "The second executing call was not counted");
+		event(end);
+		event({ ...call, type: "tool_execution_update", partialResult: {} });
+		check(text(counter) === "Tools: 1", "The ended call survived or was revived by a late update");
+		send({ type: "connection", connected: false });
+		check(!document.querySelector(counter)?.checkVisibility(), "A disconnected count was presented as current");
+		init([start, end], { runningTools: [second, { ...call, previewOnly: true }] });
+		check(element(counter).checkVisibility() && text(counter) === "Tools: 1", "Reconnect did not show the current executing tool");
+		init([start, end]);
+		check(!document.querySelector(counter)?.checkVisibility(), "An authoritative empty snapshot left the Tools pill visible");
+	});
+	run("ttsr_triggered: injected rules disclose every rule field exactly once on replay", () => {
+		const frame = { type: "ttsr_triggered", rules: [{ name: "Safety rule", content: complete, condition: "before edits", path: "rules/safety" }] };
+		event(frame);
+		includes(".note", "Injected rules");
+		includes(".note", complete);
+		includes(".note", "before edits");
+		init([frame]);
+		check(document.querySelectorAll(".note").length === 1, "Reconnect duplicated rule disclosure");
+		includes(".note", complete);
+	});
+	run("todo_reminder: live and replayed reminders leave full-plan progress intact", () => {
+		const unfinished = { content: complete, status: "in_progress" };
+		const planState = { ...baseState, todoPhases: [{ name: "Rollout", tasks: [{ content: "Done task", status: "completed" }, unfinished] }] };
+		const reminder = { type: "todo_reminder", todos: [unfinished], attempt: 1, maxAttempts: 5 };
+		init([], { state: planState });
+		event(reminder);
+		includes(".todos", complete);
+		includes(".todos", "Todos 1/2");
+		includes(".footer", "Reminders: 1/5");
+		check(element(".footer .runtime-status").getAttribute("title") === "Todo reminders, how many times a reminder has been sent", "Missing reminder tooltip");
+		init([{ type: "todo_auto_clear" }, reminder], { conversationId: `${currentId}-replay`, state: planState });
+		includes(".todos", "Todos 1/2");
+		includes(".footer", "Reminders: 1/5");
+		check(rows() === 0, "Todo reminder duplicated full plan into transcript");
+	});
+	run("todo_auto_clear: mirrored plan and reminder status clear", () => {
+		init([], { state: { ...baseState, todoPhases: [{ name: "Plan", tasks: [{ content: "Work", status: "pending" }] }] } });
+		event({ type: "todo_reminder", todos: [{ content: "Work", status: "pending" }], attempt: 1, maxAttempts: 3 });
+		event({ type: "todo_auto_clear" });
+		check(element(".todos").classList.contains("hidden"), "Auto clear left plan visible");
+		check(!text(".footer").includes("Reminders:"), "Auto clear left reminder active");
+		check(rows() === 0, "Auto clear added transcript noise");
+	});
+	run("irc_message: native replay reconciles delivery identity and keeps peer reports distinct and inert", () => {
+		const body = `${complete}\n<literal> https://example.com/report`;
+		const message = { role: "custom", customType: "irc:incoming", timestamp: 23, content: "harness envelope", display: true, details: { id: "delivery-1", from: "Alice", message: body } };
+		const frame = { type: "irc_message", message };
+		const relay = { type: "irc_message", message: { ...message, customType: "irc:relay", details: { from: "A.Child", to: "Builder", body: "Peer traffic" } } };
+		const native = { ...message, timestamp: 24 };
+		const malformed = { type: "irc_message", message: { role: "assistant", content: "must not promote" } };
+		event(frame);
+		event(relay);
+		event({ type: "message_end", messageId: "native", message: native });
+		event(malformed);
+		function assertCommunication(): void {
+			const transcript = element(".transcript");
+			check(transcript.querySelectorAll("details.note").length === 2, "Same-time peer report collided or live/native delivery duplicated");
+			check(text(".transcript").split(body).length === 2, "IRC literal body was lost or duplicated");
+			for (const expected of ["Alice", "This session", "A.Child", "Builder", "Peer traffic"]) includes(".transcript", expected);
+			check(!transcript.querySelector("a, literal, .subagent, .assistant"), "IRC created a link, HTML, child transcript or assistant row");
+			check(!text(".transcript").includes("harness envelope"), "Model-facing wrapper shown instead of the received body");
+		}
+		assertCommunication();
+		init([frame, relay, malformed], { messages: [native] });
+		assertCommunication();
+	});
+	run("IRC: hidden child intake becomes only a consumed parent steering disclosure", () => {
+		const id = "RelayWorker";
+		const nested = (ev: Record<string, unknown>): void => event({ type: "subagent_event", payload: { id, event: ev } });
+		event({ type: "subagent_lifecycle", payload: { id, status: "started", agent: "task" } });
+		nested({ type: "irc_message", message: { role: "custom", customType: "irc:incoming", display: false, timestamp: 30, content: "hidden intake", details: { id: "parent-1", from: "Lead", message: "hidden intake", fromParent: true } } });
+		check(!document.querySelector(".irc-note"), "Hidden parent intake created a disclosure");
+		nested({ type: "message_end", messageId: "steer-1", message: { role: "user", attribution: "agent", steering: true, timestamp: 30, content: "steering wrapper", parentIrc: { from: "Lead", body: "Apply the review notes" } } });
+		const owned = '.transcript > .sa-entry[data-agent-id="RelayWorker"]:not(.hidden):not([hidden])';
+		const row = element<HTMLDetailsElement>(`${owned} details.irc-note`);
+		check(!row.open, "Parent steering was not collapsed by default");
+		const summary = row.querySelector("summary")!;
+		check(summary.textContent?.includes("To: Task: RelayWorker"), "Parent steering did not identify its task recipient in the card header");
+		check(!element(owned).querySelector(":scope > .sa-entry-label:not([hidden])"), "Parent steering showed a detached task pill");
+		summary.click();
+		check(row.open, "Parent steering disclosure did not open");
+		for (const expected of ["Parent steering", "Lead", "Apply the review notes"]) includes(".irc-note", expected);
+		check(!document.querySelector(".transcript > .irc-note") && !element(owned).textContent?.includes("steering wrapper"), "Parent steering escaped its owner or rendered the model wrapper");
+	});
+	run("notice: severity source complete Markdown and replay survive", () => {
+		const frame = { type: "notice", level: "warning", source: "runtime-source", markdown: true, message: `**Important** ${complete}` };
+		event(frame);
+		includes(".notice.warning", complete);
+		check(element(".notice.warning").dataset.source === "runtime-source", "Notice lost source attribution");
+		check(document.querySelector(".notice.warning strong")?.textContent === "Important", "Notice Markdown was not rendered");
+		init([frame]);
+		check(document.querySelectorAll(".notice.warning").length === 1, "Replay duplicated notice");
+		includes(".notice.warning", complete);
+	});
+	run("queue_update: adopted steering cannot be removed but pending messages can", () => {
+		event({ type: "queue_update", steering: ["Already adopted", complete], followUp: ["Next turn"], liveSteered: 1 });
+		const chips = document.querySelectorAll<HTMLElement>(".qchip");
+		check(chips.length === 3 && !chips[0].querySelector("vscode-button"), "Adopted steering still has a remove action");
+		check(chips[1].textContent?.includes(complete), "Pending steering was clipped");
+		chips[2].querySelector<VscodeButton>("vscode-button")!.click();
+		check(posts.some(post => post.type === "removeQueued" && post.text === "Next turn" && post.queue === "followUp"), "Queue removal targeted wrong message");
+	});
+
+	run("prompt_result: pending work stays busy and terminal admission error settles", () => {
+		event({ type: "agent_start" });
+		event({ type: "prompt_result", status: "aborted", sessionSettled: false, agentInvoked: false });
+		check(document.querySelector(activityRow), "Pending prompt result settled session");
+		event({ type: "prompt_result", status: "error", sessionSettled: true, agentInvoked: false, error: { message: complete } });
+		check(!document.querySelector(activityRow), "Terminal prompt result did not settle");
+		includes(".notice.error", complete);
+	});
+	run("session_settled: true settlement clears busy controls without a transcript row", () => {
+		event({ type: "agent_start" });
+		event({ type: "agent_end", isTerminal: false });
+		event({ type: "session_settled" });
+		check(!document.querySelector(activityRow), "True settlement left agent busy");
+		check(!document.querySelector(".footer .elapsed"), "True settlement left elapsed time in the footer");
+		check(rows() === 0, "Settlement created transcript noise");
+	});
+	run("ready: host handshake does not falsely settle existing work or add transcript rows", () => {
+		event({ type: "agent_start" });
+		event({ type: "ready", protocolVersion: 1 });
+		check(document.querySelector(activityRow), "Handshake falsely settled work");
+		check(rows() === 0, "Handshake created transcript output");
+	});
+	run("response: failed command diagnostics reach the consumer without a successful-result row", () => {
+		event({ type: "response", id: "failed-command", command: "compact", success: false, error: complete });
+		includes(".notice.error", complete);
+		const before = rows();
+		event({ type: "response", id: "successful-command", command: "get_state", success: true, data: {} });
+		check(rows() === before, "Successful control response duplicated output");
+	});
+	run("rpc_frame_error: complete transport error and disconnected state remain visible", () => {
+		event({ type: "rpc_frame_error", originalType: "message_update", error: complete });
+		send({ type: "connection", connected: false });
+		includes(".notice.error", complete);
+		check(!element(".banner").classList.contains("hidden"), "Transport loss was hidden");
+		includes(".banner", "Connection lost");
+	});
+	run("extension_error: full actionable error survives reconnect", () => {
+		const frame = { type: "extension_error", extensionPath: "/extensions/broken", event: "tool_result", error: complete };
+		event(frame);
+		includes(".notice.error", complete);
+		init([frame]);
+		check(document.querySelectorAll(".notice.error").length === 1, "Reconnect duplicated extension error");
+		includes(".notice.error", complete);
+	});
+	run("available_commands_update: projected catalog changes composer completions without a row", () => {
+		event({ type: "available_commands_update", commands: [{ name: "newcommand", description: "Fresh runtime command" }] });
+		send({ type: "commands", commands: [{ name: "newcommand", description: "Fresh runtime command" }] });
+		draft("/newc");
+		includes(".popup", "newcommand");
+		check(rows() === 0, "Command catalog appeared in transcript");
+	});
+	run("command_output: complete command text survives snapshot replay without duplication", () => {
+		const frame = { type: "command_output", text: complete };
+		event(frame);
+		check(text(".command-output") === complete, "Command output was modified");
+		init([frame]);
+		check(document.querySelectorAll(".command-output").length === 1, "Replay duplicated command output");
+		check(text(".command-output") === complete, "Replay lost command output");
+	});
+	run("session_info_update: metadata title changes while conversation remains isolated", () => {
+		event({ type: "session_info_update", sessionId: currentId, title: "Renamed session" });
+		send({ type: "meta", meta: { ...meta, id: currentId, title: "Renamed session" } });
+		includes(".header", "Renamed session");
+		check(rows() === 0, "Title change created transcript output");
+	});
+
+	run("live_phase: active voice phases update capture controls without adding chat rows", () => {
+		for (const [phase, label] of [["connecting", "Connecting"], ["listening", "Listening"], ["speaking", "Speaking"], ["muted", "Muted"]]) {
+			event({ type: "live_phase", phase });
+			includes(".vb-phase", label);
+		}
+		check(!element(".voicebar").classList.contains("hidden"), "Voice capture surface is hidden");
+		check(rows() === 0, "Phase transitions duplicated conversation");
+	});
+	run("live_phase: error clears the active microphone and controls before a terminal diagnostic arrives", async () => {
+		const mic = element(".voice-btn");
+		event({ type: "live_phase", phase: "connecting" });
+		await updated();
+		const end = element('.voicebar [title="End voice mode"]');
+		check(mic.classList.contains("active"), "Connecting capture did not activate the mic");
+		end.focus();
+		event({ type: "live_phase", phase: "error" });
+		event({ type: "live_levels", input: 0.5, output: 0.5 });
+		check(!mic.classList.contains("active") && element(".voicebar").classList.contains("hidden") && !document.querySelector(".voicebar button, .voicebar vscode-button"), "Failed capture still offered Mute or End");
+		check(document.activeElement === mic, "Teardown lost focus from a removed voice control");
+		check(rows() === 0, "The error phase duplicated the terminal diagnostic");
+		event({ type: "live_phase", phase: "connecting" });
+		check(mic.classList.contains("active") && !element(".voicebar").classList.contains("hidden"), "A new attempt did not restore capture controls");
+	});
+	run("live_levels: microphone and speaker meters both receive real levels", () => {
+		event({ type: "live_phase", phase: "listening" });
+		event({ type: "live_levels", input: 0.125, output: 0.0625 });
+		check(element(".vb-level:not(.vb-output) > span").style.width === "50%", "Input meter lost its level");
+		check(element(".vb-output > span").style.width === "25%", "Output meter lost its level");
+	});
+	run("live_transcript: accumulated turn replacement preserves full final voice text", () => {
+		event({ type: "live_phase", phase: "listening" });
+		event({ type: "live_transcript", role: "user", turn: 1, text: "old preview", final: false });
+		event({ type: "live_transcript", role: "user", turn: 1, text: complete, final: true });
+		includes(".vb-line.user", complete);
+		check(document.querySelectorAll(".vb-line.user").length === 1 && !text(".vb-text").includes("old preview"), "Voice preview was appended instead of replaced");
+	});
+	run("live_end: teardown retains partial conversation and complete error", () => {
+		event({ type: "live_phase", phase: "listening" });
+		event({ type: "live_transcript", role: "assistant", turn: 1, text: complete, final: false });
+		const message = { role: "custom", customType: "pilot-voice", display: true, messageId: "voice-ended", timestamp: 1, record: { id: "voice-ended", status: "error", turns: [{ role: "assistant", turn: 1, text: complete, final: false }], error: "Microphone disconnected" }, content: `Voice conversation · error\n${complete}\nMicrophone disconnected` };
+		event({ type: "message_end", messageId: message.messageId, message });
+		event({ type: "live_end", error: "Microphone disconnected" });
+		check(element(".voicebar").classList.contains("hidden"), "Voice controls survived termination");
+		const history = element<HTMLDetailsElement>(".pilot-voice");
+		history.open = true;
+		includes(".pilot-voice .record-error", "Microphone disconnected");
+		includes(".pilot-voice .record-turn pre", complete);
+		check(rows() === 1, "Raw live_end duplicated normalized transcript authority");
+	});
+	run("normalized voice history: every turn survives updates reconnect and legacy raw replay", () => {
+		const turns = Array.from({ length: 6 }, (_, index) => ({ role: index % 2 ? "assistant" : "user", turn: Math.floor(index / 2), text: `${index} ${complete}`, final: index < 5 }));
+		const message = { role: "custom", customType: "pilot-voice", display: true, messageId: "voice-history", timestamp: 10, record: { id: "voice-history", status: "running", turns }, content: turns.map(turn => turn.text).join("\n") };
+		event({ type: "message_end", messageId: message.messageId, message });
+		const history = element<HTMLDetailsElement>(".pilot-voice");
+		check(history.dataset.status === "running" && text(".pilot-voice .record-status") === "Listening", "Active voice must display Listening while keeping the native running state");
+		history.open = true;
+		const fallback = element<HTMLDetailsElement>(".record-fallback");
+		fallback.open = true;
+		const pane = element(".record-turn pre");
+		pane.scrollTop = 40;
+		const top = pane.scrollTop;
+		const range = document.createRange();
+		range.setStart(pane.firstChild!, 2); range.setEnd(pane.firstChild!, 12);
+		window.getSelection()!.removeAllRanges(); window.getSelection()!.addRange(range);
+		const selected = window.getSelection()!.toString();
+		const ended = { ...message, record: { ...message.record, status: "interrupted", turns: [...turns.slice(0, 5), { ...turns[5], text: "corrected partial", final: false }] }, content: "Full interrupted voice history" };
+		event({ type: "message_end", messageId: ended.messageId, message: ended });
+		check(element(".pilot-voice") === history && element(".record-turn pre") === pane && history.open && fallback.open, "Voice update replaced owned DOM or disclosure state");
+		check(pane.scrollTop === top && window.getSelection()!.toString() === selected, "Voice update lost selection or local scroll");
+		check(document.querySelectorAll(".record-turn").length === 6, "Voice history clipped to the control bar tail");
+		for (let index = 0; index < 5; index++) check(document.querySelectorAll(".record-turn pre")[index].textContent === turns[index].text, "Voice history lost full turn content");
+		includes('.record-turn[data-turn="assistant:2"]', "partial");
+		includes('.record-turn[data-turn="assistant:2"] pre', "corrected partial");
+		init([{ type: "live_end", error: "legacy raw error" }], { messages: [ended] });
+		check(element(".pilot-voice") === history && history.open && fallback.open && pane.scrollTop === top, "Reconnect lost voice reader state");
+		check(rows() === 2 && text(".transcript").includes("legacy raw error"), "Unassociated raw failure must remain separate diagnostic evidence");
+		check(document.querySelectorAll(".pilot-voice .record-turn").length === 6, "Turnless raw failure must not invent conversational turns");
+		event({ type: "message_end", messageId: message.messageId, message });
+		check(history.getAttribute("data-status") === "interrupted", "Stale running record regressed terminal voice history");
+		window.getSelection()!.removeAllRanges();
+	});
+	run("raw historical voice: connecting boundaries preserve reused turn numbers and canonical upgrade removes fallback", () => {
+		const prefix = [{ type: "live_phase", phase: "connecting", voiceSegment: "first-segment" }, { type: "live_transcript", voiceSegment: "first-segment", role: "assistant", turn: 0, text: "Retained first recording prefix", final: false }];
+		init(prefix);
+		const first = element<HTMLDetailsElement>(".pilot-voice"); first.open = true;
+		check(element(".voicebar").classList.contains("hidden"), "Raw replay must not activate microphone controls");
+		event({ type: "live_phase", phase: "connecting", voiceSegment: "second-segment" });
+		event({ type: "live_transcript", voiceSegment: "second-segment", role: "assistant", turn: 0, text: "Second actual recording", final: true });
+		check(document.querySelectorAll(".pilot-voice").length === 2, "Actual connecting boundary must create separate recording history");
+		check(first.querySelector(".record-turn pre")?.textContent === "Retained first recording prefix", "Turn reuse overwrote earlier recording prefix");
+		event({ type: "live_end" });
+		check(first.querySelector(".record-turn pre")?.textContent === "Retained first recording prefix", "Later end lost retained prefix");
+		const canonical = { role: "custom", customType: "pilot-voice", display: true, messageId: "canonical-first", record: { id: "canonical-first", voiceSegment: "first-segment", status: "interrupted", turns: [{ role: "assistant", turn: 0, text: "Retained first recording prefix", final: false }] }, content: "Canonical retained first recording prefix" };
+		init(prefix, { messages: [canonical] });
+		check(document.querySelectorAll(".pilot-voice").length === 2, "Canonical snapshot replaces matching fallback without deleting unrelated retained recording");
+		check(!document.querySelector(".pilot-voice button, .pilot-voice audio, .pilot-voice video"), "Recovered history must remain inert");
+	});
+	run("wrong-job task evidence cannot create subagents or mutate settled invocation", () => {
+		event({ type: "tool_execution_start", toolCallId: "guarded-task", toolName: "task", args: {} });
+		event({ type: "tool_execution_end", toolCallId: "guarded-task", toolName: "task", result: { content: "Accepted owner", details: { async: { jobId: "owned", state: "running" } } } });
+		const forged = { async: { jobId: "foreign", state: "completed" }, progress: [{ id: "forged-progress", status: "running" }], results: [{ id: "forged-result", output: "Forged output" }] };
+		event({ type: "tool_execution_update", toolCallId: "guarded-task", toolName: "task", isError: true, partialResult: { content: "Forged output", details: forged } });
+		event({ type: "message_end", messageId: "forged-task-result", message: { role: "toolResult", toolCallId: "guarded-task", toolName: "task", isError: true, content: "Forged output", details: forged } });
+		check(!document.querySelector('[data-agent-id="forged-progress"], [data-agent-id="forged-result"]'), "Rejected task metadata created a rogue subagent");
+		check(element('[data-tool-call-id="guarded-task"]').dataset.status === "done", "Rejected task result changed invocation status");
+		includes('[data-tool-call-id="guarded-task"] .tool-output', "Accepted owner");
+	});
+	run("root device partial update keeps effective arguments despite outer transport args", () => {
+		toolEvidence({ eval: { showCompleteArguments: true } });
+		const args = { path: "xd://eval", content: JSON.stringify({ language: "js", code: "effective input" }) };
+		event({ type: "tool_execution_start", toolCallId: "partial-device", toolName: "write", args });
+		event({ type: "tool_execution_update", toolCallId: "partial-device", toolName: "write", args, partialResult: { content: "Partial device result", details: { xdev: { mode: "execute", tool: "eval", args: { language: "js", code: "effective input" }, inner: { status: "running" } } } } });
+		includes('[data-tool-call-id="partial-device"] .tname', "eval");
+		const input = element<HTMLDetailsElement>('[data-tool-call-id="partial-device"] .tool-input'); input.open = true; input.dispatchEvent(new Event("toggle"));
+		check(input.querySelector("pre")?.textContent === JSON.stringify({ language: "js", code: "effective input" }, null, 2), "Effective args were overwritten by write transport");
+		const partialResult = { content: "Partial device result", details: { xdev: { mode: "execute", tool: "eval", args: { language: "js", code: "effective input" }, inner: { status: "running" } } } };
+		const snapshot = { runningTools: [{ toolCallId: "partial-device", toolName: "write", args, partialResult }] };
+		init([], snapshot); init([], snapshot);
+		check(document.querySelector('[data-tool-call-id="partial-device"] .tool-input') === input && input.open, "Active snapshot replaced reader disclosure");
+		check(!input.classList.contains("hidden"), "Effective eval opt-in must expose its arguments after reconnect");
+		check(input.querySelector("pre")?.textContent === JSON.stringify({ language: "js", code: "effective input" }, null, 2), "Repeated active snapshot regressed effective arguments");
+		toolEvidence();
+	});
+	run("tool evidence switches are independent and keyed by tool on live and cold replayed cards", () => {
+		toolEvidence();
+		const calls = [
+			{ toolCallId: "evidence-task", toolName: "task", args: { agent: "scout", task: "Inspect the fixture" }, details: { diagnostic: "Task details" }, output: "Normal task result" },
+			{ toolCallId: "evidence-lsp", toolName: "lsp", args: { action: "references", path: "src/a.ts" }, details: { action: "references", success: true }, output: "Normal LSP result" },
+		];
+		const messages = [{ role: "assistant", timestamp: 1, content: calls.map(call => ({ type: "toolCall", id: call.toolCallId, name: call.toolName, arguments: call.args })) },
+			...calls.map(({ toolCallId, toolName, details, output }, index) => ({ role: "toolResult", timestamp: 2 + index, toolCallId, toolName, details, content: [{ type: "text", text: output }] }))];
+		const visibleCard = (id: string): HTMLDetailsElement => element(`[data-tool-call-id="${id}"]`);
+		function assertEvidence(settings: ToolEvidenceSettings): void {
+			for (const { toolCallId, toolName, args, details, output } of calls) {
+				const current = visibleCard(toolCallId);
+				current.open = true;
+				const { showCompleteArguments, showRawResultEvidence } = settings[toolName] ?? {};
+				for (const [selector, enabled, expected] of [[".tool-input", showCompleteArguments, args], [".tool-structured", showRawResultEvidence, details]] as const) {
+					const pane = current.querySelector<HTMLDetailsElement>(selector);
+					check(!!pane?.checkVisibility() === (enabled === true), `${toolName} ${selector} visibility does not match its own setting`);
+					if (enabled) {
+						check(pane, `Missing enabled ${selector}`);
+						pane.open = true;
+						pane.dispatchEvent(new Event("toggle"));
+						check(pane.querySelector("pre")?.textContent === JSON.stringify(expected, null, 2), `${toolName} ${selector} does not retain the complete evidence`);
+					}
+				}
+				const normal = current.querySelector<HTMLElement>(".tool-output :is(p, pre)");
+				check(normal?.checkVisibility() && normal.textContent === output, `${toolName} normal output changed with evidence settings`);
+			}
+		}
+		for (const { toolCallId, toolName, args, details, output } of calls) {
+			event({ type: "tool_execution_start", toolCallId, toolName, args });
+			event({ type: "tool_execution_end", toolCallId, toolName, result: { content: [{ type: "text", text: output }], details } });
+		}
+		assertEvidence({});
+		const live = calls.map(call => visibleCard(call.toolCallId));
+		const first = { task: { showCompleteArguments: true }, lsp: { showRawResultEvidence: true } };
+		const second = { task: { showRawResultEvidence: true }, lsp: { showCompleteArguments: true } };
+		for (const settings of [first, second]) {
+			toolEvidence(settings);
+			assertEvidence(settings);
+			check(calls.every((call, index) => visibleCard(call.toolCallId) === live[index]), "Changing settings replaced an existing tool card");
+		}
+		toolEvidence();
+		currentId += "-tool-evidence-replay";
+		init([], { messages });
+		check(calls.every((call, index) => visibleCard(call.toolCallId) !== live[index]), "Cold replay reused the live tool cards");
+		assertEvidence({});
+		for (const settings of [first, second]) {
+			toolEvidence(settings);
+			assertEvidence(settings);
+		}
+		toolEvidence();
+		assertEvidence({});
+	});
+	run("device dispatch uses the effective name and keeps raw result and outer arguments independent", () => {
+		toolEvidence({ write: { showCompleteArguments: true, showRawResultEvidence: true } });
+		const tool = { toolCallId: "dispatch-evidence", toolName: "write" };
+		const args = { path: "xd://eval", content: "outer-request-only" };
+		const inner = { output: "device inner result" };
+		const effectiveArgs = { language: "js", code: "42" };
+		const details = { xdev: { mode: "execute", tool: "eval", args: effectiveArgs, inner } };
+		event({ type: "tool_execution_start", ...tool, args });
+		event({ type: "tool_execution_end", ...tool, result: { content: "Device output", details } });
+		const current = element<HTMLDetailsElement>('[data-tool-call-id="dispatch-evidence"]');
+		current.open = true;
+		check(!current.querySelector(".tool-dispatch:not(.hidden), .tool-input:not(.hidden), .tool-structured:not(.hidden)"), "The write transport setting incorrectly enabled eval evidence");
+		for (const [showCompleteArguments, showRawResultEvidence] of [[false, true], [true, false], [true, true], [false, false]] as const) {
+			toolEvidence({ eval: { showCompleteArguments, showRawResultEvidence } });
+			const dispatch = current.querySelector<HTMLDetailsElement>(".tool-dispatch");
+			check(!!dispatch?.checkVisibility() === (showCompleteArguments || showRawResultEvidence), "Either (and only either) opt-in exposes original device dispatch");
+			check(!!current.querySelector<HTMLElement>(".tool-input")?.checkVisibility() === showCompleteArguments, "Effective arguments are controlled by the arguments setting");
+			check(!!current.querySelector<HTMLElement>(".tool-structured")?.checkVisibility() === showRawResultEvidence, "Inner result details are controlled by the raw result setting");
+			if (dispatch?.checkVisibility()) {
+				dispatch.open = true;
+				dispatch.dispatchEvent(new Event("toggle"));
+				const raw = dispatch.querySelector<HTMLElement>(":scope > pre");
+				const outer = dispatch.querySelector<HTMLDetailsElement>(":scope > .outer-dispatch-arguments");
+				check(!!raw?.checkVisibility() === showRawResultEvidence && !!outer?.checkVisibility() === showCompleteArguments, "Original dispatch fields ignore their respective switches");
+				const rawCopy = dispatch.querySelector<HTMLElement>(':scope > vscode-button[title="Copy structured evidence (JSON)"]');
+				check(!!rawCopy?.checkVisibility() === showRawResultEvidence, "Original dispatch raw copy requires the raw result opt-in");
+				if (showRawResultEvidence) {
+					const proof = JSON.parse(raw?.textContent ?? "{}") as Record<string, unknown>;
+					check(proof.toolName === "write" && JSON.stringify(proof.details) === JSON.stringify(details), "Raw dispatch lost the original transport result");
+					check(JSON.stringify(proof.args) === (showCompleteArguments ? JSON.stringify(args) : undefined), "Raw dispatch must include outer arguments only when separately enabled");
+				}
+				if (showCompleteArguments && outer) {
+					outer.open = true;
+					outer.dispatchEvent(new Event("toggle"));
+					check(outer.querySelector("pre")?.textContent === JSON.stringify(args, null, 2), "Complete outer dispatch arguments were changed");
+				}
+			}
+			check(current.querySelector(".tool-output")?.textContent === "Device output", "Device content changed when configuring evidence");
+		}
+		toolEvidence();
+	});
+	run("raw eval argument evidence is never included in transcript Find", async () => {
+		const needle = "running-device-args-evidence-needle";
+		const write = { showCompleteArguments: true };
+		const search = element<VscodeTextfield>(".find-input");
+		toolEvidence({ write, eval: { showCompleteArguments: true } });
+		try {
+			event({ type: "tool_execution_start", toolCallId: "running-eval-evidence", toolName: "write", args: { path: "xd://eval", content: JSON.stringify({ language: "js", code: JSON.stringify(needle) }) } });
+			const card = element<HTMLDetailsElement>('[data-tool-call-id="running-eval-evidence"][data-status="running"]');
+			window.getSelection()?.removeAllRanges();
+			search.value = needle;
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			await settleFind();
+			check(text(".find-status") === "No matches" && !card.querySelector("mark"), "Find indexed the opted-in raw arguments");
+			card.open = true;
+			const raw = element<HTMLDetailsElement>('[data-tool-call-id="running-eval-evidence"] .tool-input');
+			raw.open = true;
+			raw.dispatchEvent(new Event("toggle"));
+			check(card.innerText.includes(needle), "The opted-in value was not visible in the running card");
+
+			toolEvidence({ write });
+			await settleFind();
+			check(card.dataset.status === "running" && !card.innerText.includes(needle), "Disabling eval evidence did not hide the value in the still-running card");
+			check(element(".find-bar").checkVisibility() && search.value === needle, "Changing evidence should keep the active Find query open");
+			check(text(".find-status") === "No matches", "Find retained the opted-out argument");
+		} finally {
+			document.querySelector<HTMLElement>('.find-bar:not(.hidden) [aria-label="Close find"]')?.click();
+			search.value = "";
+			toolEvidence();
+		}
+	});
+	run("BTW recovered earlier follow-up preserves latest live turn DOM", () => {
+		const live = { createdAt: 20, question: "Later live question", answer: "Live prefix", status: "running" };
+		event({ type: "btw_record", record: { id: "recovered-topic", question: "Root", answer: "Root answer", status: "complete", followUps: [live] } });
+		const row = document.querySelectorAll<HTMLElement>(".btw-turn")[1];
+		const answer = row.querySelector<HTMLElement>(".btw-answer")!;
+		event({ type: "btw_record", record: { id: "recovered-topic", followUps: [{ createdAt: 10, question: "Earlier recovered question", answer: "Earlier recovered answer", status: "complete" }, live] } });
+		check(document.querySelectorAll(".btw-turn")[2] === row && row.querySelector(".btw-answer") === answer, "Recovered earlier turn replaced existing latest live DOM");
+		event({ type: "btw_delta", recordId: "recovered-topic", delta: " suffix" });
+		check(answer.querySelector("p")?.textContent === "Live prefix suffix", "Delta appended to recovered earlier turn instead of active latest");
+	});
+	run("answered ask tool shows question and display answer instead of the JSON echo", () => {
+		const call = { toolCallId: "ask-result", toolName: "ask" };
+		const question = "Which environment?";
+		const answer = "West preview";
+		const note = "Needs accessibility review.";
+		const result = { details: { answers: [{ name: "environment", question, answer }] }, content: [
+			{ type: "text", text: ["User answers:", "{", '  "environment": "preview-west"', "}", "Option notes:", `- ${note}`].join("\n") },
+			{ type: "image", mimeType: "image/gif", data: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" },
+		] };
+		const cardSelector = '[data-tool-call-id="ask-result"]';
+		function assertAnswer(): void {
+			const card = element<HTMLDetailsElement>(cardSelector);
+			card.open = true;
+			check(card.innerText.includes(`${question}\n${answer}`), "The card lost the prompt or display answer");
+			check(!card.innerText.includes("preview-west") && !card.innerText.includes("User answers:"), "The card showed the form-data echo");
+			check(card.innerText.includes(note) && card.querySelector(".tool-output img")?.checkVisibility(), "The projection hid an option note or attachment");
+		}
+		event({ type: "tool_execution_start", ...call, args: {} });
+		event({ type: "tool_execution_end", ...call, result });
+		assertAnswer();
+		toolEvidence({ ask: { showCompleteArguments: false, showRawResultEvidence: true } });
+		const raw = element<HTMLDetailsElement>(`${cardSelector} .tool-structured`);
+		raw.open = true;
+		raw.dispatchEvent(new Event("toggle"));
+		check(JSON.parse(raw.querySelector("pre")!.textContent!).content[0].text === result.content[0].text, "Optional evidence lost the original form data");
+		toolEvidence();
+		currentId += "-ask-replay";
+		init([], { messages: [
+			{ role: "assistant", timestamp: 1, content: [{ type: "toolCall", id: call.toolCallId, name: call.toolName, arguments: {} }] },
+			{ role: "toolResult", timestamp: 2, ...call, ...result },
+		] });
+		assertAnswer();
+	});
+	run("HTML ask card pairs the submitted display label with its prompt and keeps markup out of the header", () => {
+		const call = { toolCallId: "html-ask", toolName: "ask" };
+		const html = '<form><h2>Which report?</h2><fieldset><legend>Units?</legend><label><input type=radio name=u value=c>Celsius only</label><label><input type=radio name=u value=f>Fahrenheit</label></fieldset></form>';
+		event({ type: "tool_execution_start", ...call, args: { html } });
+		const card = element<HTMLDetailsElement>('[data-tool-call-id="html-ask"]');
+		check(card.querySelector("summary .tsummary")?.textContent === "Which report?", "The collapsed header did not show the safe prompt");
+		card.open = true;
+		check(!card.querySelector(".question-summary-answer"), "An unanswered card guessed the user's choice");
+		event({ type: "tool_execution_end", ...call, result: {
+			content: [{ type: "text", text: ["User answers:", "{", '  "u": "c"', "}", "Option notes:", '- Units?: Celsius only [u="c"] — For the public report.', ""].join("\n") }],
+			details: { answers: [{ name: "u", question: "Units?", answer: "Celsius only" }], notes: [{ name: "u", question: "Units?", option: "Celsius only", value: "c", text: "For the public report." }] },
+		} });
+		card.open = true;
+		const answer = card.querySelector(".question-summary-item:has(.question-summary-answer)");
+		check(answer?.querySelector(".question-summary-heading")?.textContent === "Units?" && answer.querySelector(".question-summary-answer")?.textContent === "Celsius only", "The native display answer was not paired with its prompt");
+		check(Array.from(answer.querySelectorAll(".question-summary-choice"), choice => choice.textContent).join(",") === "Celsius only,Fahrenheit", "The choices were not retained alongside the answer");
+		const body = card.querySelector<HTMLElement>(".tbody")!;
+		check(body.innerText.split("Units?").length === 2 && !/User answers:|"u":|\[u=|<input/.test(card.innerText), "The card repeated the prompt, raw markup, or the native form echo");
+		check(body.innerText.includes("For the public report."), "Removing the native echo also removed the user's option note");
+		check(!body.querySelector("form, input, select, textarea"), "The card rendered answer controls instead of read-only evidence");
+	});
+	run("HTML ask card omits passwords and unlabeled raw values without hiding timeout or error text", () => {
+		const call = { toolCallId: "private-ask", toolName: "ask" };
+		const html = [
+			"<form><h2>Review build settings</h2><p>Options</p>",
+			'<label>Target <input name="target"></label>',
+			'<label>Region <select name="region"><option label="Not shown by OMP" value="region-token">West</option></select></label>',
+			'<label>Password <input type="password" name="password"></label>',
+			'<input type="hidden" name="hidden" value="hidden-token">',
+			'<fieldset><legend>Options</legend><label><input type="radio" name="option" value="safe">Visible option</label><input type="radio" name="option" value="raw-token"></fieldset>',
+			"</form>",
+		].join("");
+		event({ type: "tool_execution_start", ...call, args: { html } });
+		event({ type: "tool_execution_end", ...call, result: {
+			content: [{ type: "text", text: ["No answer before the timeout; submitted the form's current values:", JSON.stringify({ target: "Preview build", region: "region-token", password: "password-token", hidden: "hidden-token", option: "raw-token" }, null, 2)].join("\n") }],
+			details: { timedOut: true, answers: [
+				{ name: "option", question: "Options", answer: "raw-token" },
+				{ name: "password", question: "Password", answer: "password-token" },
+				{ name: "region", question: "Region", answer: "West" },
+				{ name: "target", question: "Target", answer: "Preview build" },
+			] },
+		} });
+		const card = element<HTMLDetailsElement>('[data-tool-call-id="private-ask"]');
+		card.open = true;
+		check(card.innerText.includes("not a user choice"), "Automatic timeout values appeared to be user-submitted");
+		check(Array.from(card.querySelectorAll(".question-summary-answer"), answer => answer.textContent).join(",") === "Preview build,West", "The summary lost a display answer or exposed a private or unlabeled value");
+		check(card.querySelector<HTMLElement>(".tbody")?.innerText.split("Options").length === 2, "An intro line repeated the field prompt");
+		check(!card.innerText.includes("-token") && !card.innerText.includes("submitted the form's current values:"), "The native timeout echo revealed a raw or private value");
+		const failed = { ...call, toolCallId: "failed-form" };
+		event({ type: "tool_execution_start", ...failed, args: { html } });
+		event({ type: "tool_execution_end", ...failed, isError: true, result: { content: [{ type: "text", text: "The form could not be opened." }] } });
+		const error = element<HTMLDetailsElement>('[data-tool-call-id="failed-form"]');
+		error.open = true;
+		check(error.innerText.includes("The form could not be opened."), "The form projection hid the original error");
+	});
+	run("standalone answered question shows each prompt with its matching nonsecret answer", () => {
+		const message = { role: "custom", customType: "pilot-question", display: true, messageId: "question-answered", timestamp: 20,
+			record: { id: "request-choice", method: "ask", title: "Review settings", status: "pending", questions: [
+				{ id: "scope", question: "What should be reviewed?" }, { id: "delivery", question: "Where should the review go?" },
+			] }, content: "Retained request evidence",
+		};
+		event({ type: "message_end", messageId: message.messageId, message });
+		const terminal = { ...message, record: { ...message.record, status: "resolved", answers: [
+			{ id: "delivery", selectedOptions: [], customInput: "The team <chat>" },
+			{ id: "scope", selectedOptions: ["Tests", "Docs"] },
+		] } };
+		event({ type: "message_end", messageId: message.messageId, message: terminal });
+		const history = element<HTMLDetailsElement>(".pilot-question");
+		const summary = element(".pilot-question > summary");
+		const scope = "What should be reviewed?\nYou: Tests\nDocs";
+		const delivery = "Where should the review go?\nYou: The team <chat>";
+		check(!history.open && summary.innerText.includes(scope) && summary.innerText.includes(delivery), "Collapsed card did not pair prompts and answers by question ID");
+		check(!history.innerText.includes(message.content) && !summary.querySelector("chat"), "Evidence or interpreted markup leaked into the visible answer");
+	});
+	run("normalized question history: terminal outcomes replace pending safely without replay actions", () => {
+		draft("Keep this draft");
+		const message = { role: "custom", customType: "pilot-question", display: true, messageId: "question-history", timestamp: 20, record: { id: "request-secret", method: "input", title: "Access token", secret: true, status: "pending" }, content: "Extension question: Access token\nRequest: request-secret\nStatus: pending\nAnswer: [redacted]" };
+		event({ type: "message_end", messageId: message.messageId, message });
+		const history = element<HTMLDetailsElement>(".pilot-question"); history.open = true;
+		const pane = element(".pilot-question .record-content");
+		for (const status of ["resolved", "cancelled", "withdrawn", "timed-out", "failed"]) {
+			const terminal = { ...message, record: { ...message.record, status, redacted: true, automatic: status === "resolved" }, content: `${status}\nAnswer: [redacted]\n${complete}\n<script>not executable</script> https://example.com /project/secret` };
+			event({ type: "message_end", messageId: message.messageId, message: terminal });
+			init([], { messages: [terminal] });
+			check(element(".pilot-question") === history && history.open && element(".pilot-question .record-content") === pane, "Outcome update or reconnect replaced question DOM");
+			check(history.dataset.status === status && pane.textContent === terminal.content, "Outcome lost full readable redacted content");
+			check(!history.querySelector("vscode-button, vscode-textfield, vscode-textarea, button, input, form, a, .file-link, .ext-link, script"), "History made an extension request actionable");
+		}
+		check(element<VscodeTextarea>(".input").value === "Keep this draft", "Question replay mutated composer");
+		check(!document.querySelector(".dialog"), "History replay opened a dialog");
+		check(!posts.some(post => ["uiResponse", "prompt", "openLink", "openFile"].includes(String(post.type))), "History replay emitted an action");
+	});
+	run("nested thinking_level_changed: child owns supplied values and deduplicated history", () => {
+		event({ type: "subagent_lifecycle", payload: { id: "ThinkingWorker", status: "started", agent: "task" } });
+		const nested = { type: "subagent_event", payload: { id: "ThinkingWorker", event: { type: "thinking_level_changed", configured: "auto", thinkingLevel: "high", resolved: "medium" } } };
+		event(nested); event(nested);
+		const launch = '.transcript > .subagent[data-agent-id="ThinkingWorker"]';
+		const owned = '.transcript > .sa-entry[data-agent-id="ThinkingWorker"]';
+		const owner = element<HTMLDetailsElement>(launch); owner.open = true;
+		for (const value of ["Configured: auto", "Effective: high", "Resolved: medium"]) includes(`${launch} .sa-thinking`, value);
+		const change = element<HTMLDetailsElement>(`${owned} .thinking_level_changed`); change.open = true;
+		for (const value of ["configured: auto", "effective: high", "resolved: medium"]) check(change.textContent?.includes(value), "Child thinking disclosure lost supplied value");
+		check(document.querySelectorAll(".thinking_level_changed").length === 1, "Identical thinking deliveries duplicated history");
+		includes(".thinking-btn", "medium");
+		check(element(`${owned} .task-name-pill`).textContent === "Task: ThinkingWorker", "Thinking metadata polluted the task name pill");
+		const high = { configured: "auto", effective: "high", resolved: "medium" };
+		const low = { configured: "low", effective: "low", resolved: "low" };
+		const highEntry = { id: "thinking:0", kind: "message", done: true, message: { role: "custom", customType: "thinking_level_changed", display: true, content: "configured: auto\neffective: high\nresolved: medium", details: high } };
+		const lowEntry = { id: "thinking:1", kind: "message", done: true, message: { role: "custom", customType: "thinking_level_changed", display: true, content: "configured: low\neffective: low\nresolved: low", details: low } };
+		const snapshot = { type: "subagent_lifecycle", payload: { id: "ThinkingWorker", status: "running", transcript: { entries: [highEntry, lowEntry], thinking: low, activity: { thinking_level_changed: { type: "thinking_level_changed", configured: "low", thinkingLevel: "low", resolved: "low" } } } } };
+		init([], { subagents: [snapshot] });
+		for (const value of ["Configured: low", "Effective: low", "Resolved: low"]) includes(`${launch} .sa-thinking`, value);
+		check(element(`${owned} .thinking_level_changed`) === change && change.open, "New thinking change replaced prior disclosure");
+		check(document.querySelectorAll(".thinking_level_changed").length === 2, "Distinct thinking change lost history");
+		init([], { subagents: [{ ...snapshot, payload: { ...snapshot.payload, transcript: { entries: [highEntry], thinking: high, activity: { thinking_level_changed: nested.payload.event } } } }] });
+		for (const value of ["Configured: low", "Effective: low", "Resolved: low"]) includes(`${launch} .sa-thinking`, value);
+		check(document.querySelectorAll(".thinking_level_changed").length === 2 && change.open, "Stale reconnect regressed current thinking or reader history");
+		includes(".thinking-btn", "medium");
+	});
+	run("dictation_state: draft capture status appears without agent submission", () => {
+		draft("Existing draft");
+		event({ type: "dictation_state", captureId: "capture-state", state: "recording" });
+		includes(".footer", "Dictation: recording");
+		check(element<VscodeTextarea>(".input").value === "Existing draft", "Capture state overwrote draft");
+		noSubmission();
+	});
+	run("dictation_transcript: full preview replaces prior preview and rejects unrelated capture", () => {
+		draft("Existing draft");
+		event({ type: "dictation_state", captureId: "capture-preview", state: "recording" });
+		event({ type: "dictation_transcript", captureId: "capture-preview", text: "old preview" });
+		event({ type: "dictation_transcript", captureId: "capture-preview", text: complete });
+		event({ type: "dictation_transcript", captureId: "unrelated", text: "Wrong capture" });
+		check(element<VscodeTextarea>(".input").value === `Existing draft ${complete}`, "Dictation preview accumulated incorrectly or crossed capture identity");
+		noSubmission();
+	});
+	run("dictation_end: terminal text inserted exactly once and errors preserve draft", () => {
+		draft("Existing draft");
+		event({ type: "dictation_state", captureId: "capture-end", state: "transcribing" });
+		const ended = { type: "dictation_end", captureId: "capture-end", text: complete, error: "Capture interrupted" };
+		event(ended);
+		event(ended);
+		const notice = { type: "notice", messageId: "dictation:capture-end:error", source: "dictation", level: "error", message: "Dictation ended: Capture interrupted" };
+		event(notice);
+		event(notice);
+		check(element<VscodeTextarea>(".input").value === `Existing draft ${complete}`, "Terminal dictation inserted text more than once");
+		includes(".notice.error", "Capture interrupted");
+		check(document.querySelectorAll(".notice.error").length === 1, "Raw dictation error duplicated host-owned notice");
+		check(!text(".footer").includes("Dictation:"), "Terminal dictation left capture active");
+		noSubmission();
+	});
+
+	run("btw_delta: complete answers accumulate only in matching side-question records", () => {
+		for (const id of ["first", "second"]) event({ type: "btw_record", record: { id, question: id, status: "running" } });
+		event({ type: "btw_delta", recordId: "first", delta: "prefix " });
+		event({ type: "btw_delta", recordId: "first", delta: complete });
+		event({ type: "btw_delta", recordId: "second", delta: "other answer" });
+		const records = document.querySelectorAll<HTMLElement>(".side-q");
+		check(records.length === 2 && records[0].textContent?.includes(`prefix ${complete}`), "Side answer was clipped or misrouted");
+		check(!records[1].textContent?.includes(complete) && records[1].textContent?.includes("other answer"), "Side-question ownership crossed records");
+	});
+	for (const status of ["completed", "cancelled", "error"]) {
+		run(`btw_record: ${status} reconciles streamed answer without duplicate cards`, () => {
+			event({ type: "btw_record", record: { id: "answer", question: "Why?", status: "running" } });
+			event({ type: "btw_delta", recordId: "answer", delta: complete });
+			const frame = { type: "btw_record", record: { id: "answer", question: "Why?", status, answer: status === "completed" ? complete : "", error: status === "error" ? "Side question failed" : undefined } };
+			event(frame);
+			check(document.querySelectorAll(".side-q").length === 1, "Final BTW record duplicated card");
+			includes(".side-q", complete);
+			if (status === "error") includes(".side-q .msg-error", "Side question failed");
+			init([frame]);
+			check(document.querySelectorAll(".side-q").length === 1, "BTW reconnect duplicated card");
+		});
+	}
+
+	run("extension_ui_request notify: complete severity-bearing notification reaches transcript", () => {
+		ui("notify", { message: complete, notifyType: "error" });
+		includes(".notice.error", complete);
+	});
+	run("extension_ui_request setStatus: keyed status updates replace and clear independently", () => {
+		ui("setStatus", { statusKey: "first", statusText: "First status" });
+		ui("setStatus", { statusKey: "second", statusText: "Second status" });
+		ui("setStatus", { statusKey: "first", statusText: "Updated status" });
+		check(!text(".footer").includes("First status"), "Status replacement retained old value");
+		includes(".footer", "Updated status");
+		ui("setStatus", { statusKey: "first", statusText: "" });
+		check(!text(".footer").includes("Updated status"), "Empty status did not clear key");
+		includes(".footer", "Second status");
+		check(rows() === 0, "Status updates created transcript noise");
+	});
+	run("extension_ui_request setWidget: placement replacement clearing and literal content are honored", () => {
+		ui("setWidget", { widgetKey: "widget", widgetLines: ["<b>literal widget</b>", complete], widgetPlacement: "aboveEditor" });
+		const above = document.querySelectorAll<HTMLElement>(".widgets")[0];
+		check(above.textContent?.includes(complete) && !above.querySelector("b"), "Widget text was clipped or interpreted as HTML");
+		ui("setWidget", { widgetKey: "widget", widgetLines: ["Below editor"], widgetPlacement: "belowEditor" });
+		check(above.classList.contains("hidden"), "Moving widget retained old placement");
+		check(document.querySelectorAll<HTMLElement>(".widgets")[1].textContent === "Below editor", "Below-editor placement lost widget");
+		ui("setWidget", { widgetKey: "widget", widgetLines: [] });
+		check([...document.querySelectorAll(".widgets")].every(box => box.classList.contains("hidden")), "Empty widget did not clear surface");
+	});
+	run("extension_ui_request setTitle: runtime fallback updates header without replacing user title", () => {
+		ui("setTitle", { title: "Runtime title <literal>" });
+		includes(".header .title", "Root session");
+		send({ type: "meta", meta: { ...meta, id: currentId, title: "" } });
+		includes(".header .title", "Runtime title <literal>");
+		check(rows() === 0, "Title update created transcript row");
+	});
+	run("extension_ui_request set_editor_text: request revision protects later user edits", () => {
+		ui("set_editor_text", { text: complete });
+		check(element<VscodeTextarea>(".input").value === complete, "Editor text was clipped");
+		draft("User edited draft");
+		ui("set_editor_text", { text: complete });
+		check(element<VscodeTextarea>(".input").value === "User edited draft", "Duplicate editor request overwrote later draft");
+		ui("set_editor_text", { id: "new-editor-request", text: "New revision" });
+		check(element<VscodeTextarea>(".input").value === "New revision", "New editor revision was ignored");
+		noSubmission();
+	});
+	run("extension_ui_request open_url: external opening requires explicit safe-link activation", () => {
+		ui("open_url", { url: "https://example.com/consent", instructions: "Continue authentication" });
+		includes(".notice", "Continue authentication");
+		check(!posts.some(post => post.type === "openLink"), "URL opened without consent");
+		element<HTMLAnchorElement>('.notice a[data-url="https://example.com/consent"]').click();
+		check(posts.some(post => post.type === "openLink" && post.url === "https://example.com/consent"), "Explicit URL activation did not reach host");
+		ui("open_url", { id: "unsafe-url", url: "javascript:alert(1)" });
+		check(!document.querySelector('a[data-url^="javascript:"]'), "Unsafe URL became actionable");
+		includes(".notice.warning", "Blocked unsafe URL");
+	});
+	run("runtimeEvents replay: reconnect preserves output without composer voice or link side effects", () => {
+		draft("User-owned draft");
+		const runtimeEvents = [
+			{ type: "notice", level: "info", message: complete },
+			{ type: "extension_ui_request", id: "old-editor", method: "set_editor_text", text: "Stale extension draft" },
+			{ type: "extension_ui_request", id: "old-link", method: "open_url", url: "https://example.com/replay" },
+			{ type: "dictation_state", captureId: "replayed-capture", state: "recording" },
+			{ type: "dictation_transcript", captureId: "replayed-capture", text: "Stale dictation" },
+			{ type: "dictation_end", captureId: "replayed-capture", text: "Stale dictation" },
+			{ type: "live_phase", phase: "listening" },
+		];
+		init(runtimeEvents);
+		init(runtimeEvents);
+		check(element<VscodeTextarea>(".input").value === "User-owned draft", "Replay mutated user draft");
+		check(element(".voicebar").classList.contains("hidden"), "Replay restarted voice mode");
+		check(!text(".footer").includes("Dictation:"), "Replay restarted dictation");
+		check(document.querySelectorAll(".notice.info").length === 1, "Reconnect duplicated retained output");
+		includes(".notice.info", complete);
+		check(!posts.some(post => post.type === "openLink" || post.type === "prompt"), "Replay triggered external side effects");
+	});
+	run("runtimeEvents reset: retained history renders completely and conversation boundaries isolate output", () => {
+		const runtimeEvents = [
+			{ type: "notice", level: "info", message: complete, source: "history" },
+			{ type: "command_output", text: `Command ${complete}` },
+		];
+		send({ type: "reset", conversationId: currentId, messages: [], subagents: [], state: baseState, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, runtimeEvents });
+		includes(".notice.info", complete);
+		includes(".command-output", `Command ${complete}`);
+		send({ type: "reset", conversationId: currentId, messages: [], subagents: [], state: baseState, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, runtimeEvents });
+		check(document.querySelectorAll(".notice.info").length === 1 && document.querySelectorAll(".command-output").length === 1, "Reset replay duplicated retained output");
+		currentId = `${currentId}-other-conversation`;
+		init();
+		check(!document.querySelector(".notice, .command-output"), "New conversation inherited old operational output");
+	});
+	run("disabled send cannot submit a retained draft while disconnected or stopped", async () => {
+		draft("Keep this draft");
+		const button = element<VscodeButton>(".send");
+		send({ type: "meta", meta: { ...meta, id: currentId, status: "idle", permissionMode: "auto", permissionState: { status: "ready" } } });
+		await updated();
+		check(!button.disabled, "Connected ready session cannot send a draft");
+		for (const unavailable of ["disconnected", "stopped"] as const) {
+			if (unavailable === "disconnected") send({ type: "connection", connected: false });
+			else send({ type: "meta", meta: { ...meta, id: currentId, status: "stopped" } });
+			await updated();
+			check(button.disabled, `${unavailable} send remains enabled`);
+			button.click();
+			button.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+			noSubmission();
+			check(element<VscodeTextarea>(".input").value === "Keep this draft", `${unavailable} activation discarded the draft`);
+			send({ type: "connection", connected: true });
+		}
+	});
+	run("state refresh retains focused composer draft and selection", async () => {
+		draft("prefix selected suffix");
+		const input = element<VscodeTextarea>(".input");
+		await input.updateComplete;
+		input.focus();
+		input.wrappedElement.setSelectionRange(7, 15, "backward");
+		send({ type: "state", state: { ...baseState, thinkingLevel: "high" } });
+		send({ type: "meta", meta: { ...meta, id: currentId, title: "Updated title" } });
+		await updated();
+		check(element(".input") === input && document.activeElement === input && input.shadowRoot?.activeElement === input.wrappedElement, "Refresh replaced or unfocused the editable draft");
+		check(input.value === "prefix selected suffix", "Refresh mutated the draft");
+		check(input.wrappedElement.selectionStart === 7 && input.wrappedElement.selectionEnd === 15 && input.wrappedElement.selectionDirection === "backward", "Refresh lost draft selection");
+		noSubmission();
+	});
+	function busy(defaultDelivery: "steer" | "followUp" = "steer"): void {
+		send({ type: "meta", meta: { ...meta, id: currentId, status: "working", permissionMode: "auto", permissionState: { status: "ready" } } });
+		send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber } });
+		send({ type: "chatConfig", toolCardsCollapsed: false, sendWhileBusy: defaultDelivery, settingDefaults: {} });
+		send({ type: "state", state: { ...baseState, isStreaming: true } });
+	}
+	run("busy delivery chooser and settings never submit or clear the draft; Escape only closes chooser", async () => {
+		busy("followUp");
+		draft("Unsent question");
+		const input = element<VscodeTextarea>(".input");
+		await updated();
+		input.focus(); input.wrappedElement.setSelectionRange(2, 8);
+		element<VscodeButton>(".busy-send-toggle").click();
+		await updated();
+		check(!element("#busy-send-chooser").classList.contains("hidden"), "Delivery chooser did not open");
+		noSubmission();
+		element<VscodeButton>(".delivery-settings").click();
+		check(posts.filter(post => post.type === "deliverySettings").length === 1, "Delivery settings did not reach the host exactly once");
+		noSubmission();
+		check(input.value === "Unsent question" && input.wrappedElement.selectionStart === 2 && input.wrappedElement.selectionEnd === 8, "Opening chooser or settings changed the draft selection");
+		element("#busy-send-chooser").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+		check(element("#busy-send-chooser").classList.contains("hidden"), "Escape did not close delivery chooser");
+		check(!posts.some(post => post.type === "abort"), "Closing delivery chooser interrupted the agent");
+		noSubmission();
+	});
+	for (const delivery of ["steer", "followUp", "task", "interrupt"] as const) {
+		run(`busy ${delivery} radio selects without sending; Send and Enter retain its session choice`, async () => {
+			busy("followUp");
+			draft(`Selected ${delivery}`);
+			const input = element<VscodeTextarea>(".input");
+			await updated();
+			input.wrappedElement.setSelectionRange(2, 8);
+			element<VscodeButton>(".busy-send-toggle").click();
+			await updated();
+			const radio = element<HTMLInputElement>(`[data-delivery="${delivery}"]`);
+			check(radio.type === "radio", "Delivery choice is not a radio input");
+			radio.click();
+			noSubmission();
+			check(input.value === `Selected ${delivery}` && input.wrappedElement.selectionStart === 2 && input.wrappedElement.selectionEnd === 8, "Selecting delivery changed draft or caret selection");
+			check(element<HTMLInputElement>(`[data-delivery="${delivery}"]`).checked && document.querySelectorAll(".busy-send-options input:checked").length === 1, "Selected delivery is not exclusively checked");
+			element<VscodeButton>(".send").click();
+			const prompts = posts.filter(post => post.type === "prompt");
+			check(prompts.length === 1 && prompts[0].delivery === delivery && prompts[0].text === `Selected ${delivery}`, "Send did not post exactly the selected action and complete draft");
+			check(input.value === `Selected ${delivery}`, "Unacknowledged delivery discarded draft");
+			send({ type: "promptResult", requestId: prompts[0].requestId, accepted: true });
+			await updated();
+			check(element<VscodeTextarea>(".input").value === "", "Accepted unchanged delivery did not clear draft");
+			send({ type: "chatConfig", toolCardsCollapsed: false, sendWhileBusy: "steer", settingDefaults: {} });
+			draft("Sticky Enter delivery");
+			input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
+			const next = posts.filter(post => post.type === "prompt");
+			check(next.length === 2 && next[1].text === "Sticky Enter delivery" && next[1].delivery === delivery, "Enter did not retain selected session delivery across admission and configuration changes");
+			send({ type: "promptResult", requestId: next[1].requestId, accepted: true });
+		});
+	}
+	run("busy background task selection rejects attached Send and Enter without fallback or loss", async () => {
+		busy(); draft("Attached context");
+		send({ type: "attachFiles", images: [], files: [{ name: "context.txt", path: "/project/context.txt", mimeType: "text/plain" }] });
+		await updated();
+		element<VscodeButton>(".busy-send-toggle").click();
+		element<HTMLInputElement>('[data-delivery="task"]').click();
+		noSubmission();
+		element<VscodeButton>(".send").click();
+		element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
+		noSubmission();
+		includes(".delivery-status", "text-only");
+		check(element<VscodeTextarea>(".input").value === "Attached context" && text(".attachments").includes("context.txt"), "Blocked task discarded draft or attachments");
+		element<VscodeButton>(".attachments .att-x").click();
+	});
+	run("empty draft allows delivery selection and session switches restore independent choices", async () => {
+		busy("followUp"); draft("");
+		element<VscodeButton>(".busy-send-toggle").click();
+		check(element<HTMLInputElement>('[data-delivery="followUp"]').checked, "Initial delivery ignored configured default");
+		element<HTMLInputElement>('[data-delivery="interrupt"]').click();
+		noSubmission();
+		includes(".busy-send-hint", "Interrupt and send");
+		check(element(".send").title.includes("Interrupt and send"), "Send tooltip omitted selected interruption action");
+		const firstSession = currentId;
+		currentId = `${firstSession}-other`; init(); busy("steer");
+		element<VscodeButton>(".busy-send-toggle").click();
+		check(element<HTMLInputElement>('[data-delivery="steer"]').checked, "Another session inherited the previous selection");
+		element<HTMLInputElement>('[data-delivery="task"]').click();
+		currentId = firstSession; init(); busy("steer");
+		includes(".busy-send-hint", "Interrupt and send");
+		element<VscodeButton>(".busy-send-toggle").click();
+		check(element<HTMLInputElement>('[data-delivery="interrupt"]').checked, "Returning session lost selected radio");
+		send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber + 1 } });
+		includes(".busy-send-hint", "Interrupt and send");
+		currentId = `${firstSession}-other`; init(); busy("steer");
+		includes(".busy-send-hint", "Queue background task");
+		draft("Restored session task");
+		await updated();
+		element<VscodeButton>(".send").click();
+		const prompt = posts.find(post => post.type === "prompt");
+		check(prompt?.delivery === "task" && prompt.context !== null && typeof prompt.context === "object" && "sessionId" in prompt.context && prompt.context.sessionId === currentId, "Restored selection sent wrong action or session context");
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		check(posts.filter(post => post.type === "prompt").length === 1, "Restored selection duplicated submission");
+	});
+	run("restored webview composer state hydrates saved delivery even with an empty draft", async () => {
+		const restoredSession = `${currentId}-restored`;
+		const saved = Reflect.get(window, "testSavedState") as Record<string, unknown>;
+		Reflect.set(window, "testSavedState", { ...saved, composerDrafts: { ...saved.composerDrafts as Record<string, unknown>, [restoredSession]: { text: "", selectedBusySendAction: "task" } } });
+		currentId = restoredSession; init(); busy("followUp");
+		includes(".busy-send-hint", "Queue background task");
+		element<VscodeButton>(".busy-send-toggle").click();
+		check(element<HTMLInputElement>('[data-delivery="task"]').checked, "Restoration did not check saved delivery");
+		draft("Restored webview task");
+		await updated();
+		element<VscodeButton>(".send").click();
+		const prompt = posts.find(post => post.type === "prompt");
+		check(prompt?.delivery === "task", "Restored webview did not dispatch saved delivery");
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		check(posts.filter(post => post.type === "prompt").length === 1, "Restored webview duplicated submission");
+	});
+	run("selected busy action does not replace idle Send or Enter and returns when work resumes", async () => {
+		busy();
+		element<VscodeButton>(".busy-send-toggle").click();
+		element<HTMLInputElement>('[data-delivery="interrupt"]').click();
+		send({ type: "meta", meta: { ...meta, id: currentId, status: "idle", permissionState: { status: "ready" } } });
+		send({ type: "state", state: baseState });
+		draft("Idle message");
+		await updated();
+		element<VscodeButton>(".send").click();
+		const prompt = posts.find(post => post.type === "prompt");
+		check(prompt?.text === "Idle message" && prompt.delivery === undefined, "Idle Send attempted busy delivery");
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		draft("Idle Enter message");
+		element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
+		const enter = posts.filter(post => post.type === "prompt").at(-1);
+		check(enter?.text === "Idle Enter message" && enter.delivery === undefined, "Idle Enter attempted busy delivery");
+		send({ type: "promptResult", requestId: enter.requestId, accepted: true });
+		busy("followUp");
+		includes(".busy-send-hint", "Interrupt and send");
+	});
+	for (const command of ["/queue Task title", "/task Task title", "/tasks", "/snippet:test", "!pwd", "$pwd"]) {
+		run(`selected busy action preserves command parser for ${command}`, async () => {
+			busy();
+			element<VscodeButton>(".busy-send-toggle").click();
+			element<HTMLInputElement>('[data-delivery="interrupt"]').click();
+			draft(command);
+			await updated();
+			element<VscodeButton>(".send").click();
+			const prompt = posts.find(post => post.type === "prompt");
+			check(prompt?.text === command && prompt.delivery === undefined, "Selected action replaced command parsing");
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: false, message: "Command rejected" });
+			check(element<VscodeTextarea>(".input").value === command && posts.filter(post => post.type === "prompt").length === 1, "Rejected command lost draft or retried another action");
+		});
+	}
+	run("task shortcut overrides selected busy action without changing session selection", () => {
+		busy(); draft("Shortcut task");
+		element<VscodeButton>(".busy-send-toggle").click();
+		element<HTMLInputElement>('[data-delivery="interrupt"]').click();
+		element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, composed: true, cancelable: true }));
+		const prompt = posts.find(post => post.type === "prompt");
+		check(prompt?.text === "/queue Shortcut task" && prompt.delivery === undefined, "Task shortcut did not preserve queue parser");
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		includes(".busy-send-hint", "Interrupt and send");
+	});
+	run("Help exposes live composer shortcuts without sending or interrupting", async () => {
+		busy("followUp"); draft("Keep help draft");
+		const disclosure = element<HTMLDetailsElement>(".session-menu");
+		disclosure.open = true;
+		disclosure.dispatchEvent(new Event("toggle"));
+		await updated();
+		const help = [...document.querySelectorAll<VscodeButton>(".menu vscode-button")].find(button => button.querySelector(":scope > span")?.textContent === "Help");
+		check(help, "Session actions did not expose Help"); help.click();
+		await updated();
+		const surface = element<HTMLDetailsElement>("#composer-shortcuts");
+		check(surface.open && !surface.classList.contains("hidden"), "Help did not open the shortcut surface");
+		for (const shortcut of ["Enter: Queue follow-up", "Shift+Enter", "Escape", "text-only"]) check(surface.textContent?.includes(shortcut), `Help omitted ${shortcut}`);
+		check(element<VscodeTextarea>(".input").value === "Keep help draft", "Help mutated composer draft");
+		check(!posts.some(post => post.type === "prompt" || post.type === "abort"), "Help sent or interrupted work");
+		const close = [...surface.querySelectorAll<VscodeButton>("vscode-button")].find(button => button.textContent === "Close help");
+		check(close, "Help has no close action"); close.click();
+		check(!surface.open && surface.classList.contains("hidden"), "Close help did not dismiss shortcuts");
+	});
+	run("pending admission retains newer edits and rejected delivery retains the original draft", async () => {
+		busy(); draft("Original request");
+		await updated();
+		element<VscodeButton>(".send").click();
+		const first = posts.find(post => post.type === "prompt");
+		check(first, "Send did not request admission");
+		draft("Newer unsent edits");
+		await updated();
+		check(element<VscodeButton>(".send").disabled, "Pending admission allowed duplicate submission");
+		send({ type: "promptResult", requestId: first.requestId, accepted: true });
+		await updated();
+		check(element<VscodeTextarea>(".input").value === "Newer unsent edits", "Admission acknowledgement discarded newer draft edits");
+		element<VscodeButton>(".send").click();
+		const second = posts.filter(post => post.type === "prompt").at(-1);
+		check(second && second.requestId !== first.requestId, "Next draft did not receive its own admission request");
+		send({ type: "promptResult", requestId: second.requestId, accepted: false, message: "Delivery rejected" });
+		await updated();
+		check(element<VscodeTextarea>(".input").value === "Newer unsent edits" && !element<VscodeButton>(".send").disabled, "Rejected admission discarded draft or prevented retry");
+		includes(".delivery-status", "Delivery rejected");
+	});
+	run("interruption acknowledgement is pending outcome and prevents duplicate interruption", async () => {
+		busy(); draft("Retained while interrupting");
+		event({ type: "agent_start" });
+		check(element(".footer .elapsed").checkVisibility(), "Started work did not show elapsed time before interruption");
+		send({ type: "state", state: { ...baseState, isStreaming: true, todoPhases: [{ name: "Plan", tasks: [{ content: "Unfinished work", status: "in_progress" }] }] } });
+		await updated();
+		const stop = element<VscodeButton>(".stop"); stop.click();
+		const aborts = posts.filter(post => post.type === "abort");
+		check(aborts.length === 1 && typeof aborts[0].requestId === "number", "Interruption did not post one correlated request");
+		check(!document.querySelector(".footer .elapsed"), "Elapsed time remained visible while interruption was pending");
+		await updated();
+		check(stop.disabled, "Pending interruption permits duplicate requests");
+		stop.click();
+		check(posts.filter(post => post.type === "abort").length === 1, "Pending interruption posted duplicate request");
+		send({ type: "abortResult", requestId: aborts[0].requestId, accepted: true });
+		await updated();
+		includes(".delivery-status", "awaiting reported outcome");
+		includes(".todos", "Unfinished work");
+		check(element<VscodeTextarea>(".input").value === "Retained while interrupting" && stop.disabled, "Acknowledgement cleared the draft or claimed interruption was complete");
+		noSubmission();
+	});
+	run("session menu groups and raw wrapping preserve exact evidence and output layout", async () => {
+		toolEvidence({ eval: { showCompleteArguments: true } });
+		const long = "unchanged serialized payload ".repeat(12);
+		const args = { path: "xd://eval", content: JSON.stringify({ language: "js", code: long }) };
+		const shortArgs = { path: "xd://eval", content: "{}" };
+		for (const [toolCallId, transport] of [["long-wrap", args], ["short-wrap", shortArgs]] as const) {
+			event({ type: "tool_execution_start", toolCallId, toolName: "write", args: transport });
+			event({ type: "tool_execution_end", toolCallId, toolName: "write", result: { content: long, details: { xdev: { mode: "execute", tool: "eval", args: { language: "js", code: long }, inner: { output: long } } } } });
+		}
+		event({ type: "message_end", messageId: "wrap-code", message: { role: "assistant", content: [{ type: "text", text: ["```text", long, "```"].join("\n") }] } });
+		const tool = element<HTMLDetailsElement>('[data-tool-call-id="long-wrap"]'); tool.open = true;
+		const dispatch = tool.querySelector<HTMLDetailsElement>(".tool-dispatch")!; dispatch.open = true; dispatch.dispatchEvent(new Event("toggle"));
+		const outer = tool.querySelector<HTMLDetailsElement>(".outer-dispatch-arguments")!; outer.open = true; outer.dispatchEvent(new Event("toggle"));
+		const record = outer.querySelector("pre")!;
+		const exact = record.textContent;
+		check(exact === JSON.stringify(args, null, 2) && record.dataset.wrapEligible === "true", "Long outer arguments must remain complete and wrapping eligible");
+		check(element('[data-tool-call-id="short-wrap"] .outer-dispatch-arguments pre').dataset.wrapEligible === "false", "Short arguments became wrapping eligible");
+		const output = tool.querySelector<HTMLElement>(".tool-output pre.out")!;
+		const code = element(".transcript > .msg.assistant .md pre code");
+		check(output, "Missing received tool output");
+		const outputWhitespace = getComputedStyle(output).whiteSpace;
+		const codeWhitespace = getComputedStyle(code).whiteSpace;
+		const disclosure = element<HTMLDetailsElement>(".session-menu"); disclosure.open = true; disclosure.dispatchEvent(new Event("toggle"));
+		await updated();
+		const groups = [...document.querySelectorAll(".menu-group-label")].map(node => node.textContent);
+		check(JSON.stringify(groups) === JSON.stringify(["Conversation & history", "Context & execution", "Copy & stats", "Account & help", "Session & diagnostics"]), "Session actions lost their named command groups");
+		const hints = [...disclosure.querySelectorAll(".menu .kbd")].map(node => node.textContent);
+		check(!hints.some(hint => hint?.startsWith("/export")), "Session actions still expose conversation export");
+		check(hints.includes("/copy") && hints.includes("/cost") && hints.includes("/resume"), "Session actions lost copy, stats or resume");
+		const toggle = [...document.querySelectorAll<VscodeButton>(".menu vscode-button")].find(button => button.textContent === "Wrap lines: off");
+		check(toggle, "Session actions did not expose raw line wrapping");
+		for (const wrap of [true, false]) {
+			toggle.click(); await updated();
+			check(toggle.getAttribute("aria-pressed") === String(wrap) && getComputedStyle(record).whiteSpace === (wrap ? "pre-wrap" : "pre"), "Wrapping control did not update eligible raw arguments");
+			check(outer.querySelector("pre") === record && record.textContent === exact && tool.open && dispatch.open && outer.open && disclosure.open, "Wrapping changed exact text, DOM identity or disclosure state");
+			check(getComputedStyle(output).whiteSpace === outputWhitespace && getComputedStyle(code).whiteSpace === codeWhitespace && !output.hasAttribute("data-wrap-eligible") && !code.hasAttribute("data-wrap-eligible"), "Raw wrapping affected output or code");
+			const copy = outer.querySelector<VscodeButton>('vscode-button[title="Copy structured evidence (JSON)"]');
+			check(copy, "Outer arguments have no exact copy action"); copy.click();
+			check(posts.at(-1)?.type === "copy" && posts.at(-1)?.text === exact, "Wrapping changed copied argument bytes");
+		}
+		toolEvidence();
+	});
+	run("Cost matches the broad estimate in Context details and /cost is a separate notice", async () => {
+		const costPill = ".footer .session-cost";
+		const contextCost = '[data-usage-section="cost"] dd';
+		const state = { ...baseState, tokensPerSecond: 42.4, contextUsage: { percent: 25, tokens: 250, contextWindow: 1000 } };
+		send({ type: "meta", meta: { ...meta, id: currentId, cost: 12.346 } });
+		send({ type: "state", state });
+		const cost = element(costPill);
+		check(cost.checkVisibility() && cost.textContent === "Cost: $12.35", "Footer did not show the broad estimate rounded to two decimals");
+		check(cost.nextElementSibling?.textContent === "Last: 42 tok/s", "Cost must immediately precede Last");
+		check(!text(".footer").includes("Shown") && !text(".header").includes("12.35"), "Cost or removed usage counters leaked into other persistent controls");
+		includes(".context-pill", "Context: 25.0%");
+		const details = element("#usage-details");
+		check(details.hidden, "Cost details opened automatically");
+		const focused = document.activeElement;
+		cost.focus();
+		cost.click();
+		check(cost.tabIndex === -1 && document.activeElement === focused && details.hidden, "Informational Cost became focusable or opened usage details");
+		element<VscodeButton>(".context-pill").click();
+		check(text(contextCost) === "$12.35", "Context did not show the same rounded estimate as the footer");
+		check(text('[data-usage-section="cost"]').includes("mapped root transcripts, subagents and model_usage side calls") && text('[data-usage-section="cost"]').includes("not an invoice"), "Broad estimated cost lost its source or estimate scope");
+		for (const [cost, expected] of [[0, "$0.00"], [undefined, "—"], [Infinity, "—"], [99.25, "$99.25"]] as const) {
+			send({ type: "meta", meta: { ...meta, id: currentId, cost } });
+			check(!details.hidden && text(contextCost) === expected, `Context did not render estimated cost ${String(cost)} as ${expected}`);
+			check(text(costPill) === `Cost: ${expected}`, `Footer did not render estimated cost ${String(cost)} as ${expected}`);
+		}
+
+		element<VscodeButton>(".usage-details-close").click();
+		check(!document.querySelector(".transcript > .notice"), "A cost update added an unsolicited notice");
+		const menu = element<HTMLDetailsElement>(".session-menu");
+		menu.open = true;
+		menu.dispatchEvent(new Event("toggle"));
+		await updated();
+		const stats = [...document.querySelectorAll(".session-menu .kbd")].find(hint => hint.textContent === "/cost")?.parentElement;
+		check(stats, "Session menu has no explicit /cost action");
+		stats.click();
+		check(posts.at(-1)?.type === "command" && posts.at(-1)?.name === "stats", "/cost did not request session stats");
+		send({ type: "notice", level: "info", markdown: true, text: "| | |\n|---|---|\n| Cost | $3.4560 |" });
+		check(text(".transcript > .notice.md tr td:nth-child(2)") === "$3.4560", "Explicit /cost notice lost its separate native amount");
+		check(text(costPill) === "Cost: $99.25", "Explicit /cost notice changed the footer estimate");
+		element<VscodeButton>(".context-pill").click();
+		check(!details.hidden && text(contextCost) === "$99.25", "Explicit /cost notice changed the Context estimate");
+	});
+	run("usage details require deliberate activation and preserve focus and scrolling through updates", () => {
+		send({ type: "state", state: { ...baseState, contextUsage: { percent: 25.125, tokens: 250, contextWindow: 1000 } } });
+		const pill = element<VscodeButton>(".context-pill");
+		const details = element(`#${pill.getAttribute("aria-controls")}`);
+		const close = element<VscodeButton>(".usage-details-close");
+		const content = element(".usage-details-content");
+		check(pill.localName === "vscode-button" && pill.getAttribute("aria-haspopup") === "dialog" && pill.getAttribute("aria-expanded") === "false" && !pill.hasAttribute("aria-describedby"), "Context lacks button disclosure semantics");
+		check(details.getAttribute("role") === "dialog" && document.getElementById(details.getAttribute("aria-labelledby")!)?.textContent === "Usage details" && content.tabIndex === 0 && content.getAttribute("aria-label"), "Usage dialog or scroll region is not named");
+		pill.dispatchEvent(new PointerEvent("pointerenter")); pill.focus();
+		check(details.hidden, "Hover or keyboard focus opened usage details");
+		pill.click();
+		check(!details.hidden && details.getClientRects().length > 0 && document.activeElement === close && pill.getAttribute("aria-expanded") === "true", "Click did not open and focus Close usage details");
+		check(JSON.stringify([...details.querySelectorAll('[data-usage-section="context"] dd')].map(value => value.textContent)) === JSON.stringify(["250", (1000).toLocaleString(), "750", "25.1%"]), "Context details lost counts, remaining capacity or precision");
+		send({ type: "state", state: { ...baseState, contextUsage: { percent: 30.125, tokens: 300, contextWindow: 1000 } } });
+		check(document.activeElement === close && !details.hidden && details.textContent?.includes("30.1%") && element(".usage-details-close") === close, "State refresh replaced the focused Close control or left stale details");
+		details.style.maxHeight = "220px";
+		content.focus(); content.scrollTop = 30;
+		const scrollTop = content.scrollTop;
+		check(scrollTop > 0, "Usage statistics did not expose actual local scrolling");
+		send({ type: "meta", meta: { ...meta, id: currentId, cost: 1 } });
+		check(document.activeElement === content && element(".usage-details-content") === content && content.scrollTop === scrollTop, "Refresh lost scroll-region focus, identity or scroll position");
+		const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+		content.dispatchEvent(escape);
+		check(details.hidden && escape.defaultPrevented && document.activeElement === pill && pill.getAttribute("aria-expanded") === "false", "Escape did not consume dismissal and restore trigger focus");
+		send({ type: "state", state: { ...baseState, contextUsage: { percent: 30.125, tokens: 300, contextWindow: 1000 } } });
+		pill.blur(); pill.focus();
+		check(details.hidden && element(".context-pill") === pill, "Refresh or refocus reopened dismissed details or replaced trigger");
+		for (const key of ["Enter", " "]) {
+			pill.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+			check(!details.hidden && document.activeElement === close, `${key} did not open usage details`);
+			close.click();
+			check(details.hidden && document.activeElement === pill, "Close did not dismiss and restore trigger focus");
+		}
+		pill.click(); pill.click();
+		check(details.hidden, "Trigger did not toggle details closed");
+		details.style.removeProperty("max-height");
+	});
+	run("usage details dismiss outside without stealing focus and Escape never interrupts work", async () => {
+		send({ type: "meta", meta: { ...meta, id: currentId, status: "working" } });
+		send({ type: "state", state: { ...baseState, isStreaming: true } });
+		// State refresh creates a new Elements model button; wait for its reflected tabindex before simulating native pointer focus.
+		await updated();
+		const pill = element<VscodeButton>(".context-pill");
+		const details = element("#usage-details");
+		const target = element<VscodeButton>(".model-btn");
+		target.focus();
+		check(document.activeElement === target, "Outside dismissal fixture target is not focusable");
+		pill.click();
+		target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true })); target.focus();
+		check(details.hidden && document.activeElement === target, "Outside pointer dismissal stole focus");
+		pill.click(); target.focus();
+		check(details.hidden && document.activeElement === target, "Focus departure failed to dismiss without restoring trigger focus");
+		pill.click();
+		element(".usage-details-content").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+		await updated();
+		check(details.hidden && document.activeElement === pill && !posts.some(post => post.type === "abort"), "Usage Escape interrupted work");
+		noSubmission();
+	});
+	run("usage details survive readonly and disconnected refreshes but close on conversation changes and reset", () => {
+		const pill = element<VscodeButton>(".context-pill");
+		const details = element("#usage-details");
+		pill.click();
+		send({ type: "connection", connected: false });
+		send({ type: "meta", meta: { ...meta, id: currentId, status: "stopped", cost: 0 } });
+		check(!details.hidden && !pill.disabled && document.activeElement === element(".usage-details-close"), "Readonly or disconnect refresh made existing details inaccessible");
+		init();
+		check(!details.hidden, "Same-conversation initialization dismissed details");
+		send({ type: "reset", conversationId: currentId, state: baseState, messages: [], inflight: null, runningTools: [], subagents: [], changes: [], diffGeneration: 0, inlineDiffSources: [], presentation: { statuses: {}, widgets: {} }, runtimeEvents: [] });
+		check(details.hidden && document.activeElement === pill, "Reset retained open stale details or stranded focus");
+		pill.click();
+		init([], { conversationId: `${currentId}-another` });
+		check(details.hidden && document.activeElement === pill, "Conversation change retained stale open details");
+	});
+	run("the context pill background fills proportionally and clears when usage is unavailable", () => {
+		const pill = element(".context-pill");
+		for (const [percent, shown, clip] of [
+			[0, "0.0%", "inset(0px 100% 0px 0px)"],
+			[23.3475, "23.3%", "inset(0px 76.6525% 0px 0px)"],
+			[105, "105.0%", "inset(0px 0% 0px 0px)"],
+			[undefined, "—", "inset(0px 100% 0px 0px)"],
+		] as const) {
+			send({ type: "state", state: { ...baseState, contextUsage: percent === undefined ? undefined : { percent, tokens: percent * 10, contextWindow: 1000 } } });
+			includes(".context-pill", `Context: ${shown}`);
+			const paint = getComputedStyle(pill, "::before");
+			check(paint.clipPath === clip && paint.backgroundImage === "linear-gradient(to right, rgb(77, 170, 252), rgb(241, 76, 76))" && Number(paint.opacity) > 0 && Number(paint.opacity) < 1,
+				`Context ${shown} should paint a translucent gradient behind the label, clipped to ${clip}; got ${paint.backgroundImage} / ${paint.clipPath}`);
+			check(!pill.querySelector(".meter")?.checkVisibility(), "The pill still displays a separate left-hand meter");
+		}
+	});
+	for (const usage of [undefined, { percent: 0, tokens: 0, contextWindow: 1000 }, { percent: 105, tokens: 1050, contextWindow: 1000 }]) {
+		run(`context details retain ${usage === undefined ? "unavailable usage" : usage.tokens === 0 ? "known zero" : "overfull usage with zero remaining"}`, () => {
+			send({ type: "state", state: { ...baseState, contextUsage: usage } });
+			const pill = element(".context-pill");
+			const tooltip = element("#usage-details");
+			pill.click();
+			check(!tooltip.hidden && tooltip.getClientRects().length > 0, "Context details are not actually visible after activation");
+			const values = [...tooltip.querySelectorAll('[data-usage-section="context"] dd')].map(value => value.textContent);
+			if (usage === undefined) {
+				check(values.length === 0 && !!tooltip.querySelector("p")?.textContent?.trim(), "Unavailable usage must explain missing data rather than inventing counts");
+				includes(".context-pill", "—");
+			} else {
+				check(JSON.stringify(values) === JSON.stringify([usage.tokens.toLocaleString(), usage.contextWindow.toLocaleString(), Math.max(0, usage.contextWindow - usage.tokens).toLocaleString(), `${usage.percent.toFixed(1)}%`]), "Context details changed known zero or displayed negative remaining capacity");
+			}
+			element<VscodeButton>(".usage-details-close").click();
+		});
+	}
+	run("response accounting renders host latest and retained session totals independently of history pagination", async () => {
+		const latest = { input: 1000, output: 250, cacheRead: 8000, cacheWrite: 1000, cacheReadPercent: 80, cacheWritePercent: 10, cacheSavingsPercent: 69.5 };
+		const totals = { input: 3000, output: 1000, cacheRead: 15000, cacheWrite: 2000, cacheReadPercent: 75, cacheWritePercent: 10, cacheSavingsPercent: 65 };
+		const summary = { coverage: "complete", unavailableFiles: 0, responseCount: 400, missingUsageResponses: 0, latest, totals };
+		const messages = Array.from({ length: 162 }, (_, index) => ({ messageId: `accounting-${index}`, role: index % 2 === 0 ? "user" : "assistant", content: [{ type: "text", text: `Response ${index}` }], usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } }));
+		// First snapshot of this conversation exercises tail pagination; a refresh preserves already-visible history.
+		init([], { messages, state: { ...baseState, contextUsage: { percent: 25.125, tokens: 250, contextWindow: 1000 }, responseUsage: summary } });
+		const pill = element(".context-pill");
+		pill.click();
+		const tooltip = element("#usage-details");
+		check(tooltip.getClientRects().length > 0 && !tooltip.hidden, "Response sections are not actually visible");
+		const values = (section: string) => [...tooltip.querySelectorAll(`[data-usage-section="${section}"] dd`)].map(value => value.textContent);
+		check(JSON.stringify([...tooltip.querySelectorAll("section > strong")].map(value => value.textContent)) === JSON.stringify(["Current context", "Latest root response", "Root response totals", "Estimated session cost"]), "Accounting scopes are not separated");
+		check(JSON.stringify(values("latest")) === JSON.stringify([1000, 250, 8000, 1000].map(value => value.toLocaleString()).concat(["80.0%", "10.0%", "69.5%"])), "Latest response did not render supplied token categories and one-decimal percentages");
+		const expectedSession = [400, 0, 3000, 1000, 15000, 2000].map(value => value.toLocaleString()).concat(["75.0%", "10.0%", "65.0%"]);
+		check(JSON.stringify(values("session")) === JSON.stringify(expectedSession), "Root response totals were replaced with displayed-message or current context usage");
+		check(element(".earlier-btn").textContent?.includes("2 earlier messages") && text(".transcript").includes("Response 161") && !document.querySelector('[data-row-key="root:accounting-1"]'), "Initial history did not mount its bounded tail");
+		element<VscodeButton>(".earlier-btn").click(); await updated();
+		element(".transcript").dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+		flush();
+		element(".usage-details-content").focus();
+		check(element('[data-row-key="root:accounting-1"]').textContent?.includes("Response 1") && !document.querySelector(".earlier-btn"), "History pagination did not make the retained evidence reachable");
+		check(JSON.stringify(values("session")) === JSON.stringify(expectedSession), "Loading earlier history changed host response accounting");
+		send({ type: "meta", meta: { ...meta, id: currentId, cost: 999 } });
+		check(JSON.stringify(values("session")) === JSON.stringify(expectedSession), "Whole-session cost replaced root response accounting");
+		includes('[data-usage-section="cost"]', "$999.00");
+		check(tooltip.querySelector('[data-usage-section="session"]')?.textContent?.includes("Excludes subagents and model_usage side calls"), "Root response summary lost its exclusion scope");
+		send({ type: "state", state: { ...baseState, responseUsage: { coverage: "complete", unavailableFiles: 0, responseCount: 401, missingUsageResponses: 0, latest: { ...latest, input: 2000, cacheSavingsPercent: -12.345 }, totals: { ...totals, input: 5000, cacheSavingsPercent: 50.125 } } } });
+		check(document.activeElement === element(".usage-details-content") && !tooltip.hidden, "Accounting update lost scroll-region focus or hid details");
+		check(values("latest")[0] === (2000).toLocaleString() && values("latest").at(-1) === "-12.3%", "Latest host update or negative cache savings was not rendered");
+		check(values("session")[0] === "401" && values("session")[2] === (5000).toLocaleString() && values("session").at(-1) === "50.1%", "Session host update did not replace the rendered summary");
+		const bounds = tooltip.getBoundingClientRect();
+		check(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= window.innerWidth && bounds.bottom <= window.innerHeight && getComputedStyle(element(".usage-details-content")).overflowY === "auto", "Expanded response details are not scrollable within the viewport");
+		element<VscodeButton>(".usage-details-close").click();
+	}, false);
+	run("response accounting distinguishes absent summary, missing latest usage and incomplete field coverage", () => {
+		const pill = element(".context-pill");
+		pill.click();
+		const tooltip = element("#usage-details");
+		check(tooltip.textContent?.includes("Response accounting unavailable") && !tooltip.querySelector('[data-usage-section="latest"] dd'), "Absent accounting invented per-response details");
+		const known = { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadPercent: 0, cacheWritePercent: 0, cacheSavingsPercent: 0 };
+		send({ type: "state", state: { ...baseState, responseUsage: { coverage: "complete", unavailableFiles: 0, responseCount: 1, missingUsageResponses: 0, latest: known, totals: known } } });
+		check(tooltip.querySelector('[data-usage-section="latest"] dd')?.textContent === (1000).toLocaleString(), "Known latest response did not render");
+		const unknown = { input: null, output: null, cacheRead: null, cacheWrite: null, cacheReadPercent: null, cacheWritePercent: null, cacheSavingsPercent: null };
+		for (const latest of [undefined, unknown]) {
+			send({ type: "state", state: { ...baseState, responseUsage: { coverage: "complete", unavailableFiles: 0, responseCount: 2, missingUsageResponses: 1, latest, totals: { ...unknown, output: 250 } } } });
+			check([...tooltip.querySelectorAll('[data-usage-section="latest"] dd')].every(value => value.textContent === "—") && tooltip.querySelectorAll('[data-usage-section="latest"] dd').length === 7, "Missing latest usage reused older known usage or fabricated zero");
+			const session = [...tooltip.querySelectorAll('[data-usage-section="session"] dd')].map(value => value.textContent);
+			check(JSON.stringify(session) === JSON.stringify(["2", "1", "—", "250", "—", "—", "—", "—", "—"]) && tooltip.textContent?.includes("Incomplete coverage"), "Missing coverage or available per-field totals were lost");
+		}
+		const partial = { ...known, cacheWrite: null, cacheReadPercent: null, cacheWritePercent: null, cacheSavingsPercent: null };
+		send({ type: "state", state: { ...baseState, responseUsage: { coverage: "complete", unavailableFiles: 0, responseCount: 2, missingUsageResponses: 1, latest: partial, totals: partial } } });
+		check(JSON.stringify([...tooltip.querySelectorAll('[data-usage-section="latest"] dd')].map(value => value.textContent)) === JSON.stringify([(1000).toLocaleString(), "0", "0", "—", "—", "—", "—"]), "Incomplete latest usage discarded known fields or invented dependent percentages");
+		element<VscodeButton>(".usage-details-close").click();
+	});
+	for (const [name, usage, expected] of [
+		["known zero with no input denominator", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadPercent: null, cacheWritePercent: null, cacheSavingsPercent: null }, ["0", "0", "0", "0", "—", "—", "—"]],
+		["uncached input with zero cache shares and savings", { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadPercent: 0, cacheWritePercent: 0, cacheSavingsPercent: 0 }, [(1000).toLocaleString(), "0", "0", "0", "0.0%", "0.0%", "0.0%"]],
+		["known tokens with missing pricing", { input: 1000, output: 250, cacheRead: 8000, cacheWrite: 1000, cacheReadPercent: 80, cacheWritePercent: 10, cacheSavingsPercent: null }, [1000, 250, 8000, 1000].map(value => value.toLocaleString()).concat(["80.0%", "10.0%", "—"])],
+		["fractional cache shares and net write premium", { input: 1, output: 0, cacheRead: 1, cacheWrite: 7, cacheReadPercent: 100 / 9, cacheWritePercent: 700 / 9, cacheSavingsPercent: -9.444444 }, ["1", "0", "1", "7", "11.1%", "77.8%", "-9.4%"]],
+	] as const) {
+		run(`response accounting preserves ${name}`, () => {
+			send({ type: "state", state: { ...baseState, responseUsage: { coverage: "complete", unavailableFiles: 0, responseCount: 1, missingUsageResponses: 0, latest: usage, totals: usage } } });
+			const pill = element(".context-pill"); pill.click();
+			const tooltip = element("#usage-details");
+			check(!tooltip.hidden && tooltip.getClientRects().length > 0, "Accounting fixture is not actually visible");
+			const latest = [...tooltip.querySelectorAll('[data-usage-section="latest"] dd')].map(value => value.textContent);
+			const session = [...tooltip.querySelectorAll('[data-usage-section="session"] dd')].map(value => value.textContent);
+			check(JSON.stringify(latest) === JSON.stringify(expected) && JSON.stringify(session) === JSON.stringify(["1", "0", ...expected]), "Rendered accounting changed known zeros, nulls or one-decimal percentage precision");
+			element<VscodeButton>(".usage-details-close").click();
+		});
+	}
+	run("empty response accounting has no invented latest response", () => {
+		const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadPercent: null, cacheWritePercent: null, cacheSavingsPercent: null };
+		send({ type: "state", state: { ...baseState, responseUsage: { coverage: "complete", unavailableFiles: 0, responseCount: 0, missingUsageResponses: 0, totals } } });
+		const pill = element(".context-pill"); pill.click();
+		const latest = element('[data-usage-section="latest"]');
+		check(!latest.querySelector("dd") && latest.textContent?.includes("No root assistant responses yet"), "Empty response accounting invented latest token counts");
+		element<VscodeButton>(".usage-details-close").click();
+	});
+	run("missing transcript coverage shows observed counts and unavailable accounting without losing context or recovery", () => {
+		const known = { input: 1000, output: 250, cacheRead: 8000, cacheWrite: 1000, cacheReadPercent: 80, cacheWritePercent: 10, cacheSavingsPercent: 69.5 };
+		const unknown = { input: null, output: null, cacheRead: null, cacheWrite: null, cacheReadPercent: null, cacheWritePercent: null, cacheSavingsPercent: null };
+		const contextUsage = { percent: 25.125, tokens: 250, contextWindow: 1000 };
+		const pill = element(".context-pill");
+		pill.click();
+		const tooltip = element("#usage-details");
+		for (const [coverage, responseCount, missingUsageResponses] of [["partial", 3, 1], ["unavailable", 0, 0]] as const) {
+			send({ type: "state", state: { ...baseState, contextUsage, responseUsage: { coverage, unavailableFiles: 1, responseCount, missingUsageResponses, totals: unknown } } });
+			check(document.activeElement === element(".usage-details-close") && !tooltip.hidden && tooltip.getClientRects().length > 0, "Incomplete coverage lost the focused visible details");
+			const values = (section: string) => [...tooltip.querySelectorAll(`[data-usage-section="${section}"] dd`)].map(value => value.textContent);
+			check(JSON.stringify(values("context")) === JSON.stringify(["250", (1000).toLocaleString(), "750", "25.1%"]), "Missing transcripts erased known context occupancy");
+			check(JSON.stringify(values("latest")) === JSON.stringify(Array(7).fill("—")), "Missing transcripts fabricated a latest response");
+			check(JSON.stringify(values("session")) === JSON.stringify([String(responseCount), String(missingUsageResponses), ...Array(7).fill("—")]), "Missing transcripts rendered known-zero or readable-subset aggregates");
+			check(tooltip.textContent?.includes(`Transcript coverage ${coverage}: 1`) && tooltip.textContent.includes("missing or unreadable") && tooltip.textContent.includes("observed lower bounds") && tooltip.textContent.includes("Accounting recovers"), "Missing transcript coverage lacks an explicit explanation and recovery guidance");
+			check(tooltip.querySelector('[data-usage-section="session"] dt')?.textContent === "Observed responses" && tooltip.textContent?.includes("Observed missing usage"), "Readable response counts are mislabeled as complete");
+			check(!tooltip.textContent?.includes("No root assistant responses yet"), "Unreadable transcripts were mistaken for an empty session");
+		}
+		pill.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+		check(tooltip.hidden && document.activeElement === pill, "Incomplete coverage broke Escape dismissal");
+		send({ type: "state", state: { ...baseState, contextUsage, responseUsage: { coverage: "complete", unavailableFiles: 0, responseCount: 4, missingUsageResponses: 0, latest: known, totals: known } } });
+		check(tooltip.hidden && document.activeElement === pill, "Recovery reopened Escape-dismissed details");
+		pill.click();
+		check(!tooltip.hidden && tooltip.querySelector('[data-usage-section="latest"] dd')?.textContent === (1000).toLocaleString(), "Restored transcript coverage did not restore latest accounting");
+		check(tooltip.querySelector('[data-usage-section="session"] dt')?.textContent === "Responses" && tooltip.textContent?.includes("69.5%") && !tooltip.textContent.includes("observed lower bounds"), "Recovery retained lower-bound labels or lost decimal formatting");
+		element<VscodeButton>(".usage-details-close").click();
+	});
+	run("model row selection stays orange independently of known, matching or unknown footer defaults", async () => {
+		const rootStyle = document.documentElement.style.cssText;
+		try {
+			document.documentElement.style.setProperty("--vscode-charts-orange", "rgb(220, 130, 50)");
+			document.documentElement.style.setProperty("--vscode-foreground", "rgb(200, 200, 200)");
+			for (const [model, overridden] of [[undefined, false], [{ provider: "test", id: "original" }, false], [{ provider: "test", id: "other" }, true], [{ provider: "other", id: "original" }, true], [{ provider: "test", id: "original" }, false], [undefined, false]] as const) {
+				send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: model ? { model } : {} });
+				await updated();
+				const shell = element(".model-setting");
+				check(shell.dataset.overridden === String(overridden), "Model override did not compare the complete known identity");
+				check(getComputedStyle(element(".model-setting .setting-value")).color === (overridden ? "rgb(220, 130, 50)" : "rgb(200, 200, 200)"), "Model pill color does not match its known default state");
+				check(element<VscodeButton>(".model-setting .model-btn").title.includes(`Default: ${model ? `${model.provider}/${model.id}` : "unknown"}`), "Model default is missing from the button description");
+			}
+			send({ type: "models", models: [{ provider: "test", id: "original", name: "Current" }, { provider: "other", id: "original", name: "Favorite" }], levels: [], starred: ["other/original"] });
+			element<VscodeButton>(".model-setting .model-btn").click();
+			await updated();
+			const current = element<VscodeButton>(".picker .pick.current");
+			check(current.textContent?.includes("Current") && current.getAttribute("role") === "menuitemradio" && current.getAttribute("aria-checked") === "true", "Current model lost its independent accessible selection");
+			check(getComputedStyle(element(".picker .pick.current .model-choice")).color === "rgb(220, 130, 50)", "Current model row is not orange when the default is unknown");
+			check(element(".picker .star.on").parentElement !== current.parentElement && document.querySelectorAll(".picker .pick.current").length === 1, "Favorite or same id from another provider was marked current");
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+		} finally {
+			document.documentElement.style.cssText = rootStyle;
+		}
+	});
+	run("thinking and acknowledged mode compare independent configured defaults and clear orange on return", async () => {
+		const rootStyle = document.documentElement.style.cssText;
+		const bodyClass = document.body.className;
+		const probe = document.createElement("span");
+		document.body.append(probe);
+		try {
+			document.documentElement.style.setProperty("--vscode-charts-orange", "rgb(220, 130, 50)");
+			document.documentElement.style.setProperty("--vscode-foreground", "rgb(200, 200, 200)");
+			document.documentElement.style.setProperty("--vscode-descriptionForeground", "rgb(140, 140, 140)");
+			document.documentElement.style.setProperty("--vscode-contrastBorder", "rgb(90, 90, 90)");
+			const defaults = (settingDefaults: Record<string, unknown>): void => send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults });
+			const thinking = (level: string): void => send({ type: "state", state: { ...baseState, model: { provider: "test", id: "without-catalogue-default" }, thinkingLevel: level, effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
+			const mode = (permissionMode: string, status = "ready"): void => send({ type: "meta", meta: { ...meta, id: currentId, permissionMode, permissionState: { status } } });
+			async function pill(name: "thinking" | "mode", overridden: boolean, hc = false): Promise<void> {
+				await updated();
+				const shell = element(`.${name}-setting`);
+				check(shell.dataset.overridden === String(overridden), `${name} has incorrect override state`);
+				const value = shell.querySelector<HTMLElement>(".setting-value");
+				if (value) {
+					probe.style.color = overridden ? "var(--vscode-charts-orange)" : "var(--text)";
+					const actual = getComputedStyle(value).color;
+					const expected = getComputedStyle(probe).color;
+					check(actual === expected, `${name} value color: expected ${expected}, got ${actual} (overridden=${overridden}, theme=${document.body.className})`);
+				}
+				probe.style.borderColor = overridden ? hc ? "var(--vscode-charts-orange)" : "color-mix(in srgb, var(--vscode-charts-orange) 45%, transparent)" : "var(--footer-pill-border)";
+				// The probe is outside the footer, so copy its scoped neutral token.
+				if (!overridden) probe.style.borderColor = getComputedStyle(element(".footer")).getPropertyValue("--footer-pill-border");
+				const actualBorder = getComputedStyle(shell).borderTopColor;
+				const expectedBorder = getComputedStyle(probe).borderTopColor;
+				check(actualBorder === expectedBorder, `${name} outline: expected ${expectedBorder}, got ${actualBorder} (overridden=${overridden}, theme=${document.body.className})`);
+			}
+			defaults({ thinkingLevel: "high", permissionMode: "edits" });
+			thinking("high"); mode("edits");
+			await pill("thinking", false); await pill("mode", false);
+			thinking("off");
+			await pill("thinking", true); await pill("mode", false);
+			includes(".thinking-setting", "off");
+			thinking("high"); mode("ask");
+			await pill("thinking", false); await pill("mode", true);
+			thinking("low");
+			await pill("thinking", true); await pill("mode", true);
+			for (const cls of ["vscode-high-contrast", "vscode-high-contrast-light"]) {
+				document.body.className = cls;
+				await pill("thinking", true, true); await pill("mode", true, true);
+			}
+			document.body.className = bodyClass;
+			thinking("high"); mode("edits");
+			await pill("thinking", false); await pill("mode", false);
+			element(".mode-btn").click(); await updated();
+			const auto = [...document.querySelectorAll<VscodeButton>(".mode-menu vscode-button")].find(button => button.textContent?.includes("Auto"));
+			check(auto, "Missing Auto mode choice"); auto.click();
+			check(posts.at(-1)?.type === "setMode" && posts.at(-1)?.mode === "auto", "Mode choice did not request native change");
+			await pill("mode", false);
+			mode("auto"); await pill("mode", true);
+			for (const status of ["pending", "error"]) { mode("auto", status); await pill("mode", false); }
+			mode("auto"); thinking("off");
+			defaults({ thinkingLevel: "off" });
+			await pill("thinking", false); await pill("mode", false);
+			defaults({ permissionMode: "edits" });
+			await pill("thinking", false); await pill("mode", true);
+			defaults({});
+			await pill("thinking", false); await pill("mode", false);
+			probe.style.color = "var(--text)";
+			check(getComputedStyle(element(".model-setting .setting-value")).color === getComputedStyle(probe).color, "Model value was recolored");
+		} finally {
+			probe.remove();
+			document.documentElement.style.cssText = rootStyle;
+			document.body.className = bodyClass;
+		}
+	});
+	for (const { name, body, initialize } of cases) {
+		try {
+			currentId = `event-case-${++caseNumber}`;
+			errors.length = 0;
+			send({ type: "meta", meta: { ...meta, id: currentId, status: "stopped" } });
+			if (initialize) init();
+			await updated();
+			posts.length = 0;
+			check(errors.length === 0, `Initialization errors: ${errors.join("; ")}`);
+			await body();
+			await updated();
+			check(errors.length === 0, `Production errors: ${errors.join("; ")}`);
+			results.push({ name });
+		} catch (error) {
+			results.push({ name, error: error instanceof Error ? error.stack : String(error) });
+		}
+	}
+	document.getElementById("test-result")!.textContent = encodeURIComponent(JSON.stringify(results));
+}
+
+test("root operational events and non-dialog extension UI reach production browser consumers", async t => {
+	const executable = chromium();
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-events-dom-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
+	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
+	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
+	fs.copyFileSync(path.resolve("docs/images/pilot-banner.svg"), path.join(dir, "pilot-banner.svg"));
+	await build({
+		stdin: {
+			contents: [
+				'import { createSpinner } from "./src/webview/spinner";',
+				`(${browserAssertions.toString()})(createSpinner).catch(error => {`,
+				'  document.getElementById("test-result").textContent = encodeURIComponent(JSON.stringify([{ name: "Browser fixture", error: error?.stack || String(error) }]));',
+				"});",
+				"",
+			].join("\n"),
+			resolveDir: process.cwd(),
+		},
+		outfile: path.join(dir, "assertions.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent",
+	});
+	const html = [
+		"<!doctype html>",
+		'<meta charset="utf-8">',
+		'<link rel="stylesheet" href="webview.css">',
+		"<style>:root { --vscode-charts-purple: #bf9aff; --vscode-charts-orange: #bf6d28; --vscode-charts-blue: #4daafc; --vscode-charts-red: #f14c4c; --vscode-testing-iconPassed: #40a060; --vscode-panel-border: #777; }</style>",
+		'<body data-empty-banner="pilot-banner.svg">',
+		'<div id="app"></div><pre id="test-result">PENDING</pre>',
+		"<script>",
+		"window.testErrors = []; window.testPosts = []; window.testSavedState = undefined;",
+		"window.addEventListener('error', event => window.testErrors.push(event.error?.stack || `${event.message} (${event.filename}:${event.lineno}:${event.colno})`));",
+		"window.addEventListener('unhandledrejection', event => window.testErrors.push(event.reason?.stack || String(event.reason)));",
+		"window.acquireVsCodeApi = () => ({ postMessage(message) { window.testPosts.push(message); }, getState() { return window.testSavedState; }, setState(value) { window.testSavedState = value; } });",
+		"window.testFrames = new Map(); let frameId = 0;",
+		"window.requestAnimationFrame = callback => { const id = ++frameId; window.testFrames.set(id, callback); return id; };",
+		"window.cancelAnimationFrame = id => window.testFrames.delete(id);",
+		"</script>",
+		'<script src="webview.js"></script>',
+		'<script src="assertions.js"></script>',
+		"</body>",
+		"",
+	].join("\n");
+	const file = path.join(dir, "index.html");
+	fs.writeFileSync(file, html);
+	const encoded = await readBrowserResult(executable, pathToFileURL(file).href, path.join(dir, "profile"), "#test-result", { args: ["--allow-file-access-from-files"] });
+	const results = JSON.parse(decodeURIComponent(encoded)) as Array<{ name: string; error?: string }>;
+	assert.ok(results.length > 0, "Browser returned no behavioral cases");
+	for (const result of results) {
+		await t.test(result.name, () => assert.equal(result.error, undefined, result.error));
+	}
+});

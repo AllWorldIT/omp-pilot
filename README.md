@@ -1,0 +1,151 @@
+# OMP Pilot
+
+![Put OMP in the pilot seat!](docs/images/pilot-banner.png)
+
+[![Agent: Oh-My-Pi](https://img.shields.io/badge/Agent-Oh--My--Pi-6e40c9)](https://omp.sh)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green)](#license-and-credits)
+
+**OMP Pilot** brings your [Oh-My-Pi](https://omp.sh) sessions into VS Code,
+using the models and tools you’ve configured in OMP. Send it a failing test’s
+output from the terminal, leave it working on your SSH host, and reconnect to
+review the patch in the same chat.
+
+[Start your first session](#start-your-first-session) · [Feature tour](#work-with-the-agent) · [All guides](docs/README.md)
+
+## Work with the agent
+
+### Give OMP the code and the error
+
+A [new chat](docs/sessions-and-chat.md#start-with-an-empty-chat) shows the OMP Pilot
+banner and starter prompts until the conversation begins.
+
+Select **Add context** (the paperclip) or type `@` in chat to open the context
+menu. Choose **@File…** to search the session’s files and attach one without
+sending the draft. Choose **@Active File** for the current editor’s contents or
+**@Editor Selection** for selected text. Pick **@Problems** for diagnostics,
+**@Git Changes** for uncommitted changes, or **@Terminal Output** for a selected
+error or recent command output. Type `@` and start a path to find an inline
+reference, or use **Add to omp Chat** on a file to insert one without attaching it.
+
+Select a file attachment or inline path pill to choose a replacement without
+sending. An attachment stays an attachment, and an inline path stays inline.
+Cancel to keep the original, or use the separate **×** to remove it.
+
+[![OMP Pilot chat with the context menu open, @File… listed first, and an Editor Selection pill beside the forecast-notes.txt attachment.](docs/screenshots/chat-context.png)](docs/screenshots/chat-context.png)
+
+Pick **Ask** if you want approval before edits and commands, or **Plan** for
+an investigation limited to supported reads and searches. If you spot a clue
+mid-turn, choose **Steer current turn** rather than starting over.
+
+Here, the quick start skips dependency installation. The **edit** card shows
+the line OMP replaced; **Diff** opens the change from that tool call.
+
+[![OMP Pilot chat with Jump to start, Jump to latest and Follow output controls above a README edit and its inline diff.](docs/screenshots/session-chat.png)](docs/screenshots/session-chat.png)
+
+The **Context** pill fills as the context window is used. Select it for
+[context and usage details](docs/sessions-and-chat.md#check-context-usage).
+
+Jump to the first retained item or straight back to the latest output from the
+chat header. With the transcript focused, use `Home` or `End`. OMP Pilot fetches
+nearby history in both directions without rendering the whole conversation.
+[Navigate the transcript and search its history](docs/sessions-and-chat.md#read-evidence-and-recover-history).
+
+[Editor context and chat controls](docs/sessions-and-chat.md#give-omp-editor-context) · [Permission modes](docs/how-it-works.md#workspace-trust-and-permissions)
+
+### Arm a one-shot model handoff
+
+Open the three-dot **Session actions** menu and choose **Prewalk…** next to
+**Fast mode**. Arm a handoff to OMP’s configured model or disarm a pending one
+without sending your draft or switching models immediately.
+[Prewalk availability and commands](docs/sessions-and-chat.md#arm-a-model-handoff-with-prewalk)
+
+[![OMP Pilot’s Prewalk submenu showing Arm Prewalk (/prewalk) and Disarm Prewalk (/prewalk off).](docs/screenshots/prewalk.png)](docs/screenshots/prewalk.png)
+
+### See which session needs you
+
+Use **Tasks** to order the work *inside* a session. Start its queue now or
+schedule it for later. The **Sessions Board** shows work *across* sessions:
+here, **Forecast validation** has the one running slot, **Release checklist**
+is queued, and **Temperature units** is waiting for an answer. Open that
+session’s chat to reply while the forecast check keeps running.
+
+[![The Sessions Board shows Needs input, Working, Queued and Idle columns beside the per-session task lists.](docs/screenshots/sessions-board.png)](docs/screenshots/sessions-board.png)
+
+[Build a task queue](docs/tasks-and-reviews.md#queue-work-in-vs-code) · [Schedule work and set the concurrency limit](docs/tasks-and-reviews.md#control-dispatch-and-inspect-the-board)
+
+In chat, open **Questions (N)** above the composer to answer one question at a time.
+When more than one step is pending, right-aligned arrows and a separate position
+indicator help you navigate. The transcript shows read-only question summaries;
+queued built-in ask forms can be previewed, but only the active form can be submitted.
+Completed ask cards show the actual answer beside its question. [Learn more](docs/sessions-and-chat.md#answer-pending-questions).
+
+[![OMP Pilot chat showing two built-in ask cards, a queued read-only question preview, and the expanded Questions bar with right-aligned navigation and actual submitted answers.](docs/screenshots/chat-questions.png)](docs/screenshots/chat-questions.png)
+
+### Review the patch before you merge
+
+Give a session its own Git worktree to keep its edits out of your checkout.
+Want two approaches to the same bug? **Best-of-N** sends the same brief to
+separate worktrees. Compare each branch with its base before choosing one.
+
+For a single file, **Show Changed Files…** opens a different comparison: the
+content before the session first touched it versus the file *now*. Here you
+can read the whole quick start, not just the line in the chat card.
+
+[![VS Code’s Diff editor compares the session’s starting README with the current quick start, which adds the install step.](docs/screenshots/review-diff.png)](docs/screenshots/review-diff.png)
+
+With **OMP 19 or newer**, you can also review a recorded before/after pair and
+mark a file or hunk **Reviewed** without editing or staging it.
+[Git worktrees](docs/tasks-and-reviews.md#work-in-a-git-worktree) · [Recorded changes](docs/tasks-and-reviews.md#review-recorded-changes)
+
+Select a screenshot to view it at full size. The screenshots show OMP Pilot running
+in VS Code in a sample workspace with scripted OMP responses.
+
+## Start your first session
+
+1. **Install OMP Pilot.** In desktop VS Code **1.143 or newer**, open a trusted
+   folder and choose **Extensions → … → Install from VSIX…**. Select the
+   versioned OMP Pilot package from [GitHub Releases](https://github.com/AllWorldIT/omp-pilot/releases), where each release lists its changes.
+   For Remote-SSH, install it in the remote window.
+2. **Connect OMP.** Run `omp --version` in that workspace’s terminal. If it’s
+   missing, **OMP Pilot: Install omp…** shows the install command. Use
+   **OMP Pilot: Log In to a Model Provider** if your provider requires it.
+3. **Try a first turn.** In the **OMP Pilot** Activity Bar view, choose **+**
+   in **Sessions**. Ask “Read `README.md`. How do I run this project?” Close
+   the tab, then select that session again to reconnect.
+
+[Installation, provider setup and the first-run walkthrough](docs/getting-started.md)
+
+## Beyond the chat tab
+
+- **Use OMP’s terminal UI.** Enter `/tui` in a live chat or use **Continue
+  Session in omp’s Terminal UI** from the Sessions row. OMP Pilot hands off the
+  transcript so there’s only one writer. [Terminal handoff and its limits](docs/sessions-and-chat.md#pick-a-folder-and-reconnect)
+- **Attach what’s hard to describe.** Paste a screenshot or drop a file into
+  the composer. On a compatible OMP setup, voice uses the microphone on the
+  machine running OMP, not your laptop’s microphone over SSH. If audio setup
+  fails, the mic resets and chat shows one voice error with the details.
+  [Attachments and voice](docs/sessions-and-chat.md#attach-files-or-use-voice)
+- **Add terminal output to your draft.** Select output in the integrated
+  terminal and choose **Send Terminal Selection to omp** from its context
+  menu. [Editor and terminal context](docs/sessions-and-chat.md#give-omp-editor-context)
+- **Find yesterday’s work.** **Search Session History…** searches saved
+  transcripts; the **Usage Dashboard** summarizes usage recorded in them.
+  [History and usage commands](docs/reference.md#session-commands)
+
+## What runs where
+
+Closing VS Code does not stop the session. The workspace machine must stay
+awake; a reboot ends the running process. Use **Stop Session** to stop it
+deliberately. If its queue is enabled, pause the queue first to keep the
+scheduler from starting it again.
+
+OMP owns the credentials. Prompts and attached context can reach your
+configured provider, including unsaved editor text when dirty-buffer
+attachment is enabled. [Processes, permissions and data](docs/how-it-works.md) ·
+[Commands and settings](docs/reference.md) · [Troubleshooting](docs/troubleshooting.md)
+
+## License and credits
+
+OMP Pilot is an unofficial, independently maintained OMP integration, licensed
+under MIT. Copyright 2026, AllWorldIT. See the [third-party notices](THIRD_PARTY_NOTICES.md)
+for upstream attribution and retained licenses.

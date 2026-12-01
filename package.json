@@ -1,0 +1,2077 @@
+{
+	"name": "omp-pilot",
+	"displayName": "OMP Pilot",
+	"description": "Run Oh-My-Pi in VS Code. Chat with your agent, queue tasks, and review diffs. Sessions keep running when you close the editor.",
+	"version": "0.1.0",
+	"publisher": "AllWorldIT",
+	"license": "MIT",
+	"author": "Nigel Kukard <nkukard@LBSD.net>",
+	"private": true,
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/allworldit/omp-pilot.git"
+	},
+	"icon": "media/icon.png",
+	"qna": false,
+	"preview": true,
+	"keywords": [
+		"omp",
+		"oh-my-pi",
+		"agent",
+		"sessions",
+		"tasks"
+	],
+	"engines": {
+		"vscode": "^1.143.0",
+		"node": ">=22.0.0"
+	},
+	"extensionKind": [
+		"workspace"
+	],
+	"capabilities": {
+		"untrustedWorkspaces": {
+			"supported": false,
+			"description": "OMP runs commands, edits files and loads project configuration and extensions. Trust the workspace before launching sessions. Executable and extra arguments are configured per machine, not by workspace settings."
+		},
+		"virtualWorkspaces": {
+			"supported": false,
+			"description": "Sessions run omp as a process on the file system of the extension host; virtual file systems are not reachable from it."
+		}
+	},
+	"categories": [
+		"AI",
+		"Chat",
+		"Other"
+	],
+	"main": "./out/extension.js",
+	"activationEvents": [
+		"onStartupFinished",
+		"onWebviewPanel:ompPilot.chat",
+		"onUri"
+	],
+	"contributes": {
+		"viewsContainers": {
+			"activitybar": [
+				{
+					"id": "ompPilot",
+					"title": "OMP Pilot",
+					"icon": "media/pilot.svg"
+				}
+			]
+		},
+		"views": {
+			"ompPilot": [
+				{
+					"id": "ompPilot.sessions",
+					"name": "Sessions",
+					"icon": "media/pilot.svg"
+				},
+				{
+					"type": "webview",
+					"id": "ompPilot.chatView",
+					"name": "Chat",
+					"icon": "media/pilot.svg"
+				},
+				{
+					"id": "ompPilot.tasks",
+					"name": "Tasks",
+					"icon": "$(checklist)"
+				}
+			]
+		},
+		"viewsWelcome": [
+			{
+				"view": "ompPilot.sessions",
+				"contents": "No omp sessions for this workspace yet.\n[Start omp session](command:ompPilot.newSession)\n[Resume an omp transcript](command:ompPilot.resumeFromHistory)\nSessions keep running on this machine when VS Code disconnects."
+			},
+			{
+				"view": "ompPilot.tasks",
+				"contents": "Queue work for omp: tasks run one after another in the background, even with VS Code closed. Subtasks, drag & drop to reorder, check to complete.\n[Add task](command:ompPilot.tasks.add)"
+			}
+		],
+		"commands": [
+			{
+				"command": "ompPilot.doctor",
+				"title": "Run Doctor",
+				"category": "OMP Pilot",
+				"icon": "$(pulse)"
+			},
+			{
+				"command": "ompPilot.copyDiagnostics",
+				"title": "Copy Diagnostics",
+				"category": "OMP Pilot"
+			},
+			{
+				"command": "ompPilot.reportIssue",
+				"title": "Report Issue…",
+				"category": "OMP Pilot",
+				"icon": "$(report)"
+			},
+			{
+				"command": "ompPilot.installOmp",
+				"title": "Install omp…",
+				"category": "OMP Pilot",
+				"icon": "$(cloud-download)"
+			},
+			{
+				"command": "ompPilot.setOmpPath",
+				"title": "Set omp Executable Path…",
+				"category": "OMP Pilot"
+			},
+			{
+				"command": "ompPilot.showOmpMissing",
+				"title": "omp Is Not Installed",
+				"category": "OMP Pilot"
+			},
+			{
+				"command": "ompPilot.upgradeSession",
+				"title": "Upgrade Session Host",
+				"category": "OMP Pilot",
+				"icon": "$(sync)"
+			},
+			{
+				"command": "ompPilot.upgradeAllSessions",
+				"title": "Upgrade All Session Hosts",
+				"category": "OMP Pilot",
+				"icon": "$(sync)"
+			},
+			{
+				"command": "ompPilot.cleanUpSnapshots",
+				"title": "Clean Up File Snapshots…",
+				"category": "OMP Pilot",
+				"icon": "$(trash)"
+			},
+			{
+				"command": "ompPilot.dashboard",
+				"title": "Usage Dashboard",
+				"category": "OMP Pilot",
+				"icon": "$(graph)"
+			},
+			{
+				"command": "ompPilot.searchHistory",
+				"title": "Search Session History…",
+				"category": "OMP Pilot",
+				"icon": "$(search)"
+			},
+			{
+				"command": "ompPilot.todayCost",
+				"title": "Show Today's Spend",
+				"category": "OMP Pilot",
+				"icon": "$(pulse)"
+			},
+			{
+				"command": "ompPilot.newWorktreeSession",
+				"title": "New Session in Git Worktree…",
+				"category": "OMP Pilot",
+				"icon": "$(git-branch)"
+			},
+			{
+				"command": "ompPilot.bestOfN",
+				"title": "Best-of-N: Same Task in Parallel Worktrees…",
+				"category": "OMP Pilot",
+				"icon": "$(git-compare)"
+			},
+			{
+				"command": "ompPilot.worktree.diff",
+				"title": "Compare Worktree Branch with Base",
+				"category": "OMP Pilot",
+				"icon": "$(git-compare)"
+			},
+			{
+				"command": "ompPilot.worktree.merge",
+				"title": "Merge Worktree Branch into Main Checkout…",
+				"category": "OMP Pilot",
+				"icon": "$(git-merge)"
+			},
+			{
+				"command": "ompPilot.worktree.openFolder",
+				"title": "Open Worktree in New Window",
+				"category": "OMP Pilot",
+				"icon": "$(empty-window)"
+			},
+			{
+				"command": "ompPilot.worktree.remove",
+				"title": "Remove Worktree and Session…",
+				"category": "OMP Pilot",
+				"icon": "$(trash)"
+			},
+			{
+				"command": "ompPilot.board",
+				"title": "Open Sessions Board",
+				"category": "OMP Pilot",
+				"icon": "$(layout)"
+			},
+			{
+				"command": "ompPilot.sessionSettings",
+				"title": "Session Settings…",
+				"category": "OMP Pilot",
+				"icon": "$(settings-gear)"
+			},
+			{
+				"command": "ompPilot.setPermissionMode",
+				"title": "Set Permission Mode…",
+				"category": "OMP Pilot",
+				"icon": "$(shield)"
+			},
+			{
+				"command": "ompPilot.bridgeStatus",
+				"title": "VS Code Bridge: Show Status",
+				"category": "OMP Pilot",
+				"icon": "$(plug)"
+			},
+			{
+				"command": "ompPilot.newSession",
+				"title": "New Session",
+				"category": "OMP Pilot",
+				"icon": "$(add)"
+			},
+			{
+				"command": "ompPilot.newSessionWithOptions",
+				"title": "New Session with Options…",
+				"category": "OMP Pilot",
+				"icon": "$(settings-gear)"
+			},
+			{
+				"command": "ompPilot.setDefaultModel",
+				"title": "Set Default Model for New Sessions…",
+				"category": "OMP Pilot",
+				"icon": "$(sparkle)"
+			},
+			{
+				"command": "ompPilot.setDefaultMode",
+				"title": "Set Default Permission Mode for New Sessions…",
+				"category": "OMP Pilot",
+				"icon": "$(shield)"
+			},
+			{
+				"command": "ompPilot.reviewChanges",
+				"title": "Review Changes",
+				"category": "OMP Pilot",
+				"icon": "$(diff-multiple)"
+			},
+			{
+				"command": "ompPilot.openSession",
+				"title": "Open Session…",
+				"category": "OMP Pilot",
+				"icon": "$(comment-discussion)"
+			},
+			{
+				"command": "ompPilot.focus",
+				"title": "Focus Chat",
+				"category": "OMP Pilot"
+			},
+			{
+				"command": "ompPilot.stopSession",
+				"title": "Stop Session",
+				"category": "OMP Pilot",
+				"icon": "$(debug-stop)"
+			},
+			{
+				"command": "ompPilot.resumeSession",
+				"title": "Resume Session",
+				"category": "OMP Pilot",
+				"icon": "$(debug-start)"
+			},
+			{
+				"command": "ompPilot.deleteSession",
+				"title": "Remove Session",
+				"category": "OMP Pilot",
+				"icon": "$(trash)"
+			},
+			{
+				"command": "ompPilot.renameSession",
+				"title": "Rename Session…",
+				"category": "OMP Pilot",
+				"icon": "$(edit)"
+			},
+			{
+				"command": "ompPilot.showChanges",
+				"title": "Show Changed Files…",
+				"category": "OMP Pilot",
+				"icon": "$(list-tree)"
+			},
+			{
+				"command": "ompPilot.openSessionFileDiff",
+				"title": "Open Session Diff",
+				"category": "OMP Pilot"
+			},
+			{
+				"command": "ompPilot.resumeFromHistory",
+				"title": "Resume omp Transcript in Background…",
+				"category": "OMP Pilot",
+				"icon": "$(history)"
+			},
+			{
+				"command": "ompPilot.sendSelection",
+				"title": "Send Selection to omp",
+				"category": "OMP Pilot"
+			},
+			{
+				"command": "ompPilot.showOutput",
+				"title": "Show Output",
+				"category": "OMP Pilot",
+				"icon": "$(output)"
+			},
+			{
+				"command": "ompPilot.refresh",
+				"title": "Refresh",
+				"category": "OMP Pilot",
+				"icon": "$(refresh)"
+			},
+			{
+				"command": "ompPilot.toggleGrouping",
+				"title": "Group Sessions By…",
+				"category": "OMP Pilot",
+				"icon": "$(list-tree)"
+			},
+			{
+				"command": "ompPilot.addToChat",
+				"title": "Add to omp Chat",
+				"category": "OMP Pilot",
+				"icon": "$(mention)"
+			},
+			{
+				"command": "ompPilot.sendTerminalSelection",
+				"title": "Send Terminal Selection to omp",
+				"category": "OMP Pilot",
+				"icon": "$(terminal)"
+			},
+			{
+				"command": "ompPilot.explainSelection",
+				"title": "Explain Selection with omp",
+				"category": "OMP Pilot",
+				"icon": "$(question)"
+			},
+			{
+				"command": "ompPilot.askAboutSelection",
+				"title": "Ask omp about Selection…",
+				"category": "OMP Pilot",
+				"icon": "$(comment)"
+			},
+			{
+				"command": "ompPilot.fixDiagnostics",
+				"title": "Fix Problems at Cursor with omp",
+				"category": "OMP Pilot",
+				"icon": "$(wrench)"
+			},
+			{
+				"command": "ompPilot.reviewRecordedChanges",
+				"title": "Review Recorded Changes…",
+				"category": "OMP Pilot",
+				"icon": "$(diff-multiple)"
+			},
+			{
+				"command": "ompPilot.confirmRecordedRestore",
+				"title": "Confirm Recorded Restore…",
+				"category": "OMP Pilot"
+			},
+			{
+				"command": "ompPilot.cancelRecordedRestore",
+				"title": "Cancel Recorded Restore",
+				"category": "OMP Pilot"
+			},
+			{
+				"command": "ompPilot.disableRecordedRestore",
+				"title": "Disable Recorded Restore for Session…",
+				"category": "OMP Pilot"
+			},
+			{
+				"command": "ompPilot.openInSidebar",
+				"title": "Open in Side Bar",
+				"category": "OMP Pilot",
+				"icon": "$(layout-sidebar-left)"
+			},
+			{
+				"command": "ompPilot.openInEditor",
+				"title": "Open in Editor Tab",
+				"category": "OMP Pilot",
+				"icon": "$(go-to-file)"
+			},
+			{
+				"command": "ompPilot.scm.commit",
+				"title": "Commit with omp",
+				"category": "OMP Pilot",
+				"icon": "$(git-commit)"
+			},
+			{
+				"command": "ompPilot.scm.review",
+				"title": "Review Uncommitted Changes with omp",
+				"category": "OMP Pilot",
+				"icon": "$(checklist)"
+			},
+			{
+				"command": "ompPilot.scm.pr",
+				"title": "Write PR Description with omp",
+				"category": "OMP Pilot",
+				"icon": "$(git-pull-request)"
+			},
+			{
+				"command": "ompPilot.tasks.add",
+				"title": "Add Task…",
+				"category": "OMP Pilot",
+				"icon": "$(add)"
+			},
+			{
+				"command": "ompPilot.tasks.addSubtask",
+				"title": "Add Subtask…",
+				"category": "OMP Pilot",
+				"icon": "$(list-tree)"
+			},
+			{
+				"command": "ompPilot.tasks.edit",
+				"title": "Rename…",
+				"category": "OMP Pilot",
+				"icon": "$(edit)"
+			},
+			{
+				"command": "ompPilot.tasks.editNotes",
+				"title": "Edit Details…",
+				"category": "OMP Pilot",
+				"icon": "$(note)"
+			},
+			{
+				"command": "ompPilot.tasks.delete",
+				"title": "Delete",
+				"category": "OMP Pilot",
+				"icon": "$(trash)"
+			},
+			{
+				"command": "ompPilot.tasks.runNow",
+				"title": "Run Now",
+				"category": "OMP Pilot",
+				"icon": "$(play)"
+			},
+			{
+				"command": "ompPilot.tasks.start",
+				"title": "Start Queue",
+				"category": "OMP Pilot",
+				"icon": "$(run-all)"
+			},
+			{
+				"command": "ompPilot.tasks.pause",
+				"title": "Pause Queue",
+				"category": "OMP Pilot",
+				"icon": "$(debug-pause)"
+			},
+			{
+				"command": "ompPilot.tasks.markDone",
+				"title": "Mark Done",
+				"category": "OMP Pilot",
+				"icon": "$(check)"
+			},
+			{
+				"command": "ompPilot.tasks.markPending",
+				"title": "Mark Pending (re-run)",
+				"category": "OMP Pilot",
+				"icon": "$(refresh)"
+			},
+			{
+				"command": "ompPilot.tasks.skip",
+				"title": "Skip",
+				"category": "OMP Pilot",
+				"icon": "$(circle-slash)"
+			},
+			{
+				"command": "ompPilot.tasks.moveUp",
+				"title": "Move Up",
+				"category": "OMP Pilot",
+				"icon": "$(arrow-up)"
+			},
+			{
+				"command": "ompPilot.tasks.moveDown",
+				"title": "Move Down",
+				"category": "OMP Pilot",
+				"icon": "$(arrow-down)"
+			},
+			{
+				"command": "ompPilot.tasks.clearDone",
+				"title": "Clear Finished Tasks",
+				"category": "OMP Pilot",
+				"icon": "$(clear-all)"
+			},
+			{
+				"command": "ompPilot.tasks.openChat",
+				"title": "Open Chat",
+				"category": "OMP Pilot",
+				"icon": "$(comment-discussion)"
+			},
+			{
+				"command": "ompPilot.tasks.editOptions",
+				"title": "Task Options…",
+				"category": "OMP Pilot",
+				"icon": "$(settings-gear)"
+			},
+			{
+				"command": "ompPilot.tasks.duplicate",
+				"title": "Duplicate Task",
+				"category": "OMP Pilot",
+				"icon": "$(copy)"
+			},
+			{
+				"command": "ompPilot.tasks.retryFailed",
+				"title": "Retry Failed Tasks",
+				"category": "OMP Pilot",
+				"icon": "$(refresh)"
+			},
+			{
+				"command": "ompPilot.tasks.schedule",
+				"title": "Schedule Queue Start…",
+				"category": "OMP Pilot",
+				"icon": "$(clock)"
+			},
+			{
+				"command": "ompPilot.editWithOmp",
+				"title": "Edit with omp…",
+				"category": "OMP Pilot",
+				"icon": "$(sparkle)"
+			},
+			{
+				"command": "ompPilot.fixFileProblems",
+				"title": "Fix File Problems with omp",
+				"category": "OMP Pilot",
+				"icon": "$(wrench)"
+			},
+			{
+				"command": "ompPilot.fixWorkspaceProblems",
+				"title": "Fix Workspace Errors with omp",
+				"category": "OMP Pilot",
+				"icon": "$(wrench)"
+			},
+			{
+				"command": "ompPilot.fixLastFailedCommand",
+				"title": "Fix Failed Command with omp",
+				"category": "OMP Pilot",
+				"icon": "$(wrench)"
+			},
+			{
+				"command": "ompPilot.explainFile",
+				"title": "Explain File with omp",
+				"category": "OMP Pilot",
+				"icon": "$(question)"
+			},
+			{
+				"command": "ompPilot.writeTests",
+				"title": "Write Tests with omp",
+				"category": "OMP Pilot",
+				"icon": "$(beaker)"
+			},
+			{
+				"command": "ompPilot.addDocs",
+				"title": "Add Docs with omp",
+				"category": "OMP Pilot",
+				"icon": "$(book)"
+			},
+			{
+				"command": "ompPilot.commandCenter",
+				"title": "Command Center",
+				"category": "OMP Pilot",
+				"icon": "$(rocket)"
+			},
+			{
+				"command": "ompPilot.login",
+				"title": "Log In to a Model Provider",
+				"category": "OMP Pilot",
+				"icon": "$(account)"
+			},
+			{
+				"command": "ompPilot.update",
+				"title": "Update omp",
+				"category": "OMP Pilot",
+				"icon": "$(cloud-download)"
+			},
+			{
+				"command": "ompPilot.setup",
+				"title": "Run omp Setup",
+				"category": "OMP Pilot",
+				"icon": "$(tools)"
+			},
+			{
+				"command": "ompPilot.plugins",
+				"title": "Manage Plugins…",
+				"category": "OMP Pilot",
+				"icon": "$(extensions)"
+			},
+			{
+				"command": "ompPilot.skills",
+				"title": "Manage Skills…",
+				"category": "OMP Pilot",
+				"icon": "$(lightbulb)"
+			},
+			{
+				"command": "ompPilot.usage",
+				"title": "Show Provider Usage Limits",
+				"category": "OMP Pilot",
+				"icon": "$(pulse)"
+			},
+			{
+				"command": "ompPilot.stats",
+				"title": "Show Usage Statistics",
+				"category": "OMP Pilot",
+				"icon": "$(graph)"
+			},
+			{
+				"command": "ompPilot.models",
+				"title": "Browse Models…",
+				"category": "OMP Pilot",
+				"icon": "$(hubot)"
+			},
+			{
+				"command": "ompPilot.cleanse",
+				"title": "Cleanse Project Diagnostics…",
+				"category": "OMP Pilot",
+				"icon": "$(sparkle)"
+			},
+			{
+				"command": "ompPilot.commitInTerminal",
+				"title": "Commit with omp in Terminal…",
+				"category": "OMP Pilot",
+				"icon": "$(git-commit)"
+			},
+			{
+				"command": "ompPilot.gitUi",
+				"title": "Open omp Git UI",
+				"category": "OMP Pilot",
+				"icon": "$(source-control)"
+			},
+			{
+				"command": "ompPilot.share",
+				"title": "Share Session…",
+				"category": "OMP Pilot",
+				"icon": "$(live-share)"
+			},
+			{
+				"command": "ompPilot.continueInTerminal",
+				"title": "Continue Session in omp's Terminal UI",
+				"category": "OMP Pilot",
+				"icon": "$(terminal)"
+			},
+			{
+				"command": "ompPilot.openDocs",
+				"title": "Open Documentation",
+				"category": "OMP Pilot",
+				"icon": "$(book)"
+			},
+			{
+				"command": "ompPilot.openConfig",
+				"title": "Open omp Config File",
+				"category": "OMP Pilot",
+				"icon": "$(gear)"
+			},
+			{
+				"command": "ompPilot.keyboardShortcuts",
+				"title": "Keyboard Shortcuts",
+				"category": "OMP Pilot",
+				"icon": "$(record-keys)"
+			},
+			{
+				"command": "ompPilot.organize.filter",
+				"title": "Filter Sessions…",
+				"category": "OMP Pilot",
+				"icon": "$(filter)"
+			},
+			{
+				"command": "ompPilot.organize.clearFilter",
+				"title": "Clear Sessions Filter",
+				"category": "OMP Pilot",
+				"icon": "$(filter-filled)"
+			},
+			{
+				"command": "ompPilot.organize.sortBy",
+				"title": "Sort Sessions By…",
+				"category": "OMP Pilot",
+				"icon": "$(sort-precedence)"
+			},
+			{
+				"command": "ompPilot.organize.hideFinished",
+				"title": "Hide Finished Sessions",
+				"category": "OMP Pilot",
+				"icon": "$(eye-closed)"
+			},
+			{
+				"command": "ompPilot.organize.showFinished",
+				"title": "Show Finished Sessions",
+				"category": "OMP Pilot",
+				"icon": "$(eye)"
+			},
+			{
+				"command": "ompPilot.sessions.showAll",
+				"title": "Show All Sessions",
+				"category": "OMP Pilot",
+				"icon": "$(globe)"
+			},
+			{
+				"command": "ompPilot.sessions.showWorkspace",
+				"title": "Show This Workspace's Sessions",
+				"category": "OMP Pilot",
+				"icon": "$(root-folder)"
+			},
+			{
+				"command": "ompPilot.organize.showArchived",
+				"title": "Show Archived Sessions",
+				"category": "OMP Pilot",
+				"icon": "$(archive)"
+			},
+			{
+				"command": "ompPilot.organize.hideArchived",
+				"title": "Hide Archived Sessions",
+				"category": "OMP Pilot",
+				"icon": "$(archive)"
+			},
+			{
+				"command": "ompPilot.organize.newGroup",
+				"title": "New Group…",
+				"category": "OMP Pilot",
+				"icon": "$(new-folder)"
+			},
+			{
+				"command": "ompPilot.organize.moveToGroup",
+				"title": "Move to Group…",
+				"category": "OMP Pilot",
+				"icon": "$(folder-opened)"
+			},
+			{
+				"command": "ompPilot.organize.removeFromGroup",
+				"title": "Remove from Group",
+				"category": "OMP Pilot",
+				"icon": "$(close)"
+			},
+			{
+				"command": "ompPilot.organize.setColor",
+				"title": "Set Color…",
+				"category": "OMP Pilot",
+				"icon": "$(symbol-color)"
+			},
+			{
+				"command": "ompPilot.organize.setPriority",
+				"title": "Set Priority…",
+				"category": "OMP Pilot",
+				"icon": "$(flame)"
+			},
+			{
+				"command": "ompPilot.organize.editTags",
+				"title": "Edit Tags…",
+				"category": "OMP Pilot",
+				"icon": "$(tag)"
+			},
+			{
+				"command": "ompPilot.organize.setLane",
+				"title": "Set Board Lane…",
+				"category": "OMP Pilot",
+				"icon": "$(layout)"
+			},
+			{
+				"command": "ompPilot.organize.pin",
+				"title": "Pin",
+				"category": "OMP Pilot",
+				"icon": "$(pin)"
+			},
+			{
+				"command": "ompPilot.organize.unpin",
+				"title": "Unpin",
+				"category": "OMP Pilot",
+				"icon": "$(pinned)"
+			},
+			{
+				"command": "ompPilot.organize.archive",
+				"title": "Archive",
+				"category": "OMP Pilot",
+				"icon": "$(archive)"
+			},
+			{
+				"command": "ompPilot.organize.unarchive",
+				"title": "Unarchive",
+				"category": "OMP Pilot",
+				"icon": "$(archive)"
+			},
+			{
+				"command": "ompPilot.organize.moveUp",
+				"title": "Move Up",
+				"category": "OMP Pilot",
+				"icon": "$(arrow-up)"
+			},
+			{
+				"command": "ompPilot.organize.moveDown",
+				"title": "Move Down",
+				"category": "OMP Pilot",
+				"icon": "$(arrow-down)"
+			},
+			{
+				"command": "ompPilot.organize.moveToTop",
+				"title": "Move to Top",
+				"category": "OMP Pilot",
+				"icon": "$(fold-up)"
+			},
+			{
+				"command": "ompPilot.organize.newSubgroup",
+				"title": "New Sub-group…",
+				"category": "OMP Pilot",
+				"icon": "$(new-folder)"
+			},
+			{
+				"command": "ompPilot.organize.renameGroup",
+				"title": "Rename Group…",
+				"category": "OMP Pilot",
+				"icon": "$(edit)"
+			},
+			{
+				"command": "ompPilot.organize.setGroupIcon",
+				"title": "Change Group Icon…",
+				"category": "OMP Pilot",
+				"icon": "$(symbol-misc)"
+			},
+			{
+				"command": "ompPilot.organize.deleteGroup",
+				"title": "Delete Group…",
+				"category": "OMP Pilot",
+				"icon": "$(trash)"
+			},
+			{
+				"command": "ompPilot.organize.newSessionInGroup",
+				"title": "New Session in Group…",
+				"category": "OMP Pilot",
+				"icon": "$(add)"
+			},
+			{
+				"command": "ompPilot.organize.stopSelected",
+				"title": "Stop Selected Sessions",
+				"category": "OMP Pilot",
+				"icon": "$(debug-stop)"
+			},
+			{
+				"command": "ompPilot.organize.resumeSelected",
+				"title": "Resume Selected Sessions",
+				"category": "OMP Pilot",
+				"icon": "$(debug-start)"
+			},
+			{
+				"command": "ompPilot.organize.deleteSelected",
+				"title": "Remove Selected Stopped Sessions…",
+				"category": "OMP Pilot",
+				"icon": "$(trash)"
+			},
+			{
+				"command": "ompPilot.scheduler.setConcurrency",
+				"title": "Set Max Concurrent Queued Tasks…",
+				"category": "OMP Pilot",
+				"icon": "$(server-process)"
+			},
+			{
+				"command": "ompPilot.scheduler.increase",
+				"title": "Increase Concurrent Queued Tasks",
+				"category": "OMP Pilot",
+				"icon": "$(add)"
+			},
+			{
+				"command": "ompPilot.scheduler.decrease",
+				"title": "Decrease Concurrent Queued Tasks",
+				"category": "OMP Pilot",
+				"icon": "$(remove)"
+			},
+			{
+				"command": "ompPilot.scheduler.togglePause",
+				"title": "Pause / Resume Queued Tasks",
+				"category": "OMP Pilot",
+				"icon": "$(debug-pause)"
+			},
+			{
+				"command": "ompPilot.doctor.markStopped",
+				"title": "Mark Session Stopped",
+				"category": "OMP Pilot"
+			},
+			{
+				"command": "ompPilot.server.start",
+				"title": "Start omp-pilot Server",
+				"category": "OMP Pilot",
+				"icon": "$(play)"
+			},
+			{
+				"command": "ompPilot.server.restart",
+				"title": "Restart omp-pilot Server",
+				"category": "OMP Pilot",
+				"icon": "$(debug-restart)"
+			},
+			{
+				"command": "ompPilot.server.install",
+				"title": "Install omp-pilot Login Service",
+				"category": "OMP Pilot"
+			},
+			{
+				"command": "ompPilot.server.statusInTerminal",
+				"title": "Show omp-pilot Status in Output",
+				"category": "OMP Pilot",
+				"icon": "$(output)"
+			}
+		],
+		"menus": {
+			"view/title": [
+				{
+					"command": "ompPilot.board",
+					"when": "view == ompPilot.sessions",
+					"group": "2_board@1"
+				},
+				{
+					"command": "ompPilot.organize.filter",
+					"when": "view == ompPilot.sessions && !ompPilot.sessions.filtered",
+					"group": "navigation@4"
+				},
+				{
+					"command": "ompPilot.organize.clearFilter",
+					"when": "view == ompPilot.sessions && ompPilot.sessions.filtered",
+					"group": "navigation@4"
+				},
+				{
+					"command": "ompPilot.organize.hideFinished",
+					"when": "view == ompPilot.sessions && !ompPilot.sessions.hideFinished",
+					"group": "navigation@5"
+				},
+				{
+					"command": "ompPilot.organize.showFinished",
+					"when": "view == ompPilot.sessions && ompPilot.sessions.hideFinished",
+					"group": "navigation@5"
+				},
+				{
+					"command": "ompPilot.sessions.showAll",
+					"when": "view == ompPilot.sessions && !ompPilot.sessions.scopeAll && workspaceFolderCount != 0",
+					"group": "navigation@6"
+				},
+				{
+					"command": "ompPilot.sessions.showWorkspace",
+					"when": "view == ompPilot.sessions && ompPilot.sessions.scopeAll && workspaceFolderCount != 0",
+					"group": "navigation@6"
+				},
+				{
+					"command": "ompPilot.organize.sortBy",
+					"when": "view == ompPilot.sessions",
+					"group": "2_view@2"
+				},
+				{
+					"command": "ompPilot.organize.showArchived",
+					"when": "view == ompPilot.sessions && !ompPilot.sessions.showArchived",
+					"group": "2_view@3"
+				},
+				{
+					"command": "ompPilot.organize.hideArchived",
+					"when": "view == ompPilot.sessions && ompPilot.sessions.showArchived",
+					"group": "2_view@3"
+				},
+				{
+					"command": "ompPilot.organize.newGroup",
+					"when": "view == ompPilot.sessions",
+					"group": "2_view@4"
+				},
+				{
+					"command": "ompPilot.scheduler.setConcurrency",
+					"when": "view == ompPilot.tasks",
+					"group": "2_scheduler@1"
+				},
+				{
+					"command": "ompPilot.scheduler.togglePause",
+					"when": "view == ompPilot.tasks",
+					"group": "2_scheduler@2"
+				},
+				{
+					"command": "ompPilot.doctor",
+					"when": "view == ompPilot.sessions",
+					"group": "9_help@1"
+				},
+				{
+					"command": "ompPilot.reportIssue",
+					"when": "view == ompPilot.sessions",
+					"group": "9_help@2"
+				},
+				{
+					"command": "ompPilot.searchHistory",
+					"when": "view == ompPilot.sessions",
+					"group": "3_usage@1"
+				},
+				{
+					"command": "ompPilot.dashboard",
+					"when": "view == ompPilot.sessions",
+					"group": "3_usage@2"
+				},
+				{
+					"command": "ompPilot.newWorktreeSession",
+					"when": "view == ompPilot.sessions",
+					"group": "1_new@2"
+				},
+				{
+					"command": "ompPilot.bestOfN",
+					"when": "view == ompPilot.sessions",
+					"group": "1_new@3"
+				},
+				{
+					"command": "ompPilot.newSession",
+					"when": "view == ompPilot.sessions",
+					"group": "navigation@1"
+				},
+				{
+					"command": "ompPilot.resumeFromHistory",
+					"when": "view == ompPilot.sessions",
+					"group": "navigation@2"
+				},
+				{
+					"command": "ompPilot.refresh",
+					"when": "view == ompPilot.sessions",
+					"group": "navigation@3"
+				},
+				{
+					"command": "ompPilot.newSessionWithOptions",
+					"when": "view == ompPilot.sessions",
+					"group": "1_new@1"
+				},
+				{
+					"command": "ompPilot.toggleGrouping",
+					"when": "view == ompPilot.sessions",
+					"group": "2_view@1"
+				},
+				{
+					"command": "ompPilot.tasks.add",
+					"when": "view == ompPilot.tasks",
+					"group": "navigation@1"
+				},
+				{
+					"command": "ompPilot.tasks.start",
+					"when": "view == ompPilot.tasks",
+					"group": "navigation@2"
+				},
+				{
+					"command": "ompPilot.tasks.pause",
+					"when": "view == ompPilot.tasks",
+					"group": "navigation@3"
+				},
+				{
+					"command": "ompPilot.tasks.clearDone",
+					"when": "view == ompPilot.tasks",
+					"group": "1_tasks@1"
+				},
+				{
+					"command": "ompPilot.fixWorkspaceProblems",
+					"when": "view == workbench.panel.markers.view",
+					"group": "navigation@9"
+				},
+				{
+					"command": "ompPilot.commandCenter",
+					"when": "view == ompPilot.sessions",
+					"group": "0_center@1"
+				}
+			],
+			"view/item/context": [
+				{
+					"command": "ompPilot.organize.setPriority",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "3_organize@1"
+				},
+				{
+					"command": "ompPilot.organize.setColor",
+					"when": "view == ompPilot.sessions && viewItem =~ /^(session|orgGroup)/",
+					"group": "3_organize@2"
+				},
+				{
+					"command": "ompPilot.organize.editTags",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "3_organize@3"
+				},
+				{
+					"command": "ompPilot.organize.moveToGroup",
+					"when": "view == ompPilot.sessions && viewItem =~ /^(session|orgGroup)/",
+					"group": "3_organize@4"
+				},
+				{
+					"command": "ompPilot.organize.removeFromGroup",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session.*\\.grouped/",
+					"group": "3_organize@5"
+				},
+				{
+					"command": "ompPilot.organize.newGroup",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "3_organize@6"
+				},
+				{
+					"command": "ompPilot.organize.setLane",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "3_organize@7"
+				},
+				{
+					"command": "ompPilot.organize.pin",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/ && viewItem =~ /^(?!.*\\.pinned)/",
+					"group": "3_organize@8"
+				},
+				{
+					"command": "ompPilot.organize.unpin",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session.*\\.pinned/",
+					"group": "3_organize@8"
+				},
+				{
+					"command": "ompPilot.organize.archive",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/ && viewItem =~ /^(?!.*\\.archived)/",
+					"group": "3_organize@9"
+				},
+				{
+					"command": "ompPilot.organize.unarchive",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session.*\\.archived/",
+					"group": "3_organize@9"
+				},
+				{
+					"command": "ompPilot.organize.moveUp",
+					"when": "view == ompPilot.sessions && viewItem =~ /^(session|orgGroup)/",
+					"group": "4_order@1"
+				},
+				{
+					"command": "ompPilot.organize.moveDown",
+					"when": "view == ompPilot.sessions && viewItem =~ /^(session|orgGroup)/",
+					"group": "4_order@2"
+				},
+				{
+					"command": "ompPilot.organize.moveToTop",
+					"when": "view == ompPilot.sessions && viewItem =~ /^(session|orgGroup)/",
+					"group": "4_order@3"
+				},
+				{
+					"command": "ompPilot.organize.stopSelected",
+					"when": "view == ompPilot.sessions && listMultiSelection && viewItem =~ /^session/",
+					"group": "5_bulk@1"
+				},
+				{
+					"command": "ompPilot.organize.resumeSelected",
+					"when": "view == ompPilot.sessions && listMultiSelection && viewItem =~ /^session/",
+					"group": "5_bulk@2"
+				},
+				{
+					"command": "ompPilot.organize.deleteSelected",
+					"when": "view == ompPilot.sessions && listMultiSelection && viewItem =~ /^session/",
+					"group": "5_bulk@3"
+				},
+				{
+					"command": "ompPilot.organize.newSessionInGroup",
+					"when": "view == ompPilot.sessions && viewItem == orgGroup",
+					"group": "inline@1"
+				},
+				{
+					"command": "ompPilot.organize.newSessionInGroup",
+					"when": "view == ompPilot.sessions && viewItem == orgGroup",
+					"group": "1_group@1"
+				},
+				{
+					"command": "ompPilot.organize.newSubgroup",
+					"when": "view == ompPilot.sessions && viewItem == orgGroup",
+					"group": "1_group@2"
+				},
+				{
+					"command": "ompPilot.organize.renameGroup",
+					"when": "view == ompPilot.sessions && viewItem == orgGroup",
+					"group": "1_group@3"
+				},
+				{
+					"command": "ompPilot.organize.setGroupIcon",
+					"when": "view == ompPilot.sessions && viewItem == orgGroup",
+					"group": "1_group@4"
+				},
+				{
+					"command": "ompPilot.organize.deleteGroup",
+					"when": "view == ompPilot.sessions && viewItem == orgGroup",
+					"group": "9_delete@1"
+				},
+				{
+					"command": "ompPilot.upgradeSession",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.running/",
+					"group": "2_lifecycle@9"
+				},
+				{
+					"command": "ompPilot.newWorktreeSession",
+					"when": "view == ompPilot.sessions && viewItem == project",
+					"group": "1_project@2"
+				},
+				{
+					"command": "ompPilot.bestOfN",
+					"when": "view == ompPilot.sessions && viewItem == project",
+					"group": "1_project@3"
+				},
+				{
+					"command": "ompPilot.worktree.diff",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.[a-z]+\\.worktree/",
+					"group": "3_worktree@1"
+				},
+				{
+					"command": "ompPilot.worktree.merge",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.[a-z]+\\.worktree/",
+					"group": "3_worktree@2"
+				},
+				{
+					"command": "ompPilot.worktree.openFolder",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.[a-z]+\\.worktree/",
+					"group": "3_worktree@3"
+				},
+				{
+					"command": "ompPilot.worktree.remove",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.[a-z]+\\.worktree/",
+					"group": "3_worktree@4"
+				},
+				{
+					"command": "ompPilot.openInSidebar",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "0_open@1"
+				},
+				{
+					"command": "ompPilot.openInEditor",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "0_open@2"
+				},
+				{
+					"command": "ompPilot.tasks.add",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.session/",
+					"group": "inline@1"
+				},
+				{
+					"command": "ompPilot.tasks.start",
+					"when": "view == ompPilot.tasks && viewItem == tasks.session.paused",
+					"group": "inline@2"
+				},
+				{
+					"command": "ompPilot.tasks.pause",
+					"when": "view == ompPilot.tasks && viewItem == tasks.session.auto",
+					"group": "inline@2"
+				},
+				{
+					"command": "ompPilot.tasks.openChat",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.session/",
+					"group": "inline@3"
+				},
+				{
+					"command": "ompPilot.tasks.clearDone",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.session/",
+					"group": "1_session@1"
+				},
+				{
+					"command": "ompPilot.tasks.schedule",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.session/",
+					"group": "1_session@2"
+				},
+				{
+					"command": "ompPilot.tasks.retryFailed",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.session/",
+					"group": "1_session@3"
+				},
+				{
+					"command": "ompPilot.tasks.runNow",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.task\\.(pending|failed|skipped|done)$/",
+					"group": "inline@1"
+				},
+				{
+					"command": "ompPilot.tasks.addSubtask",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.task\\./",
+					"group": "inline@2"
+				},
+				{
+					"command": "ompPilot.tasks.delete",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.(task\\.(pending|failed|skipped|done)|subtask)$/",
+					"group": "inline@3"
+				},
+				{
+					"command": "ompPilot.tasks.edit",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.(task\\.|subtask)/",
+					"group": "1_edit@1"
+				},
+				{
+					"command": "ompPilot.tasks.editNotes",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.task\\./",
+					"group": "1_edit@2"
+				},
+				{
+					"command": "ompPilot.tasks.editOptions",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.task\\./",
+					"group": "1_edit@3"
+				},
+				{
+					"command": "ompPilot.tasks.duplicate",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.task\\./",
+					"group": "1_edit@4"
+				},
+				{
+					"command": "ompPilot.tasks.moveUp",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.(task\\.|subtask)/",
+					"group": "2_move@1"
+				},
+				{
+					"command": "ompPilot.tasks.moveDown",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.(task\\.|subtask)/",
+					"group": "2_move@2"
+				},
+				{
+					"command": "ompPilot.tasks.markDone",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.task\\.(pending|failed|skipped)$/",
+					"group": "3_status@1"
+				},
+				{
+					"command": "ompPilot.tasks.markPending",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.task\\.(done|failed|skipped)$/",
+					"group": "3_status@2"
+				},
+				{
+					"command": "ompPilot.tasks.skip",
+					"when": "view == ompPilot.tasks && viewItem == tasks.task.pending",
+					"group": "3_status@3"
+				},
+				{
+					"command": "ompPilot.tasks.openChat",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.task\\./",
+					"group": "4_open@1"
+				},
+				{
+					"command": "ompPilot.tasks.delete",
+					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.(task\\.(pending|failed|skipped|done)|subtask)$/",
+					"group": "5_delete@1"
+				},
+				{
+					"command": "ompPilot.stopSession",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.running/",
+					"group": "inline@2"
+				},
+				{
+					"command": "ompPilot.resumeSession",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.stopped/",
+					"group": "inline@1"
+				},
+				{
+					"command": "ompPilot.deleteSession",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.stopped/",
+					"group": "inline@2"
+				},
+				{
+					"command": "ompPilot.newSession",
+					"when": "view == ompPilot.sessions && viewItem == project",
+					"group": "inline@0"
+				},
+				{
+					"command": "ompPilot.newSessionWithOptions",
+					"when": "view == ompPilot.sessions && viewItem == project",
+					"group": "1_project@1"
+				},
+				{
+					"command": "ompPilot.reviewChanges",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "inline@0"
+				},
+				{
+					"command": "ompPilot.reviewChanges",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "1_session@0"
+				},
+				{
+					"command": "ompPilot.sessionSettings",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "1_session@9"
+				},
+				{
+					"command": "ompPilot.setPermissionMode",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "1_session@8"
+				},
+				{
+					"command": "ompPilot.showChanges",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "1_session@1"
+				},
+				{
+					"command": "ompPilot.renameSession",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "1_session@2"
+				},
+				{
+					"command": "ompPilot.stopSession",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.running/",
+					"group": "2_lifecycle@1"
+				},
+				{
+					"command": "ompPilot.resumeSession",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.stopped/",
+					"group": "2_lifecycle@1"
+				},
+				{
+					"command": "ompPilot.deleteSession",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.stopped/",
+					"group": "2_lifecycle@2"
+				},
+				{
+					"command": "ompPilot.reviewRecordedChanges",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "1_session@1"
+				},
+				{
+					"command": "ompPilot.continueInTerminal",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "3_omp@1"
+				},
+				{
+					"command": "ompPilot.share",
+					"when": "view == ompPilot.sessions && viewItem =~ /^session/",
+					"group": "3_omp@3"
+				}
+			],
+			"editor/context": [
+				{
+					"command": "ompPilot.sendSelection",
+					"when": "editorHasSelection",
+					"group": "omp@1"
+				},
+				{
+					"command": "ompPilot.explainSelection",
+					"when": "editorHasSelection && resourceScheme == file",
+					"group": "omp@2"
+				},
+				{
+					"command": "ompPilot.askAboutSelection",
+					"when": "editorHasSelection && resourceScheme == file",
+					"group": "omp@3"
+				},
+				{
+					"command": "ompPilot.addToChat",
+					"when": "!editorHasSelection && resourceScheme == file",
+					"group": "omp@4"
+				},
+				{
+					"command": "ompPilot.editWithOmp",
+					"when": "resourceScheme == file && !editorReadonly",
+					"group": "omp@5"
+				},
+				{
+					"command": "ompPilot.writeTests",
+					"when": "resourceScheme == file",
+					"group": "omp@6"
+				},
+				{
+					"command": "ompPilot.addDocs",
+					"when": "resourceScheme == file && !editorReadonly",
+					"group": "omp@7"
+				},
+				{
+					"command": "ompPilot.fixFileProblems",
+					"when": "resourceScheme == file",
+					"group": "omp@8"
+				}
+			],
+			"scm/title": [
+				{
+					"command": "ompPilot.scm.commit",
+					"when": "scmProvider == git",
+					"group": "omp@1"
+				},
+				{
+					"command": "ompPilot.scm.review",
+					"when": "scmProvider == git",
+					"group": "omp@2"
+				},
+				{
+					"command": "ompPilot.scm.pr",
+					"when": "scmProvider == git",
+					"group": "omp@3"
+				},
+				{
+					"command": "ompPilot.commitInTerminal",
+					"when": "scmProvider == git",
+					"group": "omp@4"
+				},
+				{
+					"command": "ompPilot.gitUi",
+					"when": "scmProvider == git",
+					"group": "omp@5"
+				}
+			],
+			"explorer/context": [
+				{
+					"command": "ompPilot.newSession",
+					"when": "explorerResourceIsFolder",
+					"group": "omp@1"
+				},
+				{
+					"command": "ompPilot.newSessionWithOptions",
+					"when": "explorerResourceIsFolder",
+					"group": "omp@2"
+				},
+				{
+					"command": "ompPilot.addToChat",
+					"when": "resourceScheme == file",
+					"group": "omp@3"
+				},
+				{
+					"command": "ompPilot.explainFile",
+					"when": "resourceScheme == file && !explorerResourceIsFolder",
+					"group": "omp@4"
+				},
+				{
+					"command": "ompPilot.fixFileProblems",
+					"when": "resourceScheme == file && !explorerResourceIsFolder",
+					"group": "omp@5"
+				}
+			],
+			"commandPalette": [
+				{
+					"command": "ompPilot.showOmpMissing",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.organize.moveUp",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.organize.moveDown",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.organize.moveToTop",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.organize.clearFilter",
+					"when": "ompPilot.sessions.filtered"
+				},
+				{
+					"command": "ompPilot.organize.hideFinished",
+					"when": "!ompPilot.sessions.hideFinished"
+				},
+				{
+					"command": "ompPilot.organize.showFinished",
+					"when": "ompPilot.sessions.hideFinished"
+				},
+				{
+					"command": "ompPilot.sessions.showAll",
+					"when": "!ompPilot.sessions.scopeAll && workspaceFolderCount != 0"
+				},
+				{
+					"command": "ompPilot.sessions.showWorkspace",
+					"when": "ompPilot.sessions.scopeAll && workspaceFolderCount != 0"
+				},
+				{
+					"command": "ompPilot.organize.showArchived",
+					"when": "!ompPilot.sessions.showArchived"
+				},
+				{
+					"command": "ompPilot.organize.hideArchived",
+					"when": "ompPilot.sessions.showArchived"
+				},
+				{
+					"command": "ompPilot.doctor.markStopped",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.addSubtask",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.edit",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.editNotes",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.delete",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.runNow",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.markDone",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.markPending",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.skip",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.moveUp",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.moveDown",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.openChat",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.editOptions",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.duplicate",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.retryFailed",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.schedule",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.openSessionFileDiff",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.explainSelection",
+					"when": "editorHasSelection && resourceScheme == file"
+				},
+				{
+					"command": "ompPilot.askAboutSelection",
+					"when": "editorHasSelection && resourceScheme == file"
+				},
+				{
+					"command": "ompPilot.fixDiagnostics",
+					"when": "editorIsOpen && resourceScheme == file"
+				},
+				{
+					"command": "ompPilot.editWithOmp",
+					"when": "editorIsOpen && resourceScheme == file"
+				},
+				{
+					"command": "ompPilot.writeTests",
+					"when": "editorIsOpen && resourceScheme == file"
+				},
+				{
+					"command": "ompPilot.addDocs",
+					"when": "editorIsOpen && resourceScheme == file"
+				},
+				{
+					"command": "ompPilot.explainFile",
+					"when": "editorIsOpen && resourceScheme == file"
+				},
+				{
+					"command": "ompPilot.fixFileProblems",
+					"when": "editorIsOpen && resourceScheme == file"
+				},
+				{
+					"command": "ompPilot.cleanse",
+					"when": "workspaceFolderCount > 0"
+				},
+				{
+					"command": "ompPilot.commitInTerminal",
+					"when": "workspaceFolderCount > 0"
+				},
+				{
+					"command": "ompPilot.gitUi",
+					"when": "workspaceFolderCount > 0"
+				}
+			],
+			"editor/title/context": [
+				{
+					"command": "ompPilot.addToChat",
+					"when": "resourceScheme == file",
+					"group": "omp@1"
+				},
+				{
+					"command": "ompPilot.explainFile",
+					"when": "resourceScheme == file",
+					"group": "omp@2"
+				},
+				{
+					"command": "ompPilot.fixFileProblems",
+					"when": "resourceScheme == file",
+					"group": "omp@3"
+				}
+			],
+			"terminal/context": [
+				{
+					"command": "ompPilot.sendTerminalSelection",
+					"group": "omp@1"
+				},
+				{
+					"command": "ompPilot.fixLastFailedCommand",
+					"when": "ompPilot.hasFailedCommand",
+					"group": "omp@2"
+				}
+			],
+			"terminal/title/context": [
+				{
+					"command": "ompPilot.fixLastFailedCommand",
+					"when": "ompPilot.hasFailedCommand",
+					"group": "omp@1"
+				}
+			]
+		},
+		"walkthroughs": [
+			{
+				"id": "ompPilot.gettingStarted",
+				"title": "omp: background coding agent",
+				"description": "Run omp sessions that keep working while VS Code is closed, review their changes, and queue work.",
+				"steps": [
+					{
+						"id": "start",
+						"title": "Start a background session",
+						"description": "Sessions survive VS Code, sleep and SSH drops.\n[Start a session](command:ompPilot.newSession)",
+						"media": {
+							"markdown": "media/walkthrough/start.md"
+						},
+						"completionEvents": [
+							"onCommand:ompPilot.newSession",
+							"onCommand:ompPilot.newSessionWithOptions"
+						]
+					},
+					{
+						"id": "chat",
+						"title": "Talk to omp",
+						"description": "Commands, files, images, PDFs, shell, history.\n[Open chat](command:ompPilot.focus)",
+						"media": {
+							"markdown": "media/walkthrough/chat.md"
+						},
+						"completionEvents": [
+							"onCommand:ompPilot.focus",
+							"onCommand:ompPilot.openSession"
+						]
+					},
+					{
+						"id": "review",
+						"title": "Review recorded changes",
+						"description": "Inspect OMP journal comparisons and open recorded hunks in the editor.\n[Review Recorded Changes](command:ompPilot.reviewRecordedChanges)",
+						"media": {
+							"markdown": "media/walkthrough/review.md"
+						},
+						"completionEvents": [
+							"onCommand:ompPilot.reviewRecordedChanges"
+						]
+					},
+					{
+						"id": "tasks",
+						"title": "Queue tasks",
+						"description": "Tasks with subtasks that run one after another in the background.\n[Add a task](command:ompPilot.tasks.add)",
+						"media": {
+							"markdown": "media/walkthrough/tasks.md"
+						},
+						"completionEvents": [
+							"onCommand:ompPilot.tasks.add"
+						]
+					},
+					{
+						"id": "editor",
+						"title": "Use omp from the editor",
+						"description": "Fix with omp, add files, terminal output, git chores.",
+						"media": {
+							"markdown": "media/walkthrough/editor.md"
+						},
+						"completionEvents": [
+							"onCommand:ompPilot.fixDiagnostics",
+							"onCommand:ompPilot.addToChat",
+							"onCommand:ompPilot.scm.commit"
+						]
+					}
+				]
+			}
+		],
+		"keybindings": [
+			{
+				"command": "ompPilot.focus",
+				"key": "ctrl+alt+o",
+				"mac": "cmd+alt+o"
+			},
+			{
+				"command": "ompPilot.sendSelection",
+				"key": "ctrl+alt+k",
+				"mac": "cmd+alt+k",
+				"when": "editorTextFocus"
+			},
+			{
+				"command": "ompPilot.editWithOmp",
+				"key": "ctrl+alt+e",
+				"mac": "cmd+alt+e",
+				"when": "editorTextFocus && !editorReadonly && resourceScheme == file"
+			},
+			{
+				"command": "ompPilot.commandCenter",
+				"key": "ctrl+alt+p",
+				"mac": "cmd+alt+p"
+			}
+		],
+		"configuration": {
+			"title": "OMP Pilot",
+			"properties": {
+				"ompPilot.showTodayCost": {
+					"type": "boolean",
+					"default": true,
+					"description": "Show today's omp spend (from session transcripts) in the status bar. Hidden on days without model calls."
+				},
+				"ompPilot.dashboard.includeTerminalSessions": {
+					"type": "boolean",
+					"default": false,
+					"description": "Usage dashboard and today's spend also count omp sessions run without OMP Pilot, e.g. plain omp in a terminal (all transcripts under ~/.omp/agent/sessions)."
+				},
+				"ompPilot.snapshotRetentionDays": {
+					"type": "number",
+					"default": 14,
+					"minimum": 0,
+					"markdownDescription": "Days a stopped session must be unused before **omp: Clean Up File Snapshots** (and the Doctor report) offers to delete its file snapshots (the blobs behind change diffs and reverts)."
+				},
+				"ompPilot.path": {
+					"type": "string",
+					"default": "",
+					"scope": "machine",
+					"markdownDescription": "Path to the OMP executable on the workspace machine: an absolute path, `~/…`, or a command name on PATH. Shared by Pilot sessions on that machine; cannot be set per workspace. Empty: search PATH and common install locations."
+				},
+				"ompPilot.extraArgs": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"default": [],
+					"scope": "machine",
+					"description": "Extra omp CLI arguments for new sessions on this machine, from any client, e.g. [\"--model\", \"opus\"]. Can't be set per workspace."
+				},
+				"ompPilot.sendWhileBusy": {
+					"type": "string",
+					"enum": [
+						"steer",
+						"followUp"
+					],
+					"default": "steer",
+					"enumDescriptions": [
+						"Inject the message into the running turn.",
+						"Queue the message to run after the current turn."
+					],
+					"description": "Initial Send and Enter delivery while the agent is working; a session's busy delivery selection overrides this default."
+				},
+				"ompPilot.panelLocation": {
+					"type": "string",
+					"enum": [
+						"beside",
+						"active"
+					],
+					"default": "beside",
+					"description": "Editor column for chat panels."
+				},
+				"ompPilot.chatLocation": {
+					"type": "string",
+					"enum": [
+						"editor",
+						"sidebar"
+					],
+					"default": "editor",
+					"enumDescriptions": [
+						"Open chats as editor tabs (several side by side).",
+						"Open chats in the omp Chat view (move it to the secondary side bar to keep it next to your code)."
+					],
+					"description": "Where clicking a session opens its chat."
+				},
+				"ompPilot.groupBy": {
+					"type": "string",
+					"enum": [
+						"project",
+						"group",
+						"status",
+						"none"
+					],
+					"default": "project",
+					"enumDescriptions": [
+						"Group sessions under their project (git repository, else folder).",
+						"Your custom groups and sub-groups; ungrouped sessions at the bottom.",
+						"By status: needs input, working, idle, stopped.",
+						"Flat list for this workspace."
+					],
+					"description": "How the Sessions view organizes sessions."
+				},
+				"ompPilot.sortBy": {
+					"type": "string",
+					"enum": [
+						"auto",
+						"manual",
+						"activity",
+						"priority",
+						"name",
+						"created",
+						"cost"
+					],
+					"default": "auto",
+					"enumDescriptions": [
+						"Manual order when grouped by custom groups, else last activity.",
+						"Your order: Move Up/Down or drag & drop.",
+						"Most recently active first.",
+						"Urgent → low, then last activity.",
+						"Alphabetical.",
+						"Newest first.",
+						"Most expensive first."
+					],
+					"description": "How sessions are sorted within each group of the Sessions view."
+				},
+				"ompPilot.server.autoStart": {
+					"type": "boolean",
+					"default": true,
+					"markdownDescription": "Start the private per-user Pilot scheduler when VS Code opens. It launches stopped sessions with runnable queued work, respects concurrency limits, and stops scheduler-owned sessions after completion. Does not install a login service or expose HTTP access."
+				},
+				"ompPilot.server.installService": {
+					"type": "boolean",
+					"default": false,
+					"scope": "machine",
+					"markdownDescription": "Explicit opt-in to a Pilot login service (systemd user unit on Linux, launchd agent on macOS). Changing this setting installs or removes Pilot’s service; opening VS Code never installs it automatically. You can also run Install OMP Pilot Login Service. If the service uses VS Code’s bundled Node, reinstall it after a VS Code upgrade when Doctor reports a missing runtime."
+				},
+				"ompPilot.sessionScope": {
+					"type": "string",
+					"enum": [
+						"workspace",
+						"all"
+					],
+					"enumDescriptions": [
+						"Sessions whose folder is a workspace folder or inside one (any status).",
+						"Every omp session on this machine."
+					],
+					"default": "workspace",
+					"description": "Which sessions the Sessions view, Tasks view, Sessions Board and status bar list. A window without folders lists all sessions."
+				},
+				"ompPilot.attachDirtyBuffers": {
+					"type": "boolean",
+					"default": true,
+					"description": "Attach bounded unsaved text/notebook contents from the session folder as prompt context. Does not save or modify workspace files."
+				},
+				"ompPilot.notifications": {
+					"type": "boolean",
+					"default": true,
+					"description": "Notify when a session finishes while its chat is not visible. Native approval and question dialogs remain available independently."
+				},
+				"ompPilot.notifyAllSessions": {
+					"type": "boolean",
+					"default": false,
+					"markdownDescription": "Notify about every Pilot session on this machine, including sessions outside this window’s workspace folders. Off: notify only about this workspace’s sessions."
+				},
+				"ompPilot.showChangeDecorations": {
+					"type": "boolean",
+					"default": true,
+					"description": "Mark files changed by omp sessions in the Explorer and show their changed lines with gutter markers and review CodeLens in editors."
+				},
+				"ompPilot.chat.toolCardsCollapsed": {
+					"type": "boolean",
+					"default": true,
+					"description": "Show tool cards collapsed in the chat (edits and questions always start open). Alt+T or the chat menu collapses/expands all."
+				},
+				"ompPilot.chat.read.showOriginalOutput": {
+					"type": "boolean",
+					"default": false,
+					"description": "Show the optional Original tool output disclosure in chat read cards. Plain fallback output remains available."
+				},
+				"ompPilot.chat.read.showCompleteArguments": {
+					"type": "boolean",
+					"default": false,
+					"description": "Show the optional Complete arguments disclosure in chat read cards."
+				},
+				"ompPilot.chat.read.showRawResultEvidence": {
+					"type": "boolean",
+					"default": false,
+					"description": "Show the optional Raw result evidence disclosure in chat read cards."
+				},
+				"ompPilot.chat.evidence": {
+					"type": "object",
+					"default": {},
+					"markdownDescription": "Opt in to evidence disclosures by effective tool name. For example, set `\"task\": { \"showCompleteArguments\": true, \"showRawResultEvidence\": true }`. Both options default to off. Configure read cards under `ompPilot.chat.read` instead. Normal output and fallback output are not affected.",
+					"additionalProperties": {
+						"type": "object",
+						"additionalProperties": false,
+						"properties": {
+							"showCompleteArguments": { "type": "boolean", "default": false },
+							"showRawResultEvidence": { "type": "boolean", "default": false }
+						}
+					}
+				},
+				"ompPilot.chat.snippets": {
+					"type": "array",
+					"default": [],
+					"items": {
+						"type": "object",
+						"required": [
+							"name",
+							"prompt"
+						],
+						"properties": {
+							"name": {
+								"type": "string",
+								"description": "Completion name: type /p:<name> in the composer."
+							},
+							"prompt": {
+								"type": "string",
+								"description": "Text inserted into the composer. {{selection}} and {{file}} are replaced with the active editor's selection and path."
+							},
+							"description": {
+								"type": "string"
+							}
+						}
+					},
+					"markdownDescription": "Prompt snippets offered in the chat composer as `/p:<name>`. Markdown files in the session folder's `.omp/prompts/` are added too (file name = snippet name, optional `description:` front matter). `{{selection}}` and `{{file}}` are filled in from the active editor."
+				},
+				"ompPilot.terminalHints": {
+					"type": "boolean",
+					"default": true,
+					"description": "After a command fails in a terminal inside a running session's folder, show \"omp: fix failed command?\" in the status bar for 15 seconds. (Fix Failed Command with omp works either way; needs VS Code shell integration.)"
+				},
+				"ompPilot.voice.name": {
+					"type": "string",
+					"default": "",
+					"enum": [
+						"",
+						"arbor",
+						"breeze",
+						"cove",
+						"ember",
+						"juniper",
+						"maple",
+						"sol",
+						"spruce",
+						"vale"
+					],
+					"enumItemLabels": [
+						"omp default",
+						"Arbor",
+						"Breeze",
+						"Cove",
+						"Ember",
+						"Juniper",
+						"Maple",
+						"Sol",
+						"Spruce",
+						"Vale"
+					],
+					"markdownDescription": "Voice of voice mode (the microphone button in the chat). Voice mode is omp's realtime voice: it runs on the machine omp runs on and uses OpenAI's realtime model through a ChatGPT login (`/login`). Empty: omp's `live.voice` setting."
+				},
+				"ompPilot.vscodeTools": {
+					"type": "boolean",
+					"default": true,
+					"description": "Expose VS Code language features to OMP through the private editor bridge."
+				}
+			}
+		}
+	},
+	"scripts": {
+		"build": "node build.mjs",
+		"watch": "node build.mjs --watch",
+		"dev": "node build.mjs --watch",
+		"typecheck": "tsc --noEmit -p .",
+		"vscode:prepublish": "npm run typecheck && node build.mjs --production",
+		"package": "node scripts/package.mjs",
+		"try": "node scripts/test-isolated.mjs",
+		"test": "node test/run.mjs",
+		"test:unit": "node test/run.mjs unit",
+		"test:host": "node test/run.mjs host",
+		"test:perf": "tsc --noEmit -p test/e2e-desktop && node test/e2e-desktop/run.mjs --perf",
+		"test:e2e:desktop": "tsc --noEmit -p test/e2e-desktop && node test/e2e-desktop/run.mjs",
+		"test:e2e:live": "tsc --noEmit -p test/e2e-desktop && node test/e2e-desktop/run.mjs --live"
+	},
+	"devDependencies": {
+		"@oh-my-pi/pi-agent-core": "latest",
+		"@oh-my-pi/pi-ai": "latest",
+		"@oh-my-pi/pi-coding-agent": "latest",
+		"@oh-my-pi/pi-utils": "latest",
+		"@types/mocha": "^10.0.10",
+		"@types/node": "^26.6.11",
+		"@types/vscode": "1.140.0",
+		"@vscode-elements/elements": "2.5.1",
+		"@vscode/test-electron": "^3.1.0",
+		"@vscode/vsce": "^4.1.1",
+		"esbuild": "^0.28.2",
+		"highlight.js": "^11.12.0",
+		"marked": "^18.3.0",
+		"mocha": "^12.0.3",
+		"typescript": "^7.0.2"
+	}
+}

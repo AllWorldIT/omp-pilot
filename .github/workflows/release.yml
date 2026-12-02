@@ -86,7 +86,7 @@ jobs:
         env:
           VSIX: ${{ steps.build.outputs.vsix }}
         run: sha256sum -- "$VSIX" > "$VSIX.sha256"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: release-vsix
           path: |

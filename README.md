@@ -6,10 +6,9 @@
 [![Agent: Oh-My-Pi](https://img.shields.io/badge/Agent-Oh--My--Pi-6e40c9)](https://omp.sh)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](#license-and-credits)
 
-**OMP Pilot** brings your [Oh-My-Pi](https://omp.sh) sessions into VS Code,
-using the models and tools you’ve configured in OMP. Send it a failing test’s
-output from the terminal, leave it working on your SSH host, and reconnect to
-review the patch in the same chat.
+**OMP Pilot** is a VS Code extension that runs [Oh-My-Pi](https://omp.sh)
+with the models and tools you’ve configured in OMP. Send selected code or
+terminal output to OMP in chat, then review its edits as diffs in the editor.
 
 [Start your first session](#start-your-first-session) · [Feature tour](#work-with-the-agent) · [All guides](docs/README.md)
 

@@ -58,7 +58,7 @@ jobs:
           OMP_E2E_VSCODE_VERSION: stable
           OMP_E2E_ARTIFACTS: ${{ runner.temp }}/omp-pilot-desktop
         run: ${{ matrix.command }}
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         if: failure() && matrix.check == 'desktop'
         with:
           name: desktop-diagnostics

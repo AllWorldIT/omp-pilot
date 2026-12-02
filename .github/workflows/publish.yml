@@ -1,0 +1,64 @@
+# Copyright 2026, AllWorldIT
+# SPDX-License-Identifier: MIT
+
+name: Publish
+
+on:
+  workflow_call:
+    inputs:
+      vsix:
+        type: string
+        required: true
+    secrets:
+      OVSX_REGISTRATION_CODE:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish-vscode:
+    if: vars.CI_PUBLISH_VSCODE == 'true'
+    environment: vscode-marketplace-release
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.4'
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-vsix
+      - name: Publish to Visual Studio Marketplace
+        env:
+          VSIX: ${{ inputs.vsix }}
+        run: |
+          sha256sum --check -- "$VSIX.sha256"
+          npm exec --ignore-scripts --yes --package=@vscode/vsce@4.1.1 -- vsce publish --oidc --packagePath "$VSIX"
+
+  publish-openvsx:
+    if: vars.CI_PUBLISH_OPENVSX == 'true'
+    environment: open-vsx-release
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.4'
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-vsix
+      - name: Publish to Open VSX
+        env:
+          OVSX_REGISTRATION_CODE: ${{ secrets.OVSX_REGISTRATION_CODE }}
+          VSIX: ${{ inputs.vsix }}
+        run: |
+          sha256sum --check -- "$VSIX.sha256"
+          npm exec --ignore-scripts --yes --package=ovsx@1.4.0 -- \
+            ovsx publish --registryUrl https://open-vsx.org --trusted-publishing "$VSIX"

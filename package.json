@@ -2,7 +2,7 @@
 	"name": "omp-pilot",
 	"displayName": "OMP Pilot",
 	"description": "Run Oh-My-Pi in VS Code. Chat with your agent, queue tasks, and review diffs. Sessions keep running when you close the editor.",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"publisher": "AllWorldIT",
 	"license": "MIT",
 	"author": "Nigel Kukard <nkukard@LBSD.net>",
@@ -1970,8 +1970,14 @@
 						"type": "object",
 						"additionalProperties": false,
 						"properties": {
-							"showCompleteArguments": { "type": "boolean", "default": false },
-							"showRawResultEvidence": { "type": "boolean", "default": false }
+							"showCompleteArguments": {
+								"type": "boolean",
+								"default": false
+							},
+							"showRawResultEvidence": {
+								"type": "boolean",
+								"default": false
+							}
 						}
 					}
 				},
@@ -2070,8 +2076,12 @@
 		"@vscode/vsce": "^4.1.1",
 		"esbuild": "^0.28.2",
 		"highlight.js": "^11.12.0",
-		"marked": "^18.3.0",
+		"marked": "^18.4.0",
 		"mocha": "^12.0.3",
 		"typescript": "^7.0.2"
+	},
+	"dependencies": {
+		"glob": "^15.0.0",
+		"minimatch": "^11.0.10"
 	}
 }

@@ -13,11 +13,18 @@
 	},
 	"icon": "media/icon.png",
 	"qna": false,
-	"preview": true,
+	"preview": false,
 	"keywords": [
-		"omp",
-		"oh-my-pi",
 		"agent",
+		"agentic",
+		"ai",
+		"chat",
+		"coding agent",
+		"coding assistant",
+		"coding",
+		"oh-my-pi",
+		"omp",
+		"pi",
 		"sessions",
 		"tasks"
 	],
@@ -41,7 +48,7 @@
 	"categories": [
 		"AI",
 		"Chat",
-		"Other"
+		"Programming Languages"
 	],
 	"main": "./out/extension.js",
 	"activationEvents": [

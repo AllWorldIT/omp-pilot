@@ -124,50 +124,14 @@ jobs:
           gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --verify-tag "${notes_args[@]}" --title "OMP Pilot $GITHUB_REF_NAME"
 
-  publish-vscode:
-    if: vars.CI_PUBLISH_VSCODE == 'true'
+  publish:
+    if: vars.CI_PUBLISH_VSCODE == 'true' || vars.CI_PUBLISH_OPENVSX == 'true'
     needs: [package, github-release]
-    environment: vscode-marketplace-release
     permissions:
       contents: read
       id-token: write
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '22.23.4'
-      - uses: actions/download-artifact@v7
-        with:
-          name: release-vsix
-      - name: Publish to Visual Studio Marketplace
-        env:
-          VSIX: ${{ needs.package.outputs.vsix }}
-        run: |
-          sha256sum --check -- "$VSIX.sha256"
-          npm exec --ignore-scripts --yes --package=@vscode/vsce@4.1.1 -- vsce publish --oidc --packagePath "$VSIX"
-
-  publish-openvsx:
-    if: vars.CI_PUBLISH_OPENVSX == 'true'
-    needs: [package, github-release]
-    environment: open-vsx-release
-    permissions:
-      contents: read
-      id-token: write
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '22.23.4'
-      - uses: actions/download-artifact@v7
-        with:
-          name: release-vsix
-      - name: Publish to Open VSX
-        env:
-          OVSX_REGISTRATION_CODE: ${{ secrets.OVSX_REGISTRATION_CODE }}
-          VSIX: ${{ needs.package.outputs.vsix }}
-        run: |
-          sha256sum --check -- "$VSIX.sha256"
-          npm exec --ignore-scripts --yes --package=ovsx@1.4.0 -- \
-            ovsx publish --registryUrl https://open-vsx.org --trusted-publishing "$VSIX"
+    uses: ./.github/workflows/publish.yml
+    with:
+      vsix: ${{ needs.package.outputs.vsix }}
+    secrets:
+      OVSX_REGISTRATION_CODE: ${{ secrets.OVSX_REGISTRATION_CODE }}

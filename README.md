@@ -2,6 +2,7 @@
 
 ![Put OMP in the pilot seat!](docs/images/pilot-banner.png)
 
+[![CI](https://github.com/AllWorldIT/omp-pilot/actions/workflows/ci.yml/badge.svg)](https://github.com/AllWorldIT/omp-pilot/actions/workflows/ci.yml)
 [![Agent: Oh-My-Pi](https://img.shields.io/badge/Agent-Oh--My--Pi-6e40c9)](https://omp.sh)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](#license-and-credits)
 

@@ -10,7 +10,7 @@ import { cardIcon, h, rec, setCardIconState, str } from "../../dom";
 import { linkify } from "../../links";
 import { retainedResultEntries, taskEnvelopeDependencies, SubagentIngestion } from "../../subagent-ingestion";
 import { subagentStatus, terminalSubagent } from "../../subagent-lifecycle";
-import { renderMarkdownInto, renderText, updateEvidence, updatePriorDiagnostics, renderContentInto } from "./content-blocks";
+import { markdownSearchText, renderMarkdownInto, renderText, updateEvidence, updatePriorDiagnostics, renderContentInto } from "./content-blocks";
 import { messageSearchText, type FindSearchEntry } from "./find";
 import { contentText, receivedDataText, updateOwnedText } from "./received-text";
 import { renderIrcMessage, renderUser, ownedTranscriptType, createOwnedTranscript, updateOwnedTranscript } from "./message-content";
@@ -23,8 +23,11 @@ import type { TranscriptRowSink } from "./transcript-rows";
 type Prompt = { rowKey: string; order: number; batch: number; visible: boolean; queued: boolean; text: string };
 type StructuredGroup = { complete: number; wrappers: Map<string, SubagentEntry>; shown?: SubagentEntry };
 type RawEvidence = { redundant: boolean; dependencies?: string[] };
-type RetainedEntry = { rendered: SubagentEntry; prompt?: Prompt; segments?: number };
+type RetainedEntry = { rendered: SubagentEntry; prompt?: Prompt; segments?: number; snapshotOpen?: boolean };
 const TITLE_REGIONS = [["goal", "Current goal"], ["queue", "Current queue"], ["todos", "Current todos"]] as const;
+const SNAPSHOT_TITLE = "Progress snapshot";
+const SNAPSHOT_STATUS = "Partial";
+const FINAL_OUTPUT_TITLE = "Final output";
 
 function promptBefore(left: Prompt, right: Prompt): boolean {
 	return left.batch < right.batch || left.batch === right.batch && left.order < right.order;
@@ -146,12 +149,22 @@ function messageVisible(entry: SubagentEntry, message: Record<string, unknown>):
 	return message.content !== undefined || !!(str(message.summary) || str(message.output)).trim() || !!(entry.priorOutputs?.length || entry.priorDiagnostics?.length);
 }
 
-function deliverySearchText(key: string, entry: SubagentEntry, label: string): string {
+const snapshotSearchTexts = new WeakMap<SubagentEntry, string>();
+
+function deliverySearchText(key: string, entry: SubagentEntry): string {
+	if (entry.kind === "snapshot") {
+		let text = snapshotSearchTexts.get(entry);
+		if (text === undefined) {
+			text = [`Task: ${key}`, SNAPSHOT_TITLE, SNAPSHOT_STATUS, markdownSearchText(entry.text ?? "")].join("\n");
+			snapshotSearchTexts.set(entry, text);
+		}
+		return text;
+	}
 	const structured = entry.kind === "structured-delivery";
 	const data = structured ? rec(entry.structuredOutput)?.data : undefined;
 	const collection = data && typeof data === "object" ? data : entry.completeOutput ? taskOutputCollection(entry.text ?? "") : undefined;
 	const text = collection ? taskOutputSearchText(collection) : structured ? JSON.stringify(data) : entry.text;
-	return [`Task: ${key}`, label, text].join("\n");
+	return [`Task: ${key}`, FINAL_OUTPUT_TITLE, text].join("\n");
 }
 
 interface ChildTitle {
@@ -717,27 +730,51 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		if ((user || retained.prompt) && updateAssignmentPrompt(view)) updateTitle(view);
 	}
 
+	function renderSnapshot(view: SubagentView, entry: SubagentEntry, retained: RetainedEntry): void {
+		getSink().set(entryKey(view, entry.id), current => {
+			let row = current;
+			if (!row) {
+				const pill = taskPill(view);
+				const details = h("details", { class: "sa-entry task-snapshot-card", "data-agent-id": view.key, "data-entry-id": entry.id },
+					h("summary", {}, h("span", { class: "thead-main" }, pill, h("strong", {}, SNAPSHOT_TITLE), h("span", { class: "dim small" }, SNAPSHOT_STATUS))),
+					h("div", { class: "sa-entry-content tbody" }, h("div", { class: "md" }),
+						h("details", { class: "sa-snapshot-source" }, h("summary", {}, "Snapshot source"), h("pre", { class: "out" }))));
+				details.open = retained.snapshotOpen === true;
+				rowPills.set(details, pill);
+				row = details;
+			}
+			const text = entry.text ?? "";
+			subagentText(row.querySelector<HTMLElement>(".md")!, text, "markdown");
+			updateEvidence(row.querySelector<HTMLDetailsElement>(".sa-snapshot-source")!, text);
+			return row;
+		}, {
+			placement: entry.placement,
+			text: () => deliverySearchText(view.key, entry),
+			unmount: row => {
+				retained.snapshotOpen = (row as HTMLDetailsElement).open;
+				unmountRow(view, row);
+			},
+		});
+	}
+
 	function renderDelivery(key: string, view: SubagentView, entry: SubagentEntry): void {
 		const rowKey = entryKey(view, entry.id);
 		const structured = entry.kind === "structured-delivery";
-		const output = structured || entry.kind === "delivery";
 		const data = structured ? rec(entry.structuredOutput)?.data : undefined;
 		if (structured) updateRawEvidence(view, entry.structuredOutput, data !== undefined);
 		if (entry.kind === "delivery" && entry.text?.startsWith(`<task-result id="${key}"`)) registerEnvelope(key, view, entry.text);
 		// The exact envelope has one disclosure, not a second copy in the stream.
 		const hidden = structured && !view.visibleStructured?.has(entry.id) || entry.kind === "delivery" && view.rawEvidence?.has(entry.text) === true;
-		const label = output ? "Final output" : "Available progress snapshot (partial)";
 		getSink().set(rowKey, current => {
-			const row = current ?? createEntry(view, entry.id, label, output ? "output" : undefined);
+			const row = current ?? createEntry(view, entry.id, FINAL_OUTPUT_TITLE, "output");
 			const body = row.querySelector<HTMLElement>(".sa-entry-content")!;
 			const text = structured ? JSON.stringify(data, null, 2) : entry.text;
-			const mode = entry.completeOutput ? "final" : output ? "markdown" : "text";
-			subagentText(body, text ?? "", mode, data && typeof data === "object" ? data : undefined);
+			subagentText(body, text ?? "", entry.completeOutput ? "final" : "markdown", data && typeof data === "object" ? data : undefined);
 			return row;
 		}, {
 			placement: entry.placement,
 			hidden,
-			text: () => hidden ? "" : deliverySearchText(view.key, entry, label),
+			text: () => hidden ? "" : deliverySearchText(view.key, entry),
 			unmount: row => unmountRow(view, row),
 		});
 	}
@@ -755,6 +792,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		retained.rendered = entry;
 		view.entries.set(entry.id, retained);
 		if (entry.kind === "tool") renderToolEntry(view, entry);
+		else if (entry.kind === "snapshot") renderSnapshot(view, entry, retained);
 		else if (entry.kind !== "message") renderDelivery(key, view, entry);
 		else if (entry.message?.role === "assistant") renderAssistantRows(view, entry, entry.message, retained);
 		else if (entry.message) registerMessageRow(view, entry, entry.message, retained);
@@ -1026,8 +1064,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 				}
 				if (seen.has(deliveryKey)) continue;
 				seen.add(deliveryKey);
-				const label = entry.kind === "snapshot" ? "Available progress snapshot (partial)" : "Final output";
-				yield { key: deliveryKey, placement, index, text: () => deliverySearchText(key, entry, label) };
+				yield { key: deliveryKey, placement, index, text: () => deliverySearchText(key, entry) };
 			}
 		}
 		if (!view) {

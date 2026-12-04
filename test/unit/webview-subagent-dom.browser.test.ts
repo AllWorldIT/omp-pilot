@@ -28,7 +28,7 @@ function chromium(): string {
 }
 
 /** Runs in a real browser, against main.ts's message listener and scheduled renderer. */
-function browserAssertions(): void {
+async function browserAssertions(): Promise<void> {
 	const result = document.getElementById("test-result")!;
 	try {
 		function check(condition: unknown, message: string): asserts condition {
@@ -381,6 +381,30 @@ function browserAssertions(): void {
 		check(embedded && embedded.textContent?.includes("Assistant prose stays in place") && firstNotice && secondNotice, "Expected authored row and intervening notices");
 		check(before(embedded, firstNotice) && before(firstNotice, standalone) && before(standalone, secondNotice) && standalone.textContent?.includes("new output"),
 			"Only the standalone tool should move, and a later receipt in the same frame must follow it");
+		const snapshotLines = ["|Area|Observation|", "|---|---|", "|Sidebar|Draft stays visible|"];
+		const progressFrame = (lines: string[]) => event({ type: "subagent_progress", payload: { progress: {
+			id: "SnapshotWorker", status: "running", requests: 1, recentOutput: lines.slice().reverse(),
+		} } });
+		progressFrame(snapshotLines);
+		const snapshot = element<HTMLDetailsElement>('.transcript > details[data-agent-id="SnapshotWorker"][data-entry-id^="snapshot:"]');
+		const snapshotSummary = snapshot.querySelector("summary")!;
+		check(!snapshot.open && snapshotSummary.textContent?.includes("Progress snapshot") && snapshotSummary.textContent.includes("Partial"), "Fallback evidence starts collapsed and clearly marked partial");
+		snapshotSummary.click();
+		const table = snapshot.querySelector("table")!;
+		check(table?.checkVisibility() && table.querySelector("tbody td + td")?.textContent === "Draft stays visible", "Opening the snapshot shows the Markdown table in original line order");
+		const nextLines = [...snapshotLines, "|Chat|Second progress observation|"];
+		progressFrame(nextLines);
+		check(snapshot.open && snapshot.querySelector("tbody tr:last-child td + td")?.textContent === "Second progress observation", "A newer tail updates the open snapshot in place");
+		const source = snapshot.querySelector<HTMLDetailsElement>(".sa-snapshot-source")!;
+		check(!source.open, "The exact source is secondary to formatted content");
+		const sourceOpened = Promise.withResolvers<void>();
+		source.addEventListener("toggle", () => sourceOpened.resolve(), { once: true });
+		source.querySelector("summary")!.click();
+		await sourceOpened.promise;
+		check(source.querySelector("pre")?.textContent === nextLines.join("\n"), "Source preserves the exact retained Markdown and newlines");
+		event({ type: "subagent_lifecycle", payload: { id: "SnapshotWorker", status: "completed", result: { output: "Snapshot worker final delivery" } } });
+		const final = element('.task-output-card[data-agent-id="SnapshotWorker"]');
+		check(snapshot.open && final.textContent?.includes("Snapshot worker final delivery"), "Final delivery is separate and leaves the snapshot open");
 		const errors = Reflect.get(window, "testErrors") as string[];
 		check(errors.length === 0, `Production renderer raised errors: ${errors.join("; ")}`);
 		result.textContent = "PASS";

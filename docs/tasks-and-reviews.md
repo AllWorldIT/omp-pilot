@@ -107,6 +107,10 @@ checklist, when present in **Tasks**, is also separate from your queue. Neither 
 status nor an assistant summary proves that edits are correct or that every side
 effect was captured.
 
+When chat has only a recent excerpt from a subagent, expand **Progress
+snapshot** to read it. The **Partial** label distinguishes it from the task's
+final output. **Snapshot source** shows the retained text before formatting.
+
 |To see|Use|What is compared|
 |---|---|---|
 |What a particular tool call reported|**Diff** on the tool card, when available|Historical evidence for that call, not a live-file comparison.|

@@ -2099,11 +2099,21 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 	function pageRequests(generation: number): Data[] {
 		return posted.filter(post => post.type === "requestTranscriptPage" && post.generation === generation);
 	}
-	function replyPage(request: Data, offset: number | null): void {
+	function replyPage(request: Data, offset: number | null, retained: Data = {}): void {
 		const generation = Number(request.generation);
-		const page = offset === null ? null : pagedHistory(generation, offset);
+		const page = offset === null ? null : { ...pagedHistory(generation, offset), ...retained };
 		window.dispatchEvent(new MessageEvent("message", { data: { type: "transcriptPage", generation, requestId: request.requestId, page } }));
 		flush();
+	}
+	function pagedFindReplies(generation: number, reply: (request: Data, offset: number) => void = replyPage): () => void {
+		const replies = new Set<unknown>();
+		return () => {
+			for (const request of pageRequests(generation)) {
+				if (typeof request.before !== "string" || replies.has(request.requestId)) continue;
+				replies.add(request.requestId);
+				reply(request, Number(request.before.split("/")[2]) - pageSize);
+			}
+		};
 	}
 	async function nextPaint(): Promise<void> {
 		const paint = Reflect.get(window, "testPaint") as (callback: FrameRequestCallback) => void;
@@ -2297,16 +2307,9 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		const transcript = element(".transcript");
 		const search = element<VscodeTextfield>(".find-input");
 		const saved = search.value;
-		const replies = new Set<unknown>();
+		const answerPages = pagedFindReplies(generation);
 		const match = marker(43);
 		const fallback = '.find-bar [title="Render earlier messages so their matches can be shown"]';
-		const answerPages = () => {
-			for (const request of pageRequests(generation)) {
-				if (typeof request.before !== "string" || replies.has(request.requestId)) continue;
-				replies.add(request.requestId);
-				replyPage(request, Number(request.before.split("/")[2]) - pageSize);
-			}
-		};
 		transcript.style.cssText = "height: 320px; flex: 0 0 320px; inline-size: 390px;";
 		try {
 			openPagedHistory(generation, historySize - pageSize);
@@ -2330,6 +2333,75 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		} finally {
 			element('.find-bar [aria-label="Close find"]').click();
 			search.value = saved;
+			transcript.removeAttribute("style");
+		}
+	});
+	run("Find reveals rendered Markdown but not raw evidence in an earlier task snapshot", async () => {
+		const generation = 78;
+		const agent = "EarlierSnapshotWorker";
+		const label = "Engineering notes";
+		const url = "https://example.test/retained-snapshot-destination";
+		const markdown = `R&amp;D updates [${label}](${url})`;
+		const entry = { id: "snapshot:0", kind: "snapshot", done: true, text: markdown, placement: { transcriptIndex: 43, receipt: 1 } };
+		const subagents = [{ type: "subagent_lifecycle", payload: { id: agent, status: "completed", transcriptIndex: 43, transcript: { entries: [entry] } } }];
+		const answerPages = pagedFindReplies(generation, (request, offset) => replyPage(request, offset, offset === 0 ? { subagents } : undefined));
+		const transcript = element(".transcript");
+		const row = `.task-snapshot-card[data-agent-id="${agent}"]`;
+		const search = element<VscodeTextfield>(".find-input");
+		const status = element(".find-status");
+		const earlier = element<HTMLButtonElement>('.find-bar [title="Render earlier messages so their matches can be shown"]');
+		const settleSearch = () => observe("Find finishes searching or revealing the earlier snapshot", () => {
+			answerPages();
+			return !earlier.disabled && !/^(Searching|Showing)/.test(status.textContent ?? "");
+		});
+		const find = (query: string) => {
+			window.getSelection()?.removeAllRanges();
+			search.value = query;
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			equal(search.value, query, "Find opened with the requested query");
+			return settleSearch();
+		};
+		transcript.style.cssText = "height: 320px; flex: 0 0 320px; inline-size: 390px;";
+		try {
+			openPagedHistory(generation, historySize - pageSize);
+			check(!transcript.querySelector(row), "The earlier snapshot must start unmounted");
+			for (const excluded of [url, "R&amp;D", `[${label}]`, `updates ${label}`]) {
+				await find(excluded);
+				check(status.textContent === "No matches" && !earlier.checkVisibility() && !transcript.querySelector(row), `Find offered a phantom earlier snapshot match for ${excluded}`);
+			}
+			for (const query of [label, "R&D"]) {
+				await find(query);
+				check(status.textContent === "Matches in earlier messages" && earlier.checkVisibility() && !transcript.querySelector(row), `Find did not discover ${query} in the unmounted snapshot (status: ${status.textContent}; earlier action: ${earlier.checkVisibility()}; mounted: ${!!transcript.querySelector(row)})`);
+			}
+			for (let i = 0; i < historySize / pageSize && earlier.checkVisibility(); i++) {
+				earlier.click();
+				await settleSearch();
+			}
+			const snapshot = element<HTMLDetailsElement>(row, transcript);
+			const decoded = snapshot.querySelector(".md mark.current");
+			check(snapshot.open && decoded?.checkVisibility() && decoded.textContent === "R&D" && status.textContent === "1/1", "Find did not reveal, expand and highlight the decoded snapshot text exactly once");
+			const source = element<HTMLDetailsElement>(".sa-snapshot-source", snapshot);
+			element("summary", source).click();
+			await observe("the exact snapshot source opens", () => source.open && source.querySelector("pre")?.textContent === markdown);
+			await find(url);
+			equal(status.textContent, "No matches", "Find counted the destination in the open snapshot source");
+			snapshot.open = false;
+			await find(label);
+			const link = snapshot.querySelector(".md a mark.current");
+			check(snapshot.open && source.open && link?.checkVisibility() && link.textContent === label && status.textContent === "1/1", "Find did not expand the mounted snapshot and highlight only the rendered link label with its source open");
+
+			element('.find-bar [aria-label="Close find"]').click();
+			element('.header [aria-label="Jump to latest"]').click();
+			await observe("the loaded snapshot leaves the DOM at the tail", () => atTail(transcript) && !snapshot.isConnected);
+			await find(`updates ${label}`);
+			check(!earlier.checkVisibility() && !transcript.querySelector(row), "Find mounted a loaded snapshot for a match crossing the link boundary");
+			equal(status.textContent, "No matches", "Find counted a cross-boundary match in a loaded, unmounted snapshot");
+			await find("R&D");
+			const remounted = element(`${row} .md mark.current`, transcript);
+			check(remounted.checkVisibility() && remounted.textContent === "R&D" && status.textContent === "1/1" && !earlier.checkVisibility(), "Find did not remount and highlight the loaded snapshot without paging");
+		} finally {
+			element('.find-bar [aria-label="Close find"]').click();
+			search.value = "";
 			transcript.removeAttribute("style");
 		}
 	});

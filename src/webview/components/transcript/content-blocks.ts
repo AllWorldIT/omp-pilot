@@ -9,7 +9,7 @@ import { hasAnsi, renderAnsi } from "../../ansi";
 import { cardIcon, copyButton, escapeHtml, h, rec, str } from "../../dom";
 import type { VscodeButton } from "../../controls";
 import { highlight, languageFor } from "../../highlight";
-import { linkify } from "../../links";
+import { linkify, wrapTextLinks } from "../../links";
 import { receivedDataText, updateOwnedText } from "./received-text";
 
 const md = new Marked({ gfm: true, breaks: false });
@@ -43,12 +43,29 @@ md.use({
 	},
 });
 
-export function renderMarkdownInto(el: HTMLElement, text: string): void {
+function setMarkdown(el: HTMLElement, text: string): void {
 	try {
 		el.innerHTML = md.parse(text, { async: false });
 	} catch {
 		el.replaceChildren(h("pre", {}, text));
 	}
+}
+
+let searchDocument: Document | undefined;
+
+/** Project the text nodes Find can highlight, without mounting controls or resolving paths. */
+export function markdownSearchText(text: string): string {
+	const root = (searchDocument ??= document.implementation.createHTMLDocument()).createElement("div");
+	setMarkdown(root, text);
+	wrapTextLinks(root);
+	const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+	const parts: string[] = [];
+	for (let node = walker.nextNode(); node; node = walker.nextNode()) parts.push((node as Text).data);
+	return parts.join("\n");
+}
+
+export function renderMarkdownInto(el: HTMLElement, text: string): void {
+	setMarkdown(el, text);
 	for (const block of el.querySelectorAll<HTMLElement>(".codeblock")) {
 		const code = block.querySelector("code");
 		block.querySelector(".code-actions")?.append(copyButton(() => code?.textContent ?? "", "Copy code"));

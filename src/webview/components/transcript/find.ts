@@ -168,7 +168,7 @@ const OMIT_FROM_FIND = [
 	".find-bar", ".transcript-activity", ".thinking-summary-title", "script", "style", ".hidden", "[hidden]",
 	".block-evidence", ".inert-content-evidence", ".server-tool-evidence", ".async-notify-evidence",
 	'.content-block[data-kind="image"] > details', ".ctx > .md", ".record-fallback", ".pilot-question .record-content",
-	".tool-input", ".tool-structured", ".tool-dispatch", ".read-original", ".wait-raw-evidence", ".prior-diagnostics", ".sa-result-evidence",
+	".tool-input", ".tool-structured", ".tool-dispatch", ".read-original", ".wait-raw-evidence", ".prior-diagnostics", ".sa-result-evidence", ".sa-snapshot-source",
 ].join(", ");
 
 export class FindBar {

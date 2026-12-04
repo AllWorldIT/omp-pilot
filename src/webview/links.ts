@@ -22,8 +22,8 @@ function trimToken(token: string): string {
 	return token.replace(/[.,;:!?]+$/, "");
 }
 
-/** Wraps URL-ish and path-ish tokens under `root`, then asks the extension which paths exist. */
-export function linkify(root: HTMLElement | DocumentFragment, exclude?: string): void {
+/** Split rendered text at clickable URL and file boundaries, without resolving paths. */
+export function wrapTextLinks(root: HTMLElement | DocumentFragment, exclude?: string): void {
 	const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | (exclude ? NodeFilter.SHOW_ELEMENT : 0), {
 		acceptNode(node) {
 			if (node instanceof Element) return exclude && node.matches(exclude) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
@@ -67,6 +67,11 @@ export function linkify(root: HTMLElement | DocumentFragment, exclude?: string):
 		frag.append(text.slice(last));
 		node.replaceWith(frag);
 	}
+}
+
+/** Wraps URL-ish and path-ish tokens under `root`, then asks the extension which paths exist. */
+export function linkify(root: HTMLElement | DocumentFragment, exclude?: string): void {
+	wrapTextLinks(root, exclude);
 	for (const code of linkElements(root, "code", exclude)) {
 		if (code.closest("pre, a, .ext-link") || code.querySelector(".maybe-path, .ext-link")) continue;
 		const t = (code.textContent ?? "").trim();

@@ -261,19 +261,19 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .divider { --divider
 .side-q-head { display: flex; gap: 8px; align-items: center; font-weight: 600; margin-bottom: 4px; }
 
 /* ---------- tool cards ---------- */
-:is(.tool, .parent-steering-card, .advisor-card, .async-notify-card, .task-output-card) {
+:is(.tool, .parent-steering-card, .advisor-card, .async-notify-card, .task-output-card, .task-snapshot-card) {
 	border: 1px solid var(--border-soft);
 	border-radius: 7px;
 	background: var(--surface);
 	margin: 6px 0;
 	min-width: 0;
 }
-:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card) > summary { list-style: none; cursor: pointer; padding: 5px 9px; border-radius: 6px; color: var(--text); }
-:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card)[open] > summary { border-radius: 6px 6px 0 0; background: var(--surface-raised); }
-:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card) > summary .thead-main::before { content: "▸"; color: var(--muted); flex: none; }
-:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card)[open] > summary .thead-main::before { content: "▾"; }
-:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card) > summary::-webkit-details-marker { display: none; }
-:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card) > summary:hover { background: var(--vscode-list-hoverBackground); }
+:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card, .task-snapshot-card) > summary { list-style: none; cursor: pointer; padding: 5px 9px; border-radius: 6px; color: var(--text); }
+:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card, .task-snapshot-card)[open] > summary { border-radius: 6px 6px 0 0; background: var(--surface-raised); }
+:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card, .task-snapshot-card) > summary .thead-main::before { content: "▸"; color: var(--muted); flex: none; }
+:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card, .task-snapshot-card)[open] > summary .thead-main::before { content: "▾"; }
+:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card, .task-snapshot-card) > summary::-webkit-details-marker { display: none; }
+:is(.tool, .subagent, .parent-steering-card, .advisor-card, .async-notify-card, .task-snapshot-card) > summary:hover { background: var(--vscode-list-hoverBackground); }
 .tool-group { --tool-duration-width: 80px; --tool-header-gap: 8px; }
 .thead { display: grid; grid-template-columns: minmax(0, 1fr) var(--tool-duration-width); align-items: first baseline; column-gap: var(--tool-header-gap); }
 .thead-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px var(--tool-header-gap); min-width: 0; }
@@ -418,6 +418,10 @@ pre.out.error { color: var(--danger); }
 .sa-entry { margin-block: 9px; min-width: 0; }
 .sa-entry-label { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 4px; }
 .sa-entry-content > .blocks { min-width: 0; }
+.task-snapshot-card :is(th, td) { overflow-wrap: break-word; }
+.sa-snapshot-source { margin-block-start: 8px; }
+.sa-snapshot-source > summary { cursor: pointer; color: var(--muted); }
+.sa-snapshot-source > pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-output-card {
 	/* Widget borders can be transparent or nearly match the transcript canvas. */
 	--task-output-border: var(--vscode-contrastBorder, color-mix(in srgb, var(--text) 42%, var(--surface)));

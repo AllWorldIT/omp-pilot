@@ -4,6 +4,7 @@
 // Compose the chat webview and route host state, live events and replay.
 import "./controls";
 import type { ChatTranscriptPage, FileChange, OmpFrame, SessionMeta, SessionPresentation, UiRequest } from "../shared/protocol";
+import { retryStatus } from "../shared/assistant-retry";
 import { ircEventMessage } from "../shared/irc";
 import { addScaleTiming, finishScaleTiming, getScaleWork, resetScaleWork, setScaleWorkEnabled, startScaleTiming } from "../shared/scale-stats";
 import { sameReceived as sameValue } from "../shared/tool-result";
@@ -548,11 +549,13 @@ function handleEvent(ev: OmpFrame, replayingRuntime = false, snapshotFrame = fal
 			renderFooter();
 			return;
 		}
-		case "auto_retry_start":
-			runtimeStatuses.set("retry", `Retrying (${String(ev.attempt)}/${String(ev.maxAttempts)}) in ${Number(ev.delayMs) / 1000}s`);
-			appendNotice(`${runtimeStatuses.get("retry")}: ${str(ev.errorMessage)}`, "warning");
+		case "auto_retry_start": {
+			const status = retryStatus(ev);
+			runtimeStatuses.set("retry", status);
+			transcript.showRetry(ev, status);
 			renderFooter();
 			return;
+		}
 		case "auto_retry_end":
 			runtimeStatuses.delete("retry");
 			if (!ev.success) appendNotice(`Retries exhausted: ${str(ev.finalError)}${ev.retryErrors ? `\n${JSON.stringify(ev.retryErrors, null, 2)}` : ""}`, "error");

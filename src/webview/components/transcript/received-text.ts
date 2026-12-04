@@ -18,6 +18,13 @@ export function contentText(content: unknown): string {
 		.join("\n");
 }
 
+/** Use the same diagnostic in the assistant row and its offscreen Find entry. */
+export function assistantFailureText(message: Record<string, unknown>): string {
+	const reason = str(message.errorMessage) || "The model request failed.";
+	const retry = str(message.pilotRetryStatus);
+	return retry ? `${retry}: ${reason}` : reason;
+}
+
 /** Project summary text as literal labels without changing the received text. */
 export function thinkingSummaryLines(text: string): string[] {
 	const lines: string[] = [];

@@ -1112,6 +1112,77 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			else check(!document.querySelector(".notice.error"), "Successful retry reported exhaustion");
 		});
 	}
+	const retryDiagnostic = "Provider returned 429: model rate limit exceeded";
+	const retryStatus = "Retrying (2/4) in 1.5s";
+	const retryStart = { type: "auto_retry_start", attempt: 2, maxAttempts: 4, delayMs: 1500, errorMessage: retryDiagnostic, errorId: 9 };
+	const retryFor = (messageId: string) => ({ ...retryStart, pilotRetryMessageId: `host-namespace:${messageId}` });
+	const assistantFailure = { role: "assistant", stopReason: "error", errorMessage: retryDiagnostic, errorId: 9, content: [] };
+	const transcriptErrors = ".transcript :is(.msg-error, .notice.error)";
+	run("a matching live retry replaces an empty assistant failure with one warning", () => {
+		event({ type: "message_end", messageId: "host-namespace:failed-empty", message: assistantFailure });
+		event(retryFor("failed-empty"));
+		includes(".footer", retryStatus);
+		includes(".transcript .msg.assistant .notice.warning", `${retryStatus}: ${retryDiagnostic}`);
+		check(text(".transcript").split(retryDiagnostic).length === 2, "The empty assistant failure repeated its diagnostic");
+		check(!document.querySelector(transcriptErrors), "The retry also left a red error behind");
+		check(!document.querySelector(".transcript .retained-partial-label"), "An empty failure claimed that partial output existed");
+	});
+	run("a successful live retry preserves the prior partial response without reporting an error", () => {
+		const partialText = "The assistant started explaining the result.";
+		const partial = { role: "assistant", content: [{ type: "text", text: partialText }] };
+		event({ type: "message_update", messageId: "host-namespace:failed-partial", message: partial });
+		event({ type: "message_end", messageId: "host-namespace:failed-partial", message: { ...assistantFailure, content: partial.content } });
+		event(retryFor("failed-partial"));
+		const warning = element(".transcript .msg.assistant .notice.warning");
+		check(warning.closest(".msg.assistant")?.textContent?.includes(partialText), "The retry warning lost its associated partial response");
+		event({ type: "message_end", messageId: "successful-retry", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "The retried request completed." }] } });
+		event({ type: "auto_retry_end", success: true, attempt: 2 });
+		includes(".transcript", partialText);
+		includes(".transcript", "The retried request completed.");
+		check(text(".transcript").split(retryDiagnostic).length === 2, "The successful retry removed or repeated the diagnostic");
+		check(!document.querySelector(transcriptErrors), "The successful retry reported an error");
+		check(!text(".footer").includes("Retrying"), "The successful retry left its active footer status behind");
+	});
+	run("an untagged retry does not replace an unrelated red assistant failure with the same error class", () => {
+		const unrelated = "Provider returned a different rate limit diagnostic";
+		event({ type: "message_end", messageId: "unrelated-failure", message: { ...assistantFailure, errorMessage: unrelated } });
+		event(retryStart);
+		includes(".transcript .msg.assistant .msg-error", unrelated);
+		includes(".transcript > .notice.warning", `${retryStatus}: ${retryDiagnostic}`);
+		check(text(".transcript").split(unrelated).length === 2, "The unrelated assistant error was repeated");
+	});
+	run("retry exhaustion stays red and a standalone terminal assistant error is still shown", () => {
+		event({ type: "message_end", messageId: "host-namespace:failed-before-exhaustion", message: assistantFailure });
+		event(retryFor("failed-before-exhaustion"));
+		event({ type: "auto_retry_end", success: false, attempt: 4, finalError: "Provider did not recover" });
+		includes(".transcript .msg.assistant .notice.warning", `${retryStatus}: ${retryDiagnostic}`);
+		includes(".transcript .notice.error", "Retries exhausted: Provider did not recover");
+		check(!text(".footer").includes("Retrying"), "Retry exhaustion left an active footer status");
+		event({ type: "agent_start" });
+		event({ type: "message_end", messageId: "standalone-terminal-failure", message: { ...assistantFailure, errorMessage: "Terminal provider failure" } });
+		includes(".transcript .msg.assistant .msg-error", "Terminal provider failure");
+	});
+	run("normalized retry replay and paged reset warn only on the owned assistant message and are findable", async () => {
+		const retained = { ...assistantFailure, messageId: "host-namespace:assistant-attempt", timestamp: 1, pilotRetryStatus: retryStatus, content: [{ type: "text", text: "Retained partial response" }] };
+		const terminal = { ...assistantFailure, messageId: "host-namespace:terminal-attempt", timestamp: 2, content: [{ type: "text", text: "Another failed response" }] };
+		const messages = [retained, terminal];
+		const runtimeEvents = [{ ...retryStart, pilotRetryMessageId: retained.messageId }];
+		function assertReplay(): void {
+			const warnings = document.querySelectorAll(".transcript .notice.warning");
+			check(warnings.length === 1 && warnings[0]?.textContent?.includes(`${retryStatus}: ${retryDiagnostic}`), "Replay did not produce exactly one full retry warning");
+			check(warnings[0]?.closest(".msg.assistant")?.textContent?.includes("Retained partial response"), "Replay attached the warning to the wrong response");
+			const errors = document.querySelectorAll(transcriptErrors);
+			check(errors.length === 1 && errors[0]?.textContent?.includes(retryDiagnostic) && errors[0]?.closest(".msg.assistant")?.textContent?.includes("Another failed response"), "Replay suppressed the unrelated error with an identical diagnostic");
+		}
+		init(runtimeEvents, { messages });
+		assertReplay();
+		const transcriptPage = { generation: 1, watermark: 0, before: null, after: null, anchor: null, offset: 0, rootCount: messages.length, messages, subagents: [], runtimeEvents };
+		send({ type: "reset", conversationId: currentId, state: baseState, messages: [], inflight: null, runningTools: [], changes: [], diffGeneration: 0, inlineDiffSources: [], presentation: { statuses: {}, widgets: {} }, subagents: [], transcriptPage });
+		assertReplay();
+		await searchTranscript(retryStatus);
+		check(text(".find-status") === "1/1" && text(".transcript mark.current") === retryStatus, "Find did not locate the retry status on its projected assistant message");
+		element('.find-bar [aria-label="Close find"]').click();
+	});
 	run("retry_fallback_applied: model role and full reason survive display and reconnect", () => {
 		const frame = { type: "retry_fallback_applied", from: "model-a", to: "model-b", role: "advisor", reason: complete };
 		event(frame);

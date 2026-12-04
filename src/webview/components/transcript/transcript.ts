@@ -1,6 +1,7 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
+import { matchesAssistantRetry, retryStatus } from "../../../shared/assistant-retry";
 import { assistantStreamAttempt } from "../../../shared/assistant-stream";
 import { ircCustomType, ircEventMessage, ircMessageKey, parentIrcRecord } from "../../../shared/irc";
 import type { ChatTranscriptPage, FileChange, OmpFrame, UiRequest } from "../../../shared/protocol";
@@ -119,7 +120,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		if (explicit) {
 			if (temporal && !message.historyRevision) {
 				const existing = messageAliases.get(temporal) ?? (messageVersions.has(temporal) ? temporal : explicit);
-				if (rememberAlias) messageAliases.set(temporal, existing);
+				if (rememberAlias) {
+					messageAliases.set(temporal, existing);
+					if (existing !== explicit) messageAliases.set(explicit, existing);
+				}
 				return existing;
 			}
 			return explicit;
@@ -572,6 +576,21 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		return restarted ? "restarted" : "accepted";
 	}
 
+	/** The host links retries to one failed attempt, even if its row is on an older page. */
+	function showRetry(event: OmpFrame, status: string): void {
+		const id = str(event.pilotRetryMessageId);
+		if (id) {
+			const key = messageAliases.get(id) ?? id;
+			const version = messageVersions.get(key);
+			if (!version) return; // Its retained message carries the warning when that page is loaded.
+			if (version.done && matchesAssistantRetry(version.message, event)) {
+				if (version.message.pilotRetryStatus !== status) addMessage({ ...version.message, pilotRetryStatus: status }, key);
+				return;
+			}
+		}
+		appendNotice(`${status}: ${str(event.errorMessage)}`, "warning");
+	}
+
 	function appendNotice(text: string, level: "info" | "warning" | "error" = "info", markdown = false): void {
 		sink.set(`root:notice:${++anonSeq}`, () => noticeEl(text, level, markdown), { text: () => text });
 		updateEmpty();
@@ -789,7 +808,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 				message = `${outcome}: ${str(event.errorMessage)}`;
 				break;
 			}
-			case "auto_retry_start": message = `Retrying (${String(event.attempt)}/${String(event.maxAttempts)}) in ${Number(event.delayMs) / 1000}s: ${str(event.errorMessage)}`; break;
+			case "auto_retry_start":
+				if (str(event.pilotRetryMessageId)) return; // Already rendered and indexed on the retained assistant.
+				message = `${retryStatus(event)}: ${str(event.errorMessage)}`;
+				break;
 			case "auto_retry_end":
 				if (event.success) return;
 				message = `Retries exhausted: ${str(event.finalError)}${event.retryErrors ? `\n${JSON.stringify(event.retryErrors, null, 2)}` : ""}`;
@@ -1076,10 +1098,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		};
 	}
 
-	return { findBar, tools, subagentIngestion, sideQuestions, addMessage, addMessageSteps, appendNotice, appendBashResult, appendUrlNotice, replaceLiveFormQuestions,
+	return { findBar, tools, subagentIngestion, sideQuestions, addMessage, addMessageSteps, appendNotice, showRetry, appendBashResult, appendUrlNotice, replaceLiveFormQuestions,
 		scaleStats,
 		prepareToolReplay, isDeferredToolFrame: (event: OmpFrame) => deferredToolFrames.has(runtimeToolId(event)), shouldMountReplayToolFrame,
-		isPageRuntimeRow: (event: OmpFrame) => pageRuntimeRows.has(event),
+		isPageRuntimeRow: (event: OmpFrame) => pageRuntimeRows.has(event) || event.type === "auto_retry_start" && !!str(event.pilotRetryMessageId),
 		replayBeforeLiveToolFrame, replayForVisibleMessage, finishToolReplay,
 		showAllEarlier: () => showEarlier(true),
 		loadMessages, refreshMessages, prependPage, searchPage, setPageNavigation, setEarlierDisabled, removeMessage, finalizeMessage, refreshSnapshotRows, reset };

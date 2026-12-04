@@ -9,10 +9,42 @@ import { mergeBtwHistory, mergeRetainedHistory, reduceBtwRecord, RuntimeEventSto
 import { getScaleWork, setScaleWorkEnabled } from "../../src/shared/scale-stats";
 import { projectRawVoiceHistory, TranscriptOutput } from "../../src/shared/transcript-output";
 import { subagentTranscript } from "../../src/shared/subagent-transcript";
+import { matchesAssistantRetry, retryStatus } from "../../src/shared/assistant-retry";
 
 function initial(): Extract<HostToClient, { t: "snapshot" }> {
 	return { t: "snapshot", protocolVersion: HOST_PROTOCOL_VERSION, meta: { id: "session", cwd: "/project", title: "Session", status: "starting", pid: 1, socket: "socket", createdAt: 0, updatedAt: 0, changedFiles: 0 }, messages: [], inflight: null, runningTools: [], pendingUi: [], state: null, commands: [], changes: [], queue: null, presentation: { statuses: {}, widgets: {} }, subagents: [] };
 }
+
+test("assistant retry helper matches exact visible failed diagnostics and formats status without its diagnostic", () => {
+	const failed = { role: "assistant", stopReason: "error", errorMessage: "rate limited", errorId: "provider-class", content: [{ type: "text", text: "partial" }] };
+	assert.equal(retryStatus({ attempt: 2, maxAttempts: 4, delayMs: 1500, errorMessage: "rate limited" }), "Retrying (2/4) in 1.5s");
+	assert.equal(matchesAssistantRetry(failed, { errorMessage: "rate limited", errorId: "provider-class" }), true);
+	assert.equal(matchesAssistantRetry(failed, { errorMessage: "different", errorId: "provider-class" }), false);
+	assert.equal(matchesAssistantRetry(failed, { errorMessage: "rate limited", errorId: "different-class" }), false);
+	assert.equal(matchesAssistantRetry(failed, { errorMessage: "rate limited" }), true);
+	assert.equal(matchesAssistantRetry({ ...failed, errorMessage: "" }, { errorMessage: "" }), false);
+	assert.equal(matchesAssistantRetry({ ...failed, display: false }, { errorMessage: "rate limited" }), false);
+	assert.equal(matchesAssistantRetry({ ...failed, stopReason: "stop" }, { errorMessage: "rate limited" }), false);
+});
+
+test("unpaged host mirror links only the named failed assistant and retains the annotation for a fresh panel", () => {
+	const failed = { role: "assistant", stopReason: "error", errorMessage: "rate limited", errorId: "provider-class", content: [{ type: "text", text: "partial" }], messageId: "root:failed" };
+	const mirror = new HostSnapshot();
+	const snapshot = initial();
+	snapshot.messages = [failed];
+	mirror.accept(snapshot);
+	mirror.accept({ t: "event", ev: { type: "auto_retry_start", attempt: 2, maxAttempts: 4, delayMs: 1500, errorMessage: "rate limited", errorId: "provider-class", pilotRetryMessageId: "root:failed" } });
+	assert.deepEqual(mirror.current?.messages[0], { ...failed, pilotRetryStatus: "Retrying (2/4) in 1.5s" });
+	const freshPanel = new HostSnapshot();
+	freshPanel.accept(mirror.current!);
+	assert.equal((freshPanel.current?.messages[0] as Record<string, unknown>).pilotRetryStatus, "Retrying (2/4) in 1.5s");
+	const unlinked = new HostSnapshot();
+	const other = initial();
+	other.messages = [failed];
+	unlinked.accept(other);
+	unlinked.accept({ t: "event", ev: { type: "auto_retry_start", attempt: 2, maxAttempts: 4, delayMs: 1500, errorMessage: "rate limited", errorId: "different-class", pilotRetryMessageId: "root:failed" } });
+	assert.equal((unlinked.current?.messages[0] as Record<string, unknown>).pilotRetryStatus, undefined);
+});
 
 test("late-ready panels receive completed transcript, inflight and tool progress without resurrecting ended work", () => {
 	const mirror = new HostSnapshot();

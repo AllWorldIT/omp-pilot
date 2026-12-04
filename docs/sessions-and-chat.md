@@ -226,9 +226,15 @@ are unavailable in Plan mode.
 session. `Escape` dismisses completion or the delivery chooser first; otherwise,
 from the busy composer it requests interruption. Output and unfinished **Todos**
 remain while OMP Pilot waits for the outcome. Acknowledgement is not proof that work
-stopped. A reported provider failure leaves retained partial output visible and
-no longer streaming; it is not a disconnection and OMP Pilot does not retry it
-implicitly. Inspect the transcript before resending if the connection was lost.
+stopped.
+
+When OMP schedules a retry for the same failed attempt, the transcript shows
+one amber notice such as **Retrying (1/10) in 30s: HTTP 429: Rate limit exceeded**,
+instead of showing the same error twice. Standalone failures and exhausted
+retries appear in red. Any partial output stays visible but is no longer
+streaming. A provider failure is not a disconnection, and OMP Pilot does not
+start retries on its own. Inspect the transcript before resending if the
+connection was lost.
 
 ## Attach files or use voice
 

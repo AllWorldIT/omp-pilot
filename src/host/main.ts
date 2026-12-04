@@ -56,6 +56,7 @@ import { mergeBtwHistory, mergeRetainedHistory, rebasePilotPlacement, retainHost
 import { ircEventMessage } from "../shared/irc";
 import { isAssistantStreamRestart, toolPreviewStream } from "../shared/assistant-stream";
 import { assistantBlockHasOutput, effectiveTool, rebasePlacement, type SubagentPlacement, SubagentTranscriptStore } from "../shared/subagent-transcript";
+import { isVisibleAssistantFailure, matchesAssistantRetry, retryStatus } from "../shared/assistant-retry";
 import { TRANSCRIPT_PAGE_SIZE, TranscriptPageIndex } from "../shared/transcript-page";
 import { loadRecordedSubagents } from "../shared/recorded-subagents";
 import { SUBAGENT_STEERING_TYPE, TranscriptOutput } from "../shared/transcript-output";
@@ -331,6 +332,7 @@ const settledChildStreams = new Map<string, Map<unknown, ChildStream>>();
 let settledChildStreamEntries = 0;
 let runtimeEvents = new RuntimeEventStore();
 const completedMessages = new Set<string>();
+let retryAssistantIndex: number | undefined;
 const indexRoot = (index: number, value: unknown) => transcriptPages.updateRoot(index, value);
 const indexRuntime = (frame: OmpFrame, before?: OmpFrame) => transcriptPages.updateRuntime(frame, messages.length, ++subagentReceipt, before);
 let transcriptOutput = new TranscriptOutput(messageNamespace);
@@ -404,6 +406,7 @@ function mergeHostHistory(history: unknown[]): boolean {
 		finishScaleTiming("hostRootHistoryMerge", historyStarted);
 	}
 	const rebase = rebaseRoot;
+	if (rebase && retryAssistantIndex !== undefined) retryAssistantIndex = rebase(retryAssistantIndex);
 	if (!rebase) return messages.length !== previousLength;
 	if (inflight) inflight = { ...inflight, message: rebasePilotPlacement(inflight.message, rebase) };
 	for (const [id, placement] of rootToolPlacements) rootToolPlacements.set(id, rebasePlacement(placement, rebase));
@@ -577,6 +580,7 @@ function bindConversation(id: unknown, nextState: typeof state = null): void {
 		transcriptOutput = new TranscriptOutput(`${messageNamespace}:${crypto.randomUUID()}`);
 		retainedNotifications.clear();
 		messages = [];
+		retryAssistantIndex = undefined;
 		runtimeEvents = new RuntimeEventStore();
 		transcriptPages.clear();
 		completedMessages.clear();
@@ -1980,6 +1984,7 @@ function applyFrame(frame: OmpFrame): void {
 				debugEvent("discarded a message stream event after the message completed");
 				return;
 			}
+			retryAssistantIndex = undefined;
 			let stream = rootStreamAttempts.get(id);
 			if (isAssistantStreamRestart(frame)) {
 				const abandoned = new Set(stream?.abandoned);
@@ -2034,14 +2039,17 @@ function applyFrame(frame: OmpFrame): void {
 			const stream = rootStreamAttempts.get(id ?? "");
 			rootStreamAttempts.delete(id ?? "");
 			const message = rec(frame.message);
-			if (message && (id || stream && message.role === "assistant")) {
-				const known = id && inflight?.messageId === id && message.role === "assistant" ? rec(rec(inflight.message)?.pilotPlacement) : undefined;
-				const pilotPlacement = known ?? (id && message.role === "assistant" && message.display !== false ? { transcriptIndex: messages.length, receipt: ++subagentReceipt } : undefined);
-				frame = { ...frame, message: { ...message, ...(id ? { messageId: id } : {}), ...(pilotPlacement ? { pilotPlacement } : {}), ...(stream && message.role === "assistant" ? { pilotStreamAttempt: stream.attempt, ...(stream.abandoned ? { pilotAbandonedToolPreviews: stream.abandoned } : {}) } : {}) } };
+			const failedAssistant = isVisibleAssistantFailure(message);
+			const retainedId = id || (failedAssistant ? `${messageNamespace}:${crypto.randomUUID()}` : undefined);
+			if (message && (retainedId || stream && message.role === "assistant")) {
+				const known = inflight?.messageId === (id ?? "") && message.role === "assistant" ? rec(rec(inflight.message)?.pilotPlacement) : undefined;
+				const pilotPlacement = known ?? (retainedId && message.role === "assistant" && message.display !== false ? { transcriptIndex: messages.length, receipt: ++subagentReceipt } : undefined);
+				frame = { ...frame, message: { ...message, ...(retainedId ? { messageId: retainedId } : {}), ...(pilotPlacement ? { pilotPlacement } : {}), ...(stream && message.role === "assistant" ? { pilotStreamAttempt: stream.attempt, ...(stream.abandoned ? { pilotAbandonedToolPreviews: stream.abandoned } : {}) } : {}) } };
 			}
 			const index = retainIrcHistoryMessage(messages, frame.message);
 			if (index === undefined) appendRoot(frame.message);
 			else indexRoot(index, messages[index]);
+			retryAssistantIndex = failedAssistant ? index ?? messages.length - 1 : undefined;
 			if (id) completedMessages.add(id);
 			if (!inflight || id === undefined || inflight.messageId === id) inflight = null;
 			const msg = rec(frame.message);
@@ -2122,6 +2130,7 @@ function applyFrame(frame: OmpFrame): void {
 			break;
 		}
 		case "agent_start":
+			retryAssistantIndex = undefined;
 			activityRevision++;
 			if (Array.isArray(frame.resumedToolCallIds)) {
 				for (const id of frame.resumedToolCallIds) {
@@ -2156,6 +2165,7 @@ function applyFrame(frame: OmpFrame): void {
 			}
 			queueRunner.onPromptResult(frame);
 			if (frame.sessionSettled === true) {
+				retryAssistantIndex = undefined;
 				activityRevision++;
 				sessionSettled = true;
 				agentActive = false;
@@ -2165,6 +2175,7 @@ function applyFrame(frame: OmpFrame): void {
 			refreshState(frame.sessionSettled === true);
 			break;
 		case "session_settled":
+			retryAssistantIndex = undefined;
 			activityRevision++;
 			if (promptAdmissions.size) {
 				// A newer input may still be entering OMP. Reconcile against a fresh state
@@ -2290,6 +2301,27 @@ function applyFrame(frame: OmpFrame): void {
 			}
 			break;
 		}
+		case "auto_retry_start": {
+			if (Object.hasOwn(frame, "pilotRetryMessageId")) {
+				const { pilotRetryMessageId: _pilotRetryMessageId, ...upstream } = frame;
+				frame = upstream;
+			}
+			if (retryAssistantIndex !== undefined) {
+				const failed = rec(messages[retryAssistantIndex]);
+				if (failed && matchesAssistantRetry(failed, frame)) {
+					const linked = { ...failed, pilotRetryStatus: retryStatus(frame) };
+					messages[retryAssistantIndex] = linked;
+					indexRoot(retryAssistantIndex, linked);
+					frame = { ...frame, pilotRetryMessageId: failed.messageId, pilotPlacement: failed.pilotPlacement };
+				}
+			}
+			retryAssistantIndex = undefined;
+			break;
+		}
+		case "turn_start":
+		case "auto_retry_end":
+			retryAssistantIndex = undefined;
+			break;
 		case "command_output":
 		case "notice":
 		case "btw_record":

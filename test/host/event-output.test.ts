@@ -306,6 +306,61 @@ test("host message_start/message_update/message_end reject stale terminal regres
 	assert.match(String(snapshot.messages[0].messageId), /:unique$/);
 });
 
+test("host links an ID-less terminal assistant failure to its exact retry through paged and fresh snapshots", async t => {
+	const h = await launch(t);
+	const { client } = await h.connect();
+	const failed = { role: "assistant", timestamp: 170, stopReason: "error", errorMessage: "rate limited", errorId: 9, content: [{ type: "text", text: "partial output" }] };
+	const from = client.mark();
+	await client.rpc({ id: "linked-retry", type: "test_emit", frames: [
+		{ type: "message_start", message: { role: "assistant", timestamp: 170, content: [] } },
+		{ type: "message_end", message: failed },
+		{ type: "agent_end", messages: [failed], isTerminal: true },
+		{ type: "auto_retry_start", attempt: 2, maxAttempts: 4, delayMs: 1500, errorMessage: "rate limited", errorId: 9 },
+	] });
+	const retry = await client.event("auto_retry_start", () => true, from);
+	assert.equal(retry.errorMessage, "rate limited");
+	assert.equal(typeof retry.pilotRetryMessageId, "string");
+	const id = String(retry.pilotRetryMessageId);
+	const { snapshot } = await h.connect("fresh-panel");
+	const retained = snapshot.messages.find(message => isRecord(message) && message.messageId === id);
+	assert.ok(isRecord(retained));
+	assert.equal(retained.pilotRetryStatus, "Retrying (2/4) in 1.5s");
+	assert.equal(retained.errorMessage, "rate limited");
+	assert.deepEqual(retained.content, failed.content);
+	assert.equal(snapshot.inflight, null, "the ID-less message completion closed the original stream");
+	const paged = await Client.open(h.socket);
+	t.after(() => paged.close());
+	paged.send({ t: "hello", client: "paged-retry", protocolVersion: HOST_PROTOCOL_VERSION, pagedTranscript: true });
+	const pageSnapshot = await paged.waitFor("snapshot", value => value.meta.status !== "starting");
+	const pageMessage = pageSnapshot.transcriptPage?.messages.find(message => isRecord(message) && message.messageId === id);
+	assert.ok(isRecord(pageMessage));
+	assert.equal(pageMessage.pilotRetryStatus, "Retrying (2/4) in 1.5s");
+	assert.ok(pageSnapshot.transcriptPage?.runtimeEvents.some(event => event.type === "auto_retry_start" && event.pilotRetryMessageId === id));
+});
+
+test("host never links a prior root error, a child failure, a different diagnostic, or a conflicting error ID", async t => {
+	const h = await launch(t);
+	const { client } = await h.connect();
+	const failed = { role: "assistant", stopReason: "error", errorMessage: "same diagnostic", errorId: 9, content: "partial" };
+	const from = client.mark();
+	await client.rpc({ id: "unlinked-retries", type: "test_emit", frames: [
+		{ type: "message_end", message: failed },
+		{ type: "agent_start" },
+		{ type: "subagent_event", payload: { id: "worker", event: { type: "message_end", messageId: "child-error", message: failed } } },
+		{ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 1000, errorMessage: "same diagnostic", errorId: 9 },
+		{ type: "message_end", message: { ...failed, timestamp: 1 } },
+		{ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 1000, errorMessage: "different diagnostic", errorId: 9 },
+		{ type: "message_end", message: { ...failed, timestamp: 2 } },
+		{ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 1000, errorMessage: "same diagnostic", errorId: 17 },
+		{ type: "message_end", message: { ...failed, timestamp: 3 } },
+		{ type: "turn_start" },
+		{ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 1000, errorMessage: "same diagnostic", errorId: 9 },
+	] });
+	const retries = client.msgs.slice(from).flatMap(message => message.t === "event" && message.ev.type === "auto_retry_start" ? [message.ev] : []);
+	assert.equal(retries.length, 4);
+	assert.ok(retries.every(event => event.pilotRetryMessageId === undefined));
+});
+
 test("host logs subtask status changes and the whole active-conversation roster at Info", async t => {
 	const h = await launch(t);
 	const { client } = await h.connect("info");

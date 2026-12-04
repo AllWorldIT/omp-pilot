@@ -35,6 +35,11 @@ test("Offscreen message search projects assistant text, thinking summaries and v
 	}), ["Visible answer", "Visible summary...", "Visible failure"].join("\n"));
 });
 
+test("An offscreen retried failure has one searchable reason alongside the retry timing", () => {
+	const message = { role: "assistant", content: "Partial answer", stopReason: "error", errorMessage: "Rate limit exceeded", pilotRetryStatus: "Retrying (1/10) in 30s" };
+	assert.equal(messageSearchText(message), "Partial answer\nRetrying (1/10) in 30s: Rate limit exceeded");
+});
+
 test("Offscreen search uses the visible body of each supported record rather than its raw backing data", () => {
 	const prompt = ["Typed prompt", "", "---", CONTEXT_MARKER, "", "Hidden editor context"].join("\n");
 	assert.equal(messageSearchText({ role: "user", content: prompt }), "Typed prompt");

@@ -15,7 +15,7 @@ import { cardIcon, copyButton, h, icon, post, rec, setCardIconState, str } from 
 import { linkify } from "../../links";
 import { messageTime } from "../../time";
 import { outputBlock, renderMarkdownInto, renderText, updateEvidence, updateBlockEvidence, renderContentInto } from "./content-blocks";
-import { contentText, setStatusPill, thinkingSummaryLines, updateOwnedText, usageCost } from "./received-text";
+import { assistantFailureText, contentText, setStatusPill, thinkingSummaryLines, updateOwnedText, usageCost } from "./received-text";
 import { contextDivider } from "./transcript-viewport";
 
 export function authoredPrompt(m: Record<string, unknown>): string | undefined {
@@ -497,12 +497,19 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 			if (child.dataset.kind === "toolCall") unmountWithin(child);
 			child.remove();
 		}
-		el.querySelectorAll(":scope > .msg-error, :scope > .msg-aborted").forEach(e => e.remove());
-		if (!live && m.stopReason === "error") el.append(h("div", { class: "msg-error" }, `⚠ ${str(m.errorMessage) || "The model request failed."}`));
-		if (!live && (m.stopReason === "error" || m.stopReason === "aborted")) {
-			let retained = el.querySelector<HTMLElement>(":scope > .retained-partial-label");
-			if (!retained) { retained = h("div", { class: "retained-partial-label dim small" }); el.prepend(retained); }
-			retained.textContent = "Retained partial · not streaming";
+		el.querySelectorAll(":scope > .msg-error, :scope > .msg-aborted, :scope > .notice.warning, :scope > .retained-partial-label").forEach(e => e.remove());
+		if (!live && m.stopReason === "error") {
+			const failure = assistantFailureText(m);
+			el.append(m.pilotRetryStatus ? noticeEl(failure, "warning") : h("div", { class: "msg-error" }, `⚠ ${failure}`));
+		}
+		const interrupted = !live && (m.stopReason === "error" || m.stopReason === "aborted");
+		if (interrupted && blocks.some(raw => {
+			const block = rec(raw);
+			if (block?.type === "text") return str(block.text).trim() !== "";
+			if (block?.type === "thinking") return str(block.thinking).trim() !== "";
+			return true;
+		})) {
+			el.prepend(h("div", { class: "retained-partial-label dim small" }, "Retained partial · not streaming"));
 		}
 		if (!live && m.stopReason === "aborted") el.append(h("div", { class: "msg-aborted" }, "Interrupted"));
 		if (m.pilotInterrupted && !el.querySelector(":scope > .recovery-interrupted")) el.append(h("div", { class: "recovery-interrupted msg-aborted" }, "Interrupted before host recovery; available partial output"));

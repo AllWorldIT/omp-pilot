@@ -9,7 +9,7 @@ import { splitContext } from "../../../shared/mentions";
 import { PLAN_PROMPT_PREFIX } from "../../../shared/permissions";
 import { toolCommandChanges, toolCommandLabel, toolCommandSummary } from "../../../shared/tool-command-notice";
 import { isHostTranscriptType } from "../../../shared/transcript-output";
-import { contentText, thinkingSummaryLines } from "./received-text";
+import { assistantFailureText, contentText, thinkingSummaryLines } from "./received-text";
 
 /** Highlighting stops here; the count still says how many were found. */
 const MAX_MARKS = 5000;
@@ -62,7 +62,7 @@ export function messageSearchText(message: unknown): string {
 				else if (text.trim()) parts.push(text);
 			}
 		}
-		if (m.stopReason === "error") parts.push(str(m.errorMessage) || "The model request failed.");
+		if (m.stopReason === "error") parts.push(assistantFailureText(m));
 		if (m.stopReason === "aborted") parts.push("Interrupted");
 		return parts.join("\n");
 	}

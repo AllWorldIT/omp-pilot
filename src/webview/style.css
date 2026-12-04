@@ -121,7 +121,8 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .follow-output[aria-
 .transcript > * { max-width: 980px; margin-left: auto; margin-right: auto; }
 /* Match full-width message and tool cards, not the centered composer measure. */
 .transcript > :is(.subagent, .transcript-activity) { max-width: 100%; }
-.transcript > :is(.note, .notice, .compaction-summary, .command-output-card, .side-q) {
+.transcript > :is(.note, .notice, .compaction-summary, .command-output-card, .side-q),
+.transcript > .assistant > .notice.warning {
 	inline-size: var(--secondary-output-width);
 	margin-inline: auto 0;
 	text-align: start;
@@ -158,7 +159,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .follow-output[aria-
 .msg.assistant > .msg-actions { justify-content: flex-start; }
 .msg:focus-within > .msg-actions { opacity: 1; }
 .assistant-commentary > .blocks { color: var(--muted); font-size: 0.94em; }
-.assistant-final > .blocks { padding: 8px 0; }
+.assistant-final > .blocks:not(:empty) { padding: 8px 0; }
 .assistant-final > .blocks > .md { font-size: 1.02em; }
 .msg-meta { color: var(--muted); font-size: 11px; font-weight: 400; align-self: center; margin-left: 4px; }
 .blocks > .assistant-commentary { color: var(--muted); font-size: 0.94em; }

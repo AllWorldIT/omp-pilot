@@ -199,15 +199,32 @@ a:hover, .ext-link:hover, .file-link:hover { text-decoration: underline; }
 code.file-link { color: var(--link); }
 
 .thinking { margin: 4px 0 8px; color: var(--muted); font-size: 0.93em; }
-.thinking > summary { cursor: pointer; user-select: none; font-style: italic; list-style: none; }
-.thinking > summary::before { content: "▸ "; font-style: normal; }
-.thinking[open] > summary::before { content: "▾ "; }
+.thinking > summary { cursor: pointer; list-style: none; }
+.thinking:not(.task-thinking-summary) > summary { user-select: none; font-style: italic; }
+.thinking:not(.task-thinking-summary) > summary::before { content: "▸ "; font-style: normal; }
+.thinking:not(.task-thinking-summary)[open] > summary::before { content: "▾ "; }
 .thinking-summary-heading { display: flex; align-items: center; gap: 4px; }
 .thinking-summary-title { font-weight: 600; }
 .thinking-summary-lines { margin-block-start: 2px; margin-inline-start: 20px; }
 .thinking-summary-line { display: block; overflow-wrap: anywhere; }
-.thinking > summary > .thinking-task-pill { display: inline-block; margin-inline-start: 6px; max-width: calc(100% - 6px); }
+.thinking:not(.task-thinking-summary) > summary > .thinking-task-pill { display: inline-block; margin-inline-start: 6px; max-width: calc(100% - 6px); }
 .thinking .md { padding: 4px 0 4px 12px; border-left: 2px solid var(--border); margin-top: 4px; }
+
+.task-thinking-heading { position: relative; width: fit-content; max-width: 100%; padding-block: 2px; padding-inline-start: 22px; line-height: 1.5; overflow-wrap: anywhere; }
+.task-thinking-heading > .card-icon { position: absolute; inset-inline-start: 0; top: calc(2px + .75em - 8px); }
+.task-thinking-title { color: var(--text); font-weight: 500; }
+.task-thinking-heading > .thinking-task-pill { display: inline-block; max-width: calc(100% - .6em); margin-inline-start: .6em; padding: 0; border: 0; color: var(--muted); font: inherit; }
+.task-thinking-heading > .thinking-task-pill::before { content: "· "; margin-inline-end: .3em; }
+summary.task-thinking-heading { padding-inline-end: 16px; }
+summary.task-thinking-heading::after { content: ""; position: absolute; inset-inline-end: 2px; top: calc(.75em - 1px); width: 6px; height: 6px; border: solid currentColor; border-width: 1px 1px 0 0; transform: rotate(45deg); }
+.task-thinking-summary[open] > summary::after { transform: translateY(-2px) rotate(135deg); }
+summary.task-thinking-heading:hover .task-thinking-title { text-decoration: underline; text-underline-offset: 2px; }
+.task-thinking-line, .task-thinking-metadata { margin-inline-start: 22px; overflow-wrap: anywhere; }
+.task-thinking-line { margin-block-start: 2px; }
+.task-thinking-metadata { margin-block-start: 4px; }
+.task-thinking-duration { display: flex; gap: .6em; align-items: baseline; }
+.task-thinking-fact-value { color: var(--text); font-variant-numeric: tabular-nums; }
+.task-thinking-metadata .out { max-height: 240px; overflow: auto; }
 
 .msg-error {
 	color: var(--vscode-errorForeground);

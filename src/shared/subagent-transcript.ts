@@ -4,6 +4,7 @@
 import { assistantStreamAttempt, toolPreviewStream } from "./assistant-stream";
 import { ircEventMessage, ircMessageKey } from "./irc";
 import { mergeToolResult, receivedKey, sameReceived, type DiagnosticHistory } from "./tool-result";
+import { taskThinkingSummaryText } from "./transcript-presentation";
 
 type Data = Record<string, unknown>;
 
@@ -166,10 +167,11 @@ export type SubagentRowChange = { before?: SubagentEntry; after?: SubagentEntry 
 type TranscriptMetadata = Omit<SubagentTranscript, "entries">;
 
 /** Match the owned assistant renderer's visibility rules for an ordinary content block. */
-export function assistantBlockHasOutput(raw: unknown): boolean {
+export function assistantBlockHasOutput(raw: unknown, taskOwned = false): boolean {
 	const block = record(raw);
 	if (block?.type === "redactedThinking" || block?.type === "fallback") return false;
-	if (block?.type === "thinking") return typeof block.thinking === "string" && block.thinking.length > 0;
+	if (block?.type === "thinking") return typeof block.thinking === "string"
+		&& (taskOwned && block.summary === true ? taskThinkingSummaryText(block.thinking) : block.thinking).length > 0;
 	if (block?.type === "text") return typeof block.text === "string" && block.text.length > 0;
 	return true;
 }
@@ -300,7 +302,7 @@ class TranscriptRows {
 					if (visible) place();
 					visible = false;
 					segment++;
-				} else if (!visible) visible = assistantBlockHasOutput(raw);
+				} else if (!visible) visible = assistantBlockHasOutput(raw, true);
 			}
 		} else visible ||= content !== undefined && content !== "";
 		if (visible || message.stopReason === "error" || message.stopReason === "aborted") place();

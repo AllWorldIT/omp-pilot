@@ -9,7 +9,7 @@ import { splitContext } from "../../../shared/mentions";
 import { PLAN_PROMPT_PREFIX } from "../../../shared/permissions";
 import { toolCommandChanges, toolCommandLabel, toolCommandSummary } from "../../../shared/tool-command-notice";
 import { isHostTranscriptType } from "../../../shared/transcript-output";
-import { assistantFailureText, contentText, thinkingSummaryLines } from "./received-text";
+import { assistantFailureText, contentText, taskThinkingSummaryLines, thinkingSummaryLines } from "./received-text";
 
 /** Highlighting stops here; the count still says how many were found. */
 const MAX_MARKS = 5000;
@@ -31,7 +31,7 @@ export function findRanges(text: string, query: string): Array<[number, number]>
 }
 
 /** Project text from supported visible message fields, never from raw evidence or transport metadata. */
-export function messageSearchText(message: unknown): string {
+export function messageSearchText(message: unknown, taskOwned = false): string {
 	const m = rec(message);
 	if (!m || m.display === false || m.customType === "async-result" || m.role === "toolResult" || m.role === "sideQuestion") return "";
 	const body = () => contentText(m.content);
@@ -57,9 +57,12 @@ export function messageSearchText(message: unknown): string {
 			if (block?.type === "text") parts.push(str(block.text));
 			else if (block?.type === "thinking") {
 				const text = str(block.thinking);
-				const lines = block.summary === true ? thinkingSummaryLines(text) : [];
-				if (lines.length) parts.push(...lines);
-				else if (text.trim()) parts.push(text);
+				if (taskOwned && block.summary === true) parts.push(...taskThinkingSummaryLines(text));
+				else {
+					const lines = block.summary === true ? thinkingSummaryLines(text) : [];
+					if (lines.length) parts.push(...lines);
+					else if (text.trim()) parts.push(text);
+				}
 			}
 		}
 		if (m.stopReason === "error") parts.push(assistantFailureText(m));
@@ -165,7 +168,7 @@ function occurrenceCount(text: string, needle: string, sensitive: boolean): numb
 
 const ROW = "[data-row-key]";
 const OMIT_FROM_FIND = [
-	".find-bar", ".transcript-activity", ".thinking-summary-title", "script", "style", ".hidden", "[hidden]",
+	".find-bar", ".transcript-activity", ".thinking-summary-title", ".task-thinking-metadata", "script", "style", ".hidden", "[hidden]",
 	".block-evidence", ".inert-content-evidence", ".server-tool-evidence", ".async-notify-evidence",
 	'.content-block[data-kind="image"] > details', ".ctx > .md", ".record-fallback", ".pilot-question .record-content",
 	".tool-input", ".tool-structured", ".tool-dispatch", ".read-original", ".wait-raw-evidence", ".prior-diagnostics", ".sa-result-evidence", ".sa-snapshot-source",
@@ -528,7 +531,11 @@ export class FindBar {
 		this.active = mark;
 		mark.classList.add("current");
 		if (!reveal) return;
-		for (let p = mark.parentElement; p && p !== this.root; p = p.parentElement) if (p instanceof HTMLDetailsElement && !p.open) p.open = true;
+		for (let p = mark.parentElement; p && p !== this.root; p = p.parentElement) {
+			if (!(p instanceof HTMLDetailsElement) || p.open) continue;
+			if (p.classList.contains("task-thinking-summary") && p.firstElementChild?.contains(mark)) continue;
+			p.open = true;
+		}
 		mark.scrollIntoView({ block: "center" });
 		this.hooks.onNavigate();
 	}

@@ -35,6 +35,24 @@ test("Offscreen message search projects assistant text, thinking summaries and v
 	}), ["Visible answer", "Visible summary...", "Visible failure"].join("\n"));
 });
 
+test("Offscreen task Find counts the full displayed headline and remainder once and excludes provider metadata", () => {
+	const headline = "Inspecting <retry> wrappers before requesting another attempt from the provider.";
+	const remainder = "Read the backoff policy again.";
+	const rawThought = "Ordinary unmarked thinking.";
+	const message = {
+		role: "assistant",
+		content: [
+			{ type: "thinking", thinking: ["", ` **${headline}** `, "\t", remainder, ""].join("\n"), summary: true, duration: 25, providerNote: { trace: "raw metadata" }, signature: "opaque signature" },
+			{ type: "thinking", thinking: rawThought },
+		],
+	};
+	const taskText = messageSearchText(message, true);
+	assert.equal(taskText, [headline, remainder, rawThought].join("\n"));
+	assert.equal(findRanges(taskText, headline).length, 1);
+	assert.equal(findRanges(taskText, remainder).length, 1);
+	assert.equal(messageSearchText(message), [`${headline.slice(0, -1)}...`, `${remainder.slice(0, -1)}...`, rawThought].join("\n"));
+});
+
 test("An offscreen retried failure has one searchable reason alongside the retry timing", () => {
 	const message = { role: "assistant", content: "Partial answer", stopReason: "error", errorMessage: "Rate limit exceeded", pilotRetryStatus: "Retrying (1/10) in 30s" };
 	assert.equal(messageSearchText(message), "Partial answer\nRetrying (1/10) in 30s: Rate limit exceeded");

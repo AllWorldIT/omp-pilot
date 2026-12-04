@@ -11,6 +11,7 @@ import type { VscodeButton } from "../../controls";
 import { highlight, languageFor } from "../../highlight";
 import { linkify, wrapTextLinks } from "../../links";
 import { receivedDataText, updateOwnedText } from "./received-text";
+import { renderTaskThinkingSummary } from "./task-thinking";
 
 const md = new Marked({ gfm: true, breaks: false });
 md.use({
@@ -203,23 +204,25 @@ export function updateBlockEvidence(host: HTMLElement, block: Record<string, unk
 const contentValues = new WeakMap<HTMLElement, { raw: unknown; markdown: boolean; error: boolean }>();
 
 /** Received blocks are data, never executable renderer code. Remote media requires consent. */
-export function renderContentInto(host: HTMLElement, content: unknown, markdown = false, error = false): void {
+export function renderContentInto(host: HTMLElement, content: unknown, mode: "text" | "markdown" | "task-history" = "text", error = false): void {
+	const markdown = mode === "markdown";
 	const blocks = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : content === undefined ? [] : [content];
 	blocks.forEach((raw, index) => {
 		const block = rec(raw);
 		const kind = str(block?.type) || "structured";
-		if (["redactedThinking", "fallback"].includes(kind)) {
-			let child = host.children[index] as HTMLElement | undefined;
-			if (!child) { child = h("div"); host.insertBefore(child, host.children[index] ?? null); }
-			child.classList.add("hidden");
+		let child = host.children[index] as HTMLElement | undefined;
+		if (mode === "task-history" && kind === "thinking" && block?.summary === true) {
+			const summary = renderTaskThinkingSummary(child, block);
+			if (!child) host.append(summary);
+			else if (summary !== child) child.replaceWith(summary);
 			return;
 		}
-		let child = host.children[index] as HTMLElement | undefined;
-		if (!child || child.dataset.kind !== kind) {
+		if (!child || child.dataset.kind !== kind || !child.classList.contains("content-block")) {
 			child?.remove();
 			child = h("div", { class: "content-block", "data-kind": kind });
 			host.insertBefore(child, host.children[index] ?? null);
 		}
+		if (kind === "redactedThinking" || kind === "fallback") { child.hidden = true; return; }
 		const previous = contentValues.get(child);
 		if (previous && previous.markdown === markdown && previous.error === error && sameValue(previous.raw, raw)) return;
 		contentValues.set(child, { raw, markdown, error });

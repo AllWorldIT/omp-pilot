@@ -210,6 +210,94 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		}
 	}
 
+	run("task thinking summaries keep their headline, disclosure and owner through full snapshots and replay", async () => {
+		const owned = owner();
+		const messageId = "streamed-task-summary";
+		const rowSelector = `${owned.rows}[data-entry-id="message:assistant:${messageId}"]`;
+		const headline = "Inspecting <retry> wrappers before the next provider request.";
+		const remainder = "Compare the two backoff paths.";
+		const finalLine = "Keep the retry budget unchanged.";
+		const providerNote = {
+			trace: "opaque-looking-but-readable-trace", sample: "<img src=x>",
+			thinkingSignature: "unreadable-nested-signature", encrypted_content: "unreadable-nested-encrypted-content",
+		};
+		const signature = "unreadable-thinking-signature";
+		const encryptedContent = "unreadable-encrypted-content";
+		const opaqueValues = [signature, encryptedContent, providerNote.thinkingSignature, providerNote.encrypted_content];
+		const block = { type: "thinking", thinking: ["", ` **${headline}**`].join("\n"), summary: true };
+		const initial = assistant("", [block]);
+		function checkHeading(row: HTMLElement): void {
+			const head = element(".task-thinking-heading", row);
+			const title = element(".task-thinking-title", head);
+			check(title.checkVisibility() && title.textContent === headline && !title.querySelector("retry"), "The full, literal headline must be displayed once without rendering provider HTML");
+			check(head.innerText.includes(`Task: ${owned.id}`) && row.innerText.split(`Task: ${owned.id}`).length === 2, "Only this task owns the thinking summary");
+		}
+		async function openSummary(row: HTMLElement): Promise<void> {
+			const trigger = element("summary.task-thinking-heading", row);
+			const disclosure = trigger.closest("details");
+			check(disclosure && !disclosure.open, "Expected one collapsed summary disclosure");
+			const opened = Promise.withResolvers<void>();
+			disclosure.addEventListener("toggle", () => opened.resolve(), { once: true });
+			trigger.click();
+			await opened.promise;
+			flush();
+		}
+		owned.raw({ type: "message_start", messageId, message: initial });
+		checkHeading(element(rowSelector));
+		const updatedBlock = { ...block, thinking: [block.thinking, " ", remainder].join("\n"), duration: 0, providerNote, signature, encryptedContent };
+		const updatedMessage = { ...initial, content: [updatedBlock] };
+		owned.raw({ type: "message_update", messageId, message: updatedMessage, assistantMessageEvent: { type: "thinking_delta", partial: updatedMessage, contentIndex: 0, delta: "Discard redundant delta" } });
+		const liveRow = element(rowSelector);
+		checkHeading(liveRow);
+		const copySelector = 'vscode-button[title^="Copy"], button[title^="Copy"]';
+		check(!liveRow.innerText.includes(remainder) && !liveRow.textContent?.includes(providerNote.trace) && !liveRow.querySelector<HTMLElement>(copySelector)?.checkVisibility(), "The streamed remainder, metadata and its copy control must stay out of the collapsed row");
+		await openSummary(liveRow);
+		check(element(".task-thinking-line", liveRow).checkVisibility() && liveRow.innerText.includes(remainder), "One disclosure must reveal the streamed remainder");
+		const completedBlock = { ...updatedBlock, thinking: [updatedBlock.thinking, finalLine].join("\n") };
+		const complete = { type: "message_end", messageId, message: { ...updatedMessage, content: [completedBlock] } };
+		owned.raw(complete);
+		const completedRow = element(rowSelector);
+		checkHeading(completedRow);
+		check(completedRow.innerText.includes(finalLine) && completedRow.innerText.split(headline).length === 2, "Finalization updates the open remainder without duplicating the headline");
+
+		resetFixture({ conversationId: `${conversationId}-replayed`, subagents: [{ type: "subagent_event", payload: { id: owned.id, event: complete } }] });
+		const restoredRow = element(rowSelector);
+		checkHeading(restoredRow);
+		check(!restoredRow.innerText.includes(remainder) && !restoredRow.innerText.includes(providerNote.trace), "Replayed evidence must start collapsed");
+		await openSummary(restoredRow);
+		const lines = [...restoredRow.querySelectorAll<HTMLElement>(".task-thinking-line")];
+		check(lines.every(line => line.checkVisibility()), "Replayed text must be visible after only one disclosure");
+		equal(lines.map(line => line.textContent).join("\n"), [remainder, finalLine].join("\n"), "Replayed remainder preserves each nonblank line without repeating the headline");
+		const metadata = element(".task-thinking-metadata", restoredRow);
+		check(restoredRow.querySelectorAll("summary").length === 1, "Multiline content and metadata share the same disclosure");
+		check(metadata.checkVisibility() && metadata.innerText.includes(providerNote.trace) && metadata.innerText.includes(providerNote.sample) && !metadata.querySelector("img"), "Expanded readable metadata must be available as inert text");
+		check(/Duration:?\s*0\b/.test(metadata.innerText) && opaqueValues.every(value => !restoredRow.textContent?.includes(value)) && !metadata.innerText.includes('"summary"'), "Zero duration is valid; opaque fields and summary provenance are not evidence");
+		const copyControl = element(copySelector, metadata);
+		check(copyControl.checkVisibility(), "Evidence copy must be available inside the expanded area");
+		const beforeCopy = posted.length;
+		copyControl.click();
+		equal(posted.length, beforeCopy + 1, "Copy sends the evidence once");
+		const copied = posted.at(-1);
+		check(copied?.type === "copy" && typeof copied.text === "string", "Copy must send the readable provider data");
+		const copiedText = copied.text;
+		const copiedMetadata = JSON.parse(copiedText) as Data;
+		const note = copiedMetadata.providerNote as Data | undefined;
+		check(note?.trace === providerNote.trace && note.sample === providerNote.sample && opaqueValues.every(value => !copiedText.includes(value)) && !("summary" in copiedMetadata), "Copied evidence keeps the literal provider note and excludes non-readable fields");
+
+		const search = element<VscodeTextfield>(".find-input");
+		for (const [query, expected, target] of [[headline, "1/1", ".task-thinking-title"], [remainder, "1/1", ".task-thinking-line"], [providerNote.trace, "No matches", undefined]] as const) {
+			window.getSelection()?.removeAllRanges();
+			search.value = query;
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			await settle();
+			equal(element(".find-status").textContent, expected, `Find result for ${query}`);
+			if (target) {
+				const mark = restoredRow.querySelector(`${target} mark.current`);
+				check(mark?.checkVisibility() && mark.textContent === query, `Find must highlight the displayed task summary text: ${query}`);
+			}
+		}
+	});
+
 	run("root stream restart replaces a shorter full snapshot and retracts only provisional tools", () => {
 		const messageId = `restart-${++sequence}`;
 		const call = (suffix: string) => ({ type: "toolCall", id: `${messageId}-${suffix}`, name: "bash", arguments: { command: suffix } });
@@ -2336,17 +2424,23 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			transcript.removeAttribute("style");
 		}
 	});
-	run("Find reveals rendered Markdown but not raw evidence in an earlier task snapshot", async () => {
+	run("Find discovers earlier task thinking and rendered snapshot text, but not raw evidence", async () => {
 		const generation = 78;
 		const agent = "EarlierSnapshotWorker";
 		const label = "Engineering notes";
 		const url = "https://example.test/retained-snapshot-destination";
 		const markdown = `R&amp;D updates [${label}](${url})`;
 		const entry = { id: "snapshot:0", kind: "snapshot", done: true, text: markdown, placement: { transcriptIndex: 43, receipt: 1 } };
-		const subagents = [{ type: "subagent_lifecycle", payload: { id: agent, status: "completed", transcriptIndex: 43, transcript: { entries: [entry] } } }];
+		const headline = "Check whether the provider counted the full retry budget";
+		const remainder = "Compare the recorded attempts";
+		const metadata = "hidden-provider-diagnostic";
+		const thinking = { type: "thinking", thinking: [`**${headline}**`, remainder].join("\n"), summary: true, providerNote: metadata };
+		const thought = { id: "message:assistant:earlier-thinking", kind: "message", done: true, placement: { transcriptIndex: 43, receipt: 2 }, message: { role: "assistant", content: [thinking] } };
+		const subagents = [{ type: "subagent_lifecycle", payload: { id: agent, status: "completed", transcriptIndex: 43, transcript: { entries: [entry, thought] } } }];
 		const answerPages = pagedFindReplies(generation, (request, offset) => replyPage(request, offset, offset === 0 ? { subagents } : undefined));
 		const transcript = element(".transcript");
 		const row = `.task-snapshot-card[data-agent-id="${agent}"]`;
+		const thoughtRow = `.sa-entry[data-agent-id="${agent}"][data-entry-id="${thought.id}"]`;
 		const search = element<VscodeTextfield>(".find-input");
 		const status = element(".find-status");
 		const earlier = element<HTMLButtonElement>('.find-bar [title="Render earlier messages so their matches can be shown"]');
@@ -2365,6 +2459,15 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		try {
 			openPagedHistory(generation, historySize - pageSize);
 			check(!transcript.querySelector(row), "The earlier snapshot must start unmounted");
+			check(!transcript.querySelector(thoughtRow), "The earlier task thought must start unmounted");
+			for (const query of [`${headline}...`, metadata]) {
+				await find(query);
+				check(status.textContent === "No matches" && !earlier.checkVisibility() && !transcript.querySelector(thoughtRow), `Find must not offer a phantom task summary match for ${query}`);
+			}
+			for (const query of [headline, remainder]) {
+				await find(query);
+				check(status.textContent === "Matches in earlier messages" && earlier.checkVisibility() && !transcript.querySelector(thoughtRow), `Find must discover the exact task summary text while unmounted: ${query}`);
+			}
 			for (const excluded of [url, "R&amp;D", `[${label}]`, `updates ${label}`]) {
 				await find(excluded);
 				check(status.textContent === "No matches" && !earlier.checkVisibility() && !transcript.querySelector(row), `Find offered a phantom earlier snapshot match for ${excluded}`);

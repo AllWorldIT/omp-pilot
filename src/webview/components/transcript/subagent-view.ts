@@ -117,7 +117,7 @@ function* assistantParts(entry: SubagentEntry, message: Record<string, unknown>)
 	if (message.display === false || message.customType === "async-result") return;
 	const content = message.content;
 	function segment(index: number, blocks: unknown, last: boolean): AssistantPart {
-		const hasOutput = Array.isArray(blocks) ? blocks.some(block => rec(block)?.type !== "toolCall" && assistantBlockHasOutput(block)) : blocks !== undefined && blocks !== "";
+		const hasOutput = Array.isArray(blocks) ? blocks.some(block => rec(block)?.type !== "toolCall" && assistantBlockHasOutput(block, true)) : blocks !== undefined && blocks !== "";
 		const stopped = last && (message.stopReason === "error" || message.stopReason === "aborted");
 		if (!hasOutput && !stopped && (index !== 0 || !entry.priorOutputs?.length && !entry.priorDiagnostics?.length)) return { index, last };
 		const data = index === 0 ? message : { role: "assistant", phase: message.phase, channel: message.channel };
@@ -138,8 +138,8 @@ function* assistantParts(entry: SubagentEntry, message: Record<string, unknown>)
 }
 
 function messageRowText(key: string, entry: SubagentEntry, message: Record<string, unknown>, history = true): string {
-	return [`Task: ${key}`, messageSearchText(message), history && entry.priorOutputs?.length
-		? messageSearchText({ role: "assistant", content: historyBlocks(entry) }) : ""].filter(Boolean).join("\n");
+	return [`Task: ${key}`, messageSearchText(message, true), history && entry.priorOutputs?.length
+		? messageSearchText({ role: "assistant", content: historyBlocks(entry) }, true) : ""].filter(Boolean).join("\n");
 }
 
 function messageVisible(entry: SubagentEntry, message: Record<string, unknown>): boolean {
@@ -393,7 +393,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		for (const block of blocks.children) {
 			if (block.matches(".hidden, [hidden]")) continue;
 			if (block.classList.contains("thinking")) {
-				label ??= block.querySelector<HTMLElement>(":scope > summary > .thinking-label") ?? undefined;
+				label ??= block.querySelector<HTMLElement>(":scope > summary > .thinking-label, :scope > .task-thinking-heading > .task-thinking-title") ?? undefined;
 			} else {
 				if (block.getAttribute("data-kind") !== "text") return;
 				for (const child of block.childNodes) {
@@ -412,7 +412,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 			history = h("details", { class: "message-output-history" }, h("summary", {}, "Earlier received output"), h("div", { class: "output-history-blocks" }));
 			body.append(history);
 		}
-		renderContentInto(history.querySelector<HTMLElement>(".output-history-blocks")!, historyBlocks(entry));
+		renderContentInto(history.querySelector<HTMLElement>(".output-history-blocks")!, historyBlocks(entry), "task-history");
 		let diagnostics = history.querySelector<HTMLDetailsElement>(":scope > .prior-diagnostics");
 		if (!entry.priorDiagnostics?.length) { diagnostics?.remove(); return; }
 		if (!diagnostics) {

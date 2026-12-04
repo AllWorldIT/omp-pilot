@@ -17,6 +17,7 @@ import { messageTime } from "../../time";
 import { outputBlock, renderMarkdownInto, renderText, updateEvidence, updateBlockEvidence, renderContentInto } from "./content-blocks";
 import { assistantFailureText, contentText, setStatusPill, thinkingSummaryLines, updateOwnedText, usageCost } from "./received-text";
 import { contextDivider } from "./transcript-viewport";
+import { renderTaskThinkingSummary } from "./task-thinking";
 
 export function authoredPrompt(m: Record<string, unknown>): string | undefined {
 	if (m.role !== "user" || m.attribution === "agent" || parentIrcRecord(m)) return;
@@ -443,12 +444,15 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 				updateBlockEvidence(child, b, ["type", "text", "phase", "channel"]);
 			} else if (kind === "thinking") {
 				const text = str(b.thinking);
+				const taskOwnedSummary = !!toolPrefix && b.summary === true;
 				const retainedSummary = !live && !toolPrefix && b.summary === true;
-				if (child && child.localName !== (retainedSummary ? "div" : "details")) {
-					child.remove();
-					child = undefined;
-				}
-				if (retainedSummary) {
+				if (taskOwnedSummary) {
+					const summary = renderTaskThinkingSummary(child, b);
+					if (!child) host.insertBefore(summary, host.children[i] ?? null);
+					else if (summary !== child) child.replaceWith(summary);
+					child = summary;
+				} else if (retainedSummary) {
+					if (child && child.localName !== "div") { child.remove(); child = undefined; }
 					if (!child) {
 						child = h("div", { class: "thinking", "data-kind": kind },
 							h("div", { class: "thinking-summary-heading" }, cardIcon("thought"), h("span", { class: "thinking-summary-title" }, "Thinking summary")),
@@ -465,6 +469,7 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 					}
 					updateBlockEvidence(child, b, ["type", "thinking", "summary"]);
 				} else {
+					if (child && (child.localName !== "details" || child.classList.contains("task-thinking-summary"))) { child.remove(); child = undefined; }
 					if (!child) {
 						child = h("details", { class: "thinking", "data-kind": kind }, h("summary", {}, cardIcon("thought"), h("span", { class: "thinking-label" })), h("div", { class: "md" }));
 						host.insertBefore(child, host.children[i] ?? null);
@@ -479,7 +484,7 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 					}
 					updateBlockEvidence(child, b, ["type", "thinking"]);
 				}
-				child.classList.toggle("hidden", retainedSummary ? !text.trim() : !text);
+				if (!taskOwnedSummary) child.classList.toggle("hidden", retainedSummary ? !text.trim() : !text);
 			} else if (kind === "toolCall") {
 				const mounted = mountAssistantCall(`${toolPrefix}${str(b.id)}`, host, child ?? null);
 				if (child && child !== mounted) { unmountWithin(child); child.remove(); }
@@ -551,7 +556,7 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 		if (!text.trim() && m.content === undefined) return null;
 		const label = role === "compactionSummary" ? "Context compacted" : role === "branchSummary" ? "Branch summary" : str(m.customType) || role || "note";
 		const body = h("div", { class: "md" });
-		if (Array.isArray(m.content)) renderContentInto(body, m.content, true);
+		if (Array.isArray(m.content)) renderContentInto(body, m.content, "markdown");
 		else renderMarkdownInto(body, text);
 		const identity = role === "compactionSummary" || role === "branchSummary" ? "archive" : "inbox";
 		const card = h("details", { class: "note" }, h("summary", {}, cardIcon(identity), label), body);

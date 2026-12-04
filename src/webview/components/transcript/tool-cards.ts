@@ -888,7 +888,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			: card.name === "wait" ? withoutEmptyWaitText(content) : content;
 		const contentProjected = displayedContent !== content;
 		output.classList.toggle("hidden", equivalent || canonicalWait);
-		renderContentInto(output, !showOriginal || equivalent || canonicalWait ? undefined : displayedContent, card.name === "task", card.status === "error");
+		renderContentInto(output, !showOriginal || equivalent || canonicalWait ? undefined : displayedContent, card.name === "task" ? "markdown" : "text", card.status === "error");
 		if (!originalOutput && content === undefined && (card.status === "done" || card.status === "error") && !output.childElementCount) output.append(h("div", { class: "dim small" }, "(no output received)"));
 		if (originalOutput) originalOutput.classList.toggle("hidden", !showOriginal || content === undefined);
 		const structured = card.body.querySelector<HTMLDetailsElement>(":scope > .tool-structured")!;

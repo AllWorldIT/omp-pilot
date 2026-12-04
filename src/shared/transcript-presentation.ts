@@ -45,6 +45,11 @@ export function assistantPhase(message: unknown): AssistantPhase {
 	return phase ?? "assistant";
 }
 
+/** Use the provider's words as a literal task headline, not an activity label. */
+export function taskThinkingSummaryText(text: string): string {
+	return text.replace(/\*\*(.*?)\*\*/gs, "$1").trim();
+}
+
 // Explicit replay/transport bookkeeping, not a blacklist of unfamiliar result fields.
 const BOOKKEEPING: Record<string, true> = {
 	textSignature: true, thinkingSignature: true, thoughtSignature: true, signature: true, encrypted_content: true, encryptedContent: true,

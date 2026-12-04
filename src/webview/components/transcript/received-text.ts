@@ -1,6 +1,7 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
+import { taskThinkingSummaryText } from "../../../shared/transcript-presentation";
 import { rec, str } from "../../dom";
 
 export function receivedDataText(data: unknown): string {
@@ -25,7 +26,12 @@ export function assistantFailureText(message: Record<string, unknown>): string {
 	return retry ? `${retry}: ${reason}` : reason;
 }
 
-/** Project summary text as literal labels without changing the received text. */
+/** Keep the literal task headline and remaining lines consistent with retained Find text. */
+export function taskThinkingSummaryLines(text: string): string[] {
+	return taskThinkingSummaryText(text).split(/\r\n?|\n/).map(line => line.trim()).filter(Boolean);
+}
+
+/** Project root-owned retained summaries without changing their existing label convention. */
 export function thinkingSummaryLines(text: string): string[] {
 	const lines: string[] = [];
 	for (const line of text.replace(/\*\*(.*?)\*\*/gs, "$1").split(/\r\n?|\n/)) {

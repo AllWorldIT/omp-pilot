@@ -104,6 +104,14 @@ describe("OMP Pilot — Native menus", () => {
 		await workbench.pickByPlaceholder("omp: search every omp command", label);
 	}
 
+	async function chooseCenterCommandFromSessions(label: string): Promise<void> {
+		await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
+		await workbench.waitForNativeListSettled('.customview-tree [role="tree"][aria-label="Sessions"]');
+		await workbench.useNativeControl(sessionOverflow);
+		await workbench.chooseNativeMenu("Command Center");
+		await workbench.pickByPlaceholder("omp: search every omp command", label);
+	}
+
 	before(async () => {
 		const configuration = vscode.workspace.getConfiguration();
 		for (const [key, value] of settings) {
@@ -196,11 +204,7 @@ describe("OMP Pilot — Native menus", () => {
 		await showSessions();
 		await workbench.waitForNativeControl(sessionLabels, "Other folders", false);
 
-		await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
-		await workbench.waitForNativeListSettled('.customview-tree [role="tree"][aria-label="Sessions"]');
-		await workbench.useNativeControl(sessionOverflow);
-		await workbench.chooseNativeMenu("Command Center");
-		await workbench.pickByPlaceholder("omp: search every omp command", "Show All Sessions");
+		await chooseCenterCommandFromSessions("Show All Sessions");
 		await workbench.useNativeControl(sessionLabels, "Other folders");
 		await workbench.waitForNativeControl(sessionLabels, comparison);
 
@@ -1269,7 +1273,7 @@ describe("OMP Pilot — Native menus", () => {
 		checkHostUpgrade(() => chooseCommand("Upgrade All Session Hosts"), true));
 
 	it("upgrades an outdated idle host from Command Center", () =>
-		checkHostUpgrade(() => chooseCenterCommand("Upgrade All Session Hosts")));
+		checkHostUpgrade(() => chooseCenterCommandFromSessions("Upgrade All Session Hosts")));
 
 	it("starts from the Sessions toolbar, reopens from the status bar, and stops and resumes from the row menu", async () => {
 		const previous = new Set(sessionIds());

@@ -2,7 +2,7 @@
 	"name": "omp-pilot",
 	"displayName": "OMP Pilot",
 	"description": "Run Oh-My-Pi in VS Code. Chat with your agent, queue tasks, and review diffs. Sessions keep running when you close the editor.",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"publisher": "AllWorldIT",
 	"license": "MIT",
 	"author": "Nigel Kukard <nkukard@LBSD.net>",
@@ -13,11 +13,18 @@
 	},
 	"icon": "media/icon.png",
 	"qna": false,
-	"preview": true,
+	"preview": false,
 	"keywords": [
-		"omp",
-		"oh-my-pi",
 		"agent",
+		"agentic",
+		"ai",
+		"chat",
+		"coding agent",
+		"coding assistant",
+		"coding",
+		"oh-my-pi",
+		"omp",
+		"pi",
 		"sessions",
 		"tasks"
 	],
@@ -41,7 +48,7 @@
 	"categories": [
 		"AI",
 		"Chat",
-		"Other"
+		"Programming Languages"
 	],
 	"main": "./out/extension.js",
 	"activationEvents": [

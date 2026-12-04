@@ -3,8 +3,8 @@
 
 import { sameReceived } from "../../../shared/tool-result";
 import { readableFields } from "../../../shared/transcript-presentation";
-import { cardIcon, copyButton, h, str } from "../../dom";
-import { taskThinkingSummaryLines, updateOwnedText } from "./received-text";
+import { copyButton, h, str } from "../../dom";
+import { retainedThinkingSummaryLines, updateOwnedText } from "./received-text";
 
 interface RawEvidence {
 	value: Record<string, unknown>;
@@ -13,14 +13,15 @@ interface RawEvidence {
 	copy: HTMLElement;
 }
 
-interface TaskThinkingView {
+interface ThinkingSummaryView {
 	source: string;
 	lines: string[];
 	open?: boolean;
+	hintDuration?: string;
 	evidence?: RawEvidence;
 }
 
-const views = new WeakMap<HTMLElement, TaskThinkingView>();
+const views = new WeakMap<HTMLElement, ThinkingSummaryView>();
 const blockFields = ["type", "thinking", "summary"] as const;
 const opaqueEvidenceKey = /^(?:(?:text|thinking|thought)?signature|encrypted_?content)$/i;
 
@@ -34,22 +35,22 @@ function paintEvidence(evidence: RawEvidence | undefined): void {
 	if (evidence.body.textContent !== text) evidence.body.textContent = text;
 }
 
-function updateMetadata(details: HTMLDetailsElement, view: TaskThinkingView, duration: string | undefined, extra: Record<string, unknown> | undefined): void {
-	let metadata = details.querySelector<HTMLElement>(":scope > .task-thinking-metadata");
+function updateMetadata(details: HTMLDetailsElement, view: ThinkingSummaryView, duration: string | undefined, extra: Record<string, unknown> | undefined): void {
+	let metadata = details.querySelector<HTMLElement>(":scope > .thinking-summary-metadata");
 	if (duration === undefined && !extra) {
 		metadata?.remove();
 		view.evidence = undefined;
 		return;
 	}
 	if (!metadata) {
-		metadata = h("div", { class: "task-thinking-metadata" });
+		metadata = h("div", { class: "thinking-summary-metadata" });
 		details.append(metadata);
 	}
-	let fact = metadata.querySelector<HTMLElement>(".task-thinking-duration");
+	let fact = metadata.querySelector<HTMLElement>(".thinking-summary-duration");
 	if (duration === undefined) fact?.remove();
-	else if (fact) updateOwnedText(fact.querySelector<HTMLElement>(".task-thinking-fact-value")!, duration);
+	else if (fact) updateOwnedText(fact.querySelector<HTMLElement>(".thinking-summary-fact-value")!, duration);
 	else {
-		fact = h("div", { class: "task-thinking-duration" }, h("span", { class: "task-thinking-fact-label" }, "Duration"), " ", h("span", { class: "task-thinking-fact-value" }, duration));
+		fact = h("div", { class: "thinking-summary-duration" }, "Duration ", h("span", { class: "thinking-summary-fact-value" }, duration));
 		metadata.prepend(fact);
 	}
 	const evidence = view.evidence;
@@ -78,13 +79,13 @@ function updateSearchableText(element: HTMLElement, value: string): void {
 }
 
 function updateLines(root: HTMLElement, heading: HTMLElement, lines: string[], previous: string[]): void {
-	updateSearchableText(heading.querySelector<HTMLElement>(".task-thinking-title")!, lines[0]);
+	updateSearchableText(heading.querySelector<HTMLElement>(".thinking-summary-headline")!, lines[0]);
 	let next = heading.nextElementSibling as HTMLElement | null;
 	for (let i = 1; i < lines.length; i++) {
 		if (i < previous.length) {
 			if (lines[i] !== previous[i]) updateSearchableText(next!, lines[i]);
 			next = next!.nextElementSibling as HTMLElement | null;
-		} else root.insertBefore(h("div", { class: "task-thinking-line" }, lines[i]), next);
+		} else root.insertBefore(h("div", { class: "thinking-summary-line" }, lines[i]), next);
 	}
 	for (let i = lines.length; i < previous.length; i++) {
 		const stale = next!;
@@ -94,17 +95,17 @@ function updateLines(root: HTMLElement, heading: HTMLElement, lines: string[], p
 }
 
 /** Project an explicitly marked thinking block; never infer a summary from ordinary thoughts. */
-export function renderTaskThinkingSummary(current: HTMLElement | undefined, block: Record<string, unknown>): HTMLElement {
+export function renderThinkingSummary(current: HTMLElement | undefined, block: Record<string, unknown>): HTMLElement {
 	const previous = current && views.get(current);
 	const view = previous ?? { source: "", lines: [] };
 	const source = str(block.thinking);
-	const lines = view.source === source ? view.lines : taskThinkingSummaryLines(source);
+	const lines = view.source === source ? view.lines : retainedThinkingSummaryLines(source);
 	let root = current;
 	if (!lines.length) {
 		// Reserve only the block's position, so a later headline does not replace its neighbor.
 		if (!previous || !root?.hidden) {
 			if (root instanceof HTMLDetailsElement) view.open = root.open;
-			root = h("span", { class: "task-thinking-slot", "data-kind": "thinking", hidden: true });
+			root = h("span", { "data-kind": "thinking", hidden: true });
 			views.set(root, view);
 		}
 		view.source = source;
@@ -118,14 +119,14 @@ export function renderTaskThinkingSummary(current: HTMLElement | undefined, bloc
 	if (duration !== undefined) delete fields.duration;
 	for (const key of Object.keys(fields)) if (opaqueEvidenceKey.test(key)) delete fields[key];
 	const extra = Object.keys(fields).length ? fields : undefined;
-	const disclose = lines.length > 1 || duration !== undefined || extra !== undefined;
+	const disclose = lines.length > 1 || extra !== undefined;
 	if (!previous || !root || root.hidden || (root instanceof HTMLDetailsElement) !== disclose) {
 		const oldHeading = previous && root?.firstElementChild;
-		if (root instanceof HTMLDetailsElement) view.open = root.open;
-		const heading = h(disclose ? "summary" : "div", { class: "task-thinking-heading" });
+		if (previous && root instanceof HTMLDetailsElement) view.open = root.open;
+		const heading = h(disclose ? "summary" : "div", { class: "thinking-summary-heading" });
 		if (oldHeading) heading.append(...oldHeading.childNodes);
-		else heading.append(cardIcon("thought", "neutral", "Thinking summary"), h("span", { class: "task-thinking-title" }));
-		root = h(disclose ? "details" : "div", { class: "thinking task-thinking-summary", "data-kind": "thinking" }, heading);
+		else heading.append(h("span", { class: "thinking-summary-prefix" }, "Thinking · "), h("span", { class: "thinking-summary-headline" }));
+		root = h(disclose ? "details" : "div", { class: "thinking thinking-summary", "data-kind": "thinking" }, heading);
 		views.set(root, view);
 		view.evidence = undefined;
 		if (root instanceof HTMLDetailsElement) {
@@ -135,6 +136,18 @@ export function renderTaskThinkingSummary(current: HTMLElement | undefined, bloc
 		}
 		updateLines(root, heading, lines, []);
 	} else if (view.lines !== lines) updateLines(root, root.firstElementChild as HTMLElement, lines, view.lines);
+	const hintDuration = disclose ? undefined : duration;
+	if (root !== current || hintDuration !== view.hintDuration) {
+		const heading = root.firstElementChild as HTMLElement;
+		if (hintDuration !== undefined) {
+			heading.title = `Reported duration: ${hintDuration}`;
+			heading.tabIndex = 0;
+		} else {
+			heading.removeAttribute("title");
+			heading.removeAttribute("tabindex");
+		}
+		view.hintDuration = hintDuration;
+	}
 	view.source = source;
 	view.lines = lines;
 	if (root instanceof HTMLDetailsElement) updateMetadata(root, view, duration, extra);

@@ -228,6 +228,10 @@ from the busy composer it requests interruption. Output and unfinished **Todos**
 remain while OMP Pilot waits for the outcome. Acknowledgement is not proof that work
 stopped.
 
+While the main conversation is working, the purple **Working** activity shows
+any provider summary lines for that conversation with spinners and trailing
+dots. It does not use the transcript’s **Thinking ·** label.
+
 When OMP schedules a retry for the same failed attempt, the transcript shows
 one amber notice such as **Retrying (1/10) in 30s: HTTP 429: Rate limit exceeded**,
 instead of showing the same error twice. Standalone failures and exhausted
@@ -328,6 +332,8 @@ a page on demand.
 **Find in conversation**, under **Session actions**, checks retained evidence
 beyond the loaded pages, including history on either side of your reading
 position. Use **OMP Pilot: Search Session History…** to search across sessions.
+For provider thinking summaries, Find matches the provider’s text, not the
+**Thinking ·** label or details such as duration. Task labels remain searchable.
 
 - Expand tool cards to inspect results and status. A provisional preview or
   interrupted partial result is not a final result. **Read** cards show returned
@@ -336,6 +342,11 @@ position. Use **OMP Pilot: Search Session History…** to search across sessions
   **Complete arguments** and **Raw result evidence** disclosures are off by
   default; see [settings in the reference](reference.md). A summary is not the
   whole artifact; follow an available artifact link for more.
+- A provider summary in retained chat or task output starts with
+  **Thinking ·** and the provider’s first nonblank line. The heading wraps in a
+  narrow panel. A chevron opens any additional lines or readable details. If
+  there’s nothing to expand, only a heading with a reported duration receives
+  `Tab` focus. Focus or hover over that heading to see the exact reported value.
 - A background bash or eval job can keep updating the original tool card after
   the invocation itself has settled. **Earlier received output** shows distinct
   prior results when retained. A completed subagent is also not proof that each

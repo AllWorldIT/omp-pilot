@@ -898,6 +898,9 @@ describe("OMP Pilot — local desktop extension host", () => {
 					child({ type: "message_end", messageId: "thinking-only", message: { role: "assistant", content: [
 						{ type: "thinking", thinking: "Checking task attribution" },
 					] } }),
+					child({ type: "message_end", messageId: "provider-thinking", message: { role: "assistant", content: [
+						{ type: "thinking", summary: true, thinking: "Checking the output.", duration: 0 },
+					] } }),
 					child({ type: "tool_execution_start", toolCallId: "desktop-child-tool", toolName: "bash", args: { command: "echo verified" } }),
 					{ type: "subagent_progress", payload: { assignment, progress: { id: assigned, status: "completed" } } },
 				] } });
@@ -909,7 +912,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				] } });
 				await workbench.waitForDesktopTaskAssignment(assigned, assignment, "prompt");
 				await workbench.waitForInlineDesktopTask(worker, "running");
-				await workbench.waitForStaticThinkingSummary();
+				await workbench.waitForRetainedThinkingSummaries();
 				await workbench.checkAdvisorCards(worker);
 				await workbench.checkBackgroundOutputCard();
 				client.send({ t: "rpc", cmd: { id: "desktop-task-sibling", type: "test_emit", subagents: [activeWorker, sibling], frames: [
@@ -947,7 +950,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				client.send({ t: "rpc", cmd: { id: "stop-live-transcript-tail", type: "abort" } });
 				await waitFor("session idle after the desktop live tool was aborted", () => readMeta(summarySession)?.status === "idle");
 			}
-			await workbench.waitForStaticThinkingSummary();
+			await workbench.waitForRetainedThinkingSummaries();
 			await workbench.checkFollowThroughRowGrowth();
 			const tab = await waitFor("active summary chat tab", () => {
 				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
@@ -955,7 +958,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			});
 			assert.ok(await vscode.window.tabGroups.close(tab));
 			await vscode.commands.executeCommand("ompPilot.openSession", summarySession);
-			await workbench.waitForStaticThinkingSummary();
+			await workbench.waitForRetainedThinkingSummaries();
 			await workbench.checkBackgroundOutputCard();
 		} finally {
 			workbench?.close();

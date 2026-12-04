@@ -11,7 +11,7 @@ import type { VscodeButton } from "../../controls";
 import { highlight, languageFor } from "../../highlight";
 import { linkify, wrapTextLinks } from "../../links";
 import { receivedDataText, updateOwnedText } from "./received-text";
-import { renderTaskThinkingSummary } from "./task-thinking";
+import { renderThinkingSummary } from "./thinking-summary";
 
 const md = new Marked({ gfm: true, breaks: false });
 md.use({
@@ -212,7 +212,7 @@ export function renderContentInto(host: HTMLElement, content: unknown, mode: "te
 		const kind = str(block?.type) || "structured";
 		let child = host.children[index] as HTMLElement | undefined;
 		if (mode === "task-history" && kind === "thinking" && block?.summary === true) {
-			const summary = renderTaskThinkingSummary(child, block);
+			const summary = renderThinkingSummary(child, block);
 			if (!child) host.append(summary);
 			else if (summary !== child) child.replaceWith(summary);
 			return;

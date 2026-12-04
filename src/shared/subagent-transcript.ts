@@ -4,7 +4,7 @@
 import { assistantStreamAttempt, toolPreviewStream } from "./assistant-stream";
 import { ircEventMessage, ircMessageKey } from "./irc";
 import { mergeToolResult, receivedKey, sameReceived, type DiagnosticHistory } from "./tool-result";
-import { taskThinkingSummaryText } from "./transcript-presentation";
+import { thinkingSummaryText } from "./transcript-presentation";
 
 type Data = Record<string, unknown>;
 
@@ -171,7 +171,7 @@ export function assistantBlockHasOutput(raw: unknown, taskOwned = false): boolea
 	const block = record(raw);
 	if (block?.type === "redactedThinking" || block?.type === "fallback") return false;
 	if (block?.type === "thinking") return typeof block.thinking === "string"
-		&& (taskOwned && block.summary === true ? taskThinkingSummaryText(block.thinking) : block.thinking).length > 0;
+		&& (taskOwned && block.summary === true ? thinkingSummaryText(block.thinking) : block.thinking).length > 0;
 	if (block?.type === "text") return typeof block.text === "string" && block.text.length > 0;
 	return true;
 }

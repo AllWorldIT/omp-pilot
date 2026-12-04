@@ -15,9 +15,9 @@ import { cardIcon, copyButton, h, icon, post, rec, setCardIconState, str } from 
 import { linkify } from "../../links";
 import { messageTime } from "../../time";
 import { outputBlock, renderMarkdownInto, renderText, updateEvidence, updateBlockEvidence, renderContentInto } from "./content-blocks";
-import { assistantFailureText, contentText, setStatusPill, thinkingSummaryLines, updateOwnedText, usageCost } from "./received-text";
+import { assistantFailureText, contentText, setStatusPill, updateOwnedText, usageCost } from "./received-text";
 import { contextDivider } from "./transcript-viewport";
-import { renderTaskThinkingSummary } from "./task-thinking";
+import { renderThinkingSummary } from "./thinking-summary";
 
 export function authoredPrompt(m: Record<string, unknown>): string | undefined {
 	if (m.role !== "user" || m.attribution === "agent" || parentIrcRecord(m)) return;
@@ -443,33 +443,14 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 				}
 				updateBlockEvidence(child, b, ["type", "text", "phase", "channel"]);
 			} else if (kind === "thinking") {
-				const text = str(b.thinking);
-				const taskOwnedSummary = !!toolPrefix && b.summary === true;
-				const retainedSummary = !live && !toolPrefix && b.summary === true;
-				if (taskOwnedSummary) {
-					const summary = renderTaskThinkingSummary(child, b);
+				if (b.summary === true && (!live || !!toolPrefix)) {
+					const summary = renderThinkingSummary(child, b);
 					if (!child) host.insertBefore(summary, host.children[i] ?? null);
 					else if (summary !== child) child.replaceWith(summary);
 					child = summary;
-				} else if (retainedSummary) {
-					if (child && child.localName !== "div") { child.remove(); child = undefined; }
-					if (!child) {
-						child = h("div", { class: "thinking", "data-kind": kind },
-							h("div", { class: "thinking-summary-heading" }, cardIcon("thought"), h("span", { class: "thinking-summary-title" }, "Thinking summary")),
-							h("div", { class: "thinking-summary-lines" }));
-						host.insertBefore(child, host.children[i] ?? null);
-					}
-					if (child.dataset.src !== text) {
-						child.dataset.src = text;
-						const lines = thinkingSummaryLines(text);
-						const summaryLines = child.querySelector(".thinking-summary-lines")!;
-						summaryLines.replaceChildren();
-						if (!lines.length && text.trim()) lines.push(text.trim());
-						for (const line of lines) summaryLines.append(h("span", { class: "thinking-summary-line" }, line));
-					}
-					updateBlockEvidence(child, b, ["type", "thinking", "summary"]);
 				} else {
-					if (child && (child.localName !== "details" || child.classList.contains("task-thinking-summary"))) { child.remove(); child = undefined; }
+					const text = str(b.thinking);
+					if (child && (child.localName !== "details" || child.classList.contains("thinking-summary"))) { child.remove(); child = undefined; }
 					if (!child) {
 						child = h("details", { class: "thinking", "data-kind": kind }, h("summary", {}, cardIcon("thought"), h("span", { class: "thinking-label" })), h("div", { class: "md" }));
 						host.insertBefore(child, host.children[i] ?? null);
@@ -483,8 +464,8 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 						renderMarkdownInto(body, text);
 					}
 					updateBlockEvidence(child, b, ["type", "thinking"]);
+					child.classList.toggle("hidden", !text);
 				}
-				if (!taskOwnedSummary) child.classList.toggle("hidden", retainedSummary ? !text.trim() : !text);
 			} else if (kind === "toolCall") {
 				const mounted = mountAssistantCall(`${toolPrefix}${str(b.id)}`, host, child ?? null);
 				if (child && child !== mounted) { unmountWithin(child); child.remove(); }

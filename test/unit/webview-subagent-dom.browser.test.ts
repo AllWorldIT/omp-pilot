@@ -295,43 +295,33 @@ async function browserAssertions(): Promise<void> {
 		const diagnostic = `${workerRows}[data-entry-id="message:assistant:badge-diagnostic"]`;
 		check(element(`${diagnostic} > .sa-entry-label > .task-name-pill`).checkVisibility() && element(`${diagnostic} .msg-error`).checkVisibility(), "Diagnostic-only rows keep their task badge in the header");
 
-		const summaryBlock = { type: "thinking", thinking: "**Fixing retry wrappers**", summary: true, duration: 1 };
+		const summaryBlock = { type: "thinking", thinking: "**Fixing retry wrappers.**", summary: true, duration: 0 };
 		event(assistantFrame("SecondWorker", "message_start", [summaryBlock], "duration-summary"));
 		const compactRow = element('.sa-entry[data-agent-id="SecondWorker"][data-entry-id="message:assistant:duration-summary"]');
-		const compactHeading = compactRow.querySelector<HTMLElement>(".task-thinking-heading");
-		check(compactHeading, "Missing compact task summary heading");
-		const compactTitle = compactHeading.querySelector(".task-thinking-title");
-		check(compactTitle?.checkVisibility() && compactTitle.textContent === "Fixing retry wrappers", "Provider summary must show its cleaned headline on arrival");
-		check(compactHeading.querySelector('[data-icon="thought"]')?.checkVisibility(), "The compact headline must retain the visible thought glyph");
-		check(!compactHeading.innerText.includes("Thinking") && compactHeading.innerText.includes("Task: SecondWorker") && compactRow.innerText.split("Task: SecondWorker").length === 2, "Thinking-only summary must show its task once and omit the generic label");
-		const controls = [...compactRow.querySelectorAll<HTMLElement>("summary, button, vscode-button, [role=button]")].filter(control => control.checkVisibility());
-		check(controls.length === 1 && !compactRow.innerText.includes("Duration"), "Duration-only summary must show one disclosure and no collapsed evidence or copy control");
-		const compactControl = controls[0]!;
-		const disclosure = compactControl.closest("details");
-		check(disclosure, "Summary has no working disclosure");
-		const opened = Promise.withResolvers<void>();
-		disclosure.addEventListener("toggle", () => opened.resolve(), { once: true });
-		compactControl.click();
-		await opened.promise;
-		flush();
-		const facts = compactRow.querySelector<HTMLElement>(".task-thinking-metadata");
-		check(facts?.checkVisibility() && /^Duration:?\s*1$/.test(facts.innerText.trim()), "The expanded summary must show the exact duration without invented units");
-		check(!compactRow.querySelector("pre") && !compactRow.innerText.includes("Additional block evidence") && compactRow.innerText.split("Fixing retry wrappers").length === 2, "Duration must not create raw block JSON or repeat the headline");
+		const compactCard = compactRow.querySelector<HTMLElement>("div.thinking-summary");
+		const compactHeading = compactCard?.querySelector<HTMLElement>(":scope > div.thinking-summary-heading");
+		check(compactHeading && compactHeading.checkVisibility() && compactHeading.textContent?.startsWith("Thinking · Fixing retry wrappers.") && compactHeading.querySelector(".task-name-pill")?.textContent === "Task: SecondWorker", "A live task summary must show the provider text with one prefix and its task badge");
+		check(compactRow.querySelectorAll(".task-name-pill").length === 1 && !compactRow.querySelector("details, summary, button, vscode-button, [role=button], .card-icon"), "Duration alone must not create a disclosure, copy control, or decorative icon");
+		check(compactHeading.tabIndex === 0 && compactHeading.title === "Reported duration: 0", "A static zero duration must be reachable by keyboard with its exact reported value");
+		check(getComputedStyle(compactHeading, "::before").content === "none" && getComputedStyle(compactHeading, "::after").content === "none", "The unfocused static heading must have neither a chevron nor an inline hint");
+		compactHeading.focus();
+		check(compactHeading.matches(":focus-visible") && getComputedStyle(compactHeading, "::after").content.includes("Reported duration: 0"), "Keyboard focus must expose the exact inline duration hint");
+		compactHeading.blur();
 
 		event({ type: "message_end", messageId: "root-provider-summary", message: { role: "assistant", content: [summaryBlock] } });
-		const rootSummary = element(".transcript > .msg.assistant:not(.sa-entry) .thinking-summary-heading");
-		const rootSummaryLine = rootSummary.parentElement?.querySelector(".thinking-summary-line");
-		check(rootSummary.innerText === "Thinking summary" && rootSummaryLine?.textContent === "Fixing retry wrappers...", "The same provider summary must keep the existing retained root layout and label");
+		const rootSummary = element(".transcript > .msg.assistant:not(.sa-entry) div.thinking-summary > div.thinking-summary-heading");
+		check(rootSummary.textContent === "Thinking · Fixing retry wrappers." && rootSummary.title === compactHeading.title && rootSummary.tabIndex === 0, "Retained root duration-only reasoning must use the same static treatment");
 
 		const plainSummary = { type: "thinking", thinking: "**No extra details.**", summary: true, signature: "ignored-opaque-signature" };
 		event(assistantFrame("SecondWorker", "message_start", [plainSummary], "plain-summary"));
 		const plainRow = element('.sa-entry[data-agent-id="SecondWorker"][data-entry-id="message:assistant:plain-summary"]');
-		check(plainRow.querySelector<HTMLElement>(".task-thinking-title")?.innerText === "No extra details.", "A plain summary keeps its literal punctuation");
-		check(!plainRow.querySelector("details, summary, button, vscode-button, [role=button]") && !plainRow.textContent?.includes("ignored-opaque-signature"), "Opaque-only metadata must not create a disclosure");
+		const plainHeading = plainRow.querySelector<HTMLElement>("div.thinking-summary-heading");
+		check(plainHeading?.querySelector(".thinking-summary-headline")?.textContent === "No extra details." && plainHeading.tabIndex === -1 && !plainHeading.hasAttribute("tabindex") && !plainHeading.hasAttribute("title"), "A plain summary preserves punctuation without creating an unnecessary tab stop or hint");
+		check(!plainRow.querySelector("details, summary, button, vscode-button, [role=button], .card-icon") && !plainRow.textContent?.includes("ignored-opaque-signature"), "Opaque-only metadata must not create a disclosure or decorate the static row");
 		for (const duration of [-1, "1"]) {
 			event(assistantFrame("SecondWorker", "message_update", [{ ...plainSummary, duration }], "plain-summary"));
 			const detail = plainRow.querySelector<HTMLDetailsElement>("details");
-			check(detail && !plainRow.querySelector(".task-thinking-duration"), "Unexpected duration values are provider data, not elapsed time");
+			check(detail && !plainRow.querySelector(".thinking-summary-duration"), "Unexpected duration values are provider data, not elapsed time");
 			if (!detail.open) {
 				const toggled = Promise.withResolvers<void>();
 				detail.addEventListener("toggle", () => toggled.resolve(), { once: true });
@@ -340,10 +330,13 @@ async function browserAssertions(): Promise<void> {
 			}
 			check(JSON.parse(detail.querySelector("pre")!.textContent!).duration === duration, "Preserve the supplied provider value and its type");
 		}
-		event(assistantFrame("SecondWorker", "message_update", [{ ...plainSummary, providerNote: "Provider note without extra summary lines" }], "plain-summary"));
-		check(plainRow.querySelector("summary")?.checkVisibility(), "Readable provider evidence alone must make the task summary expandable");
+		const providerNote = "Provider note without extra summary lines";
+		event(assistantFrame("SecondWorker", "message_update", [{ ...plainSummary, providerNote }], "plain-summary"));
+		const fieldsOnly = plainRow.querySelector<HTMLDetailsElement>("details.thinking-summary");
+		const fields = fieldsOnly?.querySelector(".thinking-summary-metadata");
+		check(fieldsOnly?.open && fields?.checkVisibility() && fields.textContent?.includes(providerNote) && !fieldsOnly.querySelector(".thinking-summary-line"), "Readable provider fields alone must keep the existing disclosure open without manufacturing a body line");
 		event(assistantFrame("SecondWorker", "message_end", [plainSummary, { type: "text", text: "Final reply" }], "plain-summary"));
-		check(plainRow.querySelector<HTMLElement>(".task-thinking-title")?.innerText === "No extra details." && !plainRow.querySelector<HTMLElement>(".task-thinking-heading")?.innerText.includes("Task: SecondWorker") && plainRow.innerText.includes("Final reply") && plainRow.innerText.split("Task: SecondWorker").length === 2, "A mixed summary and reply must keep the headline and move the single task label out of it");
+		check(plainRow.querySelector<HTMLElement>(".thinking-summary-heading")?.textContent === "Thinking · No extra details." && plainRow.innerText.includes("Final reply") && plainRow.innerText.split("Task: SecondWorker").length === 2, "A mixed summary and reply must keep the prefixed headline and move the single task label out of it");
 		check(!plainRow.querySelector("summary"), "With the metadata removed, the task summary must lose the disclosure again");
 
 		const coldReplay = { ...reset, conversationId: "cold-task-replay", subagents: [

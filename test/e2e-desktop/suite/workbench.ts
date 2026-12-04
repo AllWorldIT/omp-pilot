@@ -885,6 +885,7 @@ export class Workbench {
 			const pills = {};
 			const results = [];
 			let launchBox, launchState, toolBox, toolFrame;
+			let providerSummary;
 			let outputFailure = 'missing result row';
 			let themedColor = getComputedStyle(transcript).color;
 			const recordPill = (kind, pill, layoutFailure) => {
@@ -924,6 +925,17 @@ export class Workbench {
 					const open = heading?.parentElement.open;
 					const placed = pillCount === 1 && !open && label && badge && badge.left >= label.right && badge.top < label.bottom && badge.bottom > label.top;
 					recordPill('thinking', pill, placed ? undefined : { pillCount, open, label, badge });
+				}
+				if (row.dataset.entryId === 'message:assistant:provider-thinking') {
+					const heading = row.querySelector('div.thinking-summary > div.thinking-summary-heading');
+					const prefix = heading?.querySelector('.thinking-summary-prefix');
+					const headline = heading?.querySelector('.thinking-summary-headline');
+					const pill = heading?.querySelector('.task-name-pill');
+					providerSummary = heading?.checkVisibility() && headline?.checkVisibility() && pill?.checkVisibility()
+						&& prefix?.textContent === 'Thinking · ' && headline.textContent === 'Checking the output.'
+						&& pillCount === 1 && pill.textContent === 'Task: ' + id
+						&& heading.title === 'Reported duration: 0' && heading.tabIndex === 0
+						&& !row.querySelector('details, summary, .card-icon');
 				}
 				const advisor = row.querySelector('.advisor-card > summary');
 				if (advisor) recordPill('advisor', advisor.querySelector('.task-name-pill'));
@@ -966,6 +978,7 @@ export class Workbench {
 			if (order.join(',') !== 'message,notice,tool') failures.order = order;
 			if (!launchBox) failures.launch = launchState ?? 'missing';
 			if (!toolBox) failures.tool = 'missing';
+			if (!providerSummary) failures.providerSummary = 'missing prefixed static task summary with its inline badge and zero-duration hint';
 			if (launchBox && toolBox && (Math.abs(launchBox.left - toolBox.left) >= 1 || Math.abs(launchBox.right - toolBox.right) >= 1)) {
 				failures.cardAlignment = { launch: [launchBox.left, launchBox.right], tool: [toolBox.left, toolBox.right] };
 			}
@@ -1018,7 +1031,7 @@ export class Workbench {
 			});
 			const sibling = ${JSON.stringify(siblingDescription ?? null)};
 			const matches = !preview.checkVisibility() && !summary.querySelector('.active-task-timers') && tasks.length === ${expectedRows}
-				&& (!${running} || hasTask(id, 'Check desktop task rows', 'Checking task attribution'))
+				&& (!${running} || hasTask(id, 'Check desktop task rows', 'Checking the output.'))
 				&& (!sibling || hasTask(siblingName, sibling));
 			summary.click();
 			return matches;
@@ -1096,23 +1109,31 @@ export class Workbench {
 		`);
 	}
 
-	waitForStaticThinkingSummary(): Promise<void> {
-		return this.waitForTranscriptRows("root Thinking summaries show their formatted lines without disclosures or duplicate Markdown", `
-			const expected = [['Checking the live tool...', 'Comparing its status...'], ['Reading tool output...']];
+	waitForRetainedThinkingSummaries(): Promise<void> {
+		return this.waitForTranscriptRows("retained provider headlines preserve punctuation and disclose only subsequent lines", `
+			const expected = [['Checking the live tool……', 'Comparing its status…'], ['Reading tool output.']];
 			const cards = [];
 			if (!(yield* scan(row => {
-				if (!row.matches('.msg.assistant')) return;
-				for (const card of row.querySelectorAll('div.thinking:has(> .thinking-summary-heading)')) {
-					const heading = card.querySelector(':scope > div.thinking-summary-heading');
-					const title = heading?.querySelector(':scope > .thinking-summary-title');
-					const icon = heading?.querySelector(':scope > .card-icon[data-icon="thought"][data-tone="neutral"]');
-					const lines = [...card.querySelectorAll(':scope > div.thinking-summary-lines > span.thinking-summary-line')];
+				if (!row.matches('.msg.assistant:not(.sa-entry)')) return;
+				for (const card of row.querySelectorAll('.thinking-summary')) {
 					const labels = expected[cards.length];
-					cards.push(title?.checkVisibility() && title.textContent === 'Thinking summary' && icon?.checkVisibility()
-						&& !card.matches('[role=button], [tabindex], [aria-expanded]')
-						&& !card.querySelector('details, summary, button, a, [role=button], [tabindex], [aria-expanded], .md, .task-name-pill')
-						&& lines.length === labels?.length
-						&& lines.every((line, offset) => line.checkVisibility() && line.textContent === labels[offset]));
+					const heading = card.querySelector(':scope > .thinking-summary-heading');
+					const lines = [...card.querySelectorAll('.thinking-summary-line')];
+					let valid = labels && heading?.checkVisibility() && heading.textContent === 'Thinking · ' + labels[0]
+						&& !card.querySelector('.card-icon, .md, .task-name-pill, button, a, [role=button], [tabindex], [aria-expanded]')
+						&& lines.length === labels.length - 1;
+					if (valid && lines.length) {
+						valid = card.matches('details') && !card.open && heading.matches('summary')
+							&& card.querySelectorAll('summary').length === 1 && lines.every(line => !line.checkVisibility());
+						if (valid) {
+							heading.click();
+							valid = card.open && lines.every((line, index) => line.checkVisibility() && line.textContent === labels[index + 1]);
+							heading.click();
+						}
+					} else if (valid) {
+						valid = card.matches('div') && heading.matches('div') && !card.querySelector('summary, details');
+					}
+					cards.push(valid);
 				}
 			}))) return false;
 			return cards.length === expected.length && cards.every(Boolean);

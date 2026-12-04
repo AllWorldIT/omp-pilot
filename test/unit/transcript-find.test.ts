@@ -32,10 +32,10 @@ test("Offscreen message search projects assistant text, thinking summaries and v
 			{ type: "anthropicServerTool", block: { output: "raw provider output" } },
 			{ type: "future", payload: "raw unknown evidence" },
 		],
-	}), ["Visible answer", "Visible summary...", "Visible failure"].join("\n"));
+	}), ["Visible answer", "Visible summary", "Visible failure"].join("\n"));
 });
 
-test("Offscreen task Find counts the full displayed headline and remainder once and excludes provider metadata", () => {
+test("Offscreen Find counts the provider headline and remainder once with literal punctuation and no presentation labels", () => {
 	const headline = "Inspecting <retry> wrappers before requesting another attempt from the provider.";
 	const remainder = "Read the backoff policy again.";
 	const rawThought = "Ordinary unmarked thinking.";
@@ -46,11 +46,10 @@ test("Offscreen task Find counts the full displayed headline and remainder once 
 			{ type: "thinking", thinking: rawThought },
 		],
 	};
-	const taskText = messageSearchText(message, true);
-	assert.equal(taskText, [headline, remainder, rawThought].join("\n"));
-	assert.equal(findRanges(taskText, headline).length, 1);
-	assert.equal(findRanges(taskText, remainder).length, 1);
-	assert.equal(messageSearchText(message), [`${headline.slice(0, -1)}...`, `${remainder.slice(0, -1)}...`, rawThought].join("\n"));
+	const searchText = messageSearchText(message);
+	assert.equal(searchText, [headline, remainder, rawThought].join("\n"));
+	assert.equal(findRanges(searchText, headline).length, 1);
+	assert.equal(findRanges(searchText, remainder).length, 1);
 });
 
 test("An offscreen retried failure has one searchable reason alongside the retry timing", () => {

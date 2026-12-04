@@ -138,8 +138,8 @@ function* assistantParts(entry: SubagentEntry, message: Record<string, unknown>)
 }
 
 function messageRowText(key: string, entry: SubagentEntry, message: Record<string, unknown>, history = true): string {
-	return [`Task: ${key}`, messageSearchText(message, true), history && entry.priorOutputs?.length
-		? messageSearchText({ role: "assistant", content: historyBlocks(entry) }, true) : ""].filter(Boolean).join("\n");
+	return [`Task: ${key}`, messageSearchText(message), history && entry.priorOutputs?.length
+		? messageSearchText({ role: "assistant", content: historyBlocks(entry) }) : ""].filter(Boolean).join("\n");
 }
 
 function messageVisible(entry: SubagentEntry, message: Record<string, unknown>): boolean {
@@ -393,7 +393,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		for (const block of blocks.children) {
 			if (block.matches(".hidden, [hidden]")) continue;
 			if (block.classList.contains("thinking")) {
-				label ??= block.querySelector<HTMLElement>(":scope > summary > .thinking-label, :scope > .task-thinking-heading > .task-thinking-title") ?? undefined;
+				label ??= block.querySelector<HTMLElement>(":scope > summary > .thinking-label, :scope > .thinking-summary-heading > .thinking-summary-headline") ?? undefined;
 			} else {
 				if (block.getAttribute("data-kind") !== "text") return;
 				for (const child of block.childNodes) {

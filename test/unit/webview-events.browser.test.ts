@@ -693,14 +693,16 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(text(workingLabel) === "Working...", "Raw, blank or markup-only thinking replaced the working label");
 		const reasoning = "  **Checking** <files>......  ";
 		const expected = ["Planning. Checking scope...", "Reading the prompt...", "Choosing a tool...", "Checking <files>..."];
-		update([{ ...blank, thinking: "Planning. Checking scope…\r\n \nReading the prompt.\rChoosing a tool.." }, { type: "thinking", thinking: "Unmarked" }, { ...blank, thinking: reasoning }, blank, markupOnly]);
-		check(workingLabelsAre(...expected) && [...document.querySelectorAll(workingLabel)].every(node => !node.childElementCount), "Working did not show every nonblank summary line as literal text in order");
+		update([{ ...blank, thinking: "Planning. Checking scope…\r\n \nReading the prompt.\rChoosing a tool.." }, { type: "thinking", thinking: "Unmarked" }, { ...blank, thinking: reasoning, providerNote: "Do not show this metadata" }, blank, markupOnly]);
+		check(workingLabelsAre(...expected) && [...document.querySelectorAll(workingLabel)].every(node => !node.childElementCount), "Working must show every nonblank provider summary line as literal text, without a Thinking prefix or metadata");
 		const glyphs = [...document.querySelectorAll(`${activityRow} .pilot-spinner-frame`)];
 		check(glyphs.length === expected.length && glyphs.every(node => node.checkVisibility() && node.nextElementSibling?.matches(workingLabel)), "Each summary line must have its own visible spinner");
+		check(glyphs.every(glyph => getComputedStyle(glyph).color === "rgb(191, 154, 255)"), "Working must retain its purple spinner");
+		check(matchMedia("(prefers-reduced-motion: reduce)").matches || glyphs.every(glyph => glyph.getAnimations({ subtree: true }).some(animation => animation.playState === "running")), "Every Working spinner must animate unless reduced motion is enabled");
 		check(glyphs.slice(1).every((glyph, index) => glyphs[index].getBoundingClientRect().bottom <= glyph.getBoundingClientRect().top), "Live summary lines did not stack vertically");
 		check(!text(activityRow).includes("·"), "Stacked summary lines must not have middle dots between them");
-		const evidence = [...document.querySelectorAll<HTMLElement>(".transcript .thinking > .md")].find(body => body.dataset.src === reasoning);
-		check(evidence?.querySelector("strong")?.textContent === "Checking" && evidence.textContent?.includes("......"), "Normalizing Working changed the transcript reasoning evidence");
+		const evidence = [...document.querySelectorAll<HTMLElement>(".transcript .thinking:not(.thinking-summary) > .md")].find(body => body.dataset.src === reasoning);
+		check(evidence?.parentElement instanceof HTMLDetailsElement && !evidence.parentElement.open && evidence.querySelector("strong")?.textContent === "Checking" && evidence.textContent?.includes("......"), "Live root reasoning must keep its ordinary collapsed disclosure and unmodified Markdown evidence");
 		update([blank, markupOnly]);
 		check(workingLabelsAre(...expected), "A blank or markup-only update displaced the last nonblank summary lines");
 
@@ -740,55 +742,56 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(text(workingLabel) === "Working...", "The next turn inherited the stopped provider's summary");
 		});
 	}
-	run("Working restores only in-flight summary text as live activity and retains finalized summaries as static history", async () => {
+	run("Working restores only in-flight summaries and keeps finalized provider text in history", async () => {
 		const inFlight = "**Checking** https://example.com/status";
+		const headline = "Retained plan…";
+		const remainder = ["Continuing the review.", "Confirm the result before requesting another round of provider review!"];
+		const signature = "opaque-retained-provider-signature";
 		const retained = { role: "assistant", content: [
-			{ type: "thinking", summary: true, thinking: "Retained **plan**…\r\nContinuing the review." },
+			{ type: "thinking", summary: true, thinking: " \r\n\t", duration: 0 },
+			{ type: "thinking", summary: true, thinking: ["", "Retained **plan**…", " \t", ...remainder].join("\r\n"), signature },
 			{ type: "thinking", summary: false, thinking: "Raw reasoning" },
 		] };
-		const retainedLabels = ["Retained plan...", "Continuing the review..."];
+		const workingHistory = ["Retained plan...", "Continuing the review...", `${remainder[1]}...`];
 		const snapshot = { conversationId: `${currentId}-restored`, meta: { ...meta, id: currentId, status: "working" }, messages: [retained], inflight: { messageId: "live", message: thinkingMessage(inFlight) } };
 		const replay = [{ type: "agent_start" }, { type: "message_update", messageId: "older", message: thinkingMessage("Replayed") }];
-		function retainedSummary(): HTMLElement {
-			const [marked, raw] = document.querySelectorAll<HTMLElement>(".transcript > .msg.assistant .thinking");
-			const heading = marked?.querySelector(":scope > div.thinking-summary-heading");
-			const lineGroup = marked?.querySelector(":scope > div.thinking-summary-lines");
-			check(marked?.matches("div.thinking") && marked.childElementCount === 2 && heading && lineGroup
-				&& heading.checkVisibility() && lineGroup.checkVisibility(), "Finalized provider summary did not show only a static heading and lines");
-			check(!marked.matches("[role=button], [aria-expanded], [tabindex]") && !marked.querySelector("details, summary, button, a, [role=button], [aria-expanded], [tabindex], .md"), "Retained summary had an interactive control or duplicate Markdown body");
-			const glyph = heading.querySelector<HTMLElement>(":scope > .card-icon");
-			check(glyph?.checkVisibility() && glyph.dataset.icon === "thought" && glyph.dataset.tone === "neutral" && glyph.getAttribute("aria-hidden") === "true", "Retained summary did not show a neutral decorative thought icon");
-			const title = heading.querySelector(":scope > .thinking-summary-title");
-			check(title && title.checkVisibility() && title.textContent === "Thinking summary", "Retained summary did not show its title");
-			const lines = [...lineGroup.querySelectorAll(":scope > span.thinking-summary-line")];
-			check(lines.length === retainedLabels.length, "Retained summary did not show every formatted line exactly once");
-			check(title.getBoundingClientRect().bottom <= lines[0].getBoundingClientRect().top, "Thinking summary title did not sit above the lines");
-			for (const [index, line] of lines.entries()) {
-				check(line.checkVisibility() && line.textContent === retainedLabels[index], "Retained summary lines were not formatted and visible in order");
-				if (index > 0) check(lines[index - 1].getBoundingClientRect().bottom <= line.getBoundingClientRect().top, "Retained summary lines did not stack vertically");
-			}
-			check(!marked.textContent?.includes("·"), "Retained summary lines must not have middle dots between them");
-			check(!marked.textContent?.includes("⠋") && marked.getAnimations({ subtree: true }).length === 0, "Retained summary showed Corner Roll frames or animation");
-			check(raw instanceof HTMLDetailsElement && raw.querySelector(":scope > summary > .thinking-label")?.textContent === "Thinking"
-				&& !raw.querySelector(".thinking-summary-title, .thinking-summary-line"), "Raw thinking lost its disclosure or gained summary lines");
+		function retainedSummary(): HTMLDetailsElement {
+			const marked = element<HTMLDetailsElement>(".transcript > .msg.assistant .thinking-summary");
+			check(marked.closest(".msg.assistant")?.querySelectorAll(".thinking-summary").length === 1, "A blank marked block must not manufacture a summary or its duration tab stop");
+			const heading = marked.querySelector(":scope > summary.thinking-summary-heading");
+			check(marked instanceof HTMLDetailsElement && heading && heading.checkVisibility() && !marked.open, "Finalized multiline provider reasoning must start with one collapsed disclosure");
+			check(heading.textContent === `Thinking · ${headline}` && marked.querySelectorAll("summary").length === 1, "The retained heading must show the exact provider headline with one Thinking prefix");
+			const chevron = getComputedStyle(heading, "::before");
+			check(chevron.content !== "none" && chevron.insetInlineStart !== "auto" && getComputedStyle(heading, "::after").content === "none" && getComputedStyle(heading).listStyleType === "none", "The disclosure must show a single leading chevron");
+			check(!marked.querySelector(".card-icon, .md") && !marked.textContent?.includes(signature) && marked.getAnimations({ subtree: true }).length === 0, "Retained provider text must not show a thought glyph, animation, duplicate Markdown, or signature");
+			const lines = [...marked.querySelectorAll(".thinking-summary-line")];
+			check(lines.length === remainder.length && lines.every((line, index) => line.textContent === remainder[index] && !line.checkVisibility()), "Only the subsequent nonblank provider lines belong in the closed body, with punctuation and source order intact");
 			return marked;
 		}
 
 		event({ type: "agent_start" });
 		event({ type: "message_end", messageId: "completion-only", message: retained });
-		check(workingLabelsAre(...retainedLabels), "A summary received only on message_end did not update Working while still busy");
+		check(workingLabelsAre(...workingHistory), "A summary received only on message_end did not update Working while still busy");
 		retainedSummary();
 
 		init(replay, snapshot);
 		check(workingLabelsAre("Checking https://example.com/status..."), "Historical updates displaced the formatted current summary");
 		check(!element(workingLabel).querySelector("a"), "Restoring a summary turned the activity label into a link");
 		const restored = retainedSummary();
-		restored.querySelector<HTMLElement>(":scope > .thinking-summary-heading")!.click();
-		check(retainedSummary() === restored, "Clicking the retained summary heading changed its visible content");
-		const raw = element<HTMLDetailsElement>(".transcript > .msg.assistant details.thinking");
+		const retainedHeading = restored.querySelector<HTMLElement>(":scope > summary.thinking-summary-heading")!;
+		restored.style.maxInlineSize = "18ch";
+		retainedHeading.click();
+		const lines = [...restored.querySelectorAll(".thinking-summary-line")];
+		check(restored.open && lines.length === remainder.length && lines.every((line, index) => line.checkVisibility() && line.textContent === remainder[index]), "One disclosure must reveal every remaining provider line intact");
+		const longLine = document.createRange();
+		longLine.selectNodeContents(lines[1]);
+		check(new Set([...longLine.getClientRects()].map(rect => rect.top)).size > 1, "A retained source line must wrap visually without being split into multiple disclosure entries");
+		retainedHeading.click();
+		restored.style.removeProperty("max-inline-size");
+		const raw = element<HTMLDetailsElement>(".transcript > .msg.assistant details.thinking:not(.thinking-summary)");
 		const rawHeading = raw.querySelector<HTMLElement>(":scope > summary");
 		const rawBody = raw.querySelector(":scope > .md");
-		check(rawHeading && rawHeading.checkVisibility() && rawBody && !raw.open && !rawBody.checkVisibility(), "Raw thinking was not collapsed initially");
+		check(rawHeading?.querySelector(".thinking-label")?.textContent === "Thinking" && rawHeading.checkVisibility() && rawBody && !raw.open && !rawBody.checkVisibility(), "Ordinary thinking must retain its original collapsed disclosure");
 		rawHeading.click();
 		check(raw.open && rawBody.checkVisibility() && rawBody.textContent?.trim() === "Raw reasoning", "Opening raw thinking did not reveal its reasoning");
 		rawHeading.click();
@@ -796,13 +799,19 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const findInput = element<VscodeTextfield>(".find-input");
 		const previousQuery = findInput.value;
 		try {
-			await searchTranscript("Thinking summary");
-			check(text(".find-status") === "No matches", "Find treated the retained summary title as evidence");
-			await searchTranscript("Continuing the review...");
-			const match = restored.querySelector(".thinking-summary-line mark.current");
-			check(text(".find-status") === "1/1" && match?.checkVisibility() && match.textContent === retainedLabels[1], "Find did not highlight the visible formatted line exactly once");
+			for (const query of ["Thinking ·", "Thinking summary", "Continuing the review...", signature]) {
+				await searchTranscript(query);
+				check(text(".find-status") === "No matches", `Find included non-provider summary text: ${query}`);
+			}
+			await searchTranscript(headline);
+			const headlineMatch = restored.querySelector(".thinking-summary-headline mark.current");
+			check(text(".find-status") === "1/1" && !restored.open && headlineMatch?.checkVisibility() && headlineMatch.textContent === headline, "Find must highlight the exact headline once without expanding it");
+			await searchTranscript(remainder[0]);
+			const lineMatch = restored.querySelector(".thinking-summary-line mark.current");
+			check(text(".find-status") === "1/1" && restored.open && lineMatch?.checkVisibility() && lineMatch.textContent === remainder[0], "Find did not open the disclosure and highlight the exact provider line once");
 		} finally {
 			element('.find-bar [aria-label="Close find"]').click();
+			restored.open = false;
 			findInput.value = previousQuery;
 		}
 		event({ type: "message_update", messageId: "live", message: thinkingMessage("Verifying returned status") });

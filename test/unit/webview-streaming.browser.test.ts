@@ -214,7 +214,7 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		const owned = owner();
 		const messageId = "streamed-task-summary";
 		const rowSelector = `${owned.rows}[data-entry-id="message:assistant:${messageId}"]`;
-		const headline = "Inspecting <retry> wrappers before the next provider request.";
+		const headline = "Thinking through <retry> wrappers before the next provider request.";
 		const remainder = "Compare the two backoff paths.";
 		const finalLine = "Keep the retry budget unchanged.";
 		const providerNote = {
@@ -224,16 +224,19 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		const signature = "unreadable-thinking-signature";
 		const encryptedContent = "unreadable-encrypted-content";
 		const opaqueValues = [signature, encryptedContent, providerNote.thinkingSignature, providerNote.encrypted_content];
-		const block = { type: "thinking", thinking: ["", ` **${headline}**`].join("\n"), summary: true };
+		const block = { type: "thinking", thinking: ["", ` **${headline}**`].join("\r\n"), summary: true };
 		const initial = assistant("", [block]);
 		function checkHeading(row: HTMLElement): void {
-			const head = element(".task-thinking-heading", row);
-			const title = element(".task-thinking-title", head);
-			check(title.checkVisibility() && title.textContent === headline && !title.querySelector("retry"), "The full, literal headline must be displayed once without rendering provider HTML");
+			const card = element(".thinking-summary", row);
+			const head = element(".thinking-summary-heading", card);
+			const prefix = element(".thinking-summary-prefix", head);
+			const title = element(".thinking-summary-headline", head);
+			check(prefix.checkVisibility() && prefix.textContent === "Thinking · " && title.checkVisibility() && title.textContent === headline && !title.querySelector("retry"), "Show the literal provider headline after one Thinking prefix without rendering provider HTML");
+			check(card.textContent?.split(`Thinking · ${headline}`).length === 2 && !card.textContent.includes("Thinking summary"), "The headline must appear once without a standalone title");
 			check(head.innerText.includes(`Task: ${owned.id}`) && row.innerText.split(`Task: ${owned.id}`).length === 2, "Only this task owns the thinking summary");
 		}
 		async function openSummary(row: HTMLElement): Promise<void> {
-			const trigger = element("summary.task-thinking-heading", row);
+			const trigger = element("summary.thinking-summary-heading", row);
 			const disclosure = trigger.closest("details");
 			check(disclosure && !disclosure.open, "Expected one collapsed summary disclosure");
 			const opened = Promise.withResolvers<void>();
@@ -243,16 +246,26 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			flush();
 		}
 		owned.raw({ type: "message_start", messageId, message: initial });
-		checkHeading(element(rowSelector));
-		const updatedBlock = { ...block, thinking: [block.thinking, " ", remainder].join("\n"), duration: 0, providerNote, signature, encryptedContent };
+		const initialRow = element(rowSelector);
+		checkHeading(initialRow);
+		const initialHeading = element("div.thinking-summary-heading", initialRow);
+		initialHeading.style.maxInlineSize = "20ch";
+		const range = document.createRange();
+		range.selectNodeContents(element(".thinking-summary-headline", initialHeading));
+		check(new Set([...range.getClientRects()].map(rect => rect.top)).size > 1, "The full provider headline must wrap at narrow widths");
+		check(!initialRow.querySelector("details, .thinking-summary-line"), "A visual wrap must not create another source line or disclosure");
+		initialHeading.style.removeProperty("max-inline-size");
+		const updatedBlock = { ...block, thinking: [block.thinking, " \t", remainder, ""].join("\r\n"), duration: 0, providerNote, signature, encryptedContent };
 		const updatedMessage = { ...initial, content: [updatedBlock] };
 		owned.raw({ type: "message_update", messageId, message: updatedMessage, assistantMessageEvent: { type: "thinking_delta", partial: updatedMessage, contentIndex: 0, delta: "Discard redundant delta" } });
 		const liveRow = element(rowSelector);
 		checkHeading(liveRow);
 		const copySelector = 'vscode-button[title^="Copy"], button[title^="Copy"]';
 		check(!liveRow.innerText.includes(remainder) && !liveRow.textContent?.includes(providerNote.trace) && !liveRow.querySelector<HTMLElement>(copySelector)?.checkVisibility(), "The streamed remainder, metadata and its copy control must stay out of the collapsed row");
+		const liveHeading = element("summary.thinking-summary-heading", liveRow);
+		check(!liveHeading.hasAttribute("title") && !element(".thinking-summary-duration", liveRow).checkVisibility(), "An expandable summary must keep its duration inside the disclosure rather than exposing a heading hint");
 		await openSummary(liveRow);
-		check(element(".task-thinking-line", liveRow).checkVisibility() && liveRow.innerText.includes(remainder), "One disclosure must reveal the streamed remainder");
+		check(element(".thinking-summary-line", liveRow).checkVisibility() && liveRow.innerText.includes(remainder), "One disclosure must reveal the streamed remainder");
 		const completedBlock = { ...updatedBlock, thinking: [updatedBlock.thinking, finalLine].join("\n") };
 		const complete = { type: "message_end", messageId, message: { ...updatedMessage, content: [completedBlock] } };
 		owned.raw(complete);
@@ -265,13 +278,14 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		checkHeading(restoredRow);
 		check(!restoredRow.innerText.includes(remainder) && !restoredRow.innerText.includes(providerNote.trace), "Replayed evidence must start collapsed");
 		await openSummary(restoredRow);
-		const lines = [...restoredRow.querySelectorAll<HTMLElement>(".task-thinking-line")];
+		const lines = [...restoredRow.querySelectorAll<HTMLElement>(".thinking-summary-line")];
 		check(lines.every(line => line.checkVisibility()), "Replayed text must be visible after only one disclosure");
 		equal(lines.map(line => line.textContent).join("\n"), [remainder, finalLine].join("\n"), "Replayed remainder preserves each nonblank line without repeating the headline");
-		const metadata = element(".task-thinking-metadata", restoredRow);
+		const metadata = element(".thinking-summary-metadata", restoredRow);
 		check(restoredRow.querySelectorAll("summary").length === 1, "Multiline content and metadata share the same disclosure");
 		check(metadata.checkVisibility() && metadata.innerText.includes(providerNote.trace) && metadata.innerText.includes(providerNote.sample) && !metadata.querySelector("img"), "Expanded readable metadata must be available as inert text");
-		check(/Duration:?\s*0\b/.test(metadata.innerText) && opaqueValues.every(value => !restoredRow.textContent?.includes(value)) && !metadata.innerText.includes('"summary"'), "Zero duration is valid; opaque fields and summary provenance are not evidence");
+		const duration = element(".thinking-summary-duration .thinking-summary-fact-value", metadata);
+		check(duration.checkVisibility() && duration.textContent === "0" && opaqueValues.every(value => !restoredRow.textContent?.includes(value)) && !metadata.innerText.includes('"summary"'), "Show the exact zero duration; opaque fields and summary provenance are not evidence");
 		const copyControl = element(copySelector, metadata);
 		check(copyControl.checkVisibility(), "Evidence copy must be available inside the expanded area");
 		const beforeCopy = posted.length;
@@ -285,7 +299,14 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		check(note?.trace === providerNote.trace && note.sample === providerNote.sample && opaqueValues.every(value => !copiedText.includes(value)) && !("summary" in copiedMetadata), "Copied evidence keeps the literal provider note and excludes non-readable fields");
 
 		const search = element<VscodeTextfield>(".find-input");
-		for (const [query, expected, target] of [[headline, "1/1", ".task-thinking-title"], [remainder, "1/1", ".task-thinking-line"], [providerNote.trace, "No matches", undefined]] as const) {
+		for (const [query, expected, target] of [
+			[headline, "1/1", ".thinking-summary-headline"],
+			[remainder, "1/1", ".thinking-summary-line"],
+			["Thinking", "1/1", ".thinking-summary-headline"],
+			["Thinking ·", "No matches", undefined],
+			[providerNote.trace, "No matches", undefined],
+			[signature, "No matches", undefined],
+		] as const) {
 			window.getSelection()?.removeAllRanges();
 			search.value = query;
 			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
@@ -2434,7 +2455,8 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		const headline = "Check whether the provider counted the full retry budget";
 		const remainder = "Compare the recorded attempts";
 		const metadata = "hidden-provider-diagnostic";
-		const thinking = { type: "thinking", thinking: [`**${headline}**`, remainder].join("\n"), summary: true, providerNote: metadata };
+		const signature = "hidden-provider-signature";
+		const thinking = { type: "thinking", thinking: [`**${headline}**`, remainder].join("\n"), summary: true, providerNote: metadata, signature };
 		const thought = { id: "message:assistant:earlier-thinking", kind: "message", done: true, placement: { transcriptIndex: 43, receipt: 2 }, message: { role: "assistant", content: [thinking] } };
 		const subagents = [{ type: "subagent_lifecycle", payload: { id: agent, status: "completed", transcriptIndex: 43, transcript: { entries: [entry, thought] } } }];
 		const answerPages = pagedFindReplies(generation, (request, offset) => replyPage(request, offset, offset === 0 ? { subagents } : undefined));
@@ -2460,7 +2482,7 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			openPagedHistory(generation, historySize - pageSize);
 			check(!transcript.querySelector(row), "The earlier snapshot must start unmounted");
 			check(!transcript.querySelector(thoughtRow), "The earlier task thought must start unmounted");
-			for (const query of [`${headline}...`, metadata]) {
+			for (const query of [`${headline}...`, "Thinking ·", metadata, signature]) {
 				await find(query);
 				check(status.textContent === "No matches" && !earlier.checkVisibility() && !transcript.querySelector(thoughtRow), `Find must not offer a phantom task summary match for ${query}`);
 			}
@@ -2502,6 +2524,14 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			await find("R&D");
 			const remounted = element(`${row} .md mark.current`, transcript);
 			check(remounted.checkVisibility() && remounted.textContent === "R&D" && status.textContent === "1/1" && !earlier.checkVisibility(), "Find did not remount and highlight the loaded snapshot without paging");
+
+			await find(headline);
+			const summary = element<HTMLDetailsElement>(`${thoughtRow} details.thinking-summary`, transcript);
+			const headlineMatch = summary.querySelector(".thinking-summary-headline mark.current");
+			check(!summary.open && headlineMatch?.checkVisibility() && headlineMatch.textContent === headline && status.textContent === "1/1", "Find must highlight the earlier task headline once without expanding it");
+			await find(remainder);
+			const lineMatch = summary.querySelector(".thinking-summary-line mark.current");
+			check(summary.open && lineMatch?.checkVisibility() && lineMatch.textContent === remainder && status.textContent === "1/1", "Find must expand the earlier task summary only to highlight the matching remainder");
 		} finally {
 			element('.find-bar [aria-label="Close find"]').click();
 			search.value = "";

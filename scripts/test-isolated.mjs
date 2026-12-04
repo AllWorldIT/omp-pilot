@@ -102,6 +102,7 @@ try {
 		}
 		console.log(`\nReal OMP: ${omp}\nIsolated run: ${tmp}\nWorkspace: ${dirs.workspace}\nVS Code data: ${dirs["user-data"]}\nOMP config: ${env.PI_CODING_AGENT_DIR}\nPilot state/logs: ${dirs["omp-home"]}`);
 		console.log("Open the OMP Pilot sidebar or run a ‘Pilot:’ command from the Command Palette.\nNo existing settings or credential files are copied. Configure/login inside this window if needed.\nProvider credentials already in the shell environment remain available.\nClose the new window to finish; Ctrl+C also stops its background sessions and deletes this temporary state.\nThis isolates application state, not filesystem access or network activity.\n");
+		if (process.platform === "linux") console.log("This development window runs without the Electron sandbox. Use only trusted content.");
 		const vscode = await downloadAndUnzipVSCode({ version, cachePath: path.join(repo, ".vscode-test") });
 		if (!stopping) {
 			process.exitCode = await run(vscode, [
@@ -113,7 +114,10 @@ try {
 				"--disable-gpu",
 				"--new-window",
 				"--wait",
-				...(process.platform === "darwin" ? ["--use-mock-keychain"] : process.platform === "linux" ? ["--password-store=basic"] : []),
+				...(process.platform === "linux" ? [
+					`--ozone-platform=${env.WAYLAND_DISPLAY ? "wayland" : "x11"}`,
+					"--password-store=basic", "--no-sandbox",
+				] : process.platform === "darwin" ? ["--use-mock-keychain"] : []),
 			], { cwd: dirs.workspace, env, stdio: "inherit" });
 		}
 	}

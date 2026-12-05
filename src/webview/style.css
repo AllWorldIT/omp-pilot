@@ -203,13 +203,11 @@ code.file-link { color: var(--link); }
 .thinking:not(.thinking-summary) > summary { user-select: none; font-style: italic; }
 .thinking:not(.thinking-summary) > summary::before { content: "▸ "; font-style: normal; }
 .thinking:not(.thinking-summary)[open] > summary::before { content: "▾ "; }
-.thinking:not(.thinking-summary) > summary > .thinking-task-pill { display: inline-block; margin-inline-start: 6px; max-width: calc(100% - 6px); }
+.thinking > summary > .thinking-task-pill, .thinking-summary-heading > .thinking-task-pill { display: inline-block; margin-inline-start: 6px; max-width: calc(100% - 6px); }
 .thinking .md { padding: 4px 0 4px 12px; border-left: 2px solid var(--border); margin-top: 4px; }
 
 .thinking-summary-heading { position: relative; width: fit-content; max-width: 100%; padding-block: 2px; line-height: 1.5; overflow-wrap: anywhere; }
 .thinking-summary-prefix { white-space: nowrap; }
-.thinking-summary-heading > .thinking-task-pill { display: inline-block; max-width: calc(100% - .6em); margin-inline-start: .6em; padding: 0; border: 0; color: var(--muted); font: inherit; }
-.thinking-summary-heading > .thinking-task-pill::before { content: "· "; margin-inline-end: .3em; }
 summary.thinking-summary-heading { padding-inline-start: 16px; }
 summary.thinking-summary-heading::before { content: ""; position: absolute; inset-inline-start: 2px; top: calc(.75em - 1px); width: 6px; height: 6px; border: solid currentColor; border-width: 1px 1px 0 0; transform: rotate(45deg); }
 .thinking-summary[open] > summary::before { transform: rotate(135deg); }

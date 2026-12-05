@@ -300,7 +300,7 @@ export class ChatPanel implements vscode.Disposable {
 				else this.afterReset.push(msg);
 			},
 		});
-		surface.webview.html = chatPage(surface.webview, extensionUri);
+		surface.webview.html = chatPage(surface.webview, extensionUri, sessions.version);
 		this.subs.push(
 			surface.webview.onDidReceiveMessage((raw: unknown) => {
 				try {

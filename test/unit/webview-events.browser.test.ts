@@ -313,6 +313,15 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(banner.getAttribute("src") === "pilot-banner.svg", "Confirmed empty transcript did not use the SVG banner");
 		check(banner.alt === "Put OMP in the pilot seat!", "Empty chat banner did not have the expected alt text");
 		check(banner.naturalWidth === 1160 && banner.naturalHeight === 240, "Empty chat banner did not have the expected intrinsic size");
+		const version = element(".empty-banner-version");
+		check(version.checkVisibility() && version.textContent === "v1.2.3", "Empty chat did not show the Pilot version");
+		const image = banner.getBoundingClientRect();
+		const label = version.getBoundingClientRect();
+		check(label.left >= image.left + image.width / 2 && label.right < image.right
+			&& label.top >= image.top + image.height / 2 && label.bottom < image.bottom,
+			"Pilot version was not inside the lower-right corner of the banner");
+		const style = getComputedStyle(version);
+		check(style.fontWeight === "700" && style.opacity === "0.9", "Pilot version was not bold at 90% opacity");
 		draft("An unsent prompt");
 		await updated();
 		check(element<VscodeTextarea>(".input").value === "An unsent prompt" && bannerVisible(),
@@ -324,6 +333,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		init([], { messages: [{ role: "user", content: prompt }] });
 		includes(".transcript .msg.user .bubble", prompt);
 		check(!bannerVisible(), "Restored conversation showed the empty chat banner alongside its prompt");
+		check(!version.checkVisibility(), "Restored conversation still showed the banner version");
 	}, false);
 	run("inline diffs keep native actions before loading and expose remaining rows on demand", () => {
 		const toolCallId = "lazy-edit";
@@ -2914,7 +2924,7 @@ test("root operational events and non-dialog extension UI reach production brows
 		'<meta charset="utf-8">',
 		'<link rel="stylesheet" href="webview.css">',
 		"<style>:root { --vscode-charts-purple: #bf9aff; --vscode-charts-orange: #bf6d28; --vscode-charts-blue: #4daafc; --vscode-charts-red: #f14c4c; --vscode-testing-iconPassed: #40a060; --vscode-panel-border: #777; }</style>",
-		'<body data-empty-banner="pilot-banner.svg">',
+		'<body data-empty-banner="pilot-banner.svg" data-pilot-version="1.2.3">',
 		'<div id="app"></div><pre id="test-result">PENDING</pre>',
 		"<script>",
 		"window.testErrors = []; window.testPosts = []; window.testSavedState = undefined;",

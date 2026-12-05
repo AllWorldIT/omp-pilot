@@ -102,7 +102,7 @@ const app = document.getElementById("app") as HTMLElement;
 const menus = createPanelMenu(app);
 const modelPicker = createModelPicker(session, menus);
 const permissions = createPermissionMenu(session, menus);
-const viewport = createTranscriptViewport(document.body.dataset.emptyBanner ?? "", text => composer.fillComposer(text));
+const viewport = createTranscriptViewport(document.body.dataset.emptyBanner ?? "", document.body.dataset.pilotVersion, text => composer.fillComposer(text));
 const tasks = createTaskSurfaces(session);
 const voice = createLiveVoice();
 const usage = createContextUsage(session);

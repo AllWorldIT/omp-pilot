@@ -1777,6 +1777,93 @@ describe("OMP Pilot — local desktop extension host", () => {
 		assert.ok(JSON.stringify(snapshot.messages).includes("Review the uncommitted changes in this repository"), "review prompt not in the transcript");
 	});
 
+	it("ompPilot.scm.review does not send an unmatched checkout's prompt to the last-active session", async function () {
+		this.timeout(30_000);
+		const previous = new Set(sessionIds());
+		const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
+		const repo = fs.mkdtempSync(path.join(path.dirname(workspace), "scm-review-"));
+		const nested = path.join(workspace, path.basename(repo));
+		const subdir = fs.mkdtempSync(path.join(workspace, "scm-cwd-"));
+		const alias = path.join(repo, "session-cwd");
+		const info: string[] = [];
+		const win = vscode.window as unknown as Record<string, unknown>;
+		const original = win.showInformationMessage;
+		let linked = false;
+		let session: string | undefined;
+		let client: HostClient | undefined;
+		try {
+			await gitOk(repo, ["init", "--quiet"]);
+			// Sharing the workspace's Git storage does not make this the same checkout.
+			await gitOk(workspace, ["worktree", "add", "--quiet", "--detach", nested, "HEAD"]);
+			linked = true;
+			for (const checkout of [repo, nested]) {
+				fs.writeFileSync(path.join(checkout, "review.txt"), ["Staged change to review", ""].join("\n"));
+				await gitOk(checkout, ["add", "--", "review.txt"]);
+			}
+			// Git sees the workspace checkout from this physical cwd, not the repository containing the symlink.
+			fs.symlinkSync(subdir, alias, "junction");
+			await vscode.commands.executeCommand("ompPilot.newSession", alias);
+			const active = session = await waitFor("new SCM review session", () => sessionIds().find(candidate => !previous.has(candidate)));
+			const meta = await waitFor("SCM review session ready", () => {
+				const current = readMeta(active);
+				return current?.ompPid && current.status === "idle" ? current : undefined;
+			});
+			await vscode.commands.executeCommand("ompPilot.openInEditor", active);
+			await waitFor("workspace session is the active, attached chat", () => {
+				const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+				return tab?.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat")
+					&& !previousTabs.has(tab) && tab.label === meta.title && (readMeta(active)?.viewers ?? 0) > 0;
+			});
+			({ client } = await HostClient.connect(meta.socket, "e2e-scm-review"));
+			win.showInformationMessage = async (message: string) => {
+				info.push(message);
+				return undefined;
+			};
+			// fake-omp logs the prompt before acknowledging it; the awaited command is the barrier.
+			const promptCount = () => fs.readFileSync(fakeLog, "utf8").split("\n").reduce((count, line) => {
+				if (!line) return count;
+				const { kind, pid, cmd } = JSON.parse(line) as { kind: string; pid: number; cmd?: OmpFrame };
+				return kind === "cmd" && pid === meta.ompPid && cmd?.type === "prompt" ? count + 1 : count;
+			}, 0);
+			const before = promptCount();
+			for (const checkout of [repo, nested, path.join(workspace, "missing-checkout")]) {
+				await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(checkout) });
+				assert.equal(promptCount(), before, `review for ${checkout} reached the last-active workspace session`);
+				assert.deepEqual(info.splice(0), ["Start an omp session for this repository first."], `no-match notice for ${checkout}`);
+			}
+			await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(workspace) });
+			assert.equal(promptCount(), before + 1, "review for the matching checkout did not reach its session");
+			assert.deepEqual(info, []);
+			fs.unlinkSync(alias);
+			fs.symlinkSync(repo, alias, "junction");
+			await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(repo) });
+			assert.equal(promptCount(), before + 1, "retargeting the launch path changed the destination of SCM prompts");
+			assert.deepEqual(info, ["Start an omp session for this repository first."]);
+		} finally {
+			win.showInformationMessage = original;
+			try {
+				const stopped = session;
+				if (stopped) {
+					if (client) {
+						client.send({ t: "stop" });
+						client.close();
+					} else await vscode.commands.executeCommand("ompPilot.stopSession", stopped);
+					await waitFor("SCM review fixture host exited", () => hostPids(stopped).length === 0);
+				}
+				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
+					!previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat"));
+				if (tabs.length) await vscode.window.tabGroups.close(tabs);
+			} finally {
+				try {
+					if (linked) await gitOk(workspace, ["worktree", "remove", "--force", nested]);
+				} finally {
+					fs.rmSync(repo, { recursive: true, force: true });
+					fs.rmSync(subdir, { recursive: true, force: true });
+				}
+			}
+		}
+	});
+
 	it("a second host for a running session refuses to start", async function () {
 		this.timeout(30_000);
 		assert.deepEqual(hostPids(id), [hostPid]);

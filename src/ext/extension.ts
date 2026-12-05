@@ -6,9 +6,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { type LaunchOptions, readHostVersion, readMeta, sendToHost, writeMetaFile } from "../shared/launch";
+import { type LaunchOptions, hostLockPath, readHostVersion, readMeta, sendToHost, writeMetaFile } from "../shared/launch";
 import { formatPathMention } from "../shared/mentions";
 import { OrganizeStore, organizeFile } from "../shared/organize";
+import { lockOwner } from "../shared/process-lock";
 import { type SessionMeta, sessionDir } from "../shared/protocol";
 import { cornerRollFirstFrame } from "../webview/spinner";
 import type { OmpApi } from "./api";
@@ -39,6 +40,7 @@ import { type Node, SessionTree } from "./tree";
 import { registerToolbox } from "./toolbox";
 import { registerVscodeOpen } from "./vscode-open";
 import { registerWorktrees } from "./worktree";
+import { git, samePath } from "./worktree-git";
 import { HostClient } from "./client";
 import { DialogRouter, NativeDialogQueue, type SessionConnection } from "./dialogs";
 import { HostSnapshot } from "./host-snapshot";
@@ -189,6 +191,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
 	// ---------- side bar chat (a view, so it can live in the side bar, panel or secondary side bar) ----------
 	let sideView: vscode.WebviewView | undefined;
+	let sidebarReady = Promise.withResolvers<void>();
 	let sideChat: ChatPanel | undefined;
 	let pendingSide: { id: string; followOutput: boolean } | undefined;
 	const sidePlaceholder = (view: vscode.WebviewView) => {
@@ -236,9 +239,11 @@ export function activate(context: vscode.ExtensionContext): void {
 			{
 				resolveWebviewView(view) {
 					sideView = view;
+					sidebarReady.resolve();
 					view.onDidDispose(() => {
 						if (sideView !== view) return;
 						sideView = undefined;
+						sidebarReady = Promise.withResolvers<void>();
 						sideChat?.dispose(false);
 						sideChat = undefined;
 					});
@@ -343,18 +348,20 @@ export function activate(context: vscode.ExtensionContext): void {
 		return openPanel(id);
 	}
 
-	async function pickSession(placeHolder: string, filter: (m: SessionMeta) => boolean = () => true): Promise<string | undefined> {
-		const items = sessions
-			.all()
-			.filter(filter)
-			.map(m => ({
-				label: `${m.status === "working" ? cornerRollFirstFrame : m.status === "waiting" ? "$(bell-dot)" : m.status === "stopped" ? "$(circle-outline)" : "$(pass-filled)"} ${m.title}`,
-				description: `${m.status} · ${path.basename(m.cwd)}`,
-				detail: m.cwd,
-				id: m.id,
-			}));
+	async function chooseSession(placeHolder: string, choices: SessionMeta[]): Promise<string | undefined> {
+		const items = choices.map(m => ({
+			label: `${m.status === "working" ? cornerRollFirstFrame : m.status === "waiting" ? "$(bell-dot)" : m.status === "stopped" ? "$(circle-outline)" : "$(pass-filled)"} ${m.title}`,
+			description: `${m.status} · ${path.basename(m.cwd)}`,
+			detail: m.cwd,
+			id: m.id,
+		}));
 		if (items.length === 0) return undefined;
 		return (await vscode.window.showQuickPick(items, { placeHolder, matchOnDescription: true, matchOnDetail: true }))?.id;
+	}
+
+	function pickSession(placeHolder: string, filter?: (m: SessionMeta) => boolean): Promise<string | undefined> {
+		const choices = sessions.all();
+		return chooseSession(placeHolder, filter ? choices.filter(filter) : choices);
 	}
 
 	/** Chat panel that editor integrations send to: the active chat when it belongs to `cwdHint`, else a related open chat, else ask. */
@@ -622,14 +629,72 @@ export function activate(context: vscode.ExtensionContext): void {
 	);
 
 	// ---------- Source Control: hand git chores to the session working in that repository ----------
-	const repoRoot = (arg: unknown): string | undefined => {
-		const root = arg && typeof arg === "object" && "rootUri" in arg && arg.rootUri instanceof vscode.Uri ? arg.rootUri : undefined;
-		return root?.fsPath ?? vscode.workspace.workspaceFolders?.find(f => f.uri.scheme === "file")?.uri.fsPath;
-	};
+	type GitState = "uninitialized" | "initialized";
+	interface GitApi {
+		readonly state: GitState;
+		readonly onDidChangeState: vscode.Event<GitState>;
+		readonly repositories: readonly { rootUri: vscode.Uri }[];
+	}
 	const scmPrompt = (prompt: string) => async (arg?: unknown) => {
-		const panel = await targetPanel(repoRoot(arg));
-		if (!panel) {
+		let root: vscode.Uri | undefined;
+		if (arg && typeof arg === "object" && "rootUri" in arg && arg.rootUri instanceof vscode.Uri) {
+			root = arg.rootUri;
+		} else if (arg === undefined) {
+			const extension = vscode.extensions.getExtension<{ enabled: boolean; getAPI(version: 1): GitApi }>("vscode.git");
+			const gitExtension = await extension?.activate();
+			const api = gitExtension?.enabled ? gitExtension.getAPI(1) : undefined;
+			if (api?.state === "uninitialized") {
+				const initialized = Promise.withResolvers<void>();
+				const sub = api.onDidChangeState(state => { if (state === "initialized") initialized.resolve(); });
+				try { await initialized.promise; } finally { sub.dispose(); }
+			}
+			const detected = api?.repositories ?? [];
+			// Git can also discover sibling worktrees outside the workspace. Its repository menu passes those explicitly.
+			const workspaceRepos = detected.filter(({ rootUri }) => vscode.workspace.getWorkspaceFolder(rootUri));
+			const repos = workspaceRepos.length ? workspaceRepos : detected;
+			if (repos.length === 1) root = repos[0].rootUri;
+			else if (repos.length > 1) {
+				const pick = await vscode.window.showQuickPick(repos.map(({ rootUri }) => ({ label: path.basename(rootUri.fsPath), description: rootUri.fsPath, rootUri })), { placeHolder: "Choose the checkout for this Source Control action" });
+				if (!pick) return;
+				root = pick.rootUri;
+			}
+		}
+		const cwd = root?.scheme === "file" || root?.scheme === "vscode-remote" ? root.fsPath : undefined;
+		const matches: SessionMeta[] = [];
+		if (cwd) {
+			const checked = new Map<string, boolean>();
+			for (const meta of sessions.all()) {
+				if (meta.status === "stopped") continue;
+				// The child stays in its launch directory even if the spelling in meta.cwd is retargeted later.
+				const owner = lockOwner(hostLockPath(meta.id));
+				if (!owner || owner.pid !== meta.pid || owner.id !== meta.id || typeof owner.cwd !== "string" || !samePath(owner.cwd, meta.cwd)) continue;
+				let match = checked.get(owner.cwd);
+				if (match === undefined) {
+					const result = await git(owner.cwd, ["rev-parse", "--show-toplevel"]);
+					match = result.code === 0 && samePath(cwd, result.stdout.replace(/\r?\n$/, ""));
+					checked.set(owner.cwd, match);
+				}
+				if (match) matches.push(meta);
+			}
+		}
+		if (!matches.length) {
 			void vscode.window.showInformationMessage("Start an omp session for this repository first.");
+			return;
+		}
+		const open = matches.find(m => m.id === lastActive?.sessionId) ?? matches.find(m => panels.has(m.id) || m.id === sideChat?.sessionId);
+		const id = open?.id ?? (matches.length === 1 ? matches[0].id : await chooseSession("Send to which omp session in this checkout?", matches));
+		if (!id) return;
+		let panel = panels.get(id) ?? (sideChat?.sessionId === id ? sideChat : undefined);
+		if (!panel) {
+			if (!sideView && vscode.workspace.getConfiguration("ompPilot").get<string>("chatLocation") === "sidebar") {
+				await Promise.all([sidebarReady.promise, vscode.commands.executeCommand("ompPilot.chatView.focus")]);
+			}
+			panel = openPanel(id);
+		}
+		const selected = matches.find(m => m.id === id);
+		const current = readMeta(id);
+		if (!panel || !current || current.status === "stopped" || current.pid !== selected?.pid) {
+			void vscode.window.showWarningMessage("The selected session is no longer available. Nothing was sent.");
 			return;
 		}
 		await panel.sendPrompt(prompt);

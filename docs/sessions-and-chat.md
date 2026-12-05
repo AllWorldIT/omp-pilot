@@ -110,11 +110,12 @@ contain secrets.
   draft and preserves your clipboard. If nothing is selected, it shows a hint
   and leaves the draft unchanged. **Ask omp about this…** adds selected code
   for a question you write yourself.
-- **Explain with omp**, **Fix with omp** and the Source Control actions send
-  prepared prompts rather than merely filling a draft. **Fix Failed Command
-  with omp** needs VS Code shell integration in a terminal associated with a
-  running session. Check which chat and working directory you are targeting,
-  especially when several sessions are open.
+- **Explain with omp** and **Fix with omp** send prepared prompts rather than
+  filling a draft. The Source Control prompts for commit, review, and PR
+  descriptions go only to a running session in the selected Git checkout. If
+  none is running there, start one there; a different worktree is not a match.
+  **Fix Failed Command with omp** needs VS Code shell integration in a terminal
+  associated with a running session.
 - **Focus Chat** uses `Ctrl+Alt+O` (`Cmd+Alt+O` on macOS). **Send Selection to
   omp** uses `Ctrl+Alt+K` (`Cmd+Alt+K` on macOS).
 

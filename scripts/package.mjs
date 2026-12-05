@@ -12,8 +12,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const vsce = path.join(root, "node_modules", "@vscode", "vsce", "vsce");
 const args = process.argv.slice(2);
 const [mode, tag] = args;
-if (args.length !== 0 && (mode !== "--release" || args.length !== 2)) {
-	throw new Error("Usage: npm run package -- [--release <vTAG>]");
+if (args.length !== 0 && (mode !== "--release" || args.length > 2)) {
+	throw new Error("Usage: npm run package -- [--release [vTAG]]");
 }
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 validatePackageVersion(manifest.version);
@@ -26,13 +26,14 @@ if (baseContentUrl) {
 }
 
 const versionArgs = tag === undefined ? [] : [releaseVersion(tag), "--no-update-package-json"];
+const channelArgs = mode === "--release" ? [] : ["--pre-release"];
 const { notes, changelog } = renderReleaseNotes(root, manifest, tag);
 fs.mkdirSync(path.join(root, "dist"), { recursive: true });
 fs.writeFileSync(path.join(root, changelogPath), changelog);
 fs.writeFileSync(path.join(root, releaseNotesPath), notes);
 
 const result = spawnSync(process.execPath, [
-	vsce, "package", ...versionArgs, "--no-dependencies", "--allow-missing-repository",
+	vsce, "package", ...versionArgs, ...channelArgs, "--no-dependencies", "--allow-missing-repository",
 	"--changelog-path", changelogPath, ...linkArgs, "-o", "dist/",
 ], { cwd: root, stdio: "inherit" });
 if (result.error) throw result.error;

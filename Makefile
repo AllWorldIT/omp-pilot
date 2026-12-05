@@ -3,10 +3,13 @@
 
 .DEFAULT_GOAL := package
 
-.PHONY: package lint test test-live test-perf test-all test-all-watch
+.PHONY: package release lint test test-live test-perf test-all test-all-watch
 
 package:
 	npm run package
+
+release:
+	npm run package -- --release $${RELEASE_TAG:+"$$RELEASE_TAG"}
 
 lint:
 	npm run typecheck

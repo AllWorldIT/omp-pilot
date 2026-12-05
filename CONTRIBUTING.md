@@ -51,9 +51,12 @@ To watch the desktop cases, `make test-all-watch` runs the browser fixtures
 headlessly, then opens VS Code for the desktop fixtures and live tests. Leave
 the live credentials unset unless you intend to make provider calls.
 
-For a packaging change, `make package` builds a local VSIX without publishing
-it. Run `node scripts/release-check.mjs --inspect` to check the archive, then
-smoke-test the installed VSIX in an isolated stable VS Code profile.
+`make` (or `make package`) and `npm run package` build a pre-release VSIX
+without publishing. `make release` builds a stable VSIX; the release workflow
+sets `RELEASE_TAG` to use the tagged version. Both builds write to `dist/` and
+overwrite an existing VSIX of the same version. Run
+`node scripts/release-check.mjs --inspect` to inspect the archive and its
+pre-release flag, then smoke-test it in an isolated stable VS Code profile.
 
 ## Report an issue or submit a change
 

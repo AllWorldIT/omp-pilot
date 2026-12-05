@@ -41,7 +41,7 @@ async function readVsix(bytes) {
 	return JSZip.loadAsync(bytes, { checkCRC32: true });
 }
 
-async function inspectVsix(vsixPath, sourceManifest, expectedVersion = sourceManifest.version, tag) {
+async function inspectVsix(vsixPath, sourceManifest, { expectedVersion = sourceManifest.version, tag, expectedPreRelease } = {}) {
 	const bytes = await fs.readFile(vsixPath);
 	const zip = await readVsix(bytes);
 	const required = new Map([
@@ -104,14 +104,17 @@ async function inspectVsix(vsixPath, sourceManifest, expectedVersion = sourceMan
 	for (const key of ["name", "publisher", "main", "license", "engines", "extensionKind", "contributes"]) {
 		if (JSON.stringify(packedManifest[key]) !== JSON.stringify(sourceManifest[key])) throw new Error(`Packaged manifest mismatch: ${key}`);
 	}
-	await checkArchiveVersion(zip, packedManifest, expectedVersion);
+	const preRelease = await checkArchiveIdentity(zip, packedManifest, expectedVersion);
+	if (expectedPreRelease !== undefined && preRelease !== expectedPreRelease) {
+		throw new Error(`VSIX pre-release mismatch: expected ${expectedPreRelease}, found ${preRelease}`);
+	}
 	const { notes, changelog } = renderReleaseNotes(root, sourceManifest, tag);
 	const packed = await zip.file("extension/changelog.md").async("string");
 	if (packed !== await expectedPackedChangelog(changelog, sourceManifest)) throw new Error("Packaged changelog does not match Git history");
 	if (tag !== undefined && await fs.readFile(path.join(root, releaseNotesPath), "utf8") !== notes) {
 		throw new Error("GitHub Release notes do not match Git history");
 	}
-	return { path: path.relative(root, vsixPath), sha256: sha256(bytes), entries: entries.sort() };
+	return { path: path.relative(root, vsixPath), sha256: sha256(bytes), preRelease, entries: entries.sort() };
 }
 
 async function expectedPackedChangelog(changelog, manifest) {
@@ -124,19 +127,21 @@ async function expectedPackedChangelog(changelog, manifest) {
 	return processed.contents.toString("utf8");
 }
 
-async function checkArchiveVersion(zip, manifest, expectedVersion) {
+async function checkArchiveIdentity(zip, manifest, expectedVersion) {
 	if (manifest.version !== expectedVersion) throw new Error(`Packaged manifest version mismatch: expected ${expectedVersion}, found ${manifest.version}`);
 	const require = createRequire(import.meta.url);
 	const { parseStringPromise } = createRequire(require.resolve("@vscode/vsce/package.json"))("xml2js");
 	const xml = await parseStringPromise(await zip.file("extension.vsixmanifest").async("string"));
-	const identity = xml.PackageManifest.Metadata[0].Identity[0].$;
+	const metadata = xml.PackageManifest.Metadata[0];
+	const identity = metadata.Identity[0].$;
 	if (identity.Version !== expectedVersion) throw new Error(`VSIX identity version mismatch: expected ${expectedVersion}, found ${identity.Version}`);
+	return metadata.Properties?.[0]?.Property?.some(property => property.$.Id === "Microsoft.VisualStudio.Code.PreRelease") ?? false;
 }
 
 async function inspectMarketplaceImages(vsixPath, expectedVersion) {
 	const { marked } = await import("marked");
 	const zip = await readVsix(await fs.readFile(vsixPath));
-	await checkArchiveVersion(zip, JSON.parse(await zip.file("extension/package.json").async("string")), expectedVersion);
+	await checkArchiveIdentity(zip, JSON.parse(await zip.file("extension/package.json").async("string")), expectedVersion);
 	const images = new Set();
 	for (const name of ["readme.md", "changelog.md"]) {
 		const entry = zip.file(`extension/${name}`);
@@ -174,8 +179,8 @@ async function main() {
 		return;
 	}
 	if (args[0] === "--inspect") {
-		const inspected = await inspectVsix(vsixPath, manifest, expectedVersion, tag);
-		console.log(`Inspected ${inspected.path}: ${inspected.entries.length} files; SHA-256 ${inspected.sha256}`);
+		const inspected = await inspectVsix(vsixPath, manifest, { expectedVersion, tag, expectedPreRelease: tag === undefined ? undefined : false });
+		console.log(`Inspected ${inspected.path}: ${inspected.entries.length} files; prerelease: ${inspected.preRelease}; SHA-256 ${inspected.sha256}`);
 		return;
 	}
 	await fs.mkdir(path.dirname(reportPath), { recursive: true });
@@ -200,10 +205,10 @@ async function main() {
 	}
 	// Package last: its existing lifecycle performs the final typecheck/production build.
 	await fs.rm(vsixPath, { force: true });
-	npm(["run", "package"]);
+	npm(["run", "package", "--", "--release"]);
 	if (!(await fs.readFile(path.join(root, "package-lock.json"))).equals(lockBytes)) throw new Error("Lockfile changed during release checks");
 	if (!(await fs.readFile(path.join(root, "package.json"))).equals(manifestBytes)) throw new Error("Manifest changed during release checks");
-	const vsix = await inspectVsix(vsixPath, manifest);
+	const vsix = await inspectVsix(vsixPath, manifest, { expectedPreRelease: false });
 	const report = {
 		generatedAt: new Date().toISOString(),
 		runtime: { node: process.versions.node, npm: npmVersion, platform: process.platform, arch: process.arch },

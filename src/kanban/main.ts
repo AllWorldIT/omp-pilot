@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 // Sessions board webview: columns per mode, cards, drag & drop, keyboard moves, filters, swimlanes.
-import { BOARD_MODES, adjacentTarget, buildColumns, cyclePriority, filterCards, findCard, planDrop, projectsOf, stepTarget } from "./board";
+import { BOARD_MODES, MAX_BOARD_EDITS, adjacentTarget, buildColumns, cyclePriority, filterCards, findCard, planDrop, stepTarget } from "./board";
 import { mountBoard, renderBoardGrid, renderDragGhost, renderDropIndicator } from "./components/board-grid";
 import { createBoardMenu } from "./components/menu";
 import { renderSessionCard } from "./components/session-card";
 import { createToolbar } from "./components/toolbar";
 import type { Spinner } from "../webview/spinner";
-import type { BoardCard, BoardColumn, BoardData, BoardMode, CardUpdate, DropTarget, FromBoard, OrgColor, Priority, SchedulerInfo, ToBoard } from "./board";
+import type { BoardCard, BoardColumn, BoardData, BoardMode, BoardSection, CardUpdate, DropTarget, FromBoard, OrgColor, Priority, SchedulerInfo, ToBoard } from "./board";
 import type { BoardRow } from "./components/board-grid";
 import type { LaneActions, LaneEdit } from "./components/column";
 import type { SessionCardActions } from "./components/session-card";
@@ -62,7 +62,7 @@ const selected = new Set<string>();
 let focusedId: string | undefined;
 /** Rows (one per swimlane, or a single row) as last rendered: drop planning and keyboard moves use them. */
 let rows: BoardRow[] = [];
-let dragging: { ids: string[]; row: string } | undefined;
+let dragging: { ids: string[]; moving: ReadonlySet<string>; row: string } | undefined;
 let renderPending = false;
 let editingLane: LaneEdit | undefined;
 
@@ -72,7 +72,7 @@ function priorityMenu(anchor: HTMLElement, ids: string[]): void {
 	menu.showPriority(anchor, current, priority => setPriority(ids, priority));
 }
 function colorMenu(anchor: HTMLElement, ids: string[]): void {
-	const current = ids.length === 1 ? (data.cards.find(c => c.id === ids[0])?.color ?? null) : undefined;
+	const current = ids.length === 1 ? (data.cards.find(c => c.id === ids[0])?.ownColor ?? null) : undefined;
 	menu.showColor(anchor, current, color => setColor(ids, color));
 }
 
@@ -82,12 +82,30 @@ function patchLocal(id: string, fn: (c: BoardCard) => void): void {
 	const c = data.cards.find(x => x.id === id);
 	if (c) fn(c);
 }
+function allowBoardEdit(count: number, message = `Select ${MAX_BOARD_EDITS} or fewer sessions and try again.`): boolean {
+	if (count > MAX_BOARD_EDITS) toolbar.announce(message);
+	return count > 0 && count <= MAX_BOARD_EDITS;
+}
+
+function inheritedColor(groupId: string | undefined): OrgColor | undefined {
+	const seen = new Set<string>();
+	while (groupId && !seen.has(groupId)) {
+		seen.add(groupId);
+		const group = data.groups.find(g => g.id === groupId);
+		if (group?.color) return group.color;
+		groupId = group?.parentId;
+	}
+	return undefined;
+}
 function applyUpdates(updates: CardUpdate[]): void {
-	if (updates.length === 0) return;
+	if (!allowBoardEdit(updates.length, `A move can update at most ${MAX_BOARD_EDITS} sessions. Move fewer sessions or try another position.`)) return;
 	for (const u of updates)
 		patchLocal(u.id, c => {
 			if (u.patch.lane !== undefined) c.lane = u.patch.lane;
-			if (u.patch.group !== undefined) c.group = u.patch.group ?? undefined;
+			if (u.patch.group !== undefined) {
+				c.group = u.patch.group ?? undefined;
+				c.color = c.ownColor ?? inheritedColor(c.group);
+			}
 			if (u.patch.priority !== undefined) c.priority = u.patch.priority;
 			if (u.patch.rank !== undefined) c.rank = u.patch.rank;
 		});
@@ -95,6 +113,7 @@ function applyUpdates(updates: CardUpdate[]): void {
 	render();
 }
 function setPriority(ids: string[], priority: Priority): void {
+	if (!allowBoardEdit(ids.length)) return;
 	for (const id of ids)
 		patchLocal(id, c => {
 			c.priority = priority;
@@ -103,14 +122,17 @@ function setPriority(ids: string[], priority: Priority): void {
 	render();
 }
 function setColor(ids: string[], color: OrgColor | null): void {
+	if (!allowBoardEdit(ids.length)) return;
 	for (const id of ids)
 		patchLocal(id, c => {
-			c.color = color ?? undefined;
+			c.ownColor = color ?? undefined;
+			c.color = c.ownColor ?? inheritedColor(c.group);
 		});
 	post({ type: "setColor", ids, color });
 	render();
 }
 function setArchived(ids: string[], archived: boolean): void {
+	if (!allowBoardEdit(ids.length)) return;
 	for (const id of ids)
 		patchLocal(id, c => {
 			c.archived = archived;
@@ -123,27 +145,58 @@ function setArchived(ids: string[], archived: boolean): void {
 function targets(id: string): string[] {
 	return selected.has(id) ? orderedSelection() : [id];
 }
-/** Selected ids in board order. */
-function orderedSelection(): string[] {
+/** Selected ids in visible board order. */
+function sessionAction(type: "stop" | "resume", ids: string[]): void {
+	if (type === "resume") {
+		const stopped = new Set(data.cards.filter(c => c.status === "stopped").map(c => c.id));
+		ids = ids.filter(id => stopped.has(id));
+	}
+	if (allowBoardEdit(ids.length)) post({ type, ids });
+}
+
+function sectionVisible(section: BoardSection): boolean {
+	return !collapsed.has(section.id) && !section.ancestors.some(id => collapsed.has(id));
+}
+
+function orderedSelection(onlyRow?: BoardRow): string[] {
 	const order: string[] = [];
-	for (const row of rows) for (const col of row.columns) for (const s of col.sections) for (const c of s.cards) if (selected.has(c.id)) order.push(c.id);
+	for (const row of rows) {
+		if ((onlyRow && row !== onlyRow) || collapsed.has(row.key)) continue;
+		for (const col of row.columns) for (const section of col.sections) {
+			if (sectionVisible(section)) for (const c of section.cards) if (selected.has(c.id)) order.push(c.id);
+		}
+	}
 	return order;
 }
-function rowOf(id: string): { key: string; columns: BoardColumn[] } | undefined {
-	return rows.find(r => findCard(r.columns, id));
+function rowOf(id: string): BoardRow | undefined {
+	return rows.find(row => {
+		if (collapsed.has(row.key)) return false;
+		const at = findCard(row.columns, id);
+		return at && sectionVisible(at.section);
+	});
+}
+
+function moveSelection(id: string, row: BoardRow): string[] | undefined {
+	if (!selected.has(id)) return [id];
+	const ids = orderedSelection(row);
+	if (ids.length === selected.size) return ids;
+	toolbar.announce("Move sessions from one project row at a time.");
+	return undefined;
 }
 function moveCards(ids: string[], target: DropTarget | undefined, columns: BoardColumn[]): void {
 	if (!target) return;
-	const updates = planDrop(view.mode, columns, ids, target);
-	if (updates) applyUpdates(updates);
+	const plan = planDrop(view.mode, columns, ids, target);
+	if (!plan) return;
+	if (Array.isArray(plan)) applyUpdates(plan);
+	else post(plan);
 }
 
 // ---------- assemble the board and connect its controls ----------
 
 const cardActions: SessionCardActions = {
 	open: id => post({ type: "open", id }),
-	stop: id => post({ type: "stop", ids: targets(id) }),
-	resume: id => post({ type: "resume", ids: targets(id) }),
+	stop: id => sessionAction("stop", targets(id)),
+	resume: id => sessionAction("resume", targets(id)),
 	choosePriority: (id, anchor) => priorityMenu(anchor, targets(id)),
 	chooseColor: (id, anchor) => colorMenu(anchor, targets(id)),
 	setArchived: (id, archived) => setArchived(targets(id), archived),
@@ -160,14 +213,14 @@ const toolbar = createToolbar(view.filter, {
 		saveState();
 		render();
 	},
-	setConcurrency: max => post(max === undefined ? { type: "concurrency" } : { type: "concurrency", max }),
+	setConcurrency: delta => post(delta === undefined ? { type: "concurrency" } : { type: "concurrency", delta }),
 	maximize: () => post({ type: "maximize" }),
 	newSession: () => post({ type: "newSession" }),
 	choosePriority: anchor => priorityMenu(anchor, orderedSelection()),
 	chooseColor: anchor => colorMenu(anchor, orderedSelection()),
 	setArchived: archived => setArchived(orderedSelection(), archived),
-	stop: () => post({ type: "stop", ids: orderedSelection() }),
-	resume: () => post({ type: "resume", ids: orderedSelection() }),
+	stop: () => sessionAction("stop", orderedSelection()),
+	resume: () => sessionAction("resume", orderedSelection()),
 	clearSelection() {
 		selected.clear();
 		render();
@@ -193,7 +246,7 @@ filterInput.addEventListener("keydown", ev => {
 		render();
 	} else if (ev.key === "ArrowDown" || ev.key === "Enter") {
 		ev.preventDefault();
-		focusCard(rows[0]?.columns.flatMap(c => c.sections.flatMap(s => s.cards))[0]?.id);
+		focusCard(rows[0]?.columns.flatMap(c => c.sections.filter(sectionVisible).flatMap(s => s.cards))[0]?.id);
 	}
 });
 
@@ -240,6 +293,17 @@ const gridActions = {
 	},
 };
 
+function projectRows(cards: readonly BoardCard[], columnsFor: (cards: BoardCard[]) => BoardColumn[]): BoardRow[] {
+	const projects = new Map<string, BoardCard[]>();
+	for (const card of cards) {
+		const members = projects.get(card.projectRoot);
+		if (members) members.push(card);
+		else projects.set(card.projectRoot, [card]);
+	}
+	return Array.from(projects, ([root, members]) => ({ key: `swim:${root}`, title: members[0].project, columns: columnsFor(members) }))
+		.sort((a, b) => a.title.localeCompare(b.title) || a.key.localeCompare(b.key));
+}
+
 function render(): void {
 	if (dragging) {
 		renderPending = true;
@@ -247,19 +311,24 @@ function render(): void {
 	}
 	renderPending = false;
 	const visible = filterCards(data.cards, { text: view.filter, showArchived: view.showArchived, showStopped: view.showStopped });
-	for (const id of [...selected]) if (!visible.some(c => c.id === id)) selected.delete(id);
 	const lanesData = { lanes: data.lanes, groups: data.groups };
-	// Stopped column is noise while stopped sessions are hidden.
 	const keep = (c: BoardColumn) => !(view.mode === "status" && c.value === "stopped" && !view.showStopped);
-	const columns = buildColumns(view.mode, lanesData, visible).filter(keep);
-	rows = view.swimlanes
-		? projectsOf(visible).map(p => ({ key: `swim:${p}`, title: p, columns: buildColumns(view.mode, lanesData, visible.filter(c => c.project === p)).filter(keep) }))
-		: [{ key: "", title: "", columns }];
-	toolbar.render(view, visible.length, selected.size, scheduler);
+	const columnsFor = (cards: BoardCard[]) => buildColumns(view.mode, lanesData, cards).filter(keep);
+	const columns = columnsFor(view.swimlanes ? [] : visible);
+	rows = view.swimlanes ? projectRows(visible, columnsFor) : [{ key: "", title: "", columns }];
+	if (selected.size) {
+		const remaining = orderedSelection();
+		if (remaining.length !== selected.size) {
+			selected.clear();
+			for (const id of remaining) selected.add(id);
+		}
+	}
+	const canResume = selected.size > 0 && visible.some(c => c.status === "stopped" && selected.has(c.id));
+	toolbar.render(view, visible.length, selected.size, canResume, scheduler);
 
 	const hadFocus = document.activeElement instanceof HTMLElement && (document.activeElement.classList.contains("card") || document.activeElement === document.body);
-	if (focusedId && !visible.some(c => c.id === focusedId)) focusedId = undefined;
-	focusedId ??= rows[0]?.columns.flatMap(c => c.sections.flatMap(s => s.cards))[0]?.id;
+	if (focusedId && !rowOf(focusedId)) focusedId = undefined;
+	focusedId ??= rows.filter(row => !collapsed.has(row.key)).flatMap(row => row.columns.flatMap(c => c.sections.filter(sectionVisible).flatMap(s => s.cards)))[0]?.id;
 
 	const nextSpinners: Spinner[] = [];
 	const registerSpinner = (spinner: Spinner) => { nextSpinners.push(spinner); };
@@ -321,13 +390,12 @@ boardEl.addEventListener("click", ev => {
 	const id = card.dataset.id;
 	if (ev.shiftKey && anchorId) {
 		const row = rowOf(id);
-		const anchorAt = row && findCard(row.columns, anchorId);
 		const at = row && findCard(row.columns, id);
-		if (anchorAt && at && anchorAt.column === at.column) {
-			const flat = at.column.sections.flatMap(s => s.cards.map(c => c.id));
-			const [a, b] = [flat.indexOf(anchorId), flat.indexOf(id)].sort((x, y) => x - y);
-			for (const x of flat.slice(a, b + 1)) selected.add(x);
-		} else selected.add(id);
+		const flat = at ? visibleCards(at.column) : [];
+		const a = flat.indexOf(anchorId);
+		const b = flat.indexOf(id);
+		if (a < 0 || b < 0) selected.add(id);
+		else for (let i = Math.min(a, b); i <= Math.max(a, b); i++) selected.add(flat[i]);
 		focusedId = id;
 		render();
 		return;
@@ -363,8 +431,14 @@ boardEl.addEventListener("dragstart", ev => {
 	const id = card?.dataset.id;
 	if (!card || !id || !ev.dataTransfer) return;
 	menu.close();
-	const ids = selected.has(id) ? orderedSelection() : [id];
-	dragging = { ids, row: card.dataset.row ?? "" };
+	const row = rowOf(id);
+	const ids = row && moveSelection(id, row);
+	if (!row || !ids || !allowBoardEdit(ids.length)) {
+		ev.preventDefault();
+		return;
+	}
+	const drag = { ids, moving: new Set(ids), row: row.key };
+	dragging = drag;
 	ev.dataTransfer.effectAllowed = "move";
 	ev.dataTransfer.setData(MIME, JSON.stringify(ids));
 	ev.dataTransfer.setData("text/plain", ids.map(x => data.cards.find(c => c.id === x)?.title ?? x).join("\n"));
@@ -375,6 +449,7 @@ boardEl.addEventListener("dragstart", ev => {
 		setTimeout(() => ghost.remove(), 0);
 	}
 	requestAnimationFrame(() => {
+		if (dragging !== drag) return;
 		for (const x of ids) cardEl(x)?.classList.add("dragging");
 	});
 });
@@ -390,7 +465,7 @@ boardEl.addEventListener("dragover", ev => {
 	}
 	let beforeEl: HTMLElement | undefined;
 	for (const c of zone.querySelectorAll<HTMLElement>(":scope > .card")) {
-		if (c.classList.contains("dragging")) continue;
+		if (c.dataset.id && dragging.moving.has(c.dataset.id)) continue;
 		const r = c.getBoundingClientRect();
 		if (ev.clientY < r.top + r.height / 2) {
 			beforeEl = c;
@@ -423,14 +498,9 @@ boardEl.addEventListener("drop", ev => {
 	const ids = dragging?.ids;
 	clearIndicator();
 	dragging = undefined;
-	if (drop && ids) {
-		const updates = planDrop(view.mode, drop.columns, ids, drop.target);
-		if (updates) {
-			applyUpdates(updates);
-			return;
-		}
-	}
-	render();
+	for (const e of boardEl.querySelectorAll(".card.dragging")) e.classList.remove("dragging");
+	if (renderPending) render();
+	if (drop && ids) moveCards(ids, drop.target, drop.columns);
 });
 
 boardEl.addEventListener("dragleave", ev => {
@@ -450,7 +520,7 @@ document.addEventListener("dragend", () => {
 
 /** Visible cards of a column in display order (collapsed sections skipped). */
 function visibleCards(col: BoardColumn): string[] {
-	return col.sections.filter(s => !collapsed.has(s.id) && !s.ancestors.some(a => collapsed.has(a))).flatMap(s => s.cards.map(c => c.id));
+	return col.sections.filter(sectionVisible).flatMap(s => s.cards.map(c => c.id));
 }
 
 document.addEventListener("keydown", ev => {
@@ -485,8 +555,9 @@ document.addEventListener("keydown", ev => {
 	const horizontal = ev.key === "ArrowLeft" ? -1 : ev.key === "ArrowRight" ? 1 : 0;
 	if (ev.altKey && (vertical || horizontal)) {
 		ev.preventDefault();
-		const ids = targets(id);
-		const target = vertical ? (ids.length === 1 ? stepTarget(row.columns, id, vertical === -1 ? -1 : 1) : undefined) : adjacentTarget(row.columns, id, horizontal === -1 ? -1 : 1);
+		const ids = moveSelection(id, row);
+		if (!ids || !allowBoardEdit(ids.length)) return;
+		const target = vertical ? (ids.length === 1 ? stepTarget(row.columns, id, vertical === -1 ? -1 : 1) : undefined) : adjacentTarget(row.columns, id, horizontal === -1 ? -1 : 1, ids);
 		moveCards(ids, target, row.columns);
 		focusCard(id);
 		return;

@@ -55,7 +55,16 @@ export function renderBoardGrid({ mode, swimlanes, columns, rows, collapsed, edi
 	grid.style.gridTemplateColumns = `repeat(${columns.length}, minmax(260px, 340px))${addCol ? " 220px" : ""}`;
 	columns.forEach((col, i) => {
 		const count = swimlanes ? rows.reduce((n, r) => n + (r.columns[i]?.count ?? 0), 0) : col.count;
-		grid.append(renderColumnHeader(col, mode, i, columns.length, count, editingLane, actions.lane));
+		const group = mode === "group" && col.value !== undefined ? {
+			collapsed: collapsed.has(col.id),
+			toggle(anchor: HTMLButtonElement) {
+				const board = grid.parentElement;
+				const restoreFocus = document.activeElement === anchor;
+				actions.toggleCollapse(col.id);
+				if (restoreFocus && !anchor.isConnected) board?.querySelector<HTMLButtonElement>(`.group-toggle[data-group="${CSS.escape(col.id)}"]`)?.focus({ preventScroll: true });
+			},
+		} : undefined;
+		grid.append(renderColumnHeader(col, mode, i, columns.length, count, editingLane, actions.lane, group));
 	});
 	if (addCol) grid.append(renderAddLaneHeader(editingLane, actions.lane));
 	if (notice) grid.append(el("div", "notice", NOTICE[notice]));

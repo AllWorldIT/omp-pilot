@@ -75,6 +75,10 @@ checkouts. Check capacity in the board toolbar or VS Code status bar, then open
 chat to inspect a session that needs input.
 In **Groups** view, collapse a group to hide its cards and nested sections
 without changing assignments or hiding cards in other groups.
+Project swimlanes group sessions from the same repository, including sessions
+started in subdirectories. Bulk actions accept up to 256 sessions at a time.
+Deleting a shared lane keeps the sessions but clears their lane assignments,
+including assignments outside the current workspace. At least one lane remains.
 
 ![The Tasks sidebar lists individual work items; the Sessions Board shows four sessions grouped by status, with one running slot in use and one session waiting.](screenshots/sessions-board.png)
 

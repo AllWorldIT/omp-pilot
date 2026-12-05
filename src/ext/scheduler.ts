@@ -8,7 +8,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { stateRoot } from "../shared/protocol";
-import { MAX_CONCURRENT, listLeases, listWaiting, readScheduler, slotsDir, writeScheduler } from "../shared/scheduler";
+import { listLeases, listWaiting, readScheduler, slotsDir, writeScheduler } from "../shared/scheduler";
+import { MAX_CONCURRENT } from "../shared/scheduler-limit";
 import type { OmpApi } from "./api";
 
 export interface SchedulerSnapshot {

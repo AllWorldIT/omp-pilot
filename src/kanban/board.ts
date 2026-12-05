@@ -11,18 +11,20 @@ import type { SessionStatus } from "../shared/protocol";
 export type { OrgColor, Priority };
 export type BoardMode = "status" | "lane" | "group" | "priority";
 export const BOARD_MODES: readonly BoardMode[] = ["status", "lane", "group", "priority"];
+export const MAX_BOARD_EDITS = 256;
 
 /** Highest first (board column order); same values as organize.ts's PRIORITIES. */
 export const PRIORITIES: readonly Priority[] = ["urgent", "high", "normal", "low"];
 export const PRIORITY_LABEL: Record<Priority, string> = { urgent: "Urgent", high: "High", normal: "Normal", low: "Low" };
-const PRIORITY_WEIGHT: Record<Priority, number> = { urgent: 3, high: 2, normal: 1, low: 0 };
 
 export interface BoardCard {
 	id: string;
 	title: string;
 	cwd: string;
-	/** Project display name (repository or folder basename). */
+	/** Project display label, disambiguated by the host when roots share a name. */
 	project: string;
+	/** Stable project identity, independent of the display label or session working directory. */
+	projectRoot: string;
 	status: SessionStatus;
 	lastText?: string;
 	cost?: number;
@@ -36,6 +38,8 @@ export interface BoardCard {
 	/** Effective manual order (organize.ts `effectiveRank`); lower first. */
 	rank: number;
 	color?: OrgColor;
+	/** The session's own color, excluding inherited group and lane colors. */
+	ownColor?: OrgColor;
 	pinned: boolean;
 	archived: boolean;
 	tags: string[];
@@ -74,7 +78,7 @@ export interface BoardColumn {
 	color?: OrgColor;
 	/** Accepts cards from other columns. */
 	droppable: boolean;
-	/** Status mode's Queued column: order = scheduler position, reorder adjusts priority. */
+	/** Status mode's Queued column: order = scheduler position. */
 	queued?: boolean;
 	sections: BoardSection[];
 	count: number;
@@ -173,7 +177,7 @@ export function buildColumns(mode: BoardMode, data: Pick<BoardData, "lanes" | "g
 						walk(g.id, depth + 1, [...ancestors, sid]);
 					}
 				};
-				walk(top.id, 1, []);
+				walk(top.id, 1, [id]);
 				return column(id, top.name, top.id, true, sections, { color: top.color });
 			});
 			return [ungrouped, ...tops];
@@ -188,7 +192,7 @@ export const RANK_STEP = 1024;
 /**
  * Ranks that put `moving` (in order) at `index` of `list` (the container without the moving cards).
  * Only the moving cards change when the neighbours leave room; otherwise the whole container is
- * renumbered from its first rank on.
+ * renumbered, keeping its first rank when that leaves enough safe numeric space.
  */
 export function rankInsert(list: Array<Pick<BoardCard, "id" | "rank">>, index: number, moving: string[]): Array<{ id: string; rank: number }> {
 	const at = Math.max(0, Math.min(index, list.length));
@@ -196,13 +200,20 @@ export function rankInsert(list: Array<Pick<BoardCard, "id" | "rank">>, index: n
 	const hi = list[at]?.rank;
 	const n = moving.length;
 	if (lo === undefined && hi === undefined) return moving.map((id, i) => ({ id, rank: i * RANK_STEP }));
-	if (hi === undefined) return moving.map((id, i) => ({ id, rank: (lo ?? 0) + (i + 1) * RANK_STEP }));
-	if (lo === undefined) return moving.map((id, i) => ({ id, rank: hi - (n - i) * RANK_STEP }));
-	const between = moving.map((id, i) => ({ id, rank: lo + ((hi - lo) * (i + 1)) / (n + 1) }));
-	// Room only when every new rank lands strictly between its neighbours (floats run out of precision).
-	if ([lo, ...between.map(r => r.rank), hi].every((r, i, all) => i === 0 || all[i - 1] < r)) return between;
+	const between = moving.map((id, i) => {
+		let rank: number;
+		if (lo === undefined) rank = hi! - (n - i) * RANK_STEP;
+		else if (hi === undefined) rank = lo + (i + 1) * RANK_STEP;
+		else rank = lo + ((hi - lo) * (i + 1)) / (n + 1);
+		return { id, rank };
+	});
+	// At either end as well as between neighbors, a proposed rank can round back to a tie.
+	if (between.every(({ rank }, i) => Math.abs(rank) <= Number.MAX_SAFE_INTEGER
+		&& rank > (i === 0 ? lo ?? Number.NEGATIVE_INFINITY : between[i - 1].rank)
+		&& (hi === undefined || rank < hi))) return between;
 	const order = [...list.slice(0, at).map(c => c.id), ...moving, ...list.slice(at).map(c => c.id)];
-	const base = Math.min(list[0].rank, lo);
+	const first = Math.min(list[0].rank, lo ?? list[0].rank);
+	const base = Math.abs(first) <= Number.MAX_SAFE_INTEGER && first + (order.length - 1) * RANK_STEP <= Number.MAX_SAFE_INTEGER ? first : 0;
 	const old = new Map(list.map(c => [c.id, c.rank]));
 	return order.map((id, i) => ({ id, rank: base + i * RANK_STEP })).filter(r => old.get(r.id) !== r.rank);
 }
@@ -216,7 +227,93 @@ export interface DropTarget {
 	beforeId?: string;
 }
 
-export function findCard(columns: BoardColumn[], cardId: string): { column: BoardColumn; section: BoardSection; index: number } | undefined {
+export type QueuedMove = { type: "reorderQueued"; ids: string[] } & (
+	| { beforeId: string; afterId?: never }
+	| { beforeId?: never; afterId: string }
+);
+
+export interface QueueOrderCard {
+	id: string;
+	organized: boolean;
+	priority: Priority;
+	/** Explicit organize rank, not the board's creation-time fallback. */
+	rank?: number;
+}
+
+/** Plan a move against the live waiters in dispatch order, including those hidden from the board. */
+export function planQueuedDrop(waiters: readonly QueueOrderCard[], move: QueuedMove): CardUpdate[] | undefined {
+	const ids = new Set(move.ids);
+	if (ids.size === 0 || ids.size !== move.ids.length) return undefined;
+	const byId = new Map(waiters.map(c => [c.id, c]));
+	const moving: QueueOrderCard[] = [];
+	for (const id of move.ids) {
+		const card = byId.get(id);
+		if (!card) return undefined;
+		moving.push(card);
+	}
+	const rest = waiters.filter(c => !ids.has(c.id));
+	const anchor = move.beforeId ?? move.afterId;
+	const at = rest.findIndex(c => c.id === anchor);
+	if (at < 0) return undefined;
+	const index = at + (move.afterId === undefined ? 0 : 1);
+	if (moving.every((card, i) => waiters[index + i]?.id === card.id)) return [];
+
+	const priorities = new Map<string, Priority>();
+	let upper = 0;
+	for (let i = 0; i < index; i++) {
+		const card = rest[i];
+		upper = Math.max(upper, PRIORITIES.indexOf(card.priority));
+		// A newly ranked card joins the organized bucket. Promote the untouched waiters that
+		// must stay ahead of it, without overtaking any preceding organized priority band.
+		if (!card.organized) priorities.set(card.id, PRIORITIES[upper]);
+	}
+	const next = rest[index];
+	const lower = next?.organized ? PRIORITIES.indexOf(next.priority) : PRIORITIES.length - 1;
+	for (const card of moving) {
+		upper = Math.min(lower, Math.max(upper, PRIORITIES.indexOf(card.priority)));
+		priorities.set(card.id, PRIORITIES[upper]);
+	}
+
+	const ordered = [...rest.slice(0, index), ...moving, ...rest.slice(index)];
+	const updates: CardUpdate[] = [];
+	for (const priority of new Set(priorities.values())) {
+		const ranked: Array<{ id: string; rank: number }> = [];
+		const pending: string[] = [];
+		let insertAt = 0;
+		let writeCount = 0;
+		for (const card of ordered) {
+			const changed = priorities.get(card.id);
+			if ((changed ?? card.priority) !== priority) continue;
+			if (changed === undefined && !card.organized) continue;
+			if (changed === undefined && card.rank !== undefined) {
+				ranked.push({ id: card.id, rank: card.rank });
+			} else {
+				if (pending.length === 0) insertAt = ranked.length;
+				pending.push(card.id);
+				// An organized but unranked waiter sorts after every explicit rank; materialize
+				// only those unranked waiters preceding a newly ranked one of the same priority.
+				if (changed !== undefined) writeCount = pending.length;
+			}
+		}
+		pending.length = writeCount;
+		for (const { id, rank } of rankInsert(ranked, insertAt, pending)) {
+			const card = byId.get(id)!;
+			const patch: CardPatch = {};
+			if (rank !== card.rank) patch.rank = rank;
+			if (priority !== card.priority) patch.priority = priority;
+			if (patch.rank !== undefined || patch.priority !== undefined) updates.push({ id, patch });
+		}
+	}
+	return updates;
+}
+
+export interface BoardCardLocation {
+	column: BoardColumn;
+	section: BoardSection;
+	index: number;
+}
+
+export function findCard(columns: BoardColumn[], cardId: string): BoardCardLocation | undefined {
 	for (const column of columns)
 		for (const section of column.sections) {
 			const index = section.cards.findIndex(c => c.id === cardId);
@@ -225,36 +322,36 @@ export function findCard(columns: BoardColumn[], cardId: string): { column: Boar
 	return undefined;
 }
 
-/** Field + rank updates that drop `movingIds` at `target`; undefined when the drop is not allowed. */
-export function planDrop(mode: BoardMode, columns: BoardColumn[], movingIds: string[], target: DropTarget): CardUpdate[] | undefined {
+/** Field updates or a queued move intent; undefined when the drop is not allowed. */
+export function planDrop(mode: BoardMode, columns: BoardColumn[], movingIds: string[], target: DropTarget): CardUpdate[] | QueuedMove | undefined {
 	const col = columns.find(c => c.id === target.columnId);
 	const sec = col?.sections.find(s => s.id === target.sectionId);
 	if (!col || !sec || movingIds.length === 0) return undefined;
-	const moving = movingIds.map(id => findCard(columns, id)?.section.cards.find(c => c.id === id)).filter((c): c is BoardCard => !!c);
-	if (moving.length === 0) return undefined;
-	if (!col.droppable && moving.some(c => findCard(columns, c.id)?.column.id !== col.id)) return undefined;
-	const ids = new Set(moving.map(c => c.id));
+	const moving: BoardCardLocation[] = [];
+	for (const id of movingIds) {
+		const at = findCard(columns, id);
+		if (!at || (!col.droppable && at.column !== col)) return undefined;
+		moving.push(at);
+	}
+	const ids = new Set(movingIds);
 	const rest = sec.cards.filter(c => !ids.has(c.id));
-	const before = target.beforeId && !ids.has(target.beforeId) ? rest.findIndex(c => c.id === target.beforeId) : -1;
-	const index = before >= 0 ? before : rest.length;
+	const index = target.beforeId === undefined ? rest.length : rest.findIndex(c => c.id === target.beforeId);
+	if (index < 0) return undefined;
+	if (col.queued) {
+		if (movingIds.every((id, i) => sec.cards[index + i]?.id === id)) return undefined;
+		if (target.beforeId !== undefined) return { type: "reorderQueued", ids: movingIds, beforeId: target.beforeId };
+		const afterId = rest.at(-1)?.id;
+		return afterId === undefined ? undefined : { type: "reorderQueued", ids: movingIds, afterId };
+	}
 	const patches = new Map<string, CardPatch>();
 	const set = (id: string, patch: CardPatch) => patches.set(id, { ...patches.get(id), ...patch });
-	for (const r of rankInsert(rest, index, moving.map(c => c.id))) set(r.id, { rank: r.rank });
-	for (const c of moving) {
-		if (mode === "lane" && col.value !== undefined && findCard(columns, c.id)?.column.id !== col.id) set(c.id, { lane: col.value });
+	for (const r of rankInsert(rest, index, movingIds)) set(r.id, { rank: r.rank });
+	const p = mode === "priority" ? PRIORITIES.find(x => x === col.value) : undefined;
+	for (const { column: source, section, index: sourceIndex } of moving) {
+		const c = section.cards[sourceIndex];
+		if (mode === "lane" && col.value !== undefined && source !== col) set(c.id, { lane: col.value });
 		if (mode === "group" && (c.group ?? undefined) !== sec.groupId) set(c.id, { group: sec.groupId ?? null });
-		const p = mode === "priority" ? PRIORITIES.find(x => x === col.value) : undefined;
 		if (p && c.priority !== p) set(c.id, { priority: p });
-		if (col.queued) {
-			// The scheduler orders by priority before rank: keep the moved card between its new neighbours.
-			const upper = rest[index - 1]?.priority;
-			const lower = rest[index]?.priority;
-			let w = PRIORITY_WEIGHT[c.priority];
-			if (upper !== undefined) w = Math.min(w, PRIORITY_WEIGHT[upper]);
-			if (lower !== undefined) w = Math.max(w, PRIORITY_WEIGHT[lower]);
-			const clamped = PRIORITIES.find(x => PRIORITY_WEIGHT[x] === w);
-			if (clamped && clamped !== c.priority) set(c.id, { priority: clamped });
-		}
 	}
 	return [...patches].map(([id, patch]) => ({ id, patch }));
 }
@@ -270,15 +367,21 @@ export function stepTarget(columns: BoardColumn[], cardId: string, delta: -1 | 1
 	return { columnId: column.id, sectionId: section.id, beforeId };
 }
 
-/** Drop target in the nearest droppable column left (-1) / right (+1), at the same position. */
-export function adjacentTarget(columns: BoardColumn[], cardId: string, delta: -1 | 1): DropTarget | undefined {
+/** Drop target in the nearest droppable column, at the same index among nonmoving destination cards. */
+export function adjacentTarget(columns: BoardColumn[], cardId: string, delta: -1 | 1, movingIds: string[]): DropTarget | undefined {
 	const at = findCard(columns, cardId);
 	if (!at) return undefined;
 	for (let i = columns.indexOf(at.column) + delta; i >= 0 && i < columns.length; i += delta) {
 		const col = columns[i];
 		if (!col.droppable) continue;
 		const sec = col.sections[0];
-		return { columnId: col.id, sectionId: sec.id, beforeId: sec.cards[Math.min(at.index, sec.cards.length)]?.id };
+		const moving = new Set(movingIds);
+		let index = at.index;
+		for (const card of sec.cards) {
+			if (moving.has(card.id)) continue;
+			if (index-- === 0) return { columnId: col.id, sectionId: sec.id, beforeId: card.id };
+		}
+		return { columnId: col.id, sectionId: sec.id, beforeId: undefined };
 	}
 	return undefined;
 }
@@ -306,18 +409,16 @@ export function filterCards(cards: BoardCard[], f: BoardFilter): BoardCard[] {
 		if (c.archived && !f.showArchived) return false;
 		if (c.status === "stopped" && !f.showStopped) return false;
 		const tags = c.tags.map(t => t.toLowerCase());
-		const hay = `${c.title}\n${c.lastText ?? ""}\n${c.project}\n${c.cwd}\n${tags.map(t => `#${t}`).join(" ")}`.toLowerCase();
+		const hay = `${c.title}\n${c.lastText ?? ""}\n${c.project}\n${c.projectRoot}\n${c.cwd}\n${tags.map(t => `#${t}`).join(" ")}`.toLowerCase();
 		return tokens.every(t => {
 			if (t.startsWith("#") && t.length > 1) return tags.some(tag => tag.includes(t.slice(1)));
-			if (t.startsWith("project:")) return c.project.toLowerCase().includes(t.slice(8)) || c.cwd.toLowerCase().includes(t.slice(8));
+			if (t.startsWith("project:")) {
+				const query = t.slice(8);
+				return c.project.toLowerCase().includes(query) || c.projectRoot.toLowerCase().includes(query) || c.cwd.toLowerCase().includes(query);
+			}
 			return hay.includes(t);
 		});
 	});
-}
-
-/** Distinct projects in display order (swimlanes). */
-export function projectsOf(cards: BoardCard[]): string[] {
-	return [...new Set(cards.map(c => c.project))].sort((a, b) => a.localeCompare(b));
 }
 
 // ---------- extension <-> board webview ----------
@@ -341,6 +442,8 @@ export type FromBoard =
 	| { type: "resume"; ids: string[] }
 	/** Moves (drag & drop, keyboard): lane/group/priority/rank patches applied in one store write. */
 	| { type: "apply"; updates: CardUpdate[] }
+	/** Queued moves are ranked by the host using the global set of live waiters. */
+	| QueuedMove
 	| { type: "setPriority"; ids: string[]; priority: Priority }
 	| { type: "setColor"; ids: string[]; color: OrgColor | null }
 	| { type: "setArchived"; ids: string[]; archived: boolean }
@@ -348,7 +451,8 @@ export type FromBoard =
 	| { type: "renameLane"; id: string; name: string }
 	| { type: "moveLane"; id: string; delta: -1 | 1 }
 	| { type: "deleteLane"; id: string }
-	/** New global limit (0 = unlimited); undefined = ask with an input box. */
-	| { type: "concurrency"; max?: number }
+	/** New limit (0 = unlimited), step from the current host limit, or prompt when neither is set. */
+	| { type: "concurrency"; max?: number; delta?: never }
+	| { type: "concurrency"; max?: never; delta: -1 | 1 }
 	| { type: "newSession" }
 	| { type: "maximize" };

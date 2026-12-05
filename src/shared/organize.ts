@@ -433,7 +433,6 @@ export class OrganizeStore {
 		this.current = normalized;
 		this.fire();
 	}
-
 	private writeAtomic(text: string): void {
 		fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
 		const tmp = `${this.file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
@@ -638,12 +637,20 @@ export class OrganizeStore {
 			else if (patch.color) l.color = patch.color;
 		});
 	}
-	/** Deletes a lane; its sessions lose their lane. */
-	deleteLane(id: string): void {
+	/** Deletes a lane and clears its assignments only if the confirmed count still matches. */
+	deleteLane(id: string, expectedAssignmentCount: number): void {
 		this.update(d => {
+			const lanes = d.lanes.length ? d.lanes : DEFAULT_LANES;
+			const index = lanes.findIndex(lane => lane.id === id);
+			if (index < 0) throw new Error("This lane no longer exists. Refresh the board and try again.");
+			if (lanes.length === 1) throw new Error("The last lane cannot be deleted.");
+			const sessions = Object.values(d.sessions);
+			let assignmentCount = 0;
+			for (const session of sessions) if (session.lane === id) assignmentCount++;
+			if (assignmentCount !== expectedAssignmentCount) throw new Error("The number of sessions assigned to this lane changed. Try deleting the lane again.");
 			this.materializeLanes(d);
-			d.lanes = d.lanes.filter(l => l.id !== id);
-			for (const e of Object.values(d.sessions)) if (e.lane === id) delete e.lane;
+			d.lanes.splice(index, 1);
+			for (const session of sessions) if (session.lane === id) delete session.lane;
 		});
 	}
 	reorderLanes(ids: readonly string[]): void {

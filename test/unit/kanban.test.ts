@@ -14,10 +14,11 @@ import {
 	cyclePriority,
 	filterCards,
 	planDrop,
-	projectsOf,
+	planQueuedDrop,
 	rankInsert,
 	stepTarget,
 } from "../../src/kanban/board";
+import { emptyOrgData, schedulingOrder } from "../../src/shared/organize";
 
 const NOW = 1_700_000_000_000;
 
@@ -27,6 +28,7 @@ function card(id: string, extra: Partial<BoardCard> = {}): BoardCard {
 		title: `Session ${id}`,
 		cwd: `/work/${extra.project ?? "app"}`,
 		project: "app",
+		projectRoot: `/work/${extra.project ?? "app"}`,
 		status: "idle",
 		createdAt: NOW,
 		updatedAt: NOW,
@@ -106,11 +108,12 @@ describe("buildColumns", () => {
 			alpha.sections.map(s => [s.groupId, s.depth, s.ancestors, s.cards.map(c => c.id)]),
 			[
 				["a", 0, [], ["ta"]],
-				["a1", 1, [], ["c1"]],
-				["a11", 2, ["group:a/a1"], ["g"]],
-				["a2", 1, [], []],
+				["a1", 1, ["group:a"], ["c1"]],
+				["a11", 2, ["group:a", "group:a/a1"], ["g"]],
+				["a2", 1, ["group:a"], []],
 			],
 		);
+		assert.deepEqual(cols[2].sections[0].ancestors, []);
 	});
 
 	test("priority: urgent → low", () => {
@@ -210,23 +213,68 @@ describe("planDrop", () => {
 		assert.deepEqual(planDrop("status", cols, ["j"], { columnId: "status:idle", sectionId: "status:idle", beforeId: "i" }), [{ id: "j", patch: { rank: -RANK_STEP } }]);
 	});
 
-	test("queued: moving up past a higher priority adopts it so the scheduler order matches", () => {
-		const q = (id: string, position: number, priority: BoardCard["priority"], rank: number) => card(id, { waiting: { position, since: NOW }, priority, rank });
-		const cols = buildColumns("status", { lanes, groups }, [q("u", 1, "urgent", 50), q("h", 2, "high", 0), q("l", 3, "low", 0)]);
-		// l before h: between urgent and high → becomes high; ranks are inverted there, so the queue is renumbered from u's rank.
-		assert.deepEqual(planDrop("status", cols, ["l"], { columnId: "status:queued", sectionId: "status:queued", beforeId: "h" }), [
-			{ id: "l", patch: { rank: 50 + RANK_STEP, priority: "high" } },
-			{ id: "h", patch: { rank: 50 + 2 * RANK_STEP } },
-		]);
-		// u to the end: below low → becomes low.
-		const down = planDrop("status", cols, ["u"], { columnId: "status:queued", sectionId: "status:queued" });
-		assert.deepEqual(down, [{ id: "u", patch: { rank: RANK_STEP, priority: "low" } }]);
+	test("queued: appending in a filtered view anchors after the last visible remaining waiter", () => {
+		const cols = buildColumns("status", { lanes, groups }, [card("a", { waiting: { position: 1, since: NOW } }), card("b", { waiting: { position: 3, since: NOW } })]);
+		assert.deepEqual(planDrop("status", cols, ["a"], { columnId: "status:queued", sectionId: "status:queued" }), {
+			type: "reorderQueued",
+			ids: ["a"],
+			afterId: "b",
+		});
 	});
 
 	test("unknown target or card → undefined", () => {
 		const cols = buildColumns("lane", { lanes, groups }, [card("a")]);
 		assert.equal(planDrop("lane", cols, ["a"], { columnId: "lane:nope", sectionId: "lane:nope" }), undefined);
 		assert.equal(planDrop("lane", cols, ["zz"], { columnId: "lane:done", sectionId: "lane:done" }), undefined);
+	});
+
+	test("an explicit anchor cannot be a moving card or silently become an append", () => {
+		const cols = buildColumns("lane", { lanes, groups }, [card("a"), card("b", { lane: "doing" }), card("c", { lane: "doing" })]);
+		const drop = { columnId: "lane:doing", sectionId: "lane:doing" };
+		assert.equal(planDrop("lane", cols, ["a", "b"], { ...drop, beforeId: "b" }), undefined);
+		assert.equal(planDrop("lane", cols, ["a", "b"], { ...drop, beforeId: "missing" }), undefined);
+	});
+});
+
+describe("planQueuedDrop", () => {
+	test("moving across priority bands changes the moved waiter's priority to match the insertion", () => {
+		const org = emptyOrgData();
+		org.sessions = { u: { priority: "urgent", rank: 50 }, h: { priority: "high", rank: 0 }, l: { priority: "low", rank: 0 } };
+		const arrival = ["h", "l", "u"];
+		const waiters = schedulingOrder(org, arrival).map(id => ({ id, organized: true, priority: org.sessions[id].priority ?? "normal", rank: org.sessions[id].rank }));
+		const updates = planQueuedDrop(waiters, { type: "reorderQueued", ids: ["l"], beforeId: "h" });
+		assert.ok(updates);
+		for (const { id, patch } of updates) Object.assign(org.sessions[id], patch);
+		assert.deepEqual(schedulingOrder(org, arrival), ["u", "l", "h"]);
+		assert.equal(org.sessions.l.priority, "high");
+	});
+
+	test("untouched predecessors stay behind organized low-priority waiters and ahead of the moved waiter", () => {
+		const org = emptyOrgData();
+		org.sessions.low = { priority: "low" };
+		const arrival = ["a", "hidden", "b", "tail", "low"];
+		const waiters = schedulingOrder(org, arrival).map(id => ({ id, organized: org.sessions[id] !== undefined, priority: org.sessions[id]?.priority ?? "normal", rank: org.sessions[id]?.rank }));
+		const updates = planQueuedDrop(waiters, { type: "reorderQueued", ids: ["a"], afterId: "b" });
+		assert.ok(updates);
+		for (const { id, patch } of updates) Object.assign((org.sessions[id] ??= {}), patch);
+		assert.deepEqual(schedulingOrder(org, arrival), ["low", "hidden", "b", "a", "tail"]);
+		assert.equal(org.sessions.tail, undefined);
+	});
+
+	test("queue moves break arrival-order ties even when stored ranks leave no room at the tail", () => {
+		const org = emptyOrgData();
+		const arrival = ["a", "b", "c"];
+		for (const id of arrival) org.sessions[id] = { rank: 1e30 };
+		const waiters = schedulingOrder(org, arrival).map(id => ({ id, organized: true, priority: "normal" as const, rank: org.sessions[id].rank }));
+		const updates = planQueuedDrop(waiters, { type: "reorderQueued", ids: ["a"], afterId: "c" });
+		assert.ok(updates);
+		for (const { id, patch } of updates) Object.assign(org.sessions[id], patch);
+		assert.deepEqual(schedulingOrder(org, arrival), ["b", "c", "a"]);
+	});
+
+	test("a queued move with a departed anchor is rejected rather than moved to the tail", () => {
+		const waiters = ["a", "b"].map(id => ({ id, organized: false, priority: "normal" as const }));
+		assert.equal(planQueuedDrop(waiters, { type: "reorderQueued", ids: ["a"], afterId: "gone" }), undefined);
 	});
 });
 
@@ -242,11 +290,27 @@ describe("keyboard targets", () => {
 		assert.deepEqual(down, [{ id: "a", patch: { rank: 1.5 } }]);
 	});
 	test("Alt+←/→ go to the adjacent droppable column at the same index", () => {
-		assert.deepEqual(adjacentTarget(cols, "b", 1), { columnId: "lane:doing", sectionId: "lane:doing", beforeId: undefined });
-		assert.deepEqual(adjacentTarget(cols, "a", 1), { columnId: "lane:doing", sectionId: "lane:doing", beforeId: "x" });
-		assert.equal(adjacentTarget(cols, "a", -1), undefined);
+		assert.deepEqual(adjacentTarget(cols, "b", 1, ["b"]), { columnId: "lane:doing", sectionId: "lane:doing", beforeId: undefined });
+		assert.deepEqual(adjacentTarget(cols, "a", 1, ["a"]), { columnId: "lane:doing", sectionId: "lane:doing", beforeId: "x" });
+		assert.equal(adjacentTarget(cols, "a", -1, ["a"]), undefined);
 		const status = buildColumns("status", { lanes, groups }, [card("a")]);
-		assert.equal(adjacentTarget(status, "a", 1), undefined);
+		assert.equal(adjacentTarget(status, "a", 1, ["a"]), undefined);
+	});
+
+	test("Alt+Right inserts selected cards before the first unselected destination card", () => {
+		const cards = [card("a"), card("b", { lane: "doing" }), card("c", { lane: "doing", rank: 1 })];
+		const cols = buildColumns("lane", { lanes, groups }, cards);
+		const moving = ["a", "b"];
+		const target = adjacentTarget(cols, "a", 1, moving);
+		assert.ok(target);
+		const updates = planDrop("lane", cols, moving, target);
+		assert.ok(Array.isArray(updates));
+		for (const { id, patch } of updates) {
+			const changed = cards.find(c => c.id === id);
+			assert.ok(changed);
+			Object.assign(changed, patch);
+		}
+		assert.deepEqual(ids(byId(buildColumns("lane", { lanes, groups }, cards), "lane:doing")), ["a", "b", "c"]);
 	});
 });
 
@@ -279,7 +343,8 @@ describe("filterCards", () => {
 		assert.deepEqual(f("project:web fix"), ["a"]);
 		assert.deepEqual(f("project:web docs"), []);
 	});
-	test("projectsOf: distinct, sorted", () => {
-		assert.deepEqual(projectsOf(cards), ["api", "app", "web"]);
+	test("project: can match the project root even when it differs from the display label or cwd", () => {
+		const project = card("x", { project: "App", projectRoot: "/canonical/app", cwd: "/linked/app" });
+		assert.deepEqual(filterCards([project], { text: "project:canonical", showArchived: false, showStopped: false }), [project]);
 	});
 });

@@ -16,7 +16,7 @@ interface ToolbarState {
 interface ToolbarActions {
 	setMode(mode: BoardMode): void;
 	setToggle(key: "showStopped" | "showArchived" | "swimlanes"): void;
-	setConcurrency(max?: number): void;
+	setConcurrency(delta?: -1 | 1): void;
 	maximize(): void;
 	newSession(): void;
 	choosePriority(anchor: HTMLElement): void;
@@ -30,7 +30,8 @@ interface ToolbarActions {
 interface Toolbar {
 	element: HTMLElement;
 	filterInput: HTMLInputElement;
-	render(state: ToolbarState, cardCount: number, selectionCount: number, scheduler: SchedulerInfo | null): void;
+	render(state: ToolbarState, cardCount: number, selectionCount: number, canResume: boolean, scheduler: SchedulerInfo | null): void;
+	announce(message: string): void;
 }
 
 function toggle(label: string, title: string, pressed: boolean, run: () => void): HTMLButtonElement {
@@ -39,7 +40,7 @@ function toggle(label: string, title: string, pressed: boolean, run: () => void)
 	return b;
 }
 
-function renderBulk(count: number, actions: ToolbarActions): HTMLElement {
+function renderBulk(count: number, canResume: boolean, actions: ToolbarActions): HTMLElement {
 	return el(
 		"div", "bulk",
 		el("span", "bulk-count", `${count} selected`),
@@ -48,7 +49,7 @@ function renderBulk(count: number, actions: ToolbarActions): HTMLElement {
 		button("ghost", "Archive", ["Archive"], () => actions.setArchived(true)),
 		button("ghost", "Unarchive", ["Unarchive"], () => actions.setArchived(false)),
 		button("ghost", "Stop", ["Stop"], actions.stop),
-		button("ghost", "Resume", ["Resume"], actions.resume),
+		canResume && button("ghost", "Resume", ["Resume"], actions.resume),
 		button("ghost", "Clear selection (Esc)", ["Clear"], actions.clearSelection),
 	);
 }
@@ -61,11 +62,14 @@ export function createToolbar(initialFilter: string, actions: ToolbarActions): T
 	filterInput.placeholder = "Filter  ·  text, #tag, project:name";
 	filterInput.value = initialFilter;
 	filterInput.setAttribute("aria-label", "Filter sessions");
+	const status = el("span");
+	status.setAttribute("role", "status");
 
 	return {
 		element,
 		filterInput,
-		render(state, cardCount, selectionCount, scheduler) {
+		announce(message) { status.textContent = message; },
+		render(state, cardCount, selectionCount, canResume, scheduler) {
 			const modes = el("div", "segmented");
 			modes.setAttribute("role", "tablist");
 			for (const m of BOARD_MODES) {
@@ -90,9 +94,10 @@ export function createToolbar(initialFilter: string, actions: ToolbarActions): T
 				button("primary", "New session", [icon("plus"), "New"], actions.newSession),
 			);
 			const children: Node[] = [modes, filterInput, toggles, right];
-			if (selectionCount) children.push(renderBulk(selectionCount, actions));
+			if (selectionCount) children.push(renderBulk(selectionCount, canResume, actions));
 			const keepFilterFocus = document.activeElement === filterInput;
-			element.replaceChildren(...children);
+			status.textContent = "";
+			element.replaceChildren(...children, status);
 			if (keepFilterFocus) filterInput.focus();
 		},
 	};

@@ -16,6 +16,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { processStamp, stampAlive } from "./process-lock";
 import { stateRoot } from "./protocol";
+import { MAX_CONCURRENT } from "./scheduler-limit";
 
 export interface SchedulerConfig {
 	/** Queued tasks allowed to run at once across all sessions; 0 = unlimited. */
@@ -48,7 +49,6 @@ const byArrival = (a: SlotWaiter, b: SlotWaiter) => a.seq - b.seq || a.since - b
 export type AcquireResult = { acquired: true } | { acquired: false; position: number; since: number } | { acquired: false; busy: true };
 
 const LOCK_STALE_MS = 5000;
-export const MAX_CONCURRENT = 64;
 
 export function schedulerPath(): string {
 	return path.join(stateRoot(), "scheduler.json");

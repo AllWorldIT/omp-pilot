@@ -431,19 +431,36 @@ describe("OMP Pilot — Webview workflows", () => {
 		const fixtureIds: string[] = [];
 		let laneName: string | undefined;
 
-		function stoppedSession(title: string): string {
+		function stoppedSession(title: string, cwd = workspace): string {
 			const id = randomUUID();
 			fixtureIds.push(id);
 			const dir = sessionDir(id);
 			const now = Date.now();
 			const meta: SessionMeta = {
-				id, title, cwd: workspace, status: "stopped", pid: 0, socket: path.join(dir, "s.sock"),
+				id, title, cwd, status: "stopped", pid: 0, socket: path.join(dir, "s.sock"),
 				createdAt: now, updatedAt: now, changedFiles: 0,
 			};
 			fs.mkdirSync(dir, { recursive: true });
 			fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta));
 			return id;
 		}
+
+		async function openLaneMenu(title: string, action: string): Promise<void> {
+			await workbench.waitForWebview(`open the actions for lane ${title}`, `
+				const header = [...doc.querySelectorAll('${board} .col-head')].find(el => el.querySelector('.col-title')?.textContent === ${JSON.stringify(title)});
+				const control = header?.querySelector('button[aria-label="Lane actions"]');
+				if (!control?.checkVisibility()) return false;
+				control.click();
+				return true;
+			`);
+			await clickControl(workbench, action, `[role="menuitem"][aria-label=${JSON.stringify(action)}]`);
+		}
+
+		function confirmLaneDeletion(action: "Delete Lane" | "Cancel", name: string, count: number): Promise<void> {
+			const assignments = `${count} session${count === 1 ? "" : "s"} will lose this lane assignment.`;
+			return workbench.confirm(action, `Delete lane “${name}”?`, assignments, "The sessions themselves will be kept.");
+		}
+
 
 		afterEach(async () => {
 			try {
@@ -548,16 +565,6 @@ describe("OMP Pilot — Webview workflows", () => {
 			await workbench.waitForWebview("the selected session moves into the new board lane", `
 				return doc.querySelector(${JSON.stringify(assignedCard)})?.checkVisibility() === true;
 			`);
-			async function openLaneMenu(title: string, action: string): Promise<void> {
-				await workbench.waitForWebview(`open the actions for lane ${title}`, `
-					const header = [...doc.querySelectorAll('${board} .col-head')].find(el => el.querySelector('.col-title')?.textContent === ${JSON.stringify(title)});
-					const control = header?.querySelector('button[aria-label="Lane actions"]');
-					if (!control?.checkVisibility()) return false;
-					control.click();
-					return true;
-				`);
-				await clickControl(workbench, action, `[role="menuitem"][aria-label=${JSON.stringify(action)}]`);
-			}
 			const renamed = `${name} renamed`;
 			await openLaneMenu(name, "Rename…");
 			await workbench.waitForWebview("rename the assigned lane", `
@@ -594,6 +601,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			await moveCard(lane.id, previousLane.id, "ArrowLeft");
 			await moveCard(previousLane.id, lane.id, "ArrowRight");
 			await openLaneMenu(renamed, "Delete lane…");
+			await confirmLaneDeletion("Delete Lane", renamed, 1);
 			await waitFor("deleting the lane clears the session's assignment", () => {
 				const store = new OrganizeStore();
 				return !store.lanes().some(entry => entry.id === lane.id) && store.session(id).lane === undefined;
@@ -603,6 +611,42 @@ describe("OMP Pilot — Webview workflows", () => {
 				return !doc.querySelector(${JSON.stringify(`${board} .zone[data-column="lane:${lane.id}"]`)}) && doc.querySelector(${JSON.stringify(fallbackCard)})?.checkVisibility();
 			`);
 			assert.ok(fs.existsSync(path.join(sessionDir(id), "meta.json")));
+		});
+
+		it("cancels deletion of a zero-card lane assigned outside the workspace", async () => {
+			const config = vscode.workspace.getConfiguration("ompPilot");
+			const previousScope = config.inspect<string>("sessionScope")?.globalValue;
+			const externalProject = fs.mkdtempSync(path.join(path.dirname(workspace), "board-project-"));
+			try {
+				const id = stoppedSession("External board lane assignment fixture", externalProject);
+				const name = laneName = `External lane ${randomUUID().slice(0, 8)}`;
+				const store = new OrganizeStore();
+				const lane = store.createLane(name);
+				store.setLane([id], lane.id);
+				await config.update("sessionScope", "all", global);
+				await vscode.commands.executeCommand("ompPilot.refresh");
+				await vscode.commands.executeCommand("ompPilot.board");
+				await clickControl(workbench, "Lanes mode", 'button[role="tab"][aria-label="Columns by lanes"]');
+				const assignedCard = JSON.stringify(`${board} .zone[data-column="lane:${lane.id}"] .card[data-id="${id}"]`);
+				await workbench.waitForWebview("external card visible in the lane with all-session scope", `
+					return doc.querySelector(${assignedCard})?.checkVisibility() === true;
+				`);
+				await config.update("sessionScope", "workspace", global);
+				await workbench.waitForWebview("the same lane shows zero cards in workspace scope", `
+					const header = [...doc.querySelectorAll('${board} .col-head')].find(el => el.querySelector('.col-title')?.textContent === ${JSON.stringify(name)});
+					return header?.checkVisibility() && header.querySelector('.badge')?.textContent === '0' && !doc.querySelector(${assignedCard});
+				`);
+				await openLaneMenu(name, "Delete lane…");
+				await confirmLaneDeletion("Cancel", name, 1);
+				await workbench.waitForNativeControl(".monaco-dialog-box .monaco-button", "Delete Lane", false);
+				const persisted = new OrganizeStore();
+				assert.ok(persisted.lanes().some(entry => entry.id === lane.id));
+				assert.equal(persisted.session(id).lane, lane.id);
+				assert.ok(readMeta(id));
+			} finally {
+				fs.rmSync(externalProject, { recursive: true, force: true });
+				await config.update("sessionScope", previousScope, global);
+			}
 		});
 
 		for (const [source, open] of [["Command Palette", openFromPalette], ["Command Center", openFromCommandCenter]] as const) {

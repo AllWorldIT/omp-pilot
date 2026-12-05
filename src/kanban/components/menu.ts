@@ -83,7 +83,7 @@ export function createBoardMenu(): BoardMenu {
 		showColor(anchor, current, choose) {
 			show(anchor, [
 				...COLORS.map(c => ({ label: c[0].toUpperCase() + c.slice(1), icon: swatch(c), checked: c === current, run: () => choose(c) })),
-				{ label: "No color", icon: swatch(null), checked: current === null, run: () => choose(null) },
+				{ label: "Use group color", icon: swatch(null), checked: current === null, run: () => choose(null) },
 			]);
 		},
 		showSession(anchor, id, card, actions) {

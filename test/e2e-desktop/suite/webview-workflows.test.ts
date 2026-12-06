@@ -114,14 +114,28 @@ describe("OMP Pilot — Webview workflows", () => {
 		await waitForChatView("host acknowledged high thinking", `
 			return doc.querySelector('.thinking-setting .setting-value')?.textContent === 'high';
 		`);
-		await clickControl(workbench, "Model control", '.model-setting [aria-haspopup="menu"]', true);
-		await clickControl(workbench, "Star Fake Mini", '.picker [aria-label="Star Fake Mini"]', true);
-		await waitForChatView("favorite list reorders after persistence acknowledgement", `
-			const first = doc.querySelector('.picker .prow');
-			return first?.querySelector('.model-name')?.textContent === 'Fake Mini' &&
-				first.querySelector('[aria-label="Unstar Fake Mini"]')?.getAttribute('aria-pressed') === 'true';
+		const openModel = () => workbench.activateChatControl('.model-setting [aria-haspopup="menu"]', "Model: Fake Model");
+		await openModel();
+		await waitForChatView("opened Model filter owns keyboard focus", `
+			return doc.hasFocus() && doc.activeElement?.matches('.picker vscode-textfield');
 		`);
-		await clickControl(workbench, "Unstar Fake Mini", '.picker [aria-label="Unstar Fake Mini"]', true);
+		await workbench.dismissNativeOverlay();
+		await workbench.waitForComposerFocus("after Escape from the Model filter");
+		await openModel();
+		await waitForChatView("focus Star Fake Mini before pressing Enter", `
+			const star = doc.querySelector('.picker [aria-label="Star Fake Mini"]');
+			if (!star?.checkVisibility()) return false;
+			star.focus();
+			return doc.hasFocus() && doc.activeElement === star;
+		`);
+		await workbench.pressActivationKey("Enter");
+		await waitForChatView("favorite moves to the top with Unstar still focused", `
+			const first = doc.querySelector('.picker .prow');
+			const unstar = first?.querySelector('[aria-label="Unstar Fake Mini"]');
+			return doc.hasFocus() && first?.querySelector('.model-name')?.textContent === 'Fake Mini' &&
+				unstar?.getAttribute('aria-pressed') === 'true' && doc.activeElement === unstar;
+		`);
+		await workbench.pressActivationKey("Enter");
 		await clickControl(workbench, "Choose the confirmed unstarred model", '.picker .prow:has([aria-label="Star Fake Mini"]) [role="menuitemradio"]', true);
 		await waitForChatView("host acknowledged Fake Mini", `
 			return doc.querySelector('.model-setting .setting-value')?.textContent === 'Fake Mini';

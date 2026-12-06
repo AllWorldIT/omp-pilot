@@ -227,11 +227,16 @@ files you added or replaced while waiting stay in the composer.
 action or edit global settings. These settings require compatible live state and
 are unavailable in Plan mode.
 
+Expand a queued message to read its full text. While connected, you can remove
+a pending message; an adopted steering message can no longer be retracted. If
+the connection drops before OMP confirms removal, check the queue after
+reconnecting rather than sending the message again.
+
 **Stop current turn** requests interruption without closing or stopping the
-session. `Escape` dismisses completion or the delivery chooser first; otherwise,
-from the busy composer it requests interruption. Output and unfinished **Todos**
-remain while OMP Pilot waits for the outcome. Acknowledgement is not proof that work
-stopped.
+session. `Escape` dismisses an open menu, completion list, or delivery chooser
+first. With none open, `Escape` in the busy composer requests interruption.
+Output and unfinished **Todos** remain while OMP Pilot waits for the outcome.
+Acknowledgement is not proof that work stopped.
 
 While the main conversation is working, the purple **Working** activity shows
 any provider summary lines for that conversation with spinners and trailing

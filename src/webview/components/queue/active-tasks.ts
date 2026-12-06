@@ -11,6 +11,7 @@ import type { OmpFrame, RunningTool, TaskQueue } from "../../../shared/protocol"
 
 interface TaskRow {
 	el: HTMLLIElement;
+	queued: boolean;
 	title: HTMLSpanElement;
 	brief: HTMLSpanElement;
 	activity: HTMLSpanElement;
@@ -104,6 +105,7 @@ export function createActiveTasks(focusComposer: () => void) {
 	function rowFor(rows: Map<string, TaskRow>, id: string): TaskRow {
 		let row = rows.get(id);
 		if (!row) {
+			const queued = rows === queueRows;
 			const name = h("span", { class: "active-task-name" });
 			const brief = h("span", { class: "active-task-brief dim", hidden: true });
 			const detail = h("span", { class: "active-task-activity dim" });
@@ -113,18 +115,19 @@ export function createActiveTasks(focusComposer: () => void) {
 				h("span", { class: "sr-only" }, "Time since last activity: "), lastActivity,
 				h("span", { "aria-hidden": "true" }, " / "), h("span", { class: "sr-only" }, "; Total duration: "), elapsed);
 			const item = h("li", {}, name, timers, brief, detail);
-			row = { el: item, title: name, brief, activity: detail, lastActivity, elapsed, startedAt: undefined };
+			row = { el: item, queued, title: name, brief, activity: detail, lastActivity, elapsed, startedAt: undefined };
 			rows.set(id, row);
-			if (rows === queueRows) list.insertBefore(item, agentRows.values().next().value?.el ?? null);
+			if (queued) list.insertBefore(item, agentRows.values().next().value?.el ?? null);
 			else list.append(item);
 		}
 		return row;
 	}
 
 	function renderRow(row: TaskRow, title = row.title.textContent ?? ""): void {
+		const preferred = row.queued ? row.phase : row.thinking || row.phase;
 		let tool: string | undefined;
-		if (!row.thinking && !row.phase && row.tools) for (const activity of row.tools.values()) tool = activity;
-		const activity = row.thinking || row.phase || tool || row.progress || "Working…";
+		if (!preferred && row.tools) for (const activity of row.tools.values()) tool = activity;
+		const activity = preferred || tool || row.thinking || row.progress || "Working…";
 		setText(row.title, title);
 		setText(row.activity, activity);
 		if (row.activity.title !== activity) row.activity.title = activity;

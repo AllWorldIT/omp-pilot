@@ -200,6 +200,7 @@ async function browserAssertions(method: string, concurrentForm: { request: UiRe
 				check(summary.checkVisibility() && [...summary.querySelectorAll(".question-summary-prompt")].some(node => node.textContent === "Pick a sample label"), "Concurrent form prompt was missing from the transcript summary");
 				check([...summary.querySelectorAll(".question-summary-choices > li")].map(node => node.textContent).join(", ") === "Round label, Square label", "Concurrent form choice labels were missing from the transcript summary");
 				check(!summary.textContent?.includes("-wire-value"), "Transcript summary exposed a form option's transport value instead of its label");
+				check(!/Concealed|secret-wire-value|secret-field|Other: hidden answer/.test(summary.textContent ?? ""), "Pending form summary disclosed a concealed choice or field");
 				check(!summary.querySelector("form, input, select, textarea, button, vscode-button, vscode-radio, vscode-checkbox, vscode-textfield, vscode-textarea, [role=button]") && !document.querySelector(".transcript .dialog"), "Transcript rendered an interactive duplicate of a pending question");
 				summary.click();
 				await updated();
@@ -246,7 +247,7 @@ async function browserAssertions(method: string, concurrentForm: { request: UiRe
 				const submit = button("Submit", formDialog);
 				submit.click();
 				submit.click();
-				check(JSON.stringify(reply()) === JSON.stringify({ id: concurrentForm.request.id, data: { shape: "square-wire-value" } }), "Concurrent form did not return its selected value");
+				check(JSON.stringify(reply()) === JSON.stringify({ id: concurrentForm.request.id, data: { shape: "square-wire-value", visible: "" } }), "Concurrent form did not return its visible answers");
 				check(sent.filter(value => value.type === "uiResponse").length === 1, "Form submission duplicated a response or submitted the partial ask");
 				message({ type: "uiResolved", id: concurrentForm.request.id });
 				message({ type: "event", ev: concurrentForm.resolved });
@@ -383,7 +384,13 @@ async function browserAssertions(method: string, concurrentForm: { request: UiRe
 					"<form>",
 					"<h2>Preview deployment</h2>",
 					'<label>Retention days <input type="number" name="retention"></label>',
-					'<label>Release <input name="release" value="pilot-preview"></label>',
+					'<label><input hidden required name="concealed" value="concealed-value">Concealed control label</label>',
+					'<fieldset hidden><legend>Concealed fieldset</legend><label><input required name="fieldset-secret">Concealed field</label></fieldset>',
+					'<label hidden for="visible">Concealed label</label><input id="visible" name="visible" value="visible-value">',
+					'<div inert><label>Inert field <input required name="inert" value="inert-value"></label><input type="hidden" name="inert-default" value="inert-default"></div>',
+					'<input type="hidden" name="choices" value="default-choice"><div inert><label><input type="checkbox" name="choices" value="first">First</label><label><input type="checkbox" name="choices" value="second">Second</label></div>',
+					'<label>Region <select name="region" required><option hidden selected value="secret-region">Concealed option</option><optgroup hidden><option value="secret-group">Concealed group option</option></optgroup><option value="visible-region">Visible region</option><option value="backup-region">Backup region</option></select></label>',
+					'<input type="hidden" name="token" value="legitimate-default">',
 					'<img alt="Untrusted image"><script>window.formScriptRan = true</script>',
 					"</form>",
 				].join("\n");
@@ -394,23 +401,59 @@ async function browserAssertions(method: string, concurrentForm: { request: UiRe
 				const dialog = element('[data-request-id="deploy"]');
 				check(dialog.querySelector("h2")?.textContent === "Preview deployment", "form lost contextual heading");
 				check(!dialog.querySelector("form, img, script") && !Reflect.get(window, "formScriptRan"), "form inserted raw markup");
+				check(!/Concealed|secret-region|secret-group|concealed-value/.test(dialog.textContent ?? "") && !dialog.querySelector('[name="concealed"], [name="fieldset-secret"]'), "Concealed controls or labels were reconstructed");
 				const retention = element<HTMLInputElement>('.dialog input[type="number"]');
 				check(retention.labels?.[0]?.textContent === "Retention days", "form field lost its label");
+				check(document.activeElement === retention, "The dialog initially focused a concealed required control");
+				const visible = [...dialog.querySelectorAll<HTMLInputElement>('input[type="text"]')].find(input => !input.disabled);
+				check(visible && visible.labels?.[0]?.textContent !== "Concealed label", "A concealed label was associated with a visible field");
+				check([...dialog.querySelectorAll<HTMLInputElement>('input[type="text"]')].some(input => input.disabled && input.value === "inert-value"), "An inert ancestor did not disable its reconstructed field");
+				const region = dialog.querySelector<HTMLSelectElement>("select");
+				check(region, "The visible region select was not reconstructed");
+				check(region.options.length === 2 && region.options[0]?.textContent === "Visible region" && region.value === "visible-region", "Concealed selected options or optgroups affected the visible selection");
+				region.focus();
+				region.value = "backup-region";
+				check(document.activeElement === region && region.value === "backup-region", "A visible option could not be selected after concealed options were filtered");
 				retention.value = "7";
 				const submit = button("Submit", dialog);
 				submit.click();
 				submit.click();
 				const response = reply();
 				const data = response.data as Record<string, unknown> | undefined;
-				check(response.id === "deploy" && Object.keys(response).length === 2 && data?.retention === 7 && data.release === "pilot-preview" && Object.keys(data).length === 2, "form lost typed answers keyed by field name");
+				check(response.id === "deploy" && Object.keys(response).length === 2 && data?.retention === 7 && data.region === "backup-region" && data.visible === "visible-value" && data.token === "legitimate-default" && data.choices === "default-choice" && Object.keys(data).length === 5 && !("inert" in data) && !("inert-default" in data), "form lost visible answers or legitimate hidden defaults, or submitted concealed controls");
 				check(sent.filter(value => value.type === "uiResponse").length === 1, "form submitted more than once");
 				message({ type: "uiResolved", id: "deploy" });
 				check(!dialog.isConnected && !questionToggle().checkVisibility(), "Resolved form left active controls or a Questions bar");
+				const disabledHtml = '<fieldset disabled><form><input required name="disabled-value"><input type="hidden" name="disabled-default" value="disabled-default"></form></fieldset>';
+				await assign([{ id: "disabled-parent", method, html: disabledHtml }]);
+				await openQuestions();
+				const disabledDialog = element('[data-request-id="disabled-parent"]');
+				const disabledInput = disabledDialog.querySelector<HTMLInputElement>("input");
+				check(disabledInput?.disabled && !disabledInput.required, "A disabled fieldset outside the selected form lost its control state");
+				button("Submit", disabledDialog).click();
+				const disabledResponse = reply();
+				const disabledData = disabledResponse.data as Record<string, unknown> | undefined;
+				check(disabledResponse.id === "disabled-parent" && disabledData && Object.keys(disabledData).length === 0, "Disabled controls or defaults blocked submission or were collected");
+				message({ type: "uiResolved", id: "disabled-parent" });
 				await assign([{ id: "discard", method, html }]);
 				await openQuestions();
 				button("Dismiss", element('[data-request-id="discard"]')).click();
 				const dismissed = reply();
 				check(dismissed.id === "discard" && dismissed.cancelled === true && Object.keys(dismissed).length === 2, "form dismissal returned data or answered another request");
+				const hiddenAnswerCall = { id: "hidden-answer", name: "ask", arguments: { html: concurrentForm.request.html } };
+				message({ type: "event", ev: { type: "message_end", messageId: "hidden-answer-message", message: { role: "assistant", timestamp: 3, stopReason: "toolUse", content: [hiddenAnswerCall] } } });
+				message({ type: "event", ev: { type: "tool_execution_start", toolCallId: hiddenAnswerCall.id, toolName: "ask", args: hiddenAnswerCall.arguments } });
+				message({ type: "event", ev: { type: "tool_execution_end", toolCallId: hiddenAnswerCall.id, toolName: "ask", result: { content: [], details: { answers: [{ name: "shape", question: "Sample label", answer: "Round label, Other: hidden answer" }] } } } });
+				await updated();
+				const resolvedSummary = [...document.querySelectorAll<HTMLElement>('.tool-presentation[data-tool-family="ask"] .question-summary')].find(summary => summary.textContent?.includes("Sample label"));
+				check(resolvedSummary && !resolvedSummary.textContent?.includes("Other: hidden answer"), "Resolved form summary disclosed a concealed duplicate-value choice");
+				const reversedAnswerCall = { id: "hidden-answer-reversed", name: "ask", arguments: hiddenAnswerCall.arguments };
+				message({ type: "event", ev: { type: "message_end", messageId: "hidden-answer-reversed-message", message: { role: "assistant", timestamp: 4, stopReason: "toolUse", content: [reversedAnswerCall] } } });
+				message({ type: "event", ev: { type: "tool_execution_start", toolCallId: reversedAnswerCall.id, toolName: "ask", args: reversedAnswerCall.arguments } });
+				message({ type: "event", ev: { type: "tool_execution_end", toolCallId: reversedAnswerCall.id, toolName: "ask", result: { content: [], details: { answers: [{ name: "shape", question: "Sample label", answer: "Other: hidden answer, Round label" }] } } } });
+				await updated();
+				const resolvedSummaries = [...document.querySelectorAll<HTMLElement>('.tool-presentation[data-tool-family="ask"] .question-summary')].filter(summary => summary.textContent?.includes("Sample label"));
+				check(resolvedSummaries.length === 2 && resolvedSummaries.every(summary => !summary.textContent?.includes("Other: hidden answer")), "A compound concealed choice leaked when ordered before a visible answer");
 				break;
 			}
 			case "cancel": {
@@ -440,9 +483,13 @@ test("extension UI dialog methods use actual production interactions", async t =
 	const request: UiRequest = { type: "extension_ui_request", id: "parallel-form", method: "form", html: [
 		"<form>",
 		"<h2>Pick a sample label</h2>",
-		"<fieldset><legend>Sample label</legend>",
+		'<fieldset><legend><label for="hidden-context">Concealed preview label</label> Sample label</legend>',
 		'<label><input type="radio" name="shape" value="round-wire-value" checked>Round label</label>',
 		'<label><input type="radio" name="shape" value="square-wire-value">Square label</label>',
+		'<fieldset hidden><legend>Concealed heading</legend><label><input type="checkbox" name="shape" value="square-wire-value" required checked>Other: hidden answer</label></fieldset>',
+		'<input hidden required name="secret-field" value="secret-default">',
+		'<p><label for="hidden-context">Concealed preview label</label></p><input hidden id="hidden-context" name="hidden-context" value="private">',
+		'<label hidden for="visible">Concealed label</label><input id="visible" name="visible">',
 		"</fieldset>",
 		"</form>",
 	].join("\n") };

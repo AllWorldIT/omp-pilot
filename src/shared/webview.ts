@@ -165,6 +165,7 @@ export type ToWebview =
 	| { type: "fileSuggestions"; reqId: number; files: string[] }
 	/** `starred`: `provider/id` keys the person pinned to the top of the picker. */
 	| { type: "models"; models: ModelOption[]; levels: string[]; starred: string[]; model?: SlimState["model"] }
+	| { type: "modelsUnavailable"; reason: "failed" | "invalidated" }
 	/** Deferred host actions must not activate a chat the person has since left. */
 	| { type: "insertText"; text: string; requireFocus?: true }
 	| { type: "focusComposer"; requireFocus?: true }

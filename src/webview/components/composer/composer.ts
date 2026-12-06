@@ -402,6 +402,13 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			if (e.isComposing) return;
 			if (deliveryChooser.dismissOnEscape(e)) return;
 			if (completion.onKeydown(e)) return;
+			if (e.key === "Escape" && closeOpenMenu(e)) {
+				const native = input.wrappedElement;
+				const selection = native && [native.selectionStart, native.selectionEnd, native.selectionDirection] as const;
+				input.focus();
+				if (selection) native.setSelectionRange(...selection);
+				return;
+			}
 			if (e.key === "Tab" && e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && session.meta?.permissionMode && session.meta.status !== "stopped") {
 				// Shift+Tab cycles the permission mode (Tab still moves focus on).
 				e.preventDefault();
@@ -419,7 +426,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			} else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
 				e.preventDefault();
 				send();
-			} else if (e.key === "Escape" && (session.agentBusy || session.state?.isStreaming)) {
+			} else if (e.key === "Escape" && !e.repeat && (session.agentBusy || session.state?.isStreaming)) {
 				e.preventDefault();
 				requestInterruption();
 			}
@@ -474,11 +481,19 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		sendBtn.addEventListener("click", () => send());
 		stopBtn.addEventListener("click", requestInterruption);
 		document.addEventListener("keydown", e => {
-			if (e.isComposing) return;
-			if (deliveryChooser.dismissOnEscape(e)) return;
-			if (e.key === "Escape" && closeOpenMenu(e)) {
-				input.focus();
-			} else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+			if (e.isComposing || e.defaultPrevented) return;
+			if (e.key === "Escape") {
+				if (deliveryChooser.dismissOnEscape(e)) return;
+				if (!closeOpenMenu(e)) return;
+				if (e.composedPath().some(target => target instanceof HTMLElement && target.matches('[role="menu"]'))) {
+					const native = input.wrappedElement;
+					const selection = native && [native.selectionStart, native.selectionEnd, native.selectionDirection] as const;
+					input.focus();
+					if (selection) native.setSelectionRange(...selection);
+				}
+				return;
+			}
+			if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
 				e.preventDefault();
 				openFind();
 			} else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === "KeyT") {

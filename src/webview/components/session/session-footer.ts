@@ -1,9 +1,8 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
-import { h, post, rec, str } from "../../dom";
+import { h, rec, str } from "../../dom";
 import { createSpinner, workingSpinner } from "../../spinner";
-import type { VscodeButton } from "../../controls";
 import type { SessionState } from "../../session-state";
 import type { createContextUsage } from "./context-usage";
 import type { createModelPicker } from "./model-picker";
@@ -41,6 +40,14 @@ export function createSessionFooter({ session, usage, modelPicker, permissions, 
 	const footerSettings = h("span", { class: "footer-group" });
 	const footerMetrics = h("span", { class: "footer-group" });
 	const footerStatus = h("span", { class: "footer-group" });
+	const modelValue = h("span", { class: "setting-value" });
+	const modelBtn = h("button", { class: "model-btn", "aria-haspopup": "menu", onclick: () => showModelPicker(modelBtn) }, h("span", { class: "setting-content" }, h("span", { class: "setting-label" }, "Model:"), " ", modelValue));
+	const modelSetting = h("span", { class: "pill setting-pill model-setting" }, modelBtn);
+	const thinkingValue = h("span", { class: "setting-value" });
+	const thinkingBtn = h("button", { class: "model-btn thinking-btn", "aria-haspopup": "menu", onclick: () => showThinkingMenu(thinkingBtn) }, h("span", { class: "setting-content" }, h("span", { class: "setting-label" }, "Thinking:"), " ", thinkingValue));
+	const thinkingSetting = h("span", { class: "pill setting-pill thinking-setting" }, thinkingBtn);
+	const modeSetting = h("span", { class: "pill setting-pill mode-setting" });
+	footerSettings.append(modelSetting, thinkingSetting);
 	const toolCountValue = h("span", { class: "metric-value" });
 	const toolCount = h("span", { class: "pill tool-count", title: "Tool calls in-flight", hidden: true }, "Tools: ", toolCountValue);
 	const elapsed = h("span", { class: "elapsed" });
@@ -100,38 +107,31 @@ export function createSessionFooter({ session, usage, modelPicker, permissions, 
 
 	function renderFooter(busy: boolean, startedAt: number | undefined, awaitingBackground: string | undefined): boolean {
 		const { providerFailed } = getComposerActivity();
-		const focusedSetting = document.hasFocus() && footer.contains(document.activeElement) && document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
-		const focusedClass = focusedSetting?.classList.contains("thinking-btn") ? ".thinking-btn" : focusedSetting?.classList.contains("mode-btn") ? ".mode-btn" : focusedSetting?.classList.contains("model-btn") ? ".model-btn" : undefined;
 		refreshThinkingModel();
 		const model = session.state?.model;
 		const defaultModel = session.settingDefaults.model;
 		const modelOverridden = !!model && defaultModel !== undefined && (model.provider !== defaultModel.provider || model.id !== defaultModel.id);
 		const modelTitle = `Switch model · Selected: ${model ? `${model.provider}/${model.id}` : "unknown"} · Default: ${defaultModel ? `${defaultModel.provider}/${defaultModel.id}` : "unknown"}`;
-		const modelBtn = h("button", { class: "model-btn", title: modelTitle, "aria-haspopup": "menu", "aria-label": modelTitle }, h("span", { class: "setting-content" }, h("span", { class: "setting-label" }, "Model:"), " ", h("span", { class: "setting-value" }, model ? model.name || model.id : "unknown")));
-		modelBtn.addEventListener("click", () => {
-			post({ type: "getModels" });
-			showModelPicker(modelBtn);
-		});
+		modelBtn.title = modelTitle;
+		modelBtn.setAttribute("aria-label", modelTitle);
+		modelValue.textContent = model ? model.name || model.id : "unknown";
+		modelSetting.dataset.overridden = String(modelOverridden);
 		const thinkingLevel = session.state?.thinkingLevel || "auto";
 		const defaultThinkingLevel = resolvedThinkingDefault();
-		const thinkingLabel = thinkingLevel;
-		const thinkingBtn = h("button", { class: "model-btn thinking-btn", title: "Thinking level", "aria-haspopup": "menu", "aria-label": `Thinking level: ${thinkingLabel}` }, h("span", { class: "setting-content" }, h("span", { class: "setting-label" }, "Thinking:"), " ", h("span", { class: "setting-value" }, thinkingLabel)));
+		thinkingBtn.setAttribute("aria-label", `Thinking level: ${thinkingLevel}`);
+		thinkingValue.textContent = thinkingLevel;
+		thinkingSetting.dataset.overridden = String(thinkingLevel !== "auto" && defaultThinkingLevel !== undefined && thinkingLevel !== defaultThinkingLevel);
 		const modeControl = modeButton();
 		thinkingBtn.title = [`Configured: ${thinkingLevel}`, `Default: ${defaultThinkingLevel ?? "unknown"}`, session.state?.effectiveThinkingLevel ? `Effective: ${String(session.state.effectiveThinkingLevel)}` : "", session.state?.resolvedThinkingLevel ? `Resolved: ${String(session.state.resolvedThinkingLevel)}` : ""].filter(Boolean).join(" · ");
-		thinkingBtn.addEventListener("click", () => {
-			post({ type: "getModels" });
-			showThinkingMenu(thinkingBtn);
-		});
+		if (modeControl) {
+			modeSetting.dataset.overridden = String(session.settingDefaults.permissionMode !== undefined && session.meta?.permissionState?.status === "ready" && session.meta.permissionMode !== undefined && session.meta.permissionMode !== session.settingDefaults.permissionMode);
+			if (modeControl.parentElement !== modeSetting) modeSetting.append(modeControl);
+			if (!modeSetting.parentElement) footerSettings.append(modeSetting);
+		} else modeSetting.remove();
 		const cost = session.meta?.cost;
 		const formattedCost = typeof cost === "number" && Number.isFinite(cost) ? `$${cost.toFixed(2)}` : "—";
 		usage.render(formattedCost);
 		const goal = rec(session.state?.goal);
-		// Keep the Context trigger connected: refreshes must not disturb disclosure focus.
-		footerSettings.replaceChildren(
-			h("span", { class: "pill setting-pill model-setting", "data-overridden": String(modelOverridden) }, modelBtn),
-			h("span", { class: "pill setting-pill thinking-setting", "data-overridden": String(thinkingLevel !== "auto" && defaultThinkingLevel !== undefined && thinkingLevel !== defaultThinkingLevel) }, thinkingBtn),
-			modeControl ? h("span", { class: "pill setting-pill mode-setting", "data-overridden": String(session.settingDefaults.permissionMode !== undefined && session.meta?.permissionState?.status === "ready" && session.meta.permissionMode !== undefined && session.meta.permissionMode !== session.settingDefaults.permissionMode) }, modeControl) : "",
-		);
 		footerMetrics.replaceChildren(
 			h("span", { class: "pill session-cost", title: "Estimated session cost" }, "Cost: ", h("span", { class: "metric-value" }, formattedCost)),
 			h("span", { class: "pill", title: "Output speed of the last response, not a session average" }, "Last: ", h("span", { class: "metric-value" }, !providerFailed && typeof session.state?.tokensPerSecond === "number" ? `${Math.round(session.state.tokensPerSecond)} tok/s` : "— tok/s")),
@@ -147,7 +147,6 @@ export function createSessionFooter({ session, usage, modelPicker, permissions, 
 			h("span", { class: "spacer" }),
 		);
 		const ready = renderStatus(busy, startedAt, awaitingBackground);
-		if (focusedClass && document.hasFocus()) footer.querySelector<VscodeButton>(focusedClass)?.focus({ preventScroll: true });
 		usage.position();
 		updateBusySend();
 		renderWarnings(session.state?.configWarnings ?? session.state?.warnings);

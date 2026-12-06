@@ -42,8 +42,8 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	function check(condition: unknown, message: string): asserts condition {
 		if (!condition) throw new Error(message);
 	}
-	function element<T extends HTMLElement = HTMLElement>(selector: string): T {
-		const found = document.querySelector<T>(selector);
+	function element<T extends HTMLElement = HTMLElement>(selector: string, root: ParentNode = document): T {
+		const found = root.querySelector<T>(selector);
 		check(found, `Missing ${selector}`);
 		return found;
 	}
@@ -123,6 +123,85 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	const cases: Array<{ name: string; body: () => void | Promise<void>; initialize: boolean }> = [];
 	function run(name: string, body: () => void | Promise<void>, initialize = true): void { cases.push({ name, body, initialize }); }
 	const complete = `BEGIN ${"complete output ".repeat(12_000)} END`;
+
+	function createChatFrame(): { frame: HTMLIFrameElement; loaded: Promise<void> } {
+		const frame = document.createElement("iframe");
+		frame.srcdoc = [
+			"<!doctype html>",
+			'<link rel="stylesheet" href="webview.css">',
+			'<div id="app"></div>',
+			`<script>${element<HTMLScriptElement>("script:not([src])").textContent}</script>`,
+			'<script src="webview.js"></script>',
+		].join("\n");
+		const { promise: loaded, resolve: onLoad } = Promise.withResolvers<void>();
+		frame.addEventListener("load", () => onLoad(), { once: true });
+		return { frame, loaded };
+	}
+	async function shortChat(body: (doc: Document, sendToChat: typeof send, chatPosts: typeof posts) => void | Promise<void>): Promise<void> {
+		const { frame, loaded } = createChatFrame();
+		frame.width = "320";
+		frame.height = "340";
+		// Keep the panel inside the outer viewport for real hit testing.
+		frame.style.position = "fixed";
+		frame.style.inset = "0 auto auto 0";
+		document.body.append(frame);
+		try {
+			await loaded;
+			const chatWindow = frame.contentWindow!;
+			const chatFrames = Reflect.get(chatWindow, "testFrames") as typeof frames;
+			const chatPosts = Reflect.get(chatWindow, "testPosts") as typeof posts;
+			const chatErrors = Reflect.get(chatWindow, "testErrors") as typeof errors;
+			const theme = chatWindow.document.documentElement.style;
+			theme.setProperty("--vscode-font-family", "system-ui, sans-serif");
+			theme.setProperty("--vscode-font-size", "13px");
+			function sendToChat(data: Record<string, unknown>): void {
+				chatWindow.dispatchEvent(new MessageEvent("message", { data }));
+				flush(chatFrames);
+			}
+			sendToChat({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber } });
+			sendToChat({
+				type: "init", meta: { ...meta, id: currentId }, conversationId: currentId, state: baseState,
+				commands: [], messages: [], inflight: null, runningTools: [], pendingUi: [],
+				presentation: { statuses: {}, widgets: {} }, subagents: [], changes: [], diffGeneration: 0,
+				inlineDiffSources: [], connected: true, home: "/home/test", queue: null,
+			});
+			await element<VscodeTextarea>(".input", chatWindow.document).updateComplete;
+			await body(chatWindow.document, sendToChat, chatPosts);
+			check(chatErrors.length === 0, `Short panel production errors: ${chatErrors.join("; ")}`);
+		} finally {
+			frame.remove();
+		}
+	}
+	function isHit(node: HTMLElement, bounds = node.getBoundingClientRect()): boolean {
+		return bounds.width > 0 && bounds.height > 0 && node.contains(node.ownerDocument.elementFromPoint(
+			bounds.left + bounds.width / 2, bounds.top + bounds.height / 2,
+		));
+	}
+	function readEnding(scrollport: HTMLElement, content: HTMLElement, ending: string): void {
+		const walker = content.ownerDocument.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+		let node = walker.nextNode();
+		while (node && !node.textContent?.includes(ending)) node = walker.nextNode();
+		check(node?.textContent, `Missing text ending: ${ending}`);
+		const offset = node.textContent.indexOf(ending);
+		const range = content.ownerDocument.createRange();
+		range.setStart(node, offset);
+		range.setEnd(node, offset + ending.length);
+		const clip = scrollport.getBoundingClientRect();
+		scrollport.scrollTop += range.getBoundingClientRect().top - clip.top - 8;
+		const lines = [...range.getClientRects()];
+		check(lines.length > 0 && lines.every(line => line.left >= clip.left && line.right <= clip.right &&
+			line.top >= clip.top && line.bottom <= clip.bottom && isHit(content, line)), `Vertical scrolling did not reveal the full ending: ${ending}`);
+	}
+	function pauseShortTranscript(doc: Document, sendToChat: typeof send): HTMLElement {
+		const history = Array.from({ length: 28 }, (_, i) => `Retained conversation paragraph ${i + 1}.`).join("\n\n");
+		sendToChat({ type: "event", ev: { type: "message_end", messageId: "short-panel-history", message: { role: "assistant", content: [{ type: "text", text: history }] } } });
+		element('button[aria-label="Follow output"][aria-pressed="true"]', doc).click();
+		const transcript = element(".transcript", doc);
+		transcript.scrollTop = 42;
+		transcript.dispatchEvent(new Event("scroll"));
+		check(transcript.scrollTop > 0, "The short panel fixture did not have scrollable history");
+		return transcript;
+	}
 
 	// Run before any initial snapshot so restoration also covers a brand-new webview runtime.
 	run("first snapshot preserves a pause after reopening and restores the saved draft", async () => {
@@ -242,9 +321,53 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(row.querySelector(".active-task-elapsed")?.textContent?.trim(), "Pinned row did not show elapsed time");
 		}
 		check(!root.textContent?.includes("Verifying reference URLs") && !links.textContent?.includes("Checking example commands") && !examples.textContent?.includes("Reviewing the documentation"), "Thinking leaked into another task row");
+		const checkActivity = (expected: string): void => {
+			check(root.isConnected && root.querySelector(".active-task-activity")?.textContent === expected, `The same running queue row did not show ${expected}`);
+			check(links.isConnected && examples.isConnected && links.querySelector(".active-task-activity")?.textContent === "Verifying reference URLs" &&
+				examples.querySelector(".active-task-activity")?.textContent === "Checking example commands", "Root activity changed a neighboring row");
+		};
+		event({ type: "message_update", messageId: "thinking", message: { role: "assistant", content: [{ type: "text", text: "I found the reference list." }] } });
+		includes(".transcript > .msg.assistant", "I found the reference list.");
+		checkActivity("Reviewing the documentation");
+		event({ type: "tool_execution_start", toolCallId: "read-links", toolName: "read", args: { path: "links.md" }, intent: "Reading link references" });
+		checkActivity("Reading link references");
+		send({ type: "state", state: { ...baseState, isStreaming: true, isCompacting: true } });
+		event({ type: "auto_compaction_start", reason: "threshold", action: "snapcompact" });
+		checkActivity("Compacting…");
+		event({ type: "auto_compaction_end", aborted: false, willRetry: false });
+		checkActivity("Reading link references");
+		event({ type: "tool_execution_end", toolCallId: "read-links", toolName: "read", result: { content: [{ type: "text", text: "Reference links" }] } });
+		checkActivity("Reviewing the documentation");
 		event({ type: "subagent_lifecycle", payload: { id: "LinksWorker", status: "completed" } });
 		check(!links.isConnected && root.isConnected && examples.isConnected, "One child finishing removed unrelated running tasks");
 	});
+
+	run("expanded running task text can be read by scrolling only the focused task list", () => shortChat((doc, sendToChat) => {
+		const transcript = pauseShortTranscript(doc, sendToChat);
+		const transcriptTop = transcript.scrollTop;
+		const title = `Review ${"documentation".repeat(32)}`;
+		const brief = `Inspect ${"reference".repeat(42)}BriefEnd`;
+		const activity = `Compare ${"destination".repeat(42)}ActivityEnd`;
+		sendToChat({ type: "queue", queue: { tasks: [{ id: "parent", status: "running", title }], autoRun: true } });
+		sendToChat({ type: "event", ev: { type: "subagent_lifecycle", payload: { id: "LinksWorker", status: "started", description: brief } } });
+		sendToChat({ type: "event", ev: { type: "subagent_event", payload: { id: "LinksWorker", event: { type: "tool_execution_start", toolCallId: "check-links", toolName: "read", intent: activity } } } });
+		const bar = element<HTMLDetailsElement>(".active-tasks", doc);
+		const preview = element(".active-task-preview", bar);
+		check(!bar.open && preview.textContent === title && preview.scrollWidth > preview.clientWidth && getComputedStyle(preview).textOverflow === "ellipsis", "The long collapsed task title was not kept compact");
+		const summary = element("summary", bar);
+		summary.focus();
+		check(doc.activeElement === summary, "The running task disclosure could not take keyboard focus");
+		summary.click();
+		const list = element(".active-task-list", bar);
+		list.focus();
+		check(bar.open && doc.activeElement === list && list.tabIndex >= 0 && list.scrollHeight > list.clientHeight, "The open task list did not expose a focusable local scrollport");
+		const child = element(".active-task-list > li:last-child", bar);
+		check(element(".active-task-name", child).textContent === "LinksWorker", "Long activity was attributed to the wrong task");
+		readEnding(list, element(".active-task-brief", child), "BriefEnd");
+		readEnding(list, element(".active-task-activity", child), "ActivityEnd");
+		check(list.scrollTop > 0 && list.scrollWidth <= list.clientWidth + 1, "Expanded task text needed horizontal scrolling");
+		check(transcript.scrollTop === transcriptTop, "Reading long task activity moved the paused transcript");
+	}));
 
 	run("background timers reset only for activity owned by that row", () => {
 		const originalNow = Date.now;
@@ -457,16 +580,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 
 	run("passive snapshot and confirmation leave external focus alone; actual chat focus is reported", async () => {
 		const source = document.createElement("input");
-		const frame = document.createElement("iframe");
-		frame.srcdoc = [
-			"<!doctype html>",
-			'<link rel="stylesheet" href="webview.css">',
-			'<div id="app"></div>',
-			`<script>${element<HTMLScriptElement>("script:not([src])").textContent}</script>`,
-			'<script src="webview.js"></script>',
-		].join("\n");
-		const { promise: loaded, resolve: onLoad } = Promise.withResolvers<void>();
-		frame.addEventListener("load", () => onLoad(), { once: true });
+		const { frame, loaded } = createChatFrame();
 		document.body.append(source, frame);
 		try {
 			source.focus();
@@ -1488,6 +1602,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			send({ type: "state", state: { ...baseState, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
 			element<VscodeButton>(".thinking-btn").click();
 			send({ type: "state", state: { ...baseState, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
+			await updated();
 			check(document.querySelector('.thinking-menu [aria-checked="true"]')?.textContent === "auto", "Native auto did not remain selected");
 			check(element(".thinking-btn .setting-value").textContent === "auto", "Footer auto included a misleading effort");
 			check(element(".thinking-setting").dataset.overridden === "false", "Return to auto retained an override");
@@ -1554,8 +1669,10 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		await updated();
 		check(JSON.stringify(options()) === JSON.stringify(["off", "auto"]), "New model retained old model's thinking levels");
 		send({ type: "models", models: [second], model: first, levels: ["max"], starred: [] });
+		await updated();
 		check(JSON.stringify(options()) === JSON.stringify(["off", "auto"]), "Stale model response restored unsupported levels");
 		send({ type: "models", models: [second], model: second, levels: [], starred: [] });
+		await updated();
 		check(JSON.stringify(options()) === JSON.stringify(["off", "auto"]), "Empty supported levels must offer only off and auto");
 		check(!document.querySelector(".thinking-menu .dim:last-child")?.textContent?.includes("Loading"), "Empty levels were misrepresented as loading");
 		check(element(".thinking-btn .setting-value").textContent === "auto", "Missing model default must display plain auto");
@@ -1602,6 +1719,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		await updated();
 		check(document.querySelectorAll('.thinking-menu [aria-checked="true"]').length === 1 && element('.thinking-menu [data-level="auto"]').getAttribute("aria-checked") === "true", "Auto did not become the sole selected native level");
 		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { thinkingLevel: "auto" } });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem" && !element('.thinking-menu [data-level="default"]').hasAttribute("aria-checked"), "Configured auto did not retain separate action semantics");
 		element<VscodeButton>('.thinking-menu [data-level="default"]').click();
 		check(posts.at(-1)?.level === "auto", "Default auto did not apply native auto");
@@ -1624,13 +1742,17 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		unavailable.click();
 		check(posts.filter(post => post.type === "setThinking").length === before, "Unsupported Default sent an RPC action");
 		event({ type: "thinking_level_changed", configured: "high", thinkingLevel: "high", resolved: "low" });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Effort event changed catalogue default action role");
 		const second = { ...first, id: "second", thinkingDefaultLevel: "max" };
 		send({ type: "state", state: { model: second, thinkingLevel: "auto", effectiveThinkingLevel: "low" } });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem" && element<VscodeButton>('.thinking-menu [data-level="default"]').disabled, "Model change retained stale default or availability");
 		send({ type: "models", models: [second], model: first, levels: ["max"], starred: [] });
+		await updated();
 		check(element<VscodeButton>('.thinking-menu [data-level="default"]').disabled, "Stale model response enabled unsupported reset");
 		send({ type: "models", models: [second], model: second, levels: ["max"], starred: [] });
+		await updated();
 		check(!element<VscodeButton>('.thinking-menu [data-level="default"]').disabled, "Current model options did not enable supported reset");
 		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 	});
@@ -1660,16 +1782,21 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const other = { ...model, id: "other", thinkingDefaultLevel: "max" };
 		send({ type: "state", state: { model: other, thinkingLevel: "auto" } });
 		check(element(".thinking-btn").title.includes("Default: max"), "Another selected model inherited role suffix");
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Open menu lost default action role");
 		send({ type: "state", state: { model: { provider: "other-provider", id: model.id, reasoning: true }, thinkingLevel: "auto" } });
 		check(element(".thinking-btn").title.includes("Default: off"), "Same id in another provider inherited role suffix instead of global fallback");
 		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { model: defaults.model, modelThinkingLevel: "medium" } });
+		await updated();
 		check(!document.querySelector('.thinking-menu [data-level="default"]'), "Unknown model default retained a stale role default");
 		send({ type: "state", state: { model, thinkingLevel: "auto" } });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Returning to configured model lost default role action");
 		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { ...defaults, launchThinkingLevel: "high" } });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Explicit --thinking did not retain default action role");
 		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { ...defaults, launchThinkingLevel: "auto" } });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Explicit auto did not retain default action role");
 		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 	});
@@ -1750,6 +1877,48 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		includes(".footer", "Reminders: 1/5");
 		check(rows() === 0, "Todo reminder duplicated full plan into transcript");
 	});
+	run("Todo completion count preserves distinct accessible states, including legacy blocked", () => {
+		const finished = [
+			{ content: "Check references", status: "completed" },
+			{ content: "Drop duplicate section", status: "abandoned" },
+		];
+		for (const nextStatus of ["blocked", "pending", "in_progress"]) {
+			const tasks = [...finished, { content: "Translate examples", status: nextStatus }];
+			send({ type: "state", state: { ...baseState, todoPhases: [{ name: "Rollout", tasks }] } });
+			const details = element<HTMLDetailsElement>(".todos details");
+			if (!details.open) element("summary", details).click();
+			check(text(".todo-summary") === "Todos 2/3", `Incorrect finished Todo count with ${nextStatus} work`);
+			for (const task of tasks) {
+				const todo = [...details.querySelectorAll<HTMLElement>(".todo")].find(row => row.textContent?.includes(task.content));
+				check(todo?.checkVisibility(), `Missing expanded Todo: ${task.content}`);
+				const status = element(".sr-only", todo);
+				const label = task.status.replace("_", " ");
+				check(status.textContent?.trim().replace(/:$/, "").toLowerCase() === label && status.checkVisibility({ visibilityProperty: true }) &&
+					!status.closest('[aria-hidden="true"]'), `No accessible ${label} status for ${task.content}`);
+				check(element('[aria-hidden="true"]', todo).textContent?.trim(), `Decorative status glyph was not hidden for ${task.content}`);
+			}
+		}
+		element(".todos summary").click();
+	});
+	run("a long active Todo leaves the collapsed count and chevron visible in a short panel", () => shortChat((doc, sendToChat) => {
+		const active = `Prepare ${"translation".repeat(80)}TranslationEnd`;
+		sendToChat({ type: "state", state: { ...baseState, todoPhases: [{ name: "Rollout", tasks: [
+			{ content: "Finalize wording", status: "completed" }, { content: active, status: "in_progress" },
+		] }] } });
+		const todos = element(".todos", doc);
+		const details = element<HTMLDetailsElement>("details", todos);
+		const summary = element("summary", details);
+		const count = element(".todo-summary", summary);
+		const preview = element(".todo-current", summary);
+		check(!details.open && todos.scrollTop === 0 && count.textContent === "Todos 1/2" && isHit(count) && isHit(element(".todo-chevron", summary)), "The long collapsed Todo pushed the count or chevron outside the visible panel");
+		check(preview.scrollWidth > preview.clientWidth && getComputedStyle(preview).textOverflow === "ellipsis", "The active Todo preview was not ellipsized");
+		summary.focus();
+		check(doc.activeElement === summary, "The Todo disclosure could not take keyboard focus");
+		summary.click();
+		const row = element(".todo.in_progress", details);
+		check(details.open && row.textContent?.includes(active), "The expanded Todo omitted part of the task");
+		readEnding(todos, row, "TranslationEnd");
+	}));
 	run("todo_auto_clear: mirrored plan and reminder status clear", () => {
 		init([], { state: { ...baseState, todoPhases: [{ name: "Plan", tasks: [{ content: "Work", status: "pending" }] }] } });
 		event({ type: "todo_reminder", todos: [{ content: "Work", status: "pending" }], attempt: 1, maxAttempts: 3 });
@@ -1809,13 +1978,168 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(document.querySelectorAll(".notice.warning").length === 1, "Replay duplicated notice");
 		includes(".notice.warning", complete);
 	});
-	run("queue_update: adopted steering cannot be removed but pending messages can", () => {
-		event({ type: "queue_update", steering: ["Already adopted", complete], followUp: ["Next turn"], liveSteered: 1 });
-		const chips = document.querySelectorAll<HTMLElement>(".qchip");
-		check(chips.length === 3 && !chips[0].querySelector("vscode-button"), "Adopted steering still has a remove action");
-		check(chips[1].textContent?.includes(complete), "Pending steering was clipped");
-		chips[2].querySelector<VscodeButton>("vscode-button")!.click();
-		check(posts.some(post => post.type === "removeQueued" && post.text === "Next turn" && post.queue === "followUp"), "Queue removal targeted wrong message");
+	run("queue_update: a short panel keeps prompt disclosures and every pending removal reachable without displacing chat", () => shortChat(async (doc, sendToChat, chatPosts) => {
+		const transcript = pauseShortTranscript(doc, sendToChat);
+		const transcriptTop = transcript.scrollTop;
+		const adopted = `Review ${"adopted".repeat(70)}AdoptedEnd`;
+		const pending = `Inspect ${"pending".repeat(70)}PendingEnd`;
+		const followUp = ["Review links", "Review snippets", "Review footnotes", "Review examples", "Review title"];
+		sendToChat({ type: "event", ev: { type: "queue_update", steering: [adopted, pending], followUp, liveSteered: 1 } });
+		const queue = element(".queue", doc);
+		const input = element<VscodeTextarea>(".input", doc);
+		const [adoptedChip, pendingChip, ...followUpChips] = queue.querySelectorAll<HTMLElement>(".qchip");
+		check(adoptedChip && pendingChip && followUpChips.length === followUp.length, "Queued messages disappeared before activation");
+		check(!adoptedChip.querySelector(".x"), "Adopted steering presented a remove action");
+		const composerVisible = () => transcript.clientHeight >= 55 && isHit(transcript) && isHit(input);
+		check(queue.scrollHeight > queue.clientHeight, `Queue did not overflow locally: ${queue.scrollHeight}px of content in a ${queue.clientHeight}px scrollport`);
+		check(composerVisible(), `Queue displaced chat or input: transcript ${transcript.clientHeight}px (hit: ${isHit(transcript)}), editor ${input.getBoundingClientRect().top}–${input.getBoundingClientRect().bottom}px (hit: ${isHit(input)}), viewport ${doc.defaultView?.innerHeight}px`);
+		for (const [chip, ending] of [[adoptedChip, "AdoptedEnd"], [pendingChip, "PendingEnd"]] as const) {
+			const disclosure = element<HTMLDetailsElement>("details", chip);
+			const summary = element("summary", disclosure);
+			summary.focus();
+			check(doc.activeElement === summary && isHit(summary) && !disclosure.open, `The collapsed prompt was not reachable: ${ending}`);
+			const preview = element(".qchip-text", summary);
+			check(preview.scrollWidth > preview.clientWidth && getComputedStyle(preview).textOverflow === "ellipsis", `The long queued prompt did not stay compact: ${ending}`);
+			summary.click();
+			check(disclosure.open, `The prompt did not open: ${ending}`);
+			readEnding(queue, preview, ending);
+			check(composerVisible(), "Expanding a long prompt displaced chat or the composer");
+			summary.focus();
+			summary.click();
+		}
+		for (const [chip, message] of [[pendingChip, pending] as const, ...followUpChips.map((chip, i) => [chip, followUp[i]] as const)]) {
+			const remove = element<VscodeButton>(".x", chip);
+			await remove.updateComplete;
+			remove.focus();
+			check(doc.activeElement === remove && remove.tabIndex >= 0 && isHit(remove), `Unable to reach Remove for ${message}`);
+			check(isHit(element("summary", chip)), "Remove was not visible beside its collapsed prompt");
+			if (chip === pendingChip) remove.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+			else remove.click();
+			const post = chatPosts.filter(sent => sent.type === "removeQueued").at(-1);
+			check(post?.text === message && post?.queue === (chip === pendingChip ? "steering" : "followUp"), "Remove targeted the wrong queued message");
+		}
+		check(chatPosts.filter(post => post.type === "removeQueued").length === followUp.length + 1, "A Remove activation posted more than once");
+		check(queue.scrollTop > 0 && queue.scrollWidth <= queue.clientWidth + 1, "Reaching all removals required scrolling outside the queue");
+		check(transcript.scrollTop === transcriptTop && !doc.scrollingElement?.scrollTop && composerVisible(), "Reading or operating the queue moved the transcript or input");
+		input.focus();
+		check(doc.activeElement === input, "The composer was not focusable after operating the queue");
+	}));
+
+	run("equivalent queue state preserves the selected Remove; acknowledgements advance, backtrack, or return to input", async () => {
+		const first = "First steering";
+		const middle = "Middle steering";
+		const next = "Next steering";
+		const last = "Last follow-up";
+		const state = { ...baseState, queuedMessages: { steering: [first, middle, next], followUp: [last], liveSteered: 0 } };
+		const queue = (steering: string[], followUp: string[], liveSteered = 0): void => event({ type: "queue_update", steering, followUp, liveSteered });
+		const removes = () => [...document.querySelectorAll<VscodeButton>(".queue .qchip .x")];
+		const focused = () => document.activeElement;
+		send({ type: "state", state });
+		draft("Retain this unrelated draft");
+		await updated();
+		const input = element<VscodeTextarea>(".input");
+		const editor = input.wrappedElement;
+		editor.setSelectionRange(7, 11, "backward");
+		const [, selected] = removes();
+		check(selected, "The middle pending removal is missing");
+		selected.focus();
+		send({ type: "state", state: structuredClone(state) });
+		queue([first, middle, next], [last]);
+		await updated();
+		check(focused() === selected && selected.isConnected, "Equivalent state detached the focused Remove");
+		selected.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		check(posts.some(post => post.type === "removeQueued" && post.text === middle && post.queue === "steering"), "The focused Remove lost its selected message after refresh");
+		check(removes().length === 4 && focused() === selected, "An unacknowledged request removed its row or moved focus");
+		queue([first, next], [last]);
+		await updated();
+		check(focused() === removes()[1] && focused()?.closest(".qchip")?.textContent?.includes(next), "Removing the selected message did not focus the next pending Remove");
+		const lastRemove = removes().at(-1);
+		check(lastRemove, "The last pending removal is missing");
+		lastRemove.focus();
+		lastRemove.click();
+		queue([first, next], []);
+		await updated();
+		check(focused() === removes().at(-1) && focused()?.closest(".qchip")?.textContent?.includes(next), "Removing the last message did not focus the previous pending Remove");
+		const firstRemove = removes()[0];
+		check(firstRemove, "The first steering removal is missing");
+		firstRemove.focus();
+		queue([first, next], [], 1);
+		await updated();
+		check(!firstRemove.isConnected && removes().length === 1 && focused() === removes()[0] &&
+			focused()?.closest(".qchip")?.textContent?.includes(next), "Adoption did not advance from the retained chip to the next pending Remove");
+		queue([first, next], [], 2);
+		await updated();
+		check(!removes().length && focused() === input, "Adopting the remaining messages did not return focus to the composer");
+		check(editor.value === "Retain this unrelated draft" && editor.selectionStart === 7 && editor.selectionEnd === 11 &&
+			editor.selectionDirection === "backward", "Queue focus handoff changed the draft or its selection");
+		noSubmission();
+	});
+
+	run("returned steering preserves focus on the original last pending duplicate", async () => {
+		const steering = ["Repeated steering", "Other steering", "Repeated steering"];
+		event({ type: "queue_update", steering, followUp: [], liveSteered: 1 });
+		await updated();
+		check(!document.querySelector(".qchip:first-child .x"), "The first steering prompt should be adopted before it is returned");
+		const selected = element<VscodeButton>(".qchip:last-child .x");
+		selected.focus();
+		event({ type: "queue_update", steering: [...steering], followUp: [], liveSteered: 0 });
+		await updated();
+		check(document.querySelectorAll(".qchip .x").length === 3 && document.activeElement === selected &&
+			selected === element(".qchip:last-child .x"), "Returning the first duplicate moved focus away from the original last pending prompt");
+	});
+
+	run("offline queue removals do not post; init and reset replace prior queue state even with older replay", async () => {
+		const stale = { type: "queue_update", steering: ["Old steering"], followUp: ["Old follow-up"], liveSteered: 0 };
+		const fresh = { steering: ["Adopted in snapshot", "Pending in snapshot"], followUp: [], liveSteered: 1 };
+		event(stale);
+		send({ type: "state", state: { ...baseState, queuedMessages: { steering: ["Superseded state prompt"], followUp: [] } } });
+		check(!text(".queue").includes("Superseded state prompt"), "A stale state frame replaced the live queue");
+		await updated();
+		element<VscodeButton>(".qchip .x").click();
+		const requests = () => posts.filter(post => post.type === "removeQueued");
+		check(requests().length === 1 && requests()[0].text === "Old steering", "Connected removal did not target the queued steering");
+		send({ type: "connection", connected: false });
+		await updated();
+		includes(".queue", "Old steering");
+		const offlinePrompt = element<HTMLDetailsElement>(".qchip details");
+		const disclosure = element("summary", offlinePrompt);
+		disclosure.focus();
+		check(document.activeElement === disclosure, "Disconnect made a pending message's disclosure unreachable");
+		disclosure.click();
+		check(offlinePrompt.open, "Pending text could not be expanded while offline");
+		const offline = [...document.querySelectorAll<VscodeButton>(".qchip .x")];
+		check(offline.length === 2 && offline.every(remove => remove.disabled && remove.tabIndex < 0), "Offline pending rows still offered removal");
+		for (const remove of offline) {
+			remove.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+			remove.click();
+		}
+		check(requests().length === 1, "Offline activation submitted a new removal");
+		init([stale], { connected: false, state: { ...baseState, queuedMessages: fresh } });
+		await updated();
+		includes(".queue", "Adopted in snapshot");
+		includes(".queue", "Pending in snapshot");
+		check(!text(".queue").includes("Old") && !document.querySelector(".qchip:first-child .x") &&
+			element<VscodeButton>(".qchip .x").disabled, "Offline init did not honor snapshot queue, adoption, or availability");
+		init([], { state: { ...baseState, queuedMessages: fresh } });
+		await updated();
+		const remove = element<VscodeButton>(".qchip .x");
+		check(!remove.disabled && requests().length === 1, "Reconnect did not re-enable removal or replayed an old request");
+		remove.click();
+		check(requests().length === 2 && requests()[1].text === "Pending in snapshot", "Reconnect removal did not target the current queue");
+		const reset = (conversationId: string, state: Record<string, unknown>, runtimeEvents: Array<Record<string, unknown>> = []): void => {
+			send({ type: "reset", conversationId, state, messages: [], subagents: [], changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, runtimeEvents });
+		};
+		const empty = { steering: [], followUp: [], liveSteered: 0 };
+		event({ type: "queue_update", ...empty });
+		check(!element(".queue").checkVisibility(), "The live queue update did not clear the pending prompt");
+		reset(currentId, { ...baseState, queuedMessages: fresh });
+		includes(".queue", "Pending in snapshot");
+		send({ type: "state", state: { ...baseState, queuedMessages: empty } });
+		check(!element(".queue").checkVisibility() && !document.querySelector(".qchip .x"), "The correcting state could not clear a phantom prompt after a same-conversation reset");
+		reset(`${currentId}-replacement`, { ...baseState, queuedMessages: { steering: [], followUp: ["Replacement follow-up"] } });
+		check(document.querySelectorAll(".qchip").length === 1 && text(".queue").includes("Replacement follow-up"), "Reset without queue replay retained stale chips");
+		reset(`${currentId}-empty`, baseState, [stale]);
+		check(!element(".queue").checkVisibility() && !document.querySelector(".qchip .x"), "An older replayed queue overrode the empty reset snapshot");
 	});
 
 	run("prompt_result: pending work stays busy and terminal admission error settles", () => {

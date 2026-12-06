@@ -41,6 +41,7 @@ let hasConnected = false;
 let transcriptReady = false;
 let activeTaskSnapshotReady = false;
 let restoringTranscript = false;
+let liveQueueSeen = false;
 let home = "";
 const changesByTool = new Map<string, FileChange>();
 let rawVoiceEvents: OmpFrame[] = [];
@@ -106,7 +107,7 @@ const menus = createPanelMenu(app);
 const modelPicker = createModelPicker(session, menus);
 const permissions = createPermissionMenu(session, menus);
 const viewport = createTranscriptViewport(document.body.dataset.emptyBanner ?? "", document.body.dataset.pilotVersion, text => composer.fillComposer(text));
-const tasks = createTaskSurfaces(session);
+const tasks = createTaskSurfaces(session, () => input.focus());
 const voice = createLiveVoice(() => {
 	if (meta?.status !== "stopped") input.focus();
 	else queueMicrotask(() => {
@@ -664,6 +665,8 @@ function handleEvent(ev: OmpFrame, replayingRuntime = false, snapshotFrame = fal
 			addMessage({ ...ev, role: "commandOutput" }, str(ev.messageId) || undefined);
 			return;
 		case "queue_update":
+			if (replayingRuntime) return;
+			liveQueueSeen = true;
 			renderQueue(Array.isArray(ev.steering) ? ev.steering.map(String) : [], Array.isArray(ev.followUp) ? ev.followUp.map(String) : [], Number(ev.liveSteered ?? 0));
 			return;
 		case "extension_ui_request":
@@ -752,6 +755,11 @@ function setConnected(value: boolean): void {
 		voice.clear(false);
 		dictation.reset();
 	}
+	updateQueueAvailability();
+}
+
+function updateQueueAvailability(): void {
+	tasks.setQueueAvailable(connected && transcriptReady && !restoringTranscript && meta?.status !== "stopped");
 }
 
 function resolveDialog(id: string): void {
@@ -1137,7 +1145,6 @@ function acceptsTranscriptReceipt(receipt?: { generation: number; watermark: num
 function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 	const start = performance.now();
 	if (msg.type === "init") {
-		modelPicker.clearLevels();
 		bindSession(msg);
 		dialogView.replace(msg.pendingUi);
 	} else usage.close();
@@ -1151,6 +1158,7 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 	// Keep the existing loading banner visible while the ordered replay yields.
 	state = msg.state;
 	restoringTranscript = true;
+	updateQueueAvailability();
 	activeTasks.setAvailable(false);
 	transcript.setEarlierDisabled(true);
 	let sameConversation: boolean;
@@ -1216,9 +1224,13 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 	renderHeader();
 	renderFooter();
 	renderTodos();
-	if (msg.type === "init") {
-		renderQueue(state?.queuedMessages?.steering ?? [], state?.queuedMessages?.followUp ?? []);
-	}
+	updateQueueAvailability();
+	const queued = msg.state?.queuedMessages;
+	const restoreQueue = sameConversation ? renderQueue : tasks.resetQueue;
+	restoreQueue(queued?.steering ?? [], queued?.followUp ?? [], queued?.liveSteered ?? 0);
+	liveQueueSeen = false;
+	modelPicker.resetModels();
+	menus.refill();
 	const reader = initialTranscriptReader;
 	initialTranscriptReader = undefined;
 	initialSnapshotPending = false;
@@ -1420,6 +1432,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			restoreActivityPhase(msg.meta);
 			renderHeader();
 			renderFooter();
+			menus.refill();
 			return;
 		case "event":
 			if (acceptsTranscriptReceipt(msg.transcriptReceipt)) reportEventDrop(handleEvent(msg.ev));
@@ -1435,7 +1448,11 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			renderFooter();
 			menus.refill();
 			renderTodos();
-			renderQueue(state?.queuedMessages?.steering ?? [], state?.queuedMessages?.followUp ?? []);
+			// Unrelated state broadcasts can still carry the queue from before the live update.
+			if (connected && transcriptReady && !liveQueueSeen && state?.queuedMessages) {
+				const { steering, followUp, liveSteered } = state.queuedMessages;
+				renderQueue(steering, followUp, liveSteered ?? 0);
+			}
 			return;
 		case "meta": {
 			const sessionChanged = meta !== null && meta.id !== msg.meta.id;
@@ -1461,6 +1478,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			}
 			renderHeader();
 			renderFooter();
+			menus.refill();
 			return;
 		}
 		case "change": {
@@ -1508,6 +1526,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			setConnected(msg.connected);
 			renderHeader();
 			renderFooter();
+			menus.refill();
 			return;
 		case "pathsResolved":
 			onPathsResolved(msg.reqId, msg.resolved);
@@ -1517,6 +1536,9 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			return;
 		case "models":
 			modelPicker.applyModels(msg);
+			return;
+		case "modelsUnavailable":
+			modelPicker.applyModelsUnavailable(msg);
 			return;
 		case "commands":
 			commands = msg.commands;
@@ -1544,6 +1566,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 		case "checkpoints":
 			redoCount = msg.redo;
 			renderHeader();
+			menus.refill();
 			return;
 		case "clearComposerIf":
 			if (input.value.trim() === msg.text.trim()) {

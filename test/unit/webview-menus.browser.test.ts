@@ -3,11 +3,13 @@
 
 // Requires Chromium: TEST_FILTER=webview-menus.browser npm run test:unit
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
 import type * as Esbuild from "esbuild";
@@ -30,6 +32,53 @@ function chromium(): string {
 	return executable;
 }
 
+// Native <summary> activation and real viewport changes need browser input, not synthetic DOM events.
+async function driveBrowser(page: string, profile: string, steps: readonly (readonly [string, string, Record<string, unknown>])[], signal: AbortSignal): Promise<void> {
+	let target: string | undefined;
+	while (!target) {
+		const portFile = path.join(profile, "DevToolsActivePort");
+		if (fs.existsSync(portFile)) {
+			const port = fs.readFileSync(portFile, "utf8").split("\n", 1)[0];
+			if (port) {
+				const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal });
+				const pages = await response.json() as { url: string; webSocketDebuggerUrl?: string }[];
+				target = pages.find(entry => entry.url === page)?.webSocketDebuggerUrl;
+			}
+		}
+		if (!target) await delay(25, undefined, { signal });
+	}
+	const socket = new WebSocket(target);
+	try {
+		await once(socket, "open", { signal });
+		let id = 0;
+		async function request(method: string, params: Record<string, unknown>): Promise<unknown> {
+			const response = once(socket, "message", { signal });
+			socket.send(JSON.stringify({ id: ++id, method, params }));
+			const [message] = await response as [MessageEvent<string>];
+			const reply = JSON.parse(message.data) as { id: number; error?: { message: string }; result?: { result?: { value?: unknown }; exceptionDetails?: { text: string } } };
+			assert.equal(reply.id, id);
+			const error = reply.error?.message ?? reply.result?.exceptionDetails?.text;
+			if (method === "Runtime.evaluate" && /^(Execution context was destroyed\.|Cannot find default execution context)$/.test(error ?? "")) return undefined;
+			assert.equal(error, undefined, method);
+			return reply.result?.result?.value;
+		}
+		for (const [step, method, params] of steps) {
+			const ready = { expression: `document.documentElement?.dataset.browserStep === ${JSON.stringify(step)}`, returnByValue: true };
+			while (!await request("Runtime.evaluate", ready)) await delay(25, undefined, { signal });
+			await request(method, params);
+			if (method === "Input.dispatchKeyEvent") {
+				const { key, code, windowsVirtualKeyCode } = params;
+				await request(method, { type: "keyUp", key, code, windowsVirtualKeyCode });
+			}
+			await request("Runtime.evaluate", { expression: `document.dispatchEvent(new Event("test-browser-step"))` });
+		}
+		// Chromium can reset device metrics when the DevTools session detaches.
+		if (!signal.aborted) await once(signal, "abort");
+	} finally {
+		socket.close();
+	}
+}
+
 async function browserAssertions(scenario: string | null): Promise<void> {
 	const result = document.getElementById("test-result")!;
 	try {
@@ -42,6 +91,13 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			return found;
 		}
 		function visible(node: HTMLElement | null): boolean { return node?.checkVisibility({ visibilityProperty: true }) ?? false; }
+		function active(): Element | null { return document.activeElement; }
+		function browserStep(step: string): Promise<void> {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			document.addEventListener("test-browser-step", () => resolve(), { once: true });
+			document.documentElement.dataset.browserStep = step;
+			return promise;
+		}
 		function flush(): void {
 			while (frames.size) {
 				const callbacks = [...frames.values()];
@@ -50,12 +106,15 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			}
 		}
 		async function updated(): Promise<void> {
+			// Message-driven menu refills can enqueue new Elements before they commit.
+			await Promise.resolve();
 			await Promise.all([...document.querySelectorAll<VscodeButton | VscodeTextarea | VscodeTextfield>("vscode-button, vscode-textarea, vscode-textfield")].map(control => control.updateComplete));
 			await Promise.resolve();
 			flush();
 		}
 		function send(data: ToWebview): void {
-			window.dispatchEvent(new MessageEvent("message", { data }));
+			// The VS Code postMessage boundary delivers a separate payload on each receipt.
+			window.dispatchEvent(new MessageEvent("message", { data: structuredClone(data) }));
 			flush();
 		}
 		function event(ev: OmpFrame): void { send({ type: "event", ev }); }
@@ -83,12 +142,18 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			check(item, `Menu does not offer ${label}`);
 			click(item);
 		}
-		async function openActions(): Promise<void> {
+		async function openActions(keyboard = false): Promise<void> {
 			const disclosure = element<HTMLDetailsElement>(".session-menu");
 			check(!disclosure.open, "Previous menu action left Session actions open");
 			const { promise: opened, resolve } = Promise.withResolvers<void>();
 			disclosure.addEventListener("toggle", () => resolve(), { once: true });
-			click(element('summary[aria-label="Session actions"]', disclosure));
+			const summary = element('summary[aria-label="Session actions"]', disclosure);
+			if (keyboard) {
+				summary.focus();
+				check(active() === summary && document.hasFocus(), "The browser did not focus the Session summary before Enter");
+				await browserStep("enter-session");
+				check(disclosure.open, "Enter did not open the focused Session summary");
+			} else click(summary);
 			await opened;
 			await updated();
 			check(disclosure.open && visible(disclosure.querySelector('[role="menu"]')), "Click did not open the Session actions menu");
@@ -130,6 +195,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			{ role: "user", messageId: "second", content: promptText },
 			{ role: "user", messageId: "agent", content: "Agent-authored prompt", attribution: "agent" },
 		] : [];
+		if (scenario === "picker-layout") await browserStep("short-sidebar");
 		send({ type: "composerContext", context });
 		send({
 			type: "init", meta, state, messages, conversationId: context.sessionId, connected: true, home: "/home/test",
@@ -189,17 +255,46 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(!menuItem("Redo Checkpoint") && !document.querySelector(".header .chip-btn"), "History shortcuts appeared with zero changed files or redo entries");
 				check(press(element(".session-menu [role=menu]"), "Escape").defaultPrevented, "Escape did not consume the open menu");
 				menuClosed(); expectPosts();
-				send({ type: "meta", meta: { ...meta, changedFiles: 2 } });
-				send({ type: "checkpoints", redo: 1 });
+				const summary = element('summary[aria-label="Session actions"]');
+				summary.focus();
+				send({ type: "meta", meta: { ...meta, changedFiles: 1 } });
+				send({ type: "checkpoints", redo: 2 });
 				await updated();
-				const chips = [...document.querySelectorAll<VscodeButton>(".header .chip-btn")];
-				check(chips[0]?.textContent === "Captured history · 2 files" && chips[1]?.textContent === "Redo Checkpoint", "Header did not expose captured history and redo for the reported state");
-				click(chips[0]); expectPosts({ type: "command", name: "reviewChanges" });
-				click(chips[1]); expectPosts({ type: "command", name: "redoTurn" });
+				check(active() === summary && !element<HTMLDetailsElement>(".session-menu").open, "History updates disconnected or opened the focused Session summary");
+				const [history, redo] = document.querySelectorAll<VscodeButton>(".header .chip-btn");
+				check(history?.textContent === "Captured history · 1 file" && redo?.textContent === "Redo Checkpoint", "Header did not offer shortcuts for the reported history and redo entries");
+				history.focus();
+				send({ type: "meta", meta: { ...meta, changedFiles: 2 } });
+				await updated();
+				check(active() === history && element(".header .chip-btn").textContent === "Captured history · 2 files", "Updated captured-history count lost keyboard focus or used a stale label");
+				press(history, "Enter"); expectPosts({ type: "command", name: "reviewChanges" });
+				click(redo); expectPosts({ type: "command", name: "redoTurn" });
+				send({ type: "checkpoints", redo: 1 });
 				await command("Redo Checkpoint", "redoTurn");
+				input.focus();
 				send({ type: "checkpoints", redo: 0 });
+				await updated();
+				check(active() === input && !visible(redo), "Clearing redo left its shortcut visible or took focus from the composer");
 				await openActions();
-				check(!menuItem("Redo Checkpoint") && ![...document.querySelectorAll(".header .chip-btn")].some(chip => chip.textContent === "Redo Checkpoint"), "Redo remained available after the host cleared it");
+				check(!menuItem("Redo Checkpoint"), "Redo remained in Session actions after the host cleared it");
+				break;
+			}
+			case "review-request": {
+				const summary = element('summary[aria-label="Session actions"]');
+				summary.focus();
+				send({ type: "meta", meta: { ...meta, status: "waiting" } });
+				send({ type: "dialogs", requests: ["withdrawn", "remaining"].map(id => ({ type: "extension_ui_request", id, method: "select", title: id, options: ["Yes", "No"] })) });
+				await updated();
+				const questions = element(".question-toggle");
+				const review = element<VscodeButton>(".banner .review-request");
+				check(active() === summary && visible(review) && questions.textContent?.includes("Questions (2)"), "Assigned questions stole focus or did not expose both requests");
+				review.focus();
+				event({ type: "extension_ui_request", id: "withdraw", method: "cancel", targetId: "withdrawn" });
+				await updated();
+				check(active() === review && visible(review) && questions.textContent?.includes("Questions (1)"), "Cancelling one question removed Review request or dropped its focus while another remained");
+				press(review, "Enter");
+				check(active() === questions && questions.getAttribute("aria-expanded") === "false", "Review request did not focus the closed Questions toggle");
+				expectPosts();
 				break;
 			}
 			case "execution-settings": {
@@ -207,16 +302,30 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				await command("Fast mode: off", "toggleFast");
 				await command("Auto-compaction: on", "toggleAutoCompact");
 				await openActions();
-				check(menuItem("Fast mode: off") && menuItem("Auto-compaction: on"), "Menu claimed unacknowledged settings were applied");
+				const fast = menuItem("Fast mode: off");
+				const compaction = menuItem("Auto-compaction: on");
+				check(fast && compaction, "Menu claimed unacknowledged settings were applied");
+				fast.focus();
+				send({ type: "state", state: { ...state, fastModeEnabled: true } });
+				await updated();
+				check(active() === fast && menuItem("Fast mode: on") === fast && menuItem("Auto-compaction: on") === compaction, "Fast acknowledgement did not refresh the retained action independently or preserve its focus");
+				compaction.focus();
+				send({ type: "state", state: { ...state, fastModeEnabled: true, autoCompactionEnabled: false } });
+				await updated();
+				check(active() === compaction && menuItem("Auto-compaction: off") === compaction, "Auto-compaction acknowledgement left a stale action or moved focus");
+				expectPosts();
+				press(compaction, "Enter");
+				menuClosed(); expectPosts({ type: "command", name: "toggleAutoCompact" });
+				await command("Fast mode: on", "toggleFast");
+				await openActions();
 				mouseDown(element(".transcript"));
 				menuClosed(); expectPosts();
-				send({ type: "state", state: { ...state, fastModeEnabled: true, autoCompactionEnabled: false } });
-				await command("Fast mode: on", "toggleFast");
-				await command("Auto-compaction: off", "toggleAutoCompact");
 				check(draftText() === "Unsent draft", "Execution settings or menu dismissal changed the draft");
 				break;
 			}
 			case "menu-switching": {
+				event({ type: "agent_start" });
+				await updated();
 				setField(input, "Keep this draft selected.");
 				input.wrappedElement.setSelectionRange(5, 15, "backward");
 				await openActions();
@@ -241,9 +350,26 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				const filter = element<VscodeTextfield>('.picker [aria-label="Filter models"]');
 				check(visible(filter) && document.activeElement === filter && !document.querySelector(".mode-menu"), "Opening model selection did not replace the permission menu and focus its filter");
 				expectPosts({ type: "getModels" });
-				press(filter.wrappedElement, "Escape");
+				check(press(filter.wrappedElement, "Escape").defaultPrevented, "Escape in the busy model filter did not consume the menu dismissal");
 				menuClosed(); expectPosts();
+				check(active() === input && input.shadowRoot?.activeElement === input.wrappedElement, "Escape from the model filter did not return keyboard focus to the composer");
 				check(draftText() === "Keep this draft selected." && input.wrappedElement.selectionStart === 5 && input.wrappedElement.selectionEnd === 15 && input.wrappedElement.selectionDirection === "backward", "Switching or dismissing menus changed the draft selection");
+				await openActions();
+				const action = menuItem("Find in conversation");
+				check(action, "Session actions did not offer Find in conversation");
+				action.focus();
+				check(press(action, "f", { ctrlKey: true }).defaultPrevented, "Ctrl+F did not open conversation Find from Session actions");
+				await updated();
+				const find = element<VscodeTextfield>('.find-bar [aria-label="Find in conversation"]');
+				check(active() === find && visible(find) && disclosure.open, "Ctrl+F did not focus Find while preserving the open menu");
+				check(press(find.wrappedElement, "Escape").defaultPrevented && !visible(find) && disclosure.open, "Escape from Find dismissed the Session menu instead of Find");
+				expectPosts();
+				send({ type: "focusComposer" });
+				check(active() === input && element<HTMLDetailsElement>(".session-menu").open, "Focus Chat did not focus the busy composer with Session actions still open");
+				check(press(input.wrappedElement, "Escape").defaultPrevented, "Escape did not consume Session actions after Focus Chat");
+				menuClosed(); expectPosts();
+				check(press(input.wrappedElement, "Escape").defaultPrevented, "Escape did not request interruption when no menu remained");
+				expectPosts({ type: "abort", requestId: 1, context });
 				break;
 			}
 			case "assistant-submenus": {
@@ -373,12 +499,21 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(!choices().length && visible(picker), "An unmatched query exposed unrelated models or closed the picker");
 				setField(filter, "Alternative");
 				await updated();
-				click(star("Star Alternative"));
+				const starring = star("Star Alternative");
+				starring.focus();
+				press(starring, "Enter");
 				expectPosts({ type: "starModel", provider: other.provider, id: other.id });
-				check(visible(picker) && filter.value === "Alternative" && star("Star Alternative").getAttribute("aria-pressed") === "false", "Starring closed the menu, altered its filter, or claimed unacknowledged success");
+				check(visible(picker) && filter.value === "Alternative" && starring.getAttribute("aria-pressed") === "false", "Starring closed the menu, altered its filter, or claimed unacknowledged success");
+				send({ type: "state", state: { ...state, fastModeEnabled: true } });
+				await updated();
+				check(active() === star("Star Alternative"), "State refresh lost keyboard focus on Star before acknowledgement");
 				send({ ...loaded, starred: ["secondary/shared"] });
 				await updated();
-				check(star("Unstar Alternative").getAttribute("aria-pressed") === "true" && choices().length === 1, "Favorite acknowledgement did not preserve the active filter or mark the favorite");
+				const unstar = star("Unstar Alternative");
+				check(active() === unstar && unstar.getAttribute("aria-pressed") === "true" && choices().length === 1, "Favorite acknowledgement did not retain logical focus or the active filter");
+				send({ type: "state", state });
+				await updated();
+				check(active() === star("Unstar Alternative"), "Later state refresh lost keyboard focus on Unstar");
 				setField(filter, "");
 				await updated();
 				const [favorite, current] = choices();
@@ -387,16 +522,182 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				click(favorite);
 				menuClosed(); expectPosts({ type: "setModel", provider: other.provider, id: other.id });
 				check(element(".model-setting .setting-value").textContent === "Original", "Model chip changed before host acknowledgement");
+				send({ type: "modelsUnavailable", reason: "invalidated" });
 				send({ type: "state", state: { ...state, model: other } });
 				check(element(".model-setting .setting-value").textContent === "Alternative", "Acknowledged model did not reach the footer");
 				await openPicker();
 				const reopened = element(".picker");
+				check(reopened.textContent?.includes("Loading models…") && !reopened.querySelector('[role="menuitemradio"]'), "Changing the model left stale cached options selectable while refreshing");
+				send({ ...loaded, model: other, starred: ["secondary/shared"] });
+				await updated();
 				check(element('[aria-checked="true"]', reopened).textContent?.includes("Alternative"), "Reopened picker did not show the acknowledged selection");
-				click(element('[aria-label="Unstar Alternative"]', reopened));
+				const unstarring = element<VscodeButton>('[aria-label="Unstar Alternative"]', reopened);
+				unstarring.focus();
+				click(unstarring);
 				expectPosts({ type: "starModel", provider: other.provider, id: other.id });
 				send({ ...loaded, starred: [] });
+				// Give the menu its refill turn, then move focus before its new Elements commit.
+				await Promise.resolve();
+				input.focus();
 				await updated();
-				check(element('[aria-label="Star Alternative"]', reopened).getAttribute("aria-pressed") === "false" && element('[role="menuitemradio"]', reopened).textContent?.includes("Original"), "Unstar acknowledgement did not restore unpinned order");
+				check(active() === input && element('[aria-label="Star Alternative"]', reopened).getAttribute("aria-pressed") === "false" && element('[role="menuitemradio"]', reopened).textContent?.includes("Original"), "Unstar acknowledgement stole outside focus or did not restore unpinned order");
+				break;
+			}
+			case "keyboard-menu-focus": {
+				await openActions(true);
+				const first = menuItem("Session Start vs. Current");
+				check(first && active() === first, "Keyboard opening did not focus the first Session action after Elements committed");
+				check(press(first, "ArrowDown").defaultPrevented && active() === menuItem("Restore Last Checkpoint…"), "ArrowDown did not navigate Session actions immediately after opening");
+				press(element(".session-menu [role=menu]"), "Escape");
+				menuClosed(); expectPosts();
+				const loaded = { type: "models" as const, models: [original], levels: ["low", "medium", "high"], starred: [] };
+				send({ type: "state", state: { ...state, thinkingLevel: "medium" } });
+				send(loaded);
+				await updated();
+				const trigger = element<VscodeButton>(".thinking-btn");
+				trigger.focus();
+				press(trigger, "Enter");
+				await updated();
+				expectPosts({ type: "getModels" });
+				const selected = element('.thinking-menu [aria-checked="true"]');
+				check(selected.textContent === "medium" && active() === selected, "Keyboard opening did not focus the selected Thinking level after Elements committed");
+				const high = element('.thinking-menu [data-level="high"]');
+				check(press(selected, "ArrowDown").defaultPrevented && active() === high, "ArrowDown did not navigate Thinking choices immediately after opening");
+				press(high, "Escape");
+				menuClosed(); expectPosts();
+				trigger.focus();
+				send({ type: "state", state: { ...state, thinkingLevel: "high" } });
+				await updated();
+				const refreshed = element<VscodeButton>(".thinking-btn");
+				check(active() === refreshed && refreshed.getAttribute("aria-label") === "Thinking level: high", "State refresh did not retain focus on the updated footer setting");
+				press(refreshed, "Enter");
+				await updated();
+				expectPosts({ type: "getModels" });
+				input.focus();
+				send({ ...loaded, levels: ["low", "high"] });
+				await updated();
+				const refreshedMenu = element(".thinking-menu");
+				check(active() === input && visible(refreshedMenu) && !refreshedMenu.querySelector('[data-level="medium"]'), "The delayed Thinking catalogue update stole outside focus or kept stale choices");
+				break;
+			}
+			case "model-list-results": {
+				async function openModelMenu(): Promise<HTMLElement> {
+					click(element(".model-setting [aria-haspopup=menu]"));
+					await updated();
+					expectPosts({ type: "getModels" });
+					return element(".picker");
+				}
+				const empty = { type: "models" as const, models: [], levels: [], starred: [] };
+				const menu = await openModelMenu();
+				check(menu.textContent?.includes("Loading models…"), "An uncached Model picker did not report pending loading");
+				send(empty);
+				await updated();
+				check(menu.textContent?.includes("No models available.") && !menu.textContent.includes("Loading models"), "A successful empty response left Model loading or showed the wrong status");
+				mouseDown(element(".transcript")); menuClosed();
+				const retry = await openModelMenu();
+				check(retry.textContent?.includes("Loading models…"), "Retry after an empty result did not show the outstanding load");
+				send({ type: "modelsUnavailable", reason: "failed" });
+				await updated();
+				check(retry.textContent?.includes("Could not load models.") && !retry.textContent.includes("Loading models"), "A failed response left Model loading or looked like an empty success");
+				mouseDown(element(".transcript")); menuClosed();
+				const recovered = await openModelMenu();
+				check(recovered.textContent?.includes("Loading models…"), "Retry after a failed result did not show the outstanding load");
+				const available = { provider: "recovered", id: "available", name: "Available model" };
+				send({ ...empty, models: [available] });
+				await updated();
+				check(!recovered.textContent?.includes("Could not load models") && !recovered.textContent?.includes("No models available"), "Recovery kept a stale model status beside the available options");
+				click(element('[role="menuitemradio"][aria-label^="Available model"]', recovered));
+				menuClosed(); expectPosts({ type: "setModel", provider: available.provider, id: available.id });
+				break;
+			}
+			case "picker-layout": {
+				check(innerWidth === 360 && innerHeight === 280, "The picker fixture did not open in a short sidebar");
+				send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { thinkingLevel: "medium" } });
+				await openActions();
+				choose("Help");
+				const help = element<HTMLDetailsElement>(".composer-shortcuts");
+				check(help.open && visible(help), "Help was not expanded in the short sidebar");
+				const choices = Array.from({ length: 20 }, (_, i) => ({ provider: "example", id: `model-${i}`, name: `Model ${i + 1}` }));
+				const loaded = { type: "models" as const, models: choices, levels: ["low", "medium", "high"], starred: [] };
+				async function resizeSidebar(step: string, width: number): Promise<void> {
+					await browserStep(step);
+					const animationFrame = Reflect.get(window, "testAnimationFrame") as typeof requestAnimationFrame;
+					const { promise: painted, resolve } = Promise.withResolvers<void>();
+					animationFrame(() => animationFrame(() => resolve()));
+					await painted;
+					await updated();
+					check(innerWidth === width && innerHeight === 280 && help.open, "The short sidebar did not narrow with Help still open");
+				}
+				function fullyVisible(control: HTMLElement, clip?: HTMLElement): void {
+					const bounds = control.getBoundingClientRect();
+					const limits = clip?.getBoundingClientRect();
+					check(visible(control) && bounds.width > 0 && bounds.height > 0
+						&& bounds.left >= Math.max(0, limits?.left ?? 0) - 1 && bounds.top >= Math.max(0, limits?.top ?? 0) - 1
+						&& bounds.right <= Math.min(innerWidth, limits?.right ?? innerWidth) + 1 && bounds.bottom <= Math.min(innerHeight, limits?.bottom ?? innerHeight) + 1,
+					`${control.getAttribute("aria-label") ?? control.textContent} was clipped at ${innerWidth}×${innerHeight}`);
+				}
+				function hit(control: HTMLElement): void {
+					const bounds = control.getBoundingClientRect();
+					const target = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+					check(target && control.contains(target), `Control was not pointer-reachable: ${control.getAttribute("aria-label")}`);
+				}
+				for (const edge of ["first", "last"] as const) {
+					const trigger = element(".model-setting [aria-haspopup=menu]");
+					trigger.focus();
+					click(trigger);
+					expectPosts({ type: "getModels" });
+					send(loaded);
+					await updated();
+					const picker = element(".picker");
+					const filter = element<VscodeTextfield>('[aria-label="Filter models"]', picker);
+					const list = element(".plist", picker);
+					if (edge === "first") {
+						fullyVisible(picker);
+						setField(filter, "Model ");
+						await resizeSidebar("narrow-model-sidebar", 290);
+						check(filter.value === "Model ", "Resizing the open Model picker changed the filter text");
+					}
+					const options = [...list.querySelectorAll<VscodeButton>('[role="menuitemradio"]')];
+					check(options.length === choices.length && list.scrollHeight > list.clientHeight, "Long catalog did not offer a scrollable list");
+					fullyVisible(picker);
+					fullyVisible(filter, picker); hit(filter);
+					check(active() === filter && press(filter.wrappedElement, "ArrowDown").defaultPrevented && active() === options[0], "Model filter or first choice was not keyboard reachable with Help open");
+					if (edge === "last") {
+						const lastStar = element('[aria-label="Star Model 20"]', list);
+						check(press(options[0], "End").defaultPrevented && active() === lastStar, "End did not reach the final model's favorite control");
+						press(lastStar, "ArrowUp");
+					}
+					const index = edge === "first" ? 0 : options.length - 1;
+					const option = options[index];
+					check(active() === option, `Keyboard navigation did not reach the ${edge} model`);
+					const row = option.parentElement;
+					check(row, "Model option had no visible row");
+					fullyVisible(row, list); hit(option); hit(element('[aria-pressed]', row));
+					fullyVisible(filter, picker); hit(filter);
+					if (edge === "first") click(option);
+					else press(option, "Enter");
+					menuClosed(); expectPosts({ type: "setModel", provider: choices[index].provider, id: choices[index].id });
+				}
+				const thinking = element(".thinking-btn");
+				thinking.focus();
+				press(thinking, "Enter");
+				expectPosts({ type: "getModels" });
+				await updated();
+				send(loaded);
+				await updated();
+				const menu = element(".thinking-menu");
+				await resizeSidebar("narrow-thinking-sidebar", 230);
+				fullyVisible(menu);
+				const high = element('[data-level="high"]', menu);
+				const current = element('[aria-checked="true"]', menu);
+				check(active() === current && press(current, "End").defaultPrevented && active() === high, "The narrowed Thinking menu lost focus or its last option");
+				fullyVisible(high, menu); hit(high);
+				const configuredDefault = element<VscodeButton>('[data-level="default"]', menu);
+				check(configuredDefault.textContent === "default (medium)" && !configuredDefault.disabled, "The narrowed Thinking menu did not offer the configured default");
+				check(press(high, "Home").defaultPrevented && active() === configuredDefault, "The configured default was not keyboard reachable after narrowing");
+				fullyVisible(configuredDefault, menu); hit(configuredDefault);
+				click(configuredDefault);
+				menuClosed(); expectPosts({ type: "setThinking", level: "medium" });
 				break;
 			}
 			case "permission-and-completion": {
@@ -411,12 +712,26 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(plan && !element<HTMLDetailsElement>(".session-menu").open, "Session actions did not hand off to the mode picker");
 				click(plan); menuClosed(); expectPosts({ type: "setMode", mode: "plan" });
 				check(element(".mode-btn .setting-value").textContent === "Ask", "Permission chip changed before policy acknowledgement");
-				send({ type: "meta", meta: { ...meta, permissionMode: "plan" } });
+				click(element(".mode-btn"));
 				await updated();
-				click(element('[aria-label="Permission mode: Plan"]'));
+				const modeMenu = element(".mode-menu");
+				const pendingPlan = [...modeMenu.querySelectorAll<VscodeButton>('[role="menuitemradio"]')].find(option => option.querySelector(".mode-label")?.textContent === "Plan");
+				check(pendingPlan && element('[aria-checked="true"] .mode-label', modeMenu).textContent === "Ask", "Reopening before acknowledgement did not retain the reported mode");
+				pendingPlan.focus();
+				send({ type: "meta", meta: { ...meta, permissionMode: undefined, permissionState: { status: "initializing", revision: 2, requested: "plan" } } });
 				await updated();
-				const chosen = element('.mode-menu [aria-checked="true"]');
-				check(chosen.querySelector(".mode-label")?.textContent === "Plan", "Mode menu retained a stale checked choice");
+				check(active() === pendingPlan && !modeMenu.querySelector('[aria-checked="true"], .current') && element(".mode-btn").textContent === "policy pending", "Pending Plan left a stale Ask marker, updated the summary prematurely, or moved focus");
+				mouseDown(element(".transcript")); menuClosed();
+				click(element(".mode-btn"));
+				await updated();
+				const pendingMenu = element(".mode-menu");
+				const pendingChoice = [...pendingMenu.querySelectorAll<VscodeButton>('[role="menuitemradio"]')].find(option => option.querySelector(".mode-label")?.textContent === "Plan");
+				check(pendingChoice && visible(pendingMenu) && !pendingMenu.querySelector('[aria-checked="true"], .current'), "Opening the pending footer setting exposed a mode as current");
+				pendingChoice.focus();
+				send({ type: "meta", meta: { ...meta, permissionMode: "plan", permissionState: { status: "ready", revision: 2 } } });
+				await updated();
+				const chosen = element('[aria-checked="true"]', pendingMenu);
+				check(active() === pendingChoice && chosen === pendingChoice && pendingMenu.querySelector(".current") === pendingChoice && visible(element('[aria-label="Permission mode: Plan"]')), "Open mode radio and footer did not agree on acknowledged Plan without moving focus");
 				press(chosen, "Escape"); menuClosed();
 				check(document.activeElement === input, "Escape did not return from the menu to the composer");
 				expectPosts();
@@ -947,12 +1262,16 @@ test("chat webview menus and actions in Chromium", async t => {
 	const scenarios = [
 		["session-commands", "session actions dispatch the chosen history, execution, account and lifecycle command"],
 		["header-shortcuts", "dashboard, board, captured history and redo shortcuts follow reported session state"],
-		["execution-settings", "execution settings wait for host state and outside dismissal preserves the draft"],
-		["menu-switching", "native dismissal and switching between header and footer menus preserve the draft selection"],
+		["review-request", "cancelling one pending question retains Review request focus and Enter returns to the closed Questions toggle"],
+		["execution-settings", "acknowledgements refresh the retained Fast and auto-compaction controls without moving focus"],
+		["menu-switching", "busy menu Escape preserves the backward draft selection and interrupts only with no menu open"],
 		["assistant-submenus", "Advisor and Skillful submenus expose explicit actions only while connected"],
 		["prewalk", "Prewalk offers native arm and disarm actions without submitting or altering the draft"],
 		["tool-cards", "the menu and Alt+T toggle all tool cards and reveal their retained output"],
 		["model-picker", "model filtering, favorites, keyboard focus and selection retain provider identity"],
+		["keyboard-menu-focus", "keyboard menus focus the first Session action or selected Thinking level and refresh preserves focus"],
+		["model-list-results", "Model distinguishes pending, empty and failed replies and offers choices after recovery"],
+		["picker-layout", "Model and Thinking remain operable at short and narrow viewport edges with Help open"],
 		["permission-and-completion", "permission shortcuts and slash commands honor live completion selection without accepting stale suggestions"],
 		["permission-recovery", "the permission error chip can request recovery without unlocking the draft before acknowledgement"],
 		["file-completion", "inline paths preserve Unicode and quoted filenames or explain refusal, while Active File stages before a separate Send"],
@@ -969,7 +1288,20 @@ test("chat webview menus and actions in Chromium", async t => {
 		await t.test(name, async () => {
 			const url = pathToFileURL(page);
 			url.searchParams.set("scenario", scenario);
-			const actual = await readBrowserResult(executable, url.href, path.join(dir, scenario), "#test-result", { args: ["--allow-file-access-from-files"] });
+			const profile = path.join(dir, scenario);
+			const steps: [string, string, Record<string, unknown>][] = scenario === "keyboard-menu-focus" ? [
+				["enter-session", "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r", unmodifiedText: "\r" }],
+			] : scenario === "picker-layout" ? [
+				["short-sidebar", "Emulation.setDeviceMetricsOverride", { width: 360, height: 280, deviceScaleFactor: 1, mobile: false }],
+				["narrow-model-sidebar", "Emulation.setDeviceMetricsOverride", { width: 290, height: 280, deviceScaleFactor: 1, mobile: false }],
+				["narrow-thinking-sidebar", "Emulation.setDeviceMetricsOverride", { width: 230, height: 280, deviceScaleFactor: 1, mobile: false }],
+			] : [];
+			const controller = new AbortController();
+			const result = readBrowserResult(executable, url.href, profile, "#test-result", { args: ["--allow-file-access-from-files"] });
+			const driving = steps.length ? driveBrowser(url.href, profile, steps, controller.signal).catch(error => {
+				if (!controller.signal.aborted) throw error;
+			}) : undefined;
+			const [actual] = await Promise.all([result.finally(() => controller.abort()), driving]);
 			assert.equal(actual, "PASS", actual);
 		});
 	}

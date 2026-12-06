@@ -399,6 +399,42 @@ test("starring a model during compatibility discovery still resets unsupported t
 	assert.deepEqual(options.starred, ["new/limited"]);
 });
 
+for (const [selectionSucceeds, refreshSucceeds] of [[false, true], [true, true], [true, false]]) {
+	test(`an obsolete compatibility ${selectionSucceeds ? "result" : "failure"} cannot replace a newer model refresh ${refreshSucceeds ? "result" : "failure"}`, async () => {
+		const h = await harness();
+		h.state.thinkingLevel = "max";
+		const model = { provider: "new", id: "limited" };
+		const discovering = Promise.withResolvers<void>();
+		const selection = Promise.withResolvers<OmpFrame>();
+		let initial = true;
+		h.setRpc(command => {
+			if (command.type === "get_available_thinking_levels" && initial) {
+				initial = false;
+				discovering.resolve();
+				return selection.promise;
+			}
+			if (!refreshSucceeds && !initial && command.type === "get_available_models") return { type: "response", success: false, error: "Provider unavailable" };
+			return { type: "response", success: true, data: command.type === "get_state" ? { model } : command.type === "get_available_models" ? { models: [model] } : { levels: ["low"] } };
+		});
+		const change = h.send({ type: "setModel", ...model });
+		await discovering.promise;
+		await h.send({ type: "starModel", ...model });
+		const beforeSelection = h.posts.slice();
+		selection.resolve(selectionSucceeds ? { type: "response", success: true, data: { levels: [refreshSucceeds ? "max" : "low"] } } : { type: "response", success: false, error: "Thinking levels could not be loaded" });
+		await change;
+		assert.deepEqual(h.calls.filter(call => call.command.type === "set_thinking_level").map(call => call.command.level), ["auto"]);
+		if (!refreshSucceeds) {
+			assert.ok(beforeSelection.some(message => message.type === "modelsUnavailable" && message.reason === "failed"));
+			assert.deepEqual(h.posts, beforeSelection, "An older compatibility result must not publish model options or state after a failed refresh");
+			return;
+		}
+		const options = h.posts.at(-1);
+		assert.ok(options?.type === "models");
+		assert.deepEqual(options.levels, ["low"]);
+		assert.deepEqual(options.starred, ["new/limited"]);
+	});
+}
+
 test("failed model thinking reset reports the error without claiming auto", async () => {
 	const h = await harness();
 	h.state.thinkingLevel = "max";
@@ -426,6 +462,85 @@ test("stale model option response cannot replace the newly selected model levels
 	oldLevels.resolve({ type: "response", success: true, data: { levels: ["max"] } });
 	await old;
 	assert.ok(h.posts.filter(message => message.type === "models").every(message => !message.levels.includes("max")));
+});
+
+test("model catalogue failure settles separately from a successful empty catalogue and can recover", async () => {
+	const h = await harness();
+	let catalogue: OmpFrame = { type: "response", success: true, data: { models: [] } };
+	h.setRpc(command => command.type === "get_available_models" ? catalogue : { type: "response", success: true, data: {} });
+	await h.send({ type: "getModels" });
+	const empty = h.posts.at(-1);
+	assert.ok(empty?.type === "models");
+	assert.deepEqual(empty.models, []);
+
+	catalogue = { type: "response", success: false, error: "Provider unavailable" };
+	h.posts.length = 0;
+	await h.send({ type: "getModels" });
+	assert.deepEqual(h.posts, [{ type: "modelsUnavailable", reason: "failed" }, { type: "error", message: "Provider unavailable" }]);
+
+	catalogue = { type: "response", success: true, data: { models: [{ provider: "test", id: "available" }] } };
+	await h.send({ type: "getModels" });
+	const loaded = h.posts.at(-1);
+	assert.ok(loaded?.type === "models");
+	assert.deepEqual(loaded.models.map(({ provider, id }) => [provider, id]), [["test", "available"]]);
+});
+
+test("an offline model request settles even if a model change is outstanding", async () => {
+	const h = await harness();
+	const pending = Promise.withResolvers<OmpFrame>();
+	h.setRpc(() => pending.promise);
+	const change = h.send({ type: "setModel", provider: "test", id: "available" });
+	await Promise.resolve();
+	assert.deepEqual(h.posts, [{ type: "modelsUnavailable", reason: "invalidated" }]);
+
+	h.client.connected = false;
+	const offline = h.send({ type: "getModels" });
+	try {
+		await Promise.resolve();
+		assert.deepEqual(h.posts.at(-1), { type: "modelsUnavailable", reason: "failed" });
+		assert.deepEqual(h.calls.map(call => call.command.type), ["set_model"]);
+	} finally {
+		pending.resolve({ type: "response", success: false, error: "Connection closed" });
+		await Promise.all([change, offline]);
+	}
+});
+
+test("removing a pending prompt while offline sends nothing", async () => {
+	const h = await harness();
+	h.client.connected = false;
+	await h.send({ type: "removeQueued", text: "continue", queue: "followUp" });
+	assert.deepEqual(h.calls, []);
+	const warning = h.posts[0];
+	assert.ok(warning?.type === "notice" && warning.level === "warning");
+	assert.match(warning.text, /No removal request was sent/);
+});
+
+test("a lost queue-removal acknowledgement warns of delivery without retrying", async () => {
+	const h = await harness();
+	const response = Promise.withResolvers<OmpFrame>();
+	h.setRpc(() => response.promise);
+	const remove = h.send({ type: "removeQueued", text: "continue", queue: "steering" });
+	h.client.connected = false;
+	response.resolve({ type: "response", success: false, error: "Connection to session host closed" });
+	await remove;
+	assert.deepEqual(h.calls, [{ command: { type: "remove_queued_message", message: "continue", queue: "steering" }, guard: { sessionId: "native", sessionFile: "/session.jsonl" } }]);
+	assert.equal(h.posts.length, 1);
+	const warning = h.posts[0];
+	assert.ok(warning?.type === "notice" && warning.level === "warning");
+	assert.match(warning.text, /Could not confirm removal.*may still be delivered/);
+});
+
+test("queue removal distinguishes a removed message from one that is no longer pending", async () => {
+	const h = await harness();
+	h.setAdmission({ type: "response", success: true, data: { removed: false } });
+	await h.send({ type: "removeQueued", text: "already adopted", queue: "steering" });
+	const warning = h.posts[0];
+	assert.ok(warning?.type === "notice" && warning.level === "warning");
+	assert.match(warning.text, /no longer pending/);
+
+	h.setAdmission({ type: "response", success: true, data: { removed: true } });
+	await h.send({ type: "removeQueued", text: "still pending", queue: "followUp" });
+	assert.deepEqual(h.posts, [warning], "Only authoritative queue events should change the displayed queue.");
 });
 
 for (const [delivery, expectedType, behavior] of [["steer", "prompt", "steer"], ["followUp", "prompt", "followUp"], ["interrupt", "abort_and_prompt", undefined]] as const) {

@@ -35,10 +35,23 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 	const reconnecting = createSpinner({ ...workingSpinner, message: "Connection lost — reconnecting. Current remote activity and interruption outcome are unknown." });
 	const loading = createSpinner({ ...workingSpinner, message: "Connecting to OMP…" });
 	const reviewRequest = h("button", { onclick: () => dialogs.reviewPending(), class: "review-request" }, "Review request");
+	const stoppedMessage = h("span");
+	const resumeButton = h("button", { onclick: () => post({ type: "command", name: "resumeSession" }) }, "Resume");
 
 	const cmd = (name: PanelCommand) => () => post({ type: "command", name });
 	const dashboardButton = h("button", { class: "icon-btn", title: "Usage Dashboard", onclick: cmd("openDashboard") }, icon("graph"));
 	const boardButton = h("button", { class: "icon-btn", title: "Open Sessions Board", onclick: cmd("openBoard") }, icon("layout"));
+	const dot = h("span", { class: "dot" });
+	const title = h("span", { class: "title" });
+	const cwd = h("span", { class: "cwd" });
+	const historyCount = document.createTextNode("");
+	const capturedHistory = h("button", { class: "chip-btn", title: "Session Start vs. Current: compare Pilot's captured session history with the live workspace", onclick: cmd("reviewChanges") }, icon("diff"), historyCount);
+	const redo = h("button", { class: "chip-btn", title: "Bring back what the last checkpoint restore removed (files + conversation)", onclick: cmd("redoTurn") }, icon("redo"), "Redo Checkpoint");
+	const menuBtn = h("summary", { class: "icon-btn menu-btn", title: "Session actions", "aria-label": "Session actions" }, icon("more"));
+	const menuDisclosure = h("details", { class: "session-menu" }, menuBtn);
+	const actions = h("div", { class: "header-actions", "aria-label": "Session summary and actions" }, dashboardButton, boardButton, ...jumpButtons, followButton, menuDisclosure);
+	header.append(dot, title, cwd, actions);
+	let wasStopped = false;
 
 	function canUsePrewalk(): boolean {
 		return session.connected && session.meta?.status !== "stopped" && hasNativePrewalk();
@@ -46,8 +59,7 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 
 	function closeUnavailablePrewalk(): void {
 		if (canUsePrewalk()) return;
-		const disclosure = header.querySelector<HTMLDetailsElement>(".session-menu[open][data-prewalk]");
-		if (disclosure && menus.isOwnedBy(disclosure)) closeMenus();
+		if (menuDisclosure.open && menuDisclosure.hasAttribute("data-prewalk") && menus.isOwnedBy(menuDisclosure)) closeMenus();
 	}
 
 	function showPrewalkMenu(anchor: HTMLElement): void {
@@ -63,82 +75,84 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 		]);
 	}
 
+	function openSessionActions(): void {
+		const redoCount = getRedoCount();
+		const stopped = session.lifecycle === "stopped";
+		const prewalkAvailable = canUsePrewalk();
+		menuDisclosure.toggleAttribute("data-prewalk", prewalkAvailable);
+		openMenu(menuBtn, [
+			{ heading: "Conversation & history" },
+			["Session Start vs. Current", cmd("reviewChanges"), "/changes"],
+			["Restore Last Checkpoint…", cmd("undoTurn"), "/undo"],
+			...(redoCount ? [["Redo Checkpoint", cmd("redoTurn"), "/redo"] satisfies MenuItem] : []),
+			["Rewind to a message…", cmd("rewind"), "/tree"],
+			["Fork conversation", cmd("fork"), "/fork"],
+			["New conversation (same session)", cmd("newInPlace"), "/new"],
+			["Switch to earlier transcript…", cmd("resumeTranscript"), "/resume"],
+			null,
+			{ heading: "Context & execution" },
+			["Compact context", cmd("compact"), "/compact"],
+			["Collapse / expand all tool cards", toggleAllCards, "Alt+T"],
+			["Find in conversation", openFind, "Ctrl/⌘+F"],
+			["Goal…", cmd("goal"), "/goal"],
+			["Subagents…", cmd("agents"), "/agents"],
+			["Permission mode…", () => showModeMenu(menuBtn), "Shift+Tab"],
+			["Voice mode", cmd("voiceStart"), "/voice"],
+			["Continue in omp's terminal UI", cmd("openTui"), "/tui"],
+			[() => `Fast mode: ${session.state?.fastModeEnabled ? "on" : "off"}`, cmd("toggleFast"), "/fast"],
+			...(prewalkAvailable ? [["Prewalk…", () => showPrewalkMenu(menuBtn), "/prewalk"] satisfies MenuItem] : []),
+			{ wrap: true },
+			[() => `Auto-compaction: ${session.state?.autoCompactionEnabled === false ? "off" : "on"}`, cmd("toggleAutoCompact")],
+			...(session.connected && !stopped ? [["Advisor…", () => showAdvisorMenu(menuBtn), "/advisor"] satisfies MenuItem] : []),
+			...(session.connected && !stopped ? [["Skillful…", () => showSkillfulMenu(menuBtn), "/skillful"] satisfies MenuItem] : []),
+			null,
+			{ heading: "Copy & stats" },
+			["Copy last response", cmd("copyLast"), "/copy"],
+			["Session stats", cmd("stats"), "/cost"],
+			["Rename…", cmd("rename")],
+			null,
+			{ heading: "Account & help" },
+			["Log in to provider…", cmd("login"), "/login"],
+			["Log out…", cmd("logout"), "/logout"],
+			["omp settings", cmd("settings"), "/settings"],
+			["Help", () => openComposerHelp(menuBtn), "/help"],
+			null,
+			{ heading: "Session & diagnostics" },
+			["New background session here", cmd("newSession")],
+			stopped ? ["Resume session", cmd("resumeSession")] : ["Stop session", cmd("stopSession"), "/exit"],
+			["Close session", cmd("closeSession")],
+		]);
+	}
+	menuDisclosure.addEventListener("toggle", () => {
+		if (!menuDisclosure.open) { if (menus.isOwnedBy(menuDisclosure)) closeMenus(); return; }
+		// Replacing these actions with a submenu can queue another native toggle.
+		if (menus.isOwnedBy(menuDisclosure)) return;
+		openSessionActions();
+	});
+
 	function renderHeader(): void {
 		closeUnavailablePrewalk();
-		const redoCount = getRedoCount();
 		const status = session.meta?.status ?? "starting";
 		const lifecycle = session.lifecycle;
-		const label = status === "waiting" ? "needs input" : status;
 		const stopped = lifecycle === "stopped";
-		const focusedHeader = document.hasFocus() && header.contains(document.activeElement) && document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
-		const retainedMenu = header.querySelector<HTMLDetailsElement>(".session-menu");
-		const retainMenu = !!retainedMenu?.open && !stopped;
-		const menuBtn = h("summary", { class: "icon-btn menu-btn", title: "Session actions", "aria-label": "Session actions" }, icon("more"));
-		const menuDisclosure = h("details", { class: "session-menu" }, menuBtn);
-		menuDisclosure.addEventListener("toggle", () => {
-			if (!menuDisclosure.open) { if (menus.isOwnedBy(menuDisclosure)) closeMenus(); return; }
-			// Replacing these actions with a submenu can queue another native toggle.
-			if (menus.isOwnedBy(menuDisclosure)) return;
-			const prewalkAvailable = canUsePrewalk();
-			menuDisclosure.toggleAttribute("data-prewalk", prewalkAvailable);
-			openMenu(menuBtn, [
-				{ heading: "Conversation & history" },
-				["Session Start vs. Current", cmd("reviewChanges"), "/changes"],
-				["Restore Last Checkpoint…", cmd("undoTurn"), "/undo"],
-				...(redoCount ? [["Redo Checkpoint", cmd("redoTurn"), "/redo"] satisfies MenuItem] : []),
-				["Rewind to a message…", cmd("rewind"), "/tree"],
-				["Fork conversation", cmd("fork"), "/fork"],
-				["New conversation (same session)", cmd("newInPlace"), "/new"],
-				["Switch to earlier transcript…", cmd("resumeTranscript"), "/resume"],
-				null,
-				{ heading: "Context & execution" },
-				["Compact context", cmd("compact"), "/compact"],
-				["Collapse / expand all tool cards", toggleAllCards, "Alt+T"],
-				["Find in conversation", openFind, "Ctrl/⌘+F"],
-				["Goal…", cmd("goal"), "/goal"],
-				["Subagents…", cmd("agents"), "/agents"],
-				["Permission mode…", () => showModeMenu(menuBtn), "Shift+Tab"],
-				["Voice mode", cmd("voiceStart"), "/voice"],
-				["Continue in omp's terminal UI", cmd("openTui"), "/tui"],
-				[`Fast mode: ${session.state?.fastModeEnabled ? "on" : "off"}`, cmd("toggleFast"), "/fast"],
-				...(prewalkAvailable ? [["Prewalk…", () => showPrewalkMenu(menuBtn), "/prewalk"] satisfies MenuItem] : []),
-				{ wrap: true },
-				[`Auto-compaction: ${session.state?.autoCompactionEnabled === false ? "off" : "on"}`, cmd("toggleAutoCompact")],
-				...(session.connected && !stopped ? [["Advisor…", () => showAdvisorMenu(menuBtn), "/advisor"] satisfies MenuItem] : []),
-				...(session.connected && !stopped ? [["Skillful…", () => showSkillfulMenu(menuBtn), "/skillful"] satisfies MenuItem] : []),
-				null,
-				{ heading: "Copy & stats" },
-				["Copy last response", cmd("copyLast"), "/copy"],
-				["Session stats", cmd("stats"), "/cost"],
-				["Rename…", cmd("rename")],
-				null,
-				{ heading: "Account & help" },
-				["Log in to provider…", cmd("login"), "/login"],
-				["Log out…", cmd("logout"), "/logout"],
-				["omp settings", cmd("settings"), "/settings"],
-				["Help", () => openComposerHelp(menuBtn), "/help"],
-				null,
-				{ heading: "Session & diagnostics" },
-				["New background session here", cmd("newSession")],
-				stopped ? ["Resume session", cmd("resumeSession")] : ["Stop session", cmd("stopSession"), "/exit"],
-				["Close session", cmd("closeSession")],
-			]);
-		});
+		if (stopped !== wasStopped && menuDisclosure.open) {
+			if (menus.isOwnedBy(menuDisclosure)) closeMenus();
+			else menuDisclosure.open = false;
+		}
+		wasStopped = stopped;
+		dot.className = `dot ${status}`;
+		dot.title = status === "waiting" ? "needs input" : status;
+		title.title = session.meta?.cwd ?? "";
+		title.textContent = session.meta?.title || getTitle() || "OMP Pilot";
+		cwd.textContent = session.meta?.cwd.replace(session.home, "~") ?? "";
+		if (getRedoCount()) {
+			if (!redo.parentElement) actions.insertBefore(redo, dashboardButton);
+		} else redo.remove();
 		const files = session.meta?.changedFiles ?? 0;
-		header.replaceChildren(
-			h("span", { class: `dot ${status}`, title: label }),
-			h("span", { class: "title", title: session.meta?.cwd ?? "" }, session.meta?.title || getTitle() || "OMP Pilot"),
-			h("span", { class: "cwd" }, session.meta ? session.meta.cwd.replace(session.home, "~") : ""),
-			h("div", { class: "header-actions", "aria-label": "Session summary and actions" },
-			files > 0 ? h("button", { class: "chip-btn", title: "Session Start vs. Current: compare Pilot's captured session history with the live workspace", onclick: cmd("reviewChanges") }, icon("diff"), `Captured history · ${files} file${files === 1 ? "" : "s"}`) : "",
-			redoCount ? h("button", { class: "chip-btn", title: "Bring back what the last checkpoint restore removed (files + conversation)", onclick: cmd("redoTurn") }, icon("redo"), "Redo Checkpoint") : "",
-			dashboardButton,
-			boardButton,
-			...jumpButtons,
-			followButton,
-			retainMenu ? retainedMenu! : menuDisclosure),
-		);
-		if (focusedHeader?.isConnected && document.hasFocus()) focusedHeader.focus({ preventScroll: true });
+		if (files > 0) {
+			historyCount.data = `Captured history · ${files} file${files === 1 ? "" : "s"}`;
+			if (!capturedHistory.parentElement) actions.prepend(capturedHistory);
+		} else capturedHistory.remove();
 		const historyLoad = session.meta?.historyLoad;
 		const waitingForInput = session.connected && session.hasPendingInput;
 		const awaitingTranscript = status === "starting" || session.transcriptReady === false || session.restoringTranscript === true;
@@ -147,10 +161,8 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 		if (!showLoading) loading.stop();
 		if (stopped) {
 			banner.className = "banner";
-			banner.replaceChildren(
-				h("span", {}, `Session stopped${session.meta?.exitReason && session.meta.exitReason !== "stopped" ? ` (${session.meta.exitReason})` : ""} — transcript is read-only.`),
-				h("button", { onclick: cmd("resumeSession") }, "Resume"),
-			);
+			stoppedMessage.textContent = `Session stopped${session.meta?.exitReason && session.meta.exitReason !== "stopped" ? ` (${session.meta.exitReason})` : ""} — transcript is read-only.`;
+			if (resumeButton.parentElement !== banner) banner.replaceChildren(stoppedMessage, resumeButton);
 		} else if (waitingForInput) {
 			banner.className = "banner waiting";
 			if (reviewRequest.parentElement !== banner) banner.replaceChildren(h("span", {}, "omp needs your input. Review the pending request before responding."), reviewRequest);
@@ -179,5 +191,5 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 		persistSessionId();
 	}
 
-	return { el: header, banner, render: renderHeader, closeUnavailablePrewalk, disclosure: () => header.querySelector<HTMLDetailsElement>(".session-menu") };
+	return { el: header, banner, render: renderHeader, closeUnavailablePrewalk, disclosure: () => menuDisclosure };
 }

@@ -112,6 +112,8 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .follow-output[aria-
 /* ---------- transcript ---------- */
 .main { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .transcript { position: relative; display: flex; flex-direction: column; flex: 1; height: auto; min-height: 0; overflow-y: auto; padding: 14px 15px 18px; scroll-behavior: auto; overflow-anchor: none; }
+/* A visible queue must leave room for a transcript line beyond its padding. */
+#app:has(.queue:not(.hidden)) > .main { min-block-size: calc(32px + max(23px, 1lh)); }
 /* Row block margins are part of the measured extent; they must not collapse. */
 .transcript > * { flex: none; }
 .transcript > :where([data-row-key]) { inline-size: 100%; }
@@ -538,9 +540,13 @@ vscode-textfield, vscode-textarea { --vscode-settings-textInputBackground: var(-
 .todo-chevron { flex: none; color: var(--muted); }
 .todo-chevron::before { content: "▸"; }
 .todos details[open] > summary > .todo-chevron::before { content: "▾"; }
-.todo-summary { min-width: 0; overflow-wrap: anywhere; }
+.todo-summary { flex: none; white-space: nowrap; }
+.todo-current { min-width: 0; }
+.todos details:not([open]) .todo-current { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.todos details[open] > summary { flex-wrap: wrap; }
+.todos details[open] .todo-current:not(:empty) { flex: 0 0 100%; overflow-wrap: anywhere; }
 .dialog:focus { outline: 2px solid var(--focus); outline-offset: -2px; }
-.todo { padding: 1px 0; }
+.todo { padding: 1px 0; overflow-wrap: anywhere; }
 .todo.completed, .todo.abandoned { color: var(--muted); text-decoration: line-through; }
 .todo.in_progress { color: var(--accent); font-weight: 600; }
 .todo.blocked { color: var(--warning); }
@@ -548,12 +554,22 @@ vscode-textfield, vscode-textarea { --vscode-settings-textInputBackground: var(-
 .widgets { font-family: var(--mono); white-space: pre; color: var(--muted); }
 .composer > .widgets { margin: 0 0 6px; flex-shrink: 0; }
 .composer > .input-box + .widgets { margin-top: 6px; margin-bottom: 0; }
-.queue { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 0 6px; }
-.qchip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 1px 3px 1px 9px; border: 1px solid var(--border-soft); border-radius: 999px; background: var(--vscode-badge-background, var(--surface-raised)); color: var(--vscode-badge-foreground, var(--text)); font-size: 11px; overflow-wrap: anywhere; }
-.qchip .x { --vscode-button-background: transparent; --vscode-button-foreground: inherit; --vscode-button-border: transparent; }
-.qchip .x::part(base) { padding: 0 5px; }
+.queue { display: flex; flex-wrap: wrap; align-content: start; gap: 4px; min-block-size: 32px; max-block-size: clamp(32px, 17dvh, 120px); padding: 1px 1px 4px; margin-block-end: 4px; overflow: auto; overscroll-behavior: contain; }
+.queue:focus-visible { outline-offset: -2px; }
+.qchip { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 4px; flex: none; max-inline-size: 100%; min-height: 26px; padding: 0 3px 0 8px; border: 1px solid var(--border-soft); border-radius: 999px; background: var(--vscode-badge-background, var(--surface-raised)); color: var(--vscode-badge-foreground, var(--text)); font-size: 11px; }
+.qchip:has(> details[open]) { flex-basis: 100%; border-radius: var(--radius); }
+.qchip summary { display: flex; align-items: baseline; gap: 4px; padding-block: 4px; list-style: none; cursor: pointer; }
+.qchip summary:focus-visible { outline-offset: 0; }
+.qchip summary::-webkit-details-marker { display: none; }
+.qchip .todo-chevron { color: inherit; }
+.qchip details[open] .todo-chevron::before { content: "▾"; }
+.qchip-text { min-width: 0; overflow-wrap: anywhere; }
+.qchip details:not([open]) .qchip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qchip details[open] .qchip-text { white-space: pre-wrap; }
+.qchip .x { --vscode-button-background: transparent; --vscode-button-foreground: inherit; --vscode-button-border: transparent; --vscode-button-hoverBackground: var(--vscode-toolbar-hoverBackground); }
+.qchip .x::part(base) { min-width: 24px; padding: 0 5px; }
 .meter { display: inline-block; flex: none; width: 34px; height: 6px; border: 1px solid var(--border-soft); border-radius: 2px; background: var(--surface); overflow: hidden; vertical-align: middle; margin-right: 5px; }
-.meter.wide { width: 60px; }
+.meter.wide { width: min(60px, 22%); }
 .meter > span { display: block; height: 4px; background: var(--meter-fill); }
 
 /* ---------- composer ---------- */
@@ -693,15 +709,17 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .footer .setting-pil
 .session-menu .menu .kbd { flex: none; margin-inline-start: auto; padding-inline-start: 8px; text-align: right; }
 .menu vscode-button:hover, .menu vscode-button.current { --vscode-button-foreground: var(--vscode-menu-selectionForeground, var(--text)); --vscode-button-secondaryForeground: var(--vscode-menu-selectionForeground, var(--text)); }
 .menu vscode-button.current::part(base) { background: var(--vscode-menu-selectionBackground, var(--vscode-list-activeSelectionBackground)); }
-.thinking-menu { width: min(140px, calc(100vw - 20px)); min-width: 0; }
+.thinking-menu { width: min(140px, calc(100vw - 20px)); min-width: 0; overscroll-behavior: contain; }
 .menu.thinking-menu vscode-button { --vscode-button-foreground: var(--vscode-menu-foreground, var(--text)); --vscode-button-secondaryForeground: var(--vscode-menu-foreground, var(--text)); }
 .menu-group-label { margin: 0; padding: 4px 6px 2px; color: var(--muted); font-size: 10px; font-weight: 600; }
 .menu .sep { border-top: 1px solid var(--border); margin: 4px 2px; }
 .kbd { color: var(--muted); font-family: var(--mono); font-size: 0.85em; }
 .picker { width: 360px; max-height: 60vh; }
-.picker .plist { overflow-y: auto; display: flex; flex-direction: column; min-height: 60px; }
-.picker .prow { display: flex; align-items: stretch; min-width: 0; }
+.picker > :not(.plist) { flex: none; }
+.picker .plist { overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; min-height: 0; }
+.picker .prow { display: flex; align-items: stretch; flex: none; min-width: 0; }
 .picker .prow .pick { flex: 1; min-width: 0; }
+:is(.picker, .thinking-menu) vscode-button:focus-visible::part(base) { outline: 1px solid var(--focus); outline-offset: -2px; }
 /* Elements renders before/default/after slots; keep them in one row with a full-width default slot. */
 .picker .pick::part(base) { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0; width: 100%; text-align: left; }
 .picker .pick.current { --vscode-button-foreground: var(--vscode-charts-orange); --vscode-button-secondaryForeground: var(--vscode-charts-orange); }
@@ -774,7 +792,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .picker .pick.curren
 .active-task-count { flex: none; color: var(--muted); white-space: nowrap; }
 .active-task-preview { flex: 1 1 8ch; padding-inline-start: 6px; border-inline-start: 1px solid var(--border-soft); }
 .active-tasks[open] .active-task-preview { display: none; }
-:is(.active-task-preview, .active-task-brief, .active-task-activity) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.active-task-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .active-task-list {
 	max-block-size: min(176px, 30vh); border-block-start: 1px solid var(--border-soft);
 	overflow: auto; overscroll-behavior: contain; margin: 0; padding: 0; list-style: none;
@@ -786,7 +804,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .picker .pick.curren
 .active-task-list > li + li { border-block-start: 1px solid var(--border-soft); }
 .active-task-name { font-weight: 600; overflow-wrap: anywhere; }
 .active-task-timers { font-variant-numeric: tabular-nums; white-space: nowrap; }
-:is(.active-task-brief, .active-task-activity) { grid-column: 1 / -1; }
+:is(.active-task-brief, .active-task-activity) { grid-column: 1 / -1; white-space: pre-wrap; overflow-wrap: anywhere; }
 .active-tasks > :focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
 .msg.user.queued-task .bubble { border-color: var(--border-soft); }
 .task-chip { display: inline-block; font-size: 11px; font-weight: 400; padding: 0 5px; margin-bottom: 4px; border: 1px solid var(--border-soft); border-radius: 4px; color: var(--muted); }

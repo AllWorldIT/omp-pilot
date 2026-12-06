@@ -215,7 +215,7 @@ export class ChatPanel implements vscode.Disposable {
 	private stoppedTranscript: TranscriptPageIndex | undefined;
 	private transcriptGeneration = 0;
 	private scaleGeneration = 0;
-	private scaleConversation: string | undefined;
+	private transcriptConversation: string | undefined;
 	private hostTranscriptGeneration: number | undefined;
 	private transcriptAnchor: string | undefined;
 	private pendingTranscriptHead: object | undefined;
@@ -226,6 +226,10 @@ export class ChatPanel implements vscode.Disposable {
 	private resetGeneration = 0;
 	private composerGeneration = 0;
 	private modelOptionsGeneration = 0;
+	private publishedModelOptions:
+		| { request: number; ready: true; model: SlimState["model"]; levels: string[] }
+		| { request: number; ready: false }
+		| undefined;
 	private modelChangeGeneration = 0;
 	private modelChange: Promise<void> = Promise.resolve();
 	private modelStateGeneration = 0;
@@ -353,38 +357,59 @@ export class ChatPanel implements vscode.Disposable {
 		return Array.isArray(v) ? v.filter((k): k is string => typeof k === "string") : [];
 	}
 
+	private postModelsFailure(message?: string, request = ++this.modelOptionsGeneration): undefined {
+		this.publishedModelOptions = { request, ready: false };
+		this.post({ type: "modelsUnavailable", reason: "failed" });
+		if (message) this.post({ type: "error", message });
+		return undefined;
+	}
+
 	private async postModels(selection?: { provider: string; id: string }, changeGeneration = this.modelChangeGeneration): Promise<string[] | undefined> {
 		const client = this.client;
-		if (!client) return;
+		if (!client?.connected) return this.postModelsFailure();
 		const generation = this.resetGeneration;
 		const modelGeneration = this.modelStateGeneration;
 		const request = ++this.modelOptionsGeneration;
 		const model = this.state?.model;
 		const [models, levels, state] = await Promise.all([client.rpc({ type: "get_available_models" }), client.rpc({ type: "get_available_thinking_levels" }), client.rpc({ type: "get_state" })]);
 		// Ordinary option refreshes must not cancel the selected model's compatibility check.
-		if (this.disposed || this.client !== client || this.resetGeneration !== generation || this.modelChangeGeneration !== changeGeneration || (!selection && (this.modelOptionsGeneration !== request || this.modelStateGeneration !== modelGeneration))) return;
+		const latestRequest = this.modelOptionsGeneration === request;
+		if (this.disposed || this.client !== client || this.resetGeneration !== generation || this.modelChangeGeneration !== changeGeneration || (!selection && !latestRequest)) return;
+		if (!selection && this.modelStateGeneration !== modelGeneration) return this.postModelsFailure(undefined, request);
+		const latestModel = this.state?.model;
+		const published = this.publishedModelOptions;
+		const newerOutcome = published && published.request > request ? published : undefined;
+		if (selection && newerOutcome?.ready && newerOutcome.model?.provider === selection.provider && newerOutcome.model.id === selection.id && latestModel?.provider === selection.provider && latestModel.id === selection.id) {
+			// Use the latest options for the compatibility check without replacing the open picker.
+			return newerOutcome.levels;
+		}
 		const current = rec(state.data);
 		const selected = rec(current?.model);
 		const expected = selection ?? model;
 		if (!models.success || !levels.success || !state.success) {
-			this.post({ type: "models", models: [], levels: [], starred: this.starredModels() });
-			this.post({ type: "error", message: String(models.error ?? levels.error ?? state.error ?? "Could not refresh model thinking options.") });
+			// A more recent refresh owns the picker status; a compatibility failure only ends this check.
+			if (latestRequest) this.postModelsFailure(String(models.error ?? levels.error ?? state.error ?? "Could not refresh model thinking options."), request);
 			return;
 		}
 		if (expected && (selected?.provider !== expected.provider || selected?.id !== expected.id)) {
-			if (selection) this.post({ type: "error", message: "Model changed before its thinking options could be refreshed." });
+			if (latestRequest) this.postModelsFailure(selection ? "Model changed before its thinking options could be refreshed." : undefined, request);
 			return;
 		}
-		const latestModel = this.state?.model;
-		if (latestModel && latestModel !== model && (latestModel.provider !== selected?.provider || latestModel.id !== selected?.id)) return;
+		if (latestModel && latestModel !== model && (latestModel.provider !== selected?.provider || latestModel.id !== selected?.id)) {
+			if (latestRequest) this.postModelsFailure(undefined, request);
+			return;
+		}
+		const lv = rec(levels.data)?.levels;
+		const available = Array.isArray(lv) ? lv.filter((level): level is string => typeof level === "string" && THINKING_LEVELS.some(known => known === level)) : [];
+		// A settled newer refresh owns the picker even if it failed; this result can still check compatibility.
+		if (newerOutcome) return available;
 		const list = rec(models.data)?.models;
 		const catalogueModel = Array.isArray(list) ? list.map(rec).find(model => model?.provider === selected?.provider && model?.id === selected?.id) : undefined;
 		if (current) {
 			this.state = { ...this.state, ...(selected && typeof selected.provider === "string" && typeof selected.id === "string" ? { model: { provider: selected.provider, id: selected.id, name: typeof selected.name === "string" ? selected.name : undefined, reasoning: typeof selected.reasoning === "boolean" ? selected.reasoning : undefined, contextWindow: typeof selected.contextWindow === "number" ? selected.contextWindow : undefined, thinkingDefaultLevel: modelDefaultThinkingLevel(catalogueModel) } } : {}), effectiveThinkingLevel: typeof current.effectiveThinkingLevel === "string" ? current.effectiveThinkingLevel : typeof current.thinkingLevel === "string" ? current.thinkingLevel : undefined, resolvedThinkingLevel: typeof current.resolvedThinkingLevel === "string" ? current.resolvedThinkingLevel : undefined };
 			this.post({ type: "state", state: this.state });
 		}
-		const lv = rec(levels.data)?.levels;
-		const available = Array.isArray(lv) ? lv.filter((level): level is string => typeof level === "string" && THINKING_LEVELS.some(known => known === level)) : [];
+		this.publishedModelOptions = { request, ready: true, model: this.state?.model, levels: available };
 		this.post({
 			type: "models",
 			models: (Array.isArray(list) ? list : []).flatMap((raw): ModelOption[] => {
@@ -994,8 +1019,8 @@ export class ChatPanel implements vscode.Disposable {
 	}
 
 	private bindTranscript(page: ChatTranscriptPage | undefined, fromHost: boolean, conversation: string): ChatTranscriptPage | undefined {
-		if (conversation !== this.scaleConversation) {
-			this.scaleConversation = conversation;
+		if (conversation !== this.transcriptConversation) {
+			this.transcriptConversation = conversation;
 			this.scaleGeneration++;
 		}
 		this.transcriptGeneration++;
@@ -1492,27 +1517,43 @@ export class ChatPanel implements vscode.Disposable {
 				this.post({ type: "fileSuggestions", reqId: m.reqId, files });
 				return;
 			}
-			case "getModels":
-				await this.modelChange;
+			case "getModels": {
+				if (!client?.connected) {
+					this.postModelsFailure();
+					return;
+				}
+				const binding = this.resetGeneration;
+				const change = this.modelChange;
+				await change;
+				if (this.disposed || this.client !== client || this.resetGeneration !== binding || this.modelChange !== change) return;
 				await this.postModels();
 				return;
+			}
 			case "setModel": {
 				const generation = ++this.modelChangeGeneration;
 				const binding = this.resetGeneration;
 				++this.modelOptionsGeneration;
-				this.post({ type: "models", models: [], levels: [], starred: this.starredModels() });
+				this.post({ type: "modelsUnavailable", reason: "invalidated" });
+				const currentBinding = () => !this.disposed && this.client === client && this.resetGeneration === binding;
 				const change = async () => {
-					if (!client || this.disposed || this.client !== client || this.resetGeneration !== binding) return;
+					if (!currentBinding()) return;
+					if (!client?.connected) {
+						if (this.modelChangeGeneration === generation) this.postModelsFailure();
+						return;
+					}
 					const res = await client.rpc({ type: "set_model", provider: m.provider, modelId: m.id });
-					if (!res.success) { this.post({ type: "error", message: String(res.error) }); return; }
-					if (this.disposed || this.client !== client || this.resetGeneration !== binding || this.modelChangeGeneration !== generation) return;
+					if (!currentBinding() || this.modelChangeGeneration !== generation) return;
+					if (!res.success) {
+						this.postModelsFailure(String(res.error ?? "Could not change the model."));
+						return;
+					}
 					const levels = await this.postModels(m, generation);
 					if (!levels || this.modelChangeGeneration !== generation) return;
 					const configured = this.state?.thinkingLevel;
 					if (!configured || configured === "off" || configured === "auto" || levels.includes(configured)) return;
 					const reset = await client.rpc({ type: "set_thinking_level", level: "auto" });
 					if (!reset.success) { this.post({ type: "error", message: String(reset.error) }); return; }
-					if (this.disposed || this.client !== client || this.resetGeneration !== binding || this.modelChangeGeneration !== generation || this.state?.model?.provider !== m.provider || this.state.model.id !== m.id) return;
+					if (!currentBinding() || this.modelChangeGeneration !== generation || this.state?.model?.provider !== m.provider || this.state.model.id !== m.id) return;
 					this.state = { ...this.state, thinkingLevel: "auto", effectiveThinkingLevel: undefined, resolvedThinkingLevel: undefined };
 					this.post({ type: "state", state: this.state });
 					await this.postModels(m, generation);
@@ -1543,9 +1584,22 @@ export class ChatPanel implements vscode.Disposable {
 				if (!res.success) this.post({ type: "error", message: String(res.error) });
 				return;
 			}
-			case "removeQueued":
-				await client?.rpc({ type: "remove_queued_message", message: m.text, queue: m.queue });
+			case "removeQueued": {
+				const meta = this.meta;
+				if (!client?.connected || this.stoppedMeta || meta?.status === "stopped") {
+					this.post({ type: "notice", level: "warning", text: "Not connected to the session. No removal request was sent; the queued message may still be delivered." });
+					return;
+				}
+				const conversation = this.transcriptConversation;
+				const result = await client.rpc({ type: "remove_queued_message", message: m.text, queue: m.queue }, 60_000, { sessionId: meta?.ompSessionId, sessionFile: meta?.ompSessionFile });
+				if (this.disposed || this.transcriptConversation !== conversation) return;
+				const removed = result.success ? rec(result.data)?.removed : undefined;
+				if (removed !== true) this.post({
+					type: "notice", level: "warning",
+					text: removed === false ? "The message was no longer pending and could not be removed. It may already have been delivered." : "Could not confirm removal of the queued message. It may still be delivered. The removal was not retried.",
+				});
 				return;
+			}
 			case "rewindTo":
 			case "forkFrom": {
 				const entryId = await this.findUserEntry(m.text);

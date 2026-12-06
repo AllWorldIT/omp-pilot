@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, test } from "node:test";
 import type { QueueOp, QueueTask, TaskQueue } from "../../src/shared/protocol";
-import { applyQueueOps, emptyQueue, nextPending, normalizeQueue, queueSummary, readQueueFile, settleInterrupted, taskPrompt, writeQueueFile } from "../../src/shared/queue";
+import { applyQueueOps, emptyQueue, nextPending, normalizeQueue, planQueueMove, queueSummary, readQueueFile, settleInterrupted, taskPrompt, writeQueueFile } from "../../src/shared/queue";
 
 const NOW = 1_700_000_000_000;
 
@@ -314,6 +314,98 @@ describe("summary, nextPending, taskPrompt, files", () => {
 			assert.throws(() => readQueueFile(file), /Cannot read queue.*Repair queue storage/);
 			assert.equal(fs.readFileSync(file, "utf8"), contents);
 		}
+	});
+});
+
+describe("planQueueMove", () => {
+	test("admits one metadata-complete task at 499 entries, in order, and rejects overflow atomically", () => {
+		const moved = task("moved", "failed", {
+			notes: "acceptance details",
+			subtasks: [{ id: "check", title: "verify output", done: true }],
+			options: { model: "fake/model", thinking: "high", retries: 2 },
+			summary: "previous result",
+			attempts: 1,
+		});
+		const full = queueOf(...Array.from({ length: 499 }, (_, i) => task(`existing-${i}`)));
+		const accepted = planQueueMove(full, { op: "admitHeld", tasks: [moved], before: full.tasks[0].id });
+		assert.deepEqual(accepted.result, { kind: "admitted", ids: [accepted.next?.tasks[0].id] });
+		assert.equal(accepted.next?.tasks.length, 500);
+		assert.equal(accepted.next?.tasks[1].id, full.tasks[0].id);
+		assert.notEqual(accepted.next?.tasks[0].id, moved.id, "admission creates a new task identity");
+		assert.equal(accepted.next?.tasks[0].status, "pending", "admission never replays the prior run state");
+		assert.equal(accepted.next?.tasks[0].notes, moved.notes);
+		assert.deepEqual(accepted.next?.tasks[0].subtasks.map(({ title, done }) => ({ title, done })), moved.subtasks.map(({ title, done }) => ({ title, done })));
+		assert.deepEqual(accepted.next?.tasks[0].options, moved.options);
+		assert.equal(accepted.next?.tasks[0].attempts, undefined);
+		const rejected = planQueueMove(queueOf(...full.tasks, task("last")), { op: "admitHeld", tasks: [moved] });
+		assert.deepEqual(rejected.result, { kind: "rejected", message: "The destination queue does not have room for all selected tasks." });
+		assert.equal(rejected.next, undefined);
+		const multi = planQueueMove(queueOf(...full.tasks.slice(0, 499)), { op: "admitHeld", tasks: [task("x"), task("y")] });
+		assert.equal(multi.result.kind, "rejected", "the entire selection must fit before any save");
+		assert.equal(multi.next, undefined);
+	});
+
+	test("inspects current owner state and removes only unchanged, still-eligible source tasks", () => {
+		const eligible = task("eligible");
+		const inspected = planQueueMove(queueOf(eligible), { op: "inspect", ids: [eligible.id] });
+		assert.deepEqual(inspected.result, { kind: "inspected", tasks: [eligible] });
+		for (const guarded of [task("running", "running"), task("interrupted", "pending", { interrupted: NOW }), task("aborted", "pending", { summary: "Interrupted." })]) {
+			const result = planQueueMove(queueOf(guarded), { op: "inspect", ids: [guarded.id] });
+			assert.equal(result.result.kind, "rejected");
+			assert.match(result.result.kind === "rejected" ? result.result.message : "", /running or interrupted/i);
+		}
+		const changed = task("changed", "pending", { notes: "edited after admission" });
+		const changedSnapshot = task("changed");
+		const removed = planQueueMove(queueOf(eligible, changed), { op: "remove", tasks: [eligible, changedSnapshot] });
+		assert.deepEqual(removed.result, { kind: "removed", count: 1 });
+		assert.deepEqual(removed.next?.tasks, [changed]);
+		const started = planQueueMove(queueOf(task(eligible.id, "running")), { op: "remove", tasks: [eligible] });
+		assert.deepEqual(started.result, { kind: "removed", count: 0 });
+		assert.equal(started.next, undefined);
+	});
+
+	test("armed queues dispatch a held move only after a guarded release or explicit task recovery", () => {
+		const unrelated = task("interrupted", "pending", { interrupted: NOW, summary: "Review the interrupted run." });
+		const queue: TaskQueue = { autoRun: true, tasks: [unrelated] };
+		const accepted = planQueueMove(queue, { op: "admitHeld", tasks: [task("x"), task("y")], before: unrelated.id });
+		assert.ok(accepted.result.kind === "admitted" && accepted.next);
+		const [x, y] = accepted.result.ids;
+		const held = normalizeQueue(JSON.parse(JSON.stringify(accepted.next)));
+		assert.equal(held.autoRun, true);
+		assert.deepEqual(ids(held), [x, y, unrelated.id]);
+		assert.equal(queueSummary(held).interrupted, 1, "move holds are not reported as interrupted runs");
+		assert.match(held.tasks[0].summary ?? "", /move pending/i);
+		held.tasks[0].summary = "Move pending: Review both queues before restarting."; // Earlier recovery wording on disk.
+		assert.equal(nextPending(held), undefined);
+		assert.equal(nextPending(applyQueueOps(held, [{ op: "run" }])), undefined);
+		assert.equal(nextPending(applyQueueOps(held, [{ op: "schedule", at: NOW + 1000 }])), undefined);
+		const recovered = applyQueueOps(held, [{ op: "run", id: x }]);
+		assert.equal(nextPending(recovered)?.id, x);
+		const stale = planQueueMove(recovered, { op: "release", ids: accepted.result.ids });
+		assert.equal(stale.result.kind, "rejected", "a manual decision makes the original release inapplicable");
+		assert.equal(stale.next, undefined);
+		for (const ids of [[x, "missing"], [x, unrelated.id]]) {
+			const invalid = planQueueMove(held, { op: "release", ids });
+			assert.equal(invalid.result.kind, "rejected");
+			assert.equal(invalid.next, undefined);
+		}
+		const otherMove = planQueueMove(held, { op: "admitHeld", tasks: [task("other move")] });
+		assert.ok(otherMove.result.kind === "admitted" && otherMove.next);
+		const released = planQueueMove(otherMove.next, { op: "release", ids: accepted.result.ids });
+		assert.ok(released.result.kind === "released" && released.next);
+		assert.equal(released.next.autoRun, true);
+		assert.equal(nextPending(released.next)?.id, x);
+		assert.equal(released.next.tasks[1].interrupted, undefined);
+		assert.equal(released.next.tasks[0].summary, undefined);
+		assert.deepEqual(released.next.tasks[2], held.tasks[2]);
+		assert.deepEqual(released.next.tasks[3], otherMove.next.tasks[3], "a different move remains held");
+	});
+
+	test("armed destination refuses interrupted work instead of making it dispatchable", () => {
+		const interrupted = task("interrupted", "pending", { interrupted: NOW });
+		const result = planQueueMove({ tasks: [], autoRun: true, startAt: NOW + 1000 }, { op: "admitHeld", tasks: [interrupted] });
+		assert.equal(result.result.kind, "rejected");
+		assert.equal(result.next, undefined);
 	});
 });
 

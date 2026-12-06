@@ -72,6 +72,46 @@ test("queue admission returns success only for durable additions and failure nev
 	assert.equal(runner.queue.tasks.some(task => task.title === "rejected task"), false);
 });
 
+test("queue move receipts follow durable holds and releases on an armed queue", t => {
+	const h = setup(t);
+	h.host.idle = () => false;
+	const runner = new QueueRunner("move-admission", h.file, h.host);
+	const added = { id: "moved", title: "keep metadata", status: "failed" as const, createdAt: Date.now(), notes: "criteria", subtasks: [{ id: "check", title: "verify", done: true }], options: { model: "fake/model", retries: 2 } };
+	const receipt = runner.moveQueue({ op: "admitHeld", tasks: [added], before: "task" });
+	assert.ok(receipt.kind === "admitted");
+	const persisted = readQueueFile(h.file);
+	const admitted = persisted.tasks[0];
+	assert.deepEqual(receipt.ids, [admitted.id]);
+	assert.notEqual(admitted.id, added.id);
+	assert.equal(admitted.status, "pending");
+	assert.equal(admitted.notes, added.notes);
+	assert.deepEqual(admitted.subtasks.map(({ title, done }) => ({ title, done })), added.subtasks.map(({ title, done }) => ({ title, done })));
+	assert.deepEqual(admitted.options, added.options);
+	assert.equal(hasQueuedWork(persisted), true);
+	assert.equal(hasRunnableWork(persisted), false, "armed destination cannot dispatch a held task");
+	assert.equal(runner.hasInterrupted, false, "admission is not a crashed queued turn");
+	assert.equal(runner.moveQueue({ op: "inspect", ids: receipt.ids }).kind, "rejected");
+	assert.deepEqual(runner.moveQueue({ op: "release", ids: receipt.ids }), { kind: "released" });
+	const released = readQueueFile(h.file);
+	assert.equal(hasRunnableWork(released), true);
+	assert.equal(released.tasks[0].interrupted, undefined);
+	assert.equal(released.tasks[0].summary, undefined);
+	assert.deepEqual(released.tasks[0].options, added.options);
+	const held = runner.moveQueue({ op: "admitHeld", tasks: [added] });
+	assert.ok(held.kind === "admitted");
+	fs.renameSync(h.file, `${h.file}.saved`);
+	fs.mkdirSync(h.file);
+	const failed = runner.moveQueue({ op: "release", ids: held.ids });
+	assert.equal(failed.kind, "unknown");
+	assert.equal(runner.queue.autoRun, false);
+	const notAdmitted = "work that could not be saved";
+	assert.equal(runner.moveQueue({ op: "admitHeld", tasks: [{ ...added, title: notAdmitted }] }).kind, "unknown");
+	for (const queue of [runner.queue, readQueueFile(`${h.file}.saved`)]) {
+		assert.ok(queue.tasks.find(task => task.id === held.ids[0])?.interrupted, "unconfirmed release did not clear the hold");
+		assert.equal(queue.tasks.some(task => task.title === notAdmitted), false);
+	}
+});
+
 
 test("failed durable running transition pauses before fresh context, model, or prompt dispatch", async t => {
 	const h = setup(t);

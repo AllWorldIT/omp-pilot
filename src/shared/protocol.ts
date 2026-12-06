@@ -111,7 +111,7 @@ export interface QueueTask {
 	createdAt: number;
 	startedAt?: number;
 	finishedAt?: number;
-	/** Final assistant text when the task finished, or the error that stopped it. */
+	/** Final assistant text, error, or recovery instructions for held work. */
 	summary?: string;
 	/** How the host runs this task; absent = session defaults, one attempt, no time limit. */
 	options?: QueueTaskOptions;
@@ -121,11 +121,7 @@ export interface QueueTask {
 	durationMs?: number;
 	/** Model cost (USD) of the current run, subagents and side calls included (src/shared/cost.ts). */
 	cost?: number;
-	/**
-	 * Epoch ms when the host died (crash, reboot) while this task ran: it went back to pending and
-	 * the queue stopped (auto-run off), because interrupted tasks never rerun unattended. Cleared
-	 * when the task runs again.
-	 */
+	/** Epoch ms when an interrupted run or unconfirmed move put this task on dispatch hold. */
 	interrupted?: number;
 }
 
@@ -170,6 +166,20 @@ export type QueueOp =
 	| { op: "retryFailed" }
 	/** Start the queue at this time (epoch ms); null cancels. */
 	| { op: "schedule"; at: number | null };
+
+/** Private owner operations for a whole-task cross-session drag. */
+export type QueueMove =
+	| { op: "inspect"; ids: string[] }
+	| { op: "admitHeld"; tasks: QueueTask[]; before?: string }
+	| { op: "remove"; tasks: QueueTask[] }
+	| { op: "release"; ids: string[] };
+
+export type QueueMoveResult =
+	| { kind: "inspected"; tasks: QueueTask[] }
+	| { kind: "admitted"; ids: string[] }
+	| { kind: "removed"; count: number }
+	| { kind: "released" }
+	| { kind: "rejected" | "unknown"; message: string };
 
 /** Pilot's private IPC schema, independent of OMP's RPC protocol version. */
 export const HOST_PROTOCOL_VERSION = 7;
@@ -233,6 +243,7 @@ export type HostToClient =
 			commands: unknown[];
 			changes: FileChange[];
 			queue?: TaskQueue | null;
+			queueMoves?: true;
 			review?: ReviewSnapshot;
 	  }
 	| { t: "event"; ev: OmpFrame; transcriptReceipt?: TranscriptReceipt }
@@ -295,7 +306,8 @@ export type ClientToHost =
 	| { t: "rename"; title: string }
 	/** Persist an extension-generated notice into the session timeline (shown again after reloads). */
 	| { t: "note"; level: "info" | "warning" | "error"; message: string; markdown?: boolean }
-	| { t: "queue"; ops: QueueOp[]; requestId?: string; guard?: DispatchGuard }
+	| { t: "queue"; ops: QueueOp[]; requestId?: string; guard?: DispatchGuard; move?: never }
+	| { t: "queue"; requestId: string; move: QueueMove; ops?: never; guard?: never }
 	/** Request a native mode transition; acknowledgement is published in permissionState. */
 	| { t: "mode"; mode: PermissionMode }
 	| { t: "stop" };

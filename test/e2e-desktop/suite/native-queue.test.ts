@@ -6,6 +6,8 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
+import { SessionManager } from "../../../src/ext/sessions";
+import { TasksProvider } from "../../../src/ext/tasks";
 import { launchHost, readHostVersion, sendToHost } from "../../../src/shared/launch";
 import { type QueueSubtask, type QueueTask, type SessionMeta, type TaskQueue, sessionDir } from "../../../src/shared/protocol";
 import { queueSummary } from "../../../src/shared/queue";
@@ -542,6 +544,89 @@ describe("OMP Pilot — Native queue", () => {
 		assert.deepEqual(readQueue(secondId), { autoRun: false, tasks: [second] });
 		assert.equal(readMeta(firstId)?.status, "stopped");
 		assert.equal(readMeta(secondId)?.status, "stopped");
+	});
+
+	it("keeps the original selection when a task drop cannot fit or reach the destination", async () => {
+		const first = pendingTask("First selected task"), second = pendingTask("Second selected task");
+		const source = await showQueue([first, second]);
+		const target = await showQueue([], { title: "Capacity-limited destination" });
+		const meta = readMeta(target)!;
+		const file = path.join(sessionDir(target), "queue.json"), metaFile = path.join(sessionDir(target), "meta.json");
+		const installed = vscode.extensions.getExtension("allworldit.omp-pilot")!.extensionPath;
+		const sessions = new SessionManager(path.join(installed, "out", "host.js"), () => undefined);
+		const provider = new TasksProvider(sessions);
+		const drag = (...tasks: QueueTask[]) => {
+			const data = new vscode.DataTransfer();
+			provider.handleDrag(tasks.map((task, index) => ({ kind: "task", sessionId: source, task, index })), data);
+			return provider.handleDrop({ kind: "session", meta }, data);
+		};
+		try {
+			const tasks = Array.from({ length: 499 }, (_, i) => pendingTask(`Existing ${i}`));
+			fs.writeFileSync(file, JSON.stringify({ tasks, autoRun: false }));
+			await drag(first, second);
+			assert.deepEqual(readQueue(source)?.tasks, [first, second]);
+			assert.deepEqual(readQueue(target)?.tasks, tasks);
+			await drag(first);
+			assert.deepEqual(readQueue(source)?.tasks, [second]);
+			const full = readQueue(target)!.tasks;
+			assert.deepEqual(full.slice(0, -1), tasks);
+			assert.equal(full.at(-1)?.title, first.title);
+			await drag(second);
+			assert.deepEqual(readQueue(source)?.tasks, [second]);
+			assert.deepEqual(readQueue(target)?.tasks, full);
+			// A live owner whose socket is unavailable must not trigger a disk write.
+			fs.writeFileSync(file, JSON.stringify({ tasks: [], autoRun: false }));
+			fs.writeFileSync(metaFile, JSON.stringify({ ...meta, status: "idle", pid: process.pid }));
+			await drag(second);
+			assert.deepEqual(readQueue(source)?.tasks, [second]);
+			assert.deepEqual(readQueue(target)?.tasks, []);
+		} finally {
+			fs.writeFileSync(metaFile, JSON.stringify(meta));
+			sessions.dispose();
+		}
+	});
+
+	it("moves an eligible task into a live queue but refuses an interrupted task at the same drop target", async () => {
+		const targetTitle = "Drop destination";
+		const anchor = pendingTask("Keep after moved task");
+		const target = await showQueue([anchor], { title: targetTitle });
+		const blocked = { ...pendingTask("Inspect uncertain effects"), interrupted: Date.now() };
+		const item = { ...pendingTask("Move reviewed work"), notes: "Keep the acceptance criteria", subtasks: [subtask("Reviewed", true)], options: { retries: 2 } };
+		const source = await showQueue([blocked, item]);
+		await resumeSelectionFixtures(target);
+		await workbench.waitForNativeListSettled(tasksTree);
+		await workbench.dragNativeRow(taskLabels, blocked.title, anchor.title);
+		await waitFor("move refused because the task is interrupted", async () => {
+			const context = await workbench.nativeContext() as { workbench: { notifications: string[] } };
+			return context.workbench.notifications.some(text => /interrupted/i.test(text));
+		});
+		await workbench.dragNativeRow(taskLabels, item.title, anchor.title);
+		await waitFor("destination released the saved copy after source removal", () => {
+			const tasks = readQueue(target)?.tasks;
+			return tasks?.length === 2 && !tasks[0].interrupted && readQueue(source)?.tasks.length === 1;
+		});
+		assert.deepEqual(readQueue(source)?.tasks, [blocked]);
+		const [moved, next] = readQueue(target)!.tasks;
+		assert.equal(next.id, anchor.id);
+		assert.equal(moved.title, item.title);
+		assert.equal(moved.status, "pending");
+		assert.equal(moved.notes, item.notes);
+		assert.deepEqual(moved.options, item.options);
+		assert.deepEqual(moved.subtasks.map(({ title, done }) => ({ title, done })), [{ title: "Reviewed", done: true }]);
+		await workbench.waitForNativeOrder(taskLabels, [targetTitle, item.title, anchor.title]);
+		await workbench.waitForNativeListSettled(tasksTree);
+		await workbench.dragNativeRow(taskLabels, item.title, blocked.title);
+		await waitFor("return move released in the stopped queue", () => {
+			const copy = readQueue(source)?.tasks[0];
+			return copy?.title === item.title && !copy.interrupted && readQueue(target)?.tasks.length === 1;
+		});
+		assert.deepEqual(readQueue(target)?.tasks, [anchor]);
+		assert.deepEqual(readQueue(source)?.tasks[1], blocked);
+		await workbench.waitForNativeOrder(taskLabels, [sessionTitle, item.title, blocked.title]);
+		await workbench.waitForNativeListSettled(tasksTree);
+		await workbench.dragNativeRow(taskLabels, item.title, sessionTitle);
+		await waitFor("same-queue drag reorders without clearing interruption", () => readQueue(source)?.tasks[0]?.id === blocked.id);
+		assert.deepEqual(readQueue(source)?.tasks[0], blocked);
 	});
 
 	it("saves and changes a delayed queue start, then starts it from the Tasks row", async () => {

@@ -8,7 +8,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { EMPTY_BLOB, HOST_PROTOCOL_VERSION, type OmpFrame } from "../../src/shared/protocol";
+import { EMPTY_BLOB, HOST_PROTOCOL_VERSION, type OmpFrame, type QueueMove, type QueueMoveResult } from "../../src/shared/protocol";
+import { readQueueFile } from "../../src/shared/queue";
 import { subagentTranscript, type SubagentEntry } from "../../src/shared/subagent-transcript";
 import { TRANSCRIPT_PAGE_SIZE } from "../../src/shared/transcript-page";
 import { Client, alive, isRecord, launch, tempDir, textOf, until } from "./harness";
@@ -808,3 +809,75 @@ test(
 		assert.equal(fs.readFileSync(path.join(h.dir, "blobs", change.change.files[0].before ?? ""), "utf8"), "one\ntwo\n");
 	},
 );
+
+async function queueMove(client: Client, requestId: string, move: QueueMove): Promise<QueueMoveResult> {
+	client.send({ t: "queue", requestId, move });
+	const { res } = await client.waitFor("response", message => message.res.id === requestId);
+	const receipt = res.move as QueueMoveResult;
+	assert.equal(res.success, receipt.kind !== "rejected" && receipt.kind !== "unknown");
+	return receipt;
+}
+
+test("an armed destination dispatches a moved task only after confirmed source removal and release", async t => {
+	const source = await launch(t);
+	const destination = await launch(t);
+	const { client: from } = await source.connect();
+	const { client: to, snapshot } = await destination.connect();
+	assert.equal(snapshot.queueMoves, true);
+	const details = { title: "echo moved task", notes: "acceptance", subtasks: [{ title: "verify", done: true }], options: { model: "fake/fake-model", thinking: "high" } };
+	from.send({ t: "queue", ops: [{ op: "add", ...details }] });
+	to.send({ t: "queue", ops: [{ op: "autoRun", value: true }] });
+	const original = (await from.waitFor("queue", m => m.queue?.tasks.length === 1)).queue!.tasks[0];
+	await to.waitFor("queue", m => m.queue?.autoRun === true);
+	const inspected = await queueMove(from, "move-inspect", { op: "inspect", ids: [original.id] });
+	assert.ok(inspected.kind === "inspected");
+	const malformed = await queueMove(to, "invalid-admit", { op: "admitHeld", tasks: [{ ...original, subtasks: null }] } as unknown as QueueMove);
+	assert.equal(malformed.kind, "rejected", "the queue owner acknowledges planning failures without reporting a save");
+	assert.deepEqual(readQueueFile(path.join(destination.dir, "queue.json")).tasks, []);
+	const admitted = await queueMove(to, "move-admit", { op: "admitHeld", tasks: inspected.tasks });
+	assert.ok(admitted.kind === "admitted");
+	const destinationFile = path.join(destination.dir, "queue.json");
+	const [held] = readQueueFile(destinationFile).tasks;
+	assert.deepEqual(admitted.ids, [held.id]);
+	assert.notEqual(held.id, original.id);
+	assert.equal(held.status, "pending");
+	assert.equal(held.notes, details.notes);
+	assert.deepEqual(held.subtasks.map(({ title, done }) => ({ title, done })), details.subtasks);
+	assert.deepEqual(held.options, details.options);
+	assert.match(held.summary ?? "", /move pending/i);
+	await sleep(600);
+	assert.deepEqual(destination.fakeCommands("prompt"), [], "admission cannot send a prompt even with auto-run enabled");
+	assert.deepEqual(await queueMove(from, "move-remove", { op: "remove", tasks: inspected.tasks }), { kind: "removed", count: 1 });
+	assert.deepEqual(readQueueFile(path.join(source.dir, "queue.json")).tasks, []);
+	assert.deepEqual(await queueMove(to, "move-release", { op: "release", ids: admitted.ids }), { kind: "released" });
+	assert.equal(readQueueFile(destinationFile).tasks[0].interrupted, undefined);
+	await to.waitFor("queue", m => m.queue?.tasks[0]?.id === held.id && m.queue.tasks[0].status === "done");
+	assert.equal(destination.fakeCommands("prompt").length, 1);
+});
+
+test("an intervening source interruption leaves the stale destination copy held", async t => {
+	const source = await launch(t);
+	const destination = await launch(t);
+	const { client: from } = await source.connect();
+	const { client: to } = await destination.connect();
+	from.send({ t: "queue", ops: [{ op: "add", title: "ask" }] });
+	to.send({ t: "queue", ops: [{ op: "autoRun", value: true }] });
+	const original = (await from.waitFor("queue", m => m.queue?.tasks.length === 1)).queue!.tasks[0];
+	await to.waitFor("queue", m => m.queue?.autoRun === true);
+	const inspected = await queueMove(from, "race-inspect", { op: "inspect", ids: [original.id] });
+	assert.ok(inspected.kind === "inspected");
+	from.send({ t: "queue", ops: [{ op: "autoRun", value: true }] });
+	await from.waitFor("meta", m => m.meta.status === "waiting");
+	await from.rpc({ id: "race-abort", type: "abort" });
+	await from.waitFor("queue", m => m.queue?.tasks[0]?.summary === "Interrupted.");
+	const admitted = await queueMove(to, "race-admit", { op: "admitHeld", tasks: inspected.tasks });
+	assert.ok(admitted.kind === "admitted");
+	assert.deepEqual(await queueMove(from, "race-remove", { op: "remove", tasks: inspected.tasks }), { kind: "removed", count: 0 });
+	assert.equal(readQueueFile(path.join(source.dir, "queue.json")).tasks[0].id, original.id);
+	await sleep(600);
+	assert.deepEqual(destination.fakeCommands("prompt"), [], "the interrupted source turn was not replayed");
+	const stored = readQueueFile(path.join(destination.dir, "queue.json"));
+	assert.equal(stored.autoRun, true);
+	assert.equal(stored.tasks[0].id, admitted.ids[0]);
+	assert.ok(stored.tasks[0].interrupted);
+});

@@ -33,6 +33,7 @@ import {
 	type FileChangeEntry,
 	type HostToClient,
 	type OmpFrame,
+	type QueueMoveResult,
 	type RunningTool,
 	type SessionMeta,
 	type TranscriptInflight,
@@ -136,12 +137,22 @@ const lockFile = hostLockPath(args.id);
 	const prior = readJson<SessionMeta>(metaPath);
 	const priorOwner = lockOwner(lockFile);
 	const legacyHost = prior && prior.status !== "stopped" && prior.pid !== process.pid && prior.pid !== priorOwner?.pid && pidAlive(prior.pid) && !beforeBoot(prior.updatedAt);
-	// A lock holder whose meta already says stopped is exiting: its successor may start.
-	const exiting = (owner: Record<string, unknown>) => {
+	const identity = { id: args.id, cwd: canonicalWorktreePath(args.cwd) };
+	let claimed = !legacyHost && claimLock(lockFile, identity);
+	if (!legacyHost && !claimed) {
+		const owner = lockOwner(lockFile);
 		const m = readJson<SessionMeta>(metaPath);
-		return m?.status === "stopped" && m.pid === owner.pid;
-	};
-	if (legacyHost || !claimLock(lockFile, { id: args.id, cwd: canonicalWorktreePath(args.cwd) }, exiting)) {
+		// A rapid resume may see stopped meta just before the old host releases its lock,
+		// or while a stopped queue editor borrows it. Give either owner time to finish.
+		if (owner && (owner.queueEdit === true || (m?.status === "stopped" && m.pid === owner.pid))) {
+			const pause = new Int32Array(new SharedArrayBuffer(4));
+			for (let i = 0; i < 10 && fs.existsSync(lockFile); i++) Atomics.wait(pause, 0, 0, 25);
+			claimed = claimLock(lockFile, identity);
+		} else if (!owner) {
+			claimed = claimLock(lockFile, identity);
+		}
+	}
+	if (!claimed) {
 		process.stderr.write(`another host is already running for this session: ${legacyHost ? prior.pid : String(lockOwner(lockFile)?.pid)}\n`);
 		process.exit(0);
 	}
@@ -2656,6 +2667,7 @@ function sendCurrentSnapshot(c: Client): void {
 			commands,
 			changes,
 			queue: queueRunner.snapshotQueue,
+			queueMoves: true,
 			review: refreshRecordedReview(),
 		});
 	} finally {
@@ -2836,6 +2848,23 @@ function onClientMessage(c: Client, msg: ClientToHost): void {
 			}
 			return;
 		case "queue": {
+			if (msg.move !== undefined) {
+				let move: QueueMoveResult;
+				try {
+					move = stopping || finished
+						? { kind: "rejected", message: "The session is stopping; the queue operation was not applied." }
+						: queueRunner.moveQueue(msg.move);
+				} catch (error) {
+					log("queue move failed", String(error));
+					move = { kind: "unknown", message: "The queue owner could not confirm the result of the task move operation." };
+				}
+				send(c, { t: "response", res: { type: "response", id: msg.requestId, command: "queue", success: move.kind !== "rejected" && move.kind !== "unknown", move } });
+				return;
+			}
+			if (!Array.isArray(msg.ops)) {
+				if (msg.requestId) send(c, { t: "response", res: { type: "response", id: msg.requestId, command: "queue", success: false, error: "The queue operation was missing." } });
+				return;
+			}
 			try {
 				if (stopping || finished) throw new Error("Session is stopping; task was not admitted.");
 				const accepted = queueRunner.apply(msg.ops, msg.requestId !== undefined);

@@ -6,7 +6,8 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { QueueOp, QueueTask, QueueTaskOptions, QueueTaskStatus, SessionMeta, TaskQueue } from "./protocol";
+import { isDeepStrictEqual } from "node:util";
+import type { QueueMove, QueueMoveResult, QueueOp, QueueTask, QueueTaskOptions, QueueTaskStatus, SessionMeta, TaskQueue } from "./protocol";
 
 const STATUSES: Record<QueueTaskStatus, true> = { pending: true, running: true, done: true, failed: true, skipped: true };
 /** Longer task titles are cut: long prompts belong in the notes. */
@@ -151,6 +152,102 @@ export function normalizeQueue(raw: unknown): TaskQueue {
 	return q;
 }
 
+function movableTask(task: QueueTask): boolean {
+	// Crash recovery uses interrupted; an explicit abort of a running turn records this summary.
+	return task.status !== "running" && task.interrupted === undefined && !(task.status === "pending" && task.summary === "Interrupted.");
+}
+
+// Persisted holds use a stable prefix so recovery wording can change without arming old copies.
+const MOVE_HOLD_PREFIX = "Move pending:";
+const MOVE_HOLD_SUMMARY = `${MOVE_HOLD_PREFIX} Check the source and destination queues before running this task. Review any earlier effects and keep only the copy you intend to run.`;
+
+function heldForMove(task: QueueTask): boolean {
+	return task.status === "pending" && task.interrupted !== undefined && task.summary?.startsWith(MOVE_HOLD_PREFIX) === true;
+}
+
+/** An earlier run may have had effects; a move's dispatch hold is not a run outcome. */
+export function isInterruptedRun(task: QueueTask): boolean {
+	return task.status === "pending" && task.interrupted !== undefined && !heldForMove(task);
+}
+
+/** Compute one owner operation without changing the current queue. Publish the result after saving next. */
+
+export interface QueueMovePlan {
+	result: QueueMoveResult;
+	next?: TaskQueue;
+}
+export function planQueueMove(queue: TaskQueue, move: QueueMove): QueueMovePlan {
+	const reject = (message: string) => ({ result: { kind: "rejected" as const, message } });
+	switch (move.op) {
+		case "inspect": {
+			if (!Array.isArray(move.ids)) return reject("The source selection is missing.");
+			const ids = new Set(move.ids);
+			const tasks = queue.tasks.filter(task => ids.has(task.id));
+			if (!tasks.length || tasks.length !== ids.size) return reject("At least one selected task is no longer in the source queue.");
+			if (tasks.some(task => !movableTask(task))) return reject("Running or interrupted tasks cannot be moved.");
+			return { result: { kind: "inspected", tasks } };
+		}
+		// A distinct wire verb prevents an older owner from admitting a runnable copy.
+		case "admitHeld": {
+			if (!Array.isArray(move.tasks) || !move.tasks.length) return reject("The move selection is empty.");
+			if (queue.tasks.length + move.tasks.length > MAX_TASKS) return reject("The destination queue does not have room for all selected tasks.");
+			if (move.tasks.some(task => !movableTask(task))) return reject("Running or interrupted tasks cannot be moved.");
+			const index = move.before === undefined ? queue.tasks.length : queue.tasks.findIndex(task => task.id === move.before);
+			if (index < 0) return reject("The task at the drop position is no longer in the destination queue.");
+			const now = Date.now();
+			const next = applyQueueOps(queue, move.tasks.map((task, offset) => ({
+				op: "add" as const,
+				title: task.title,
+				notes: task.notes,
+				subtasks: task.subtasks.map(subtask => ({ title: subtask.title, done: subtask.done })),
+				options: task.options,
+				index: index + offset,
+			})), now);
+			if (next.tasks.length !== queue.tasks.length + move.tasks.length) return reject("The destination could not admit every selected task.");
+			const used = new Set<string>();
+			for (const { id } of queue.tasks) used.add(id);
+			for (const { id } of move.tasks) used.add(id);
+			const ids: string[] = [];
+			for (let offset = 0; offset < move.tasks.length; offset++) {
+				const task = next.tasks[index + offset];
+				if (used.has(task.id)) return reject("Could not assign distinct destination task IDs.");
+				used.add(task.id);
+				ids.push(task.id);
+				task.interrupted = now;
+				task.summary = MOVE_HOLD_SUMMARY;
+			}
+			return { result: { kind: "admitted", ids }, next };
+		}
+		case "remove": {
+			if (!Array.isArray(move.tasks) || !move.tasks.length) return reject("The source selection is missing.");
+			const expected = new Map(move.tasks.map(task => [task.id, task]));
+			const tasks = queue.tasks.filter(task => {
+				const snapshot = expected.get(task.id);
+				return !snapshot || !movableTask(task) || !isDeepStrictEqual(normalizeQueue({ tasks: [task] }).tasks[0], normalizeQueue({ tasks: [snapshot] }).tasks[0]);
+			});
+			const count = queue.tasks.length - tasks.length;
+			return { result: { kind: "removed", count }, ...(count ? { next: { ...queue, tasks } } : {}) };
+		}
+		case "release": {
+			if (!Array.isArray(move.ids) || !move.ids.length) return reject("The destination selection is missing.");
+			const ids = new Set(move.ids);
+			let count = 0;
+			const tasks = queue.tasks.map(task => {
+				if (!ids.has(task.id) || !heldForMove(task)) return task;
+				const released = { ...task };
+				delete released.interrupted;
+				delete released.summary;
+				count++;
+				return released;
+			});
+			if (count !== move.ids.length) return reject("At least one destination task is missing or no longer held for this move.");
+			return { result: { kind: "released" }, next: { ...queue, tasks } };
+		}
+		default:
+			return reject("Unsupported task move operation; update and restart the session host.");
+	}
+}
+
 /** Applies edits; invalid ops (unknown ids, empty titles) are ignored rather than throwing. */
 export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()): TaskQueue {
 	const q: TaskQueue = { ...queue, tasks: queue.tasks.map(t => ({ ...t, subtasks: t.subtasks.map(s => ({ ...s })) })) };
@@ -183,6 +280,7 @@ export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()
 				if (typeof o.notes === "string") t.notes = o.notes.trim() ? o.notes.slice(0, MAX_NOTES) : undefined;
 				// The host owns a running task's outcome; clients can't flip it mid-run.
 				if (typeof o.status === "string" && o.status in STATUSES && o.status !== "running" && t.status !== "running") {
+					if (heldForMove(t)) delete t.summary;
 					t.status = o.status as QueueTaskStatus;
 					delete t.interrupted;
 					if (t.status === "done" || t.status === "skipped") {
@@ -241,8 +339,9 @@ export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()
 				break;
 			case "run": {
 				// Promote the task to the front of the pending work and arm the runner.
-				const i = typeof o.id === "string" ? find(o.id) : q.tasks.findIndex(t => t.status === "pending");
-				if (i >= 0 && q.tasks[i].status !== "running") {
+				const explicit = typeof o.id === "string";
+				const i = explicit ? find(o.id) : q.tasks.findIndex(t => t.status === "pending");
+				if (i >= 0 && q.tasks[i].status !== "running" && (explicit || !heldForMove(q.tasks[i]))) {
 					const [t] = q.tasks.splice(i, 1);
 					t.status = "pending";
 					resetRun(t);
@@ -279,12 +378,12 @@ export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()
 				break;
 			case "schedule": {
 				// A scheduled start means "not now": the runner waits for the time. Scheduling is a person
-				// restarting the queue, so an interrupted task becomes plain pending work again.
+				// restarting the queue, but not choosing which copy to keep after an uncertain move.
 				const at = finite(o.at);
 				if (at !== undefined && at > 0) {
 					q.startAt = at;
 					q.autoRun = false;
-					for (const t of q.tasks) if (t.status === "pending" && t.interrupted) resetRun(t);
+					for (const t of q.tasks) if (isInterruptedRun(t)) resetRun(t);
 				} else if (o.at === null) delete q.startAt;
 				break;
 			}
@@ -302,7 +401,7 @@ export function queueSummary(q: TaskQueue): NonNullable<SessionMeta["queue"]> {
 		autoRun: q.autoRun,
 	};
 	if (q.startAt) out.startAt = q.startAt;
-	const interrupted = q.tasks.filter(t => t.status === "pending" && t.interrupted).length;
+	const interrupted = q.tasks.filter(isInterruptedRun).length;
 	if (interrupted) out.interrupted = interrupted;
 	return out;
 }

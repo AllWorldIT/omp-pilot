@@ -6,10 +6,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
-import { type LaunchOptions, canConnect, findOmp, launchHost, readHostVersion, readMeta, sendToHost } from "../shared/launch";
+import { type LaunchOptions, canConnect, findOmp, hostAlive, launchHost, readHostVersion, readMeta, sendToHost } from "../shared/launch";
 import { type OmpPaths, ompPathsForArgs } from "../shared/omp-paths";
-import { type FileChange, type QueueOp, type SessionMeta, type TaskQueue, sessionDir, sessionsRoot } from "../shared/protocol";
-import { applyQueueOps, queueSummary, readQueueFile, writeQueueFile } from "../shared/queue";
+import { type FileChange, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta, type TaskQueue, sessionDir, sessionsRoot } from "../shared/protocol";
+import { applyQueueOps, readQueueFile, writeQueueFile } from "../shared/queue";
+import { STOPPED_QUEUE_BUSY, moveStoppedQueue, queueFilePath, withStoppedQueue, writeStoppedQueueSummary } from "../shared/stopped-queue";
+import { HostConnection, type OpenHostConnection } from "../shared/host-conn";
 import { isRecord, listTranscripts, parseHead, parseTranscriptLine, readTranscriptStart } from "../shared/transcript-files";
 import { plain } from "./plain";
 import { type SessionScope, isSessionScope, withinAny } from "./session-scope";
@@ -222,7 +224,7 @@ export class SessionManager implements vscode.Disposable {
 	}
 
 	queue(id: string): TaskQueue {
-		return readQueueFile(path.join(sessionDir(id), "queue.json"));
+		return readQueueFile(queueFilePath(id));
 	}
 
 	/**
@@ -230,22 +232,39 @@ export class SessionManager implements vscode.Disposable {
 	 * disk — the host picks the file up when the session is resumed.
 	 */
 	async editQueue(id: string, ops: QueueOp[]): Promise<void> {
-		const meta = this.get(id);
-		if (!meta) return;
-		if (meta.status !== "stopped" && (await sendToHost(meta, { t: "queue", ops }))) return;
-		const file = path.join(sessionDir(id), "queue.json");
-		const next = applyQueueOps(readQueueFile(file), ops);
-		writeQueueFile(file, next);
-		const metaFile = path.join(sessionDir(id), "meta.json");
-		try {
-			const onDisk = JSON.parse(fs.readFileSync(metaFile, "utf8")) as SessionMeta;
-			const tmp = `${metaFile}.ext.tmp`;
-			fs.writeFileSync(tmp, JSON.stringify({ ...onDisk, queue: queueSummary(next), updatedAt: Date.now() }, null, 1));
-			fs.renameSync(tmp, metaFile);
-		} catch {
-			/* meta unreadable: the tree still re-reads queue.json */
+		const meta = readMeta(id);
+		if (!meta) throw new Error("The queue no longer exists.");
+		if (meta.status !== "stopped") {
+			if (!(await sendToHost(meta, { t: "queue", ops }))) throw new Error("Could not send the queue edit to its running host; no disk edit was made.");
+			return;
 		}
+		const edited = withStoppedQueue(id, (stopped, file) => {
+			const next = applyQueueOps(readQueueFile(file), ops);
+			writeQueueFile(file, next);
+			try { writeStoppedQueueSummary(stopped, next); }
+			catch { /* queue.json is authoritative */ }
+			return true;
+		});
+		if (!edited) throw new Error(STOPPED_QUEUE_BUSY);
 		this.refresh();
+	}
+	/** Executes one cross-session move action at the queue owner and acknowledges durable saves. */
+	async moveQueue(id: string, move: QueueMove): Promise<QueueMoveResult> {
+		const meta = readMeta(id);
+		if (!meta) return { kind: "rejected", message: "The queue no longer exists." };
+		if (meta.status !== "stopped") {
+			if (!hostAlive(meta)) return { kind: "unknown", message: "The destination host could not be reached; its queue was not modified." };
+			let opened: OpenHostConnection;
+			try { opened = await HostConnection.open(meta.socket, "omp-pilot-tasks"); }
+			catch (error) { return { kind: "unknown", message: `Could not connect to the queue owner: ${String(error)}` }; }
+			try {
+				if (opened.snapshot.queueMoves !== true) return { kind: "rejected", message: "This running host does not support safe task moves; update and restart it first." };
+				return await opened.conn.moveQueue(move);
+			} finally { opened.conn.close(); }
+		}
+		const result = moveStoppedQueue(id, move);
+		if (result.kind === "admitted" || (result.kind === "removed" && result.count > 0)) this.refresh();
+		return result;
 	}
 
 	remove(id: string): void {

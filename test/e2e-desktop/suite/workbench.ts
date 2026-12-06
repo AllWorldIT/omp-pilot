@@ -409,6 +409,33 @@ export class Workbench {
 		await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: action, buttons: 0, clickCount: 1, modifiers });
 	}
 
+	/** Drag between two visible labels in a native Tasks tree with the real pointer. */
+	async dragNativeRow(selector: string, from: string, to: string): Promise<void> {
+		const points = await waitFor(`draggable rows “${from}” and “${to}”`, async () => {
+			const result = await this.request("Runtime.evaluate", { returnByValue: true, expression: `(() => {
+				const points = [${this.nativeControl(selector, from)}, ${this.nativeControl(selector, to)}].map(el => {
+					if (!el) return;
+					const r = el.getBoundingClientRect();
+					const x = r.left + Math.min(r.width / 2, 12), y = r.top + r.height / 2;
+					if (el.contains(document.elementFromPoint(x, y))) return { x, y };
+				});
+				if (points.every(Boolean)) return points;
+			})()` });
+			return result?.result?.value as [PointerPoint, PointerPoint] | undefined;
+		}, 7_000);
+		const [start, end] = points;
+		await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...start });
+		await this.request("Input.dispatchMouseEvent", { type: "mousePressed", ...start, button: "left", buttons: 1, clickCount: 1 });
+		try {
+			for (const f of [0.25, 0.5, 0.75, 1, 1]) {
+				await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1,
+					x: start.x + (end.x - start.x) * f, y: start.y + (end.y - start.y) * f });
+			}
+		} finally {
+			await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...end, button: "left", buttons: 0, clickCount: 1 });
+		}
+	}
+
 	async activateNativeControlWithKeyboard(selector: string): Promise<void> {
 		const expression = `(() => {
 			const element = ${this.nativeControl(selector)};

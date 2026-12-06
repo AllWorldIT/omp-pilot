@@ -7,21 +7,17 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { HostConnection, isBusy } from "./host-conn";
-import { type HostLauncher, canConnect, hostLockPath, launchHost, listMetas, newSessionId, readMeta, sendToHost, waitForPolicyReady, withDefaultModel, writeMetaFile } from "./launch";
+import { type HostLauncher, canConnect, launchHost, listMetas, newSessionId, readMeta, sendToHost, waitForPolicyReady, withDefaultModel, writeMetaFile } from "./launch";
 import { type OrgData, OrganizeStore, readOrgFile, schedulingOrder } from "./organize";
-import { lockOwner, stampAlive } from "./process-lock";
 import { type QueueOp, type SessionMeta, type TaskQueue, sessionDir } from "./protocol";
 import { applyQueueOps, nextPending, queueSummary, readQueueFile, settleInterrupted, writeQueueFile } from "./queue";
 import { type SlotWaiter, listLeases, listWaiting, readScheduler, writeScheduler } from "./scheduler";
 import type { Column, CreateArgs, OrganizeAction, SchedulerStatus, ServerOps, SessionInfo } from "./server-protocol";
 import { newSessionLaunch, writeSessionToggles } from "./session-config";
 import { agentState } from "./session-report";
+import { STOPPED_QUEUE_BUSY, queueFilePath, withStoppedQueue, writeStoppedQueueSummary } from "./stopped-queue";
 
 // ---------- pure planning ----------
-
-export function queueFilePath(id: string): string {
-	return path.join(sessionDir(id), "queue.json");
-}
 
 /**
  * The queue would start a task if the session were running: a pending task, nothing marked
@@ -43,19 +39,23 @@ export function hasQueuedWork(q: TaskQueue): boolean {
  * queue.json as it really is. A stopped session (dead or exited host) can't be running a task: one
  * left "running" (crash, reboot, omp died) is settled the way the next host would settle it
  * (settleInterrupted: back to pending, marked interrupted, queue paused) and written back, so
- * listings show "interrupted" and the server never reruns it unattended. A host starting right now
- * (holding the session lock) settles it itself.
+ * listings show "interrupted" and the server never reruns it unattended. Re-read under the host
+ * lock before saving: a stopped editor can have changed the queue since the initial read.
  */
 export function readSessionQueue(meta: SessionMeta): TaskQueue {
 	const file = queueFilePath(meta.id);
 	const q = readQueueFile(file);
-	if (meta.status !== "stopped" || !settleInterrupted(q) || stampAlive(lockOwner(hostLockPath(meta.id)))) return q;
-	try {
-		writeQueueFile(file, q);
-	} catch (err) {
-		throw new Error(`Cannot persist interrupted queue recovery for ${meta.id}: ${String(err)}. Repair queue storage before restarting it.`);
-	}
-	return q;
+	if (meta.status !== "stopped" || !q.tasks.some(t => t.status === "running")) return q;
+	return withStoppedQueue(meta.id, (_stopped, file) => {
+		const current = readQueueFile(file);
+		if (settleInterrupted(current)) {
+			try { writeQueueFile(file, current); }
+			catch (err) {
+				throw new Error(`Cannot persist interrupted queue recovery for ${meta.id}: ${String(err)}. Repair queue storage before restarting it.`);
+			}
+		}
+		return current;
+	}) ?? q;
 }
 
 /** Priority, tags and group (by name, created if missing) of a session `create` just made. */
@@ -363,31 +363,45 @@ export class Control {
 	 */
 	async stop(args: { id: string }): Promise<Result<"stop">> {
 		const meta = this.meta(args.id);
-		const queued = hasQueuedWork(readSessionQueue(meta));
-		if (meta.status !== "stopped") {
-			if (queued) await sendToHost(meta, { t: "queue", ops: [{ op: "autoRun", value: false }] });
-			await sendToHost(meta, { t: "stop" });
-			// The host aborts omp, then SIGTERMs (6 s) / SIGKILLs (10 s) it before exiting.
-			if (!(await waitForStatus(meta.id, m => m.status === "stopped", 12_000))) {
-				try {
-					process.kill(meta.pid, "SIGTERM");
-				} catch {
-					/* already gone */
-				}
-				await waitForStatus(meta.id, m => m.status === "stopped", 3000);
-			}
+		const disarm: QueueOp[] = [{ op: "autoRun", value: false }];
+		if (meta.status === "stopped") {
+			const unqueued = this.unqueueStopped(meta.id, disarm);
+			this.env.changed?.();
+			return { stopped: false, ...(unqueued ? { unqueued: true } : {}) };
 		}
-		// On disk too: the host may have been unreachable, or the session was stopped already.
-		const now = readMeta(meta.id);
-		if (queued && now?.status === "stopped") this.writeStoppedQueue(now, applyQueueOps(readSessionQueue(now), [{ op: "autoRun", value: false }]));
+		const queued = hasQueuedWork(readQueueFile(queueFilePath(meta.id)));
+		if (queued) await sendToHost(meta, { t: "queue", ops: disarm });
+		await sendToHost(meta, { t: "stop" });
+		// The host aborts omp, then SIGTERMs (6 s) / SIGKILLs (10 s) it before exiting.
+		if (!(await waitForStatus(meta.id, m => m.status === "stopped", 12_000))) {
+			try {
+				process.kill(meta.pid, "SIGTERM");
+			} catch {
+				/* already gone */
+			}
+			await waitForStatus(meta.id, m => m.status === "stopped", 3000);
+		}
+		// If the host did not disarm the queue, do it only once it no longer owns it.
+		if (queued && readMeta(meta.id)?.status === "stopped") this.unqueueStopped(meta.id, disarm);
 		this.env.changed?.();
-		return { stopped: meta.status !== "stopped", ...(queued ? { unqueued: true } : {}) };
+		return { stopped: true, ...(queued ? { unqueued: true } : {}) };
 	}
 
-	/** queue.json of a stopped session (no host owns it) plus its meta summary. */
-	private writeStoppedQueue(meta: SessionMeta, next: TaskQueue): void {
-		writeQueueFile(queueFilePath(meta.id), next);
-		writeMetaFile(meta.id, { ...meta, queue: queueSummary(next), updatedAt: Date.now() });
+	private unqueueStopped(id: string, disarm: QueueOp[]): boolean {
+		const unqueued = withStoppedQueue(id, (stopped, file) => {
+			const queue = readQueueFile(file);
+			const recovered = settleInterrupted(queue);
+			const armed = hasQueuedWork(queue);
+			if (recovered || armed) this.writeStoppedQueue(stopped, file, armed ? applyQueueOps(queue, disarm) : queue);
+			return armed;
+		});
+		if (unqueued === undefined) throw new Error(STOPPED_QUEUE_BUSY);
+		return unqueued;
+	}
+
+	private writeStoppedQueue(meta: SessionMeta, file: string, next: TaskQueue): void {
+		writeQueueFile(file, next);
+		writeStoppedQueueSummary(meta, next);
 	}
 
 	async remove(args: { id: string }): Promise<Result<"remove">> {
@@ -444,17 +458,22 @@ export class Control {
 	async queue(args: { id: string; ops: QueueOp[] }): Promise<Result<"queue">> {
 		const meta = this.meta(args.id);
 		const file = queueFilePath(meta.id);
-		if (meta.status !== "stopped" && (await sendToHost(meta, { t: "queue", ops: args.ops }))) {
+		if (meta.status !== "stopped") {
+			if (!(await sendToHost(meta, { t: "queue", ops: args.ops }))) throw new Error("Could not send the queue edit to its running host; no disk edit was made.");
 			// The host applies and saves asynchronously; give it a moment so the answer is current.
 			const before = fs.existsSync(file) ? fs.statSync(file).mtimeMs : 0;
 			for (let i = 0; i < 20 && (fs.existsSync(file) ? fs.statSync(file).mtimeMs : 0) === before; i++) await sleep(50);
 			this.env.changed?.();
 			return readQueueFile(file);
 		}
-		const next = applyQueueOps(readSessionQueue(meta), args.ops);
-		const onDisk = readMeta(meta.id);
-		if (onDisk) this.writeStoppedQueue(onDisk, next);
-		else writeQueueFile(file, next);
+		const next = withStoppedQueue(meta.id, (stopped, file) => {
+			const current = readQueueFile(file);
+			settleInterrupted(current);
+			const edited = applyQueueOps(current, args.ops);
+			this.writeStoppedQueue(stopped, file, edited);
+			return edited;
+		});
+		if (!next) throw new Error(STOPPED_QUEUE_BUSY);
 		this.env.changed?.();
 		return next;
 	}

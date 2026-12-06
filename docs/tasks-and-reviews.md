@@ -16,9 +16,15 @@ and a file marked **Reviewed** has not been restored or merged.
    add a checklist. Right-click the task and choose **Edit Details…** for scope
    and acceptance criteria.
 3. Check the session name, task order and approval mode before running. Drag to
-   reorder within the queue or use **Move Up** and **Move Down**. Dragging a
-   non-running task to another session creates a pending task in that session;
-   it does not move the previous run's chat history or files.
+   reorder within the queue or use **Move Up** and **Move Down**. A move to
+   another session creates a new pending task with its notes, checklist and
+   options, not the previous run's history or files. Running and interrupted
+   tasks cannot move between sessions. The destination needs one free slot per
+   selected task (500 entries total, including finished tasks). Pilot removes
+   the originals only after the destination saves the tasks, and holds the new
+   tasks out of dispatch until it confirms removal. If a move is interrupted,
+   inspect **both** queues and check for work already started. Do not retry the
+   drag or run a held copy until you know which copy to keep.
 4. Choose **Start Queue** on the session row, or **Run Now** on a task to put
    it first and enable the queue. **Run Now** is not a one-shot run: later tasks
    can follow. Adding a task to an already enabled queue can make it eligible

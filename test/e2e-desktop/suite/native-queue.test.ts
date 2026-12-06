@@ -613,6 +613,10 @@ describe("OMP Pilot — Native queue", () => {
 	});
 
 	it("moves an eligible task into a live queue but refuses an interrupted task at the same drop target", async () => {
+		const dropTask = async (from: string, to: string) => {
+			await workbench.waitForNativeListSettled(tasksTree);
+			await workbench.dragNativeRow(taskLabels, from, to);
+		};
 		const targetTitle = "Drop destination";
 		const anchor = pendingTask("Keep after moved task");
 		const target = await showQueue([anchor], { title: targetTitle });
@@ -620,8 +624,8 @@ describe("OMP Pilot — Native queue", () => {
 		const item = { ...pendingTask("Move reviewed work"), notes: "Keep the acceptance criteria", subtasks: [subtask("Reviewed", true)], options: { retries: 2 } };
 		const source = await showQueue([blocked, item]);
 		await resumeSelectionFixtures(target);
-		await workbench.waitForNativeListSettled(tasksTree);
-		await workbench.dragNativeRow(taskLabels, blocked.title, anchor.title);
+		// Monaco accepts the gesture; only the queue owner can reject the interrupted task.
+		await dropTask(blocked.title, anchor.title);
 		// VS Code can suppress a toast in a burst of notices, but keeps the warning in the center.
 		await vscode.commands.executeCommand("notifications.showList");
 		try {
@@ -632,7 +636,7 @@ describe("OMP Pilot — Native queue", () => {
 		}
 		assert.deepEqual(readQueue(source)?.tasks, [blocked, item]);
 		assert.deepEqual(readQueue(target)?.tasks, [anchor]);
-		await workbench.dragNativeRow(taskLabels, item.title, anchor.title);
+		await dropTask(item.title, anchor.title);
 		await waitFor("destination released the saved copy after source removal", () => {
 			const tasks = readQueue(target)?.tasks;
 			return tasks?.length === 2 && !tasks[0].interrupted && readQueue(source)?.tasks.length === 1;
@@ -646,8 +650,7 @@ describe("OMP Pilot — Native queue", () => {
 		assert.deepEqual(moved.options, item.options);
 		assert.deepEqual(moved.subtasks.map(({ title, done }) => ({ title, done })), [{ title: "Reviewed", done: true }]);
 		await workbench.waitForNativeOrder(taskLabels, [targetTitle, item.title, anchor.title]);
-		await workbench.waitForNativeListSettled(tasksTree);
-		await workbench.dragNativeRow(taskLabels, item.title, blocked.title);
+		await dropTask(item.title, blocked.title);
 		await waitFor("return move released in the stopped queue", () => {
 			const copy = readQueue(source)?.tasks[0];
 			return copy?.title === item.title && !copy.interrupted && readQueue(target)?.tasks.length === 1;
@@ -655,8 +658,7 @@ describe("OMP Pilot — Native queue", () => {
 		assert.deepEqual(readQueue(target)?.tasks, [anchor]);
 		assert.deepEqual(readQueue(source)?.tasks[1], blocked);
 		await workbench.waitForNativeOrder(taskLabels, [sessionTitle, item.title, blocked.title]);
-		await workbench.waitForNativeListSettled(tasksTree);
-		await workbench.dragNativeRow(taskLabels, item.title, sessionTitle);
+		await dropTask(item.title, sessionTitle);
 		await waitFor("same-queue drag reorders without clearing interruption", () => readQueue(source)?.tasks[0]?.id === blocked.id);
 		assert.deepEqual(readQueue(source)?.tasks[0], blocked);
 	});

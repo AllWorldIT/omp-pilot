@@ -423,6 +423,12 @@ describe("OMP Pilot — Webview workflows", () => {
 				`);
 				return id;
 			}
+			function answerConfirmation(id: string, answer: Record<string, unknown>): Promise<void> {
+				return workbench.pressActivationKey("Enter", async () => {
+					await expectNativeAnswer(session, id, answer);
+					await waitFor(`answered confirmation ${id} closed`, () => webviewTabs(title).length === 0);
+				});
+			}
 			const deny = await openConfirmation();
 			await workbench.pressActivationKey("Enter");
 			await workbench.waitForWebview("Enter before choosing leaves the narrow prompt open and scrollable", `
@@ -449,14 +455,12 @@ describe("OMP Pilot — Webview workflows", () => {
 			await workbench.waitForWebview("Tab reaches Yes", "return doc.hasFocus() && doc.activeElement?.id === 'yes';");
 			await desktopKey(desktop, "Tab");
 			await workbench.waitForWebview("Tab reaches No", "return doc.hasFocus() && doc.activeElement?.id === 'no';");
-			await workbench.pressActivationKey("Enter");
-			await expectNativeAnswer(session, deny, { confirmed: false });
+			await answerConfirmation(deny, { confirmed: false });
 
 			const dismiss = await openConfirmation();
 			for (let index = 0; index < 3; index++) await desktopKey(desktop, "Tab");
 			await workbench.waitForWebview("Tab reaches Dismiss", "return doc.hasFocus() && doc.activeElement?.id === 'dismiss';");
-			await workbench.pressActivationKey("Enter");
-			await expectNativeAnswer(session, dismiss, { cancelled: true });
+			await answerConfirmation(dismiss, { cancelled: true });
 
 			const withdrawn = await openConfirmation();
 			client.send({ t: "rpc", cmd: { type: "abort", id: randomUUID() } });

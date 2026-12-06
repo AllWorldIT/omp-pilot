@@ -2861,6 +2861,10 @@ function onClientMessage(c: Client, msg: ClientToHost): void {
 					log("queue move failed", String(error));
 					move = { kind: "unknown", message: "The queue owner could not confirm the result of the task move operation." };
 				}
+				// Publish the move's queue summary before its receipt, not in a later watcher cycle.
+				if (move.kind === "admitted" || move.kind === "released" || (move.kind === "removed" && move.count > 0)) {
+					saveMeta(true, false);
+				}
 				send(c, { t: "response", res: { type: "response", id: msg.requestId, command: "queue", success: move.kind !== "rejected" && move.kind !== "unknown", move } });
 				return;
 			}

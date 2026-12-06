@@ -276,9 +276,7 @@ export class SessionManager implements vscode.Disposable {
 				return await opened.conn.moveQueue(move);
 			} finally { opened.conn.close(); }
 		}
-		const result = moveStoppedQueue(id, move);
-		if (result.kind === "admitted" || (result.kind === "removed" && result.count > 0)) this.refresh();
-		return result;
+		return moveStoppedQueue(id, move);
 	}
 
 	assertRemovalSafe(id: string, checkout?: string): Promise<void> {

@@ -20,6 +20,8 @@ interface Reply {
 	error?: { message: string };
 }
 
+class RequestTimeoutError extends Error {}
+
 interface ChatFrame {
 	frameId: string;
 	webviewName: string;
@@ -28,6 +30,11 @@ interface ChatFrame {
 }
 
 interface PointerPoint { x: number; y: number }
+
+interface InterceptedDragData {
+	items: { mimeType: string; data: string }[];
+	dragOperationsMask: number;
+}
 
 interface ChatPointer {
 	point: PointerPoint;
@@ -201,7 +208,7 @@ export class Workbench {
 		};
 		const timer = setTimeout(() => {
 			cleanup();
-			reject(new Error(`Timed out: ${method}`));
+			reject(new RequestTimeoutError(`Timed out: ${method}`));
 		}, 3000);
 		this.ws.addEventListener("message", receive);
 		this.ws.send(JSON.stringify({ id, method, params, sessionId }));
@@ -409,38 +416,98 @@ export class Workbench {
 		await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: action, buttons: 0, clickCount: 1, modifiers });
 	}
 
-	/** Drag between two visible labels in a native Tasks tree with the real pointer. */
+	/** Start the real tree drag, then route its intercepted payload through Chromium. */
 	async dragNativeRow(selector: string, from: string, to: string): Promise<void> {
-		const points = await waitFor(`draggable rows “${from}” and “${to}”`, async () => {
-			const result = await this.request("Runtime.evaluate", { returnByValue: true, expression: `(() => {
-				const points = [${this.nativeControl(selector, from)}, ${this.nativeControl(selector, to)}].map(el => {
-					if (!el) return;
-					const r = el.getBoundingClientRect();
-					const x = r.left + Math.min(r.width / 2, 12), y = r.top + r.height / 2;
-					if (el.contains(document.elementFromPoint(x, y))) return { x, y };
-				});
-				if (points.every(Boolean)) return points;
-			})()` });
-			return result?.result?.value as [PointerPoint, PointerPoint] | undefined;
+		const drag = `Native drag “${from}” → “${to}”`;
+		const evaluate = async <T>(expression: string): Promise<T | undefined> => {
+			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
+			return result?.result?.value as T | undefined;
+		};
+		const pointFor = (label: string, source: boolean) => `(() => {
+			const label = ${this.nativeControl(selector, label)};
+			const iconLabel = label?.closest('.custom-view-tree-node-item-resourceLabel');
+			const row = iconLabel?.closest('[role="treeitem"]');
+			if (!row) return;
+			// Inline actions can clip the name on hover; the leading icon stays exposed.
+			const r = iconLabel.getBoundingClientRect();
+			const x = r.left + Math.min(r.width / 2, 8), y = r.top + r.height / 2;
+			const hit = document.elementFromPoint(x, y);
+			if (!iconLabel.contains(hit) || hit.closest('.actions')) return;
+			if (!${source}) return { x, y };
+			if (!row.draggable) return;
+			// Cross Chromium's drag threshold without moving into another row.
+			const moveX = [x + 12, x - 12].find(candidate => row.contains(document.elementFromPoint(candidate, y)));
+			if (moveX !== undefined) return { x, y, moveX };
+		})()`;
+		const sourceExpression = pointFor(from, true);
+		const start = await waitFor(`${drag}: hit-testable draggable source after hover`, async () => {
+			const point = await evaluate<PointerPoint>(sourceExpression);
+			if (!point) return;
+			await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
+			const hovered = await evaluate<PointerPoint & { moveX: number }>(sourceExpression);
+			if (hovered?.x === point.x && hovered.y === point.y) return hovered;
 		}, 7_000);
-		const [start, end] = points;
-		await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...start });
-		await this.request("Input.dispatchMouseEvent", { type: "mousePressed", ...start, button: "left", buttons: 1, clickCount: 1 });
+		const activation = { x: start.moveX, y: start.y };
+		const targetExpression = pointFor(to, false);
+		let intercepted: InterceptedDragData | undefined;
+		const receive = (event: MessageEvent) => {
+			const message = JSON.parse(String(event.data)) as { method?: string; params?: { data: InterceptedDragData } };
+			if (message.method === "Input.dragIntercepted") intercepted = message.params?.data;
+		};
+		this.ws.addEventListener("message", receive);
+		let phase = "enabling interception";
+		let pressed = false;
+		let dropped = false;
+		let release = activation;
+		let failure: Error | undefined;
 		try {
-			for (const f of [0.25, 0.5, 0.75, 1, 1]) {
-				await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1,
-					x: start.x + (end.x - start.x) * f, y: start.y + (end.y - start.y) * f });
-			}
-			// Mouse movement alone doesn't mean Monaco accepted the drop on this row.
+			await this.request("Input.setInterceptDrags", { enabled: true });
+			phase = "starting the source gesture";
+			pressed = true;
+			await this.request("Input.dispatchMouseEvent", { type: "mousePressed", x: start.x, y: start.y, button: "left", buttons: 1, clickCount: 1 });
+			await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...activation, button: "left", buttons: 1 });
+			phase = "waiting for Chromium to intercept the drag";
+			const data = await waitFor("Input.dragIntercepted", () => intercepted, 7_000);
+
+			phase = "negotiating the destination";
+			let entered = false;
+			const mimeTypes = data.items.map(item => item.mimeType).join(", ");
 			const target = `(${this.nativeControl(selector, to)})?.closest('[role="treeitem"].drop-target')`;
-			await waitFor(`drop feedback on “${to}” while dragging “${from}”`, async () => {
-				const result = await this.request("Runtime.evaluate", { returnByValue: true,
-					expression: `${target}?.contains(document.elementFromPoint(${end.x}, ${end.y})) === true` });
-				return result?.result?.value === true;
+			release = await waitFor(`Monaco to accept the destination (drag MIME types: ${mimeTypes || "none"})`, async () => {
+				// A refresh or drag auto-scroll can move the target while the gesture is active.
+				const point = await evaluate<PointerPoint>(targetExpression);
+				if (!point) return;
+				if (!entered) {
+					await this.request("Input.dispatchDragEvent", { type: "dragEnter", ...point, data });
+					entered = true;
+				}
+				await this.request("Input.dispatchDragEvent", { type: "dragOver", ...point, data });
+				if (await evaluate<boolean>(`${target}?.contains(document.elementFromPoint(${point.x}, ${point.y})) === true`)) return point;
 			}, 7_000);
+			phase = "dispatching the accepted drop";
+			await this.request("Input.dispatchDragEvent", { type: "drop", ...release, data });
+			dropped = true;
+		} catch (error) {
+			failure = new Error(`${drag}: ${phase}: ${String(error)}`, { cause: error });
 		} finally {
-			await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...end, button: "left", buttons: 0, clickCount: 1 });
+			this.ws.removeEventListener("message", receive);
+			const cleanupErrors: unknown[] = [];
+			const cleanup = (method: string, params: Record<string, unknown>) => this.request(method, params).catch((error: unknown) => {
+				cleanupErrors.push(error);
+			});
+			if (intercepted && !dropped) {
+				await cleanup("Input.dispatchDragEvent", { type: "dragCancel", ...activation, data: intercepted });
+			}
+			if (pressed) {
+				await cleanup("Input.dispatchMouseEvent", { type: "mouseReleased", ...release, button: "left", buttons: 0, clickCount: 1 });
+			}
+			await cleanup("Input.setInterceptDrags", { enabled: false });
+			if (cleanupErrors.length) {
+				const errors = failure ? [failure, ...cleanupErrors] : cleanupErrors;
+				throw new AggregateError(errors, `${drag}: cleanup failed: ${errors.map(String).join("; ")}`);
+			}
 		}
+		if (failure) throw failure;
 	}
 
 	async activateNativeControlWithKeyboard(selector: string): Promise<void> {
@@ -1961,11 +2028,22 @@ export class Workbench {
 		await this.pressActivationKey("Enter");
 	}
 
-	async pressActivationKey(key: "Enter" | "Space"): Promise<void> {
+	async pressActivationKey(key: "Enter" | "Space", observeClose?: () => Promise<void>): Promise<void> {
 		const text = key === "Enter" ? "\r" : " ";
 		const event = { key: key === "Enter" ? key : " ", code: key, windowsVirtualKeyCode: key === "Enter" ? 13 : 32 };
-		await this.request("Input.dispatchKeyEvent", { ...event, type: "keyDown", text, unmodifiedText: text });
-		await this.request("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+		const down = this.request("Input.dispatchKeyEvent", { ...event, type: "keyDown", text, unmodifiedText: text });
+		const release = () => this.request("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+		if (observeClose) {
+			// Closing the webview can lose either key ACK. Only the matching answer
+			// and closed tab prove success; explicit dispatch errors must still fail.
+			const allowMissingAck = (error: unknown) => {
+				if (!(error instanceof RequestTimeoutError)) throw error;
+			};
+			await Promise.all([down.catch(allowMissingAck), release().catch(allowMissingAck), observeClose()]);
+			return;
+		}
+		await down;
+		await release();
 	}
 
 	private async chatPointerOrigin(frameId: string): Promise<PointerPoint | undefined> {

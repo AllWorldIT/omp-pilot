@@ -230,6 +230,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 		if (!target || target.kind === "queueError" || !dragged.length) return;
 		const tasks = dragged.filter((n): n is Extract<TaskNode, { kind: "task" }> => n.kind === "task");
 		const subs = dragged.filter((n): n is Extract<TaskNode, { kind: "subtask" }> => n.kind === "subtask");
+		let movedAcrossQueues = false;
 		if (tasks.length) {
 			const targetSession = target.kind === "session" ? target.meta.id : target.sessionId;
 			if (tasks.every(task => task.sessionId === targetSession)) {
@@ -241,6 +242,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 			} else {
 				const before = target.kind === "task" ? target.task.id : undefined;
 				if (!await this.moveTasks(tasks, targetSession, before)) return;
+				movedAcrossQueues = true;
 			}
 		}
 		for (const s of subs) {
@@ -256,7 +258,10 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				}
 			}
 		}
-		this.refresh();
+		// Consume both owners' published metadata before refreshing the tree. A later
+		// watcher notification for the same move could invalidate the next drag's handles.
+		if (movedAcrossQueues) this.sessions.refresh(true);
+		else this.refresh();
 	}
 
 	private async moveTasks(tasks: Array<Extract<TaskNode, { kind: "task" }>>, destination: string, before?: string): Promise<boolean> {
@@ -282,7 +287,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 		};
 		const recover = (message: string) => {
 			const sourceQueues = idsBySession.size === 1 ? "source queue" : "source queues";
-			this.refresh();
+			this.sessions.refresh(true);
 			void vscode.window.showWarningMessage(`${message} Do not repeat the drag. Check the ${sourceQueues} ${sources} and the destination queue ${dest}. Wait for any running copy to settle and review its effects. If you want to keep the source, confirm its copy still exists before deleting the held destination copy. If you want to keep the destination, delete any remaining source copy and confirm it is gone before using Run Now on a held destination copy. If the destination task is no longer held, it may already have run; review its status before taking action.`);
 			return false;
 		};

@@ -129,7 +129,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(rule === element(".transcript").lastElementChild && document.querySelectorAll(readyDivider).length === 1, "Ready must be the sole Ready divider at the transcript tail");
 	}
 	const vscodeThemes = [
-		{ name: "Light 2026", className: "", colors: { foreground: "#202020", input: "#202020", editor: "#202020", editorBg: "#FFFFFF", sidebarBg: "#FAFAFD", widgetBg: "#FAFAFD", widgetFg: "#202020", inputBg: "#FFFFFF", menuBg: "#FAFAFD", menuFg: "#202020", selectedFg: "#202020", selectedBg: "#0069CC1A", orange: "#d18616", success: "#73c991", warning: "#BF8803", border: "#E4E5E6" } },
+		{ name: "Light 2026", className: "vscode-light", colors: { foreground: "#202020", input: "#202020", editor: "#202020", editorBg: "#FFFFFF", sidebarBg: "#FAFAFD", widgetBg: "#FAFAFD", widgetFg: "#202020", inputBg: "#FFFFFF", menuBg: "#FAFAFD", menuFg: "#202020", selectedFg: "#202020", selectedBg: "#0069CC1A", orange: "#d18616", success: "#73c991", warning: "#BF8803", border: "#E4E5E6" } },
 		{ name: "Dark 2026", className: "vscode-dark", colors: { foreground: "#bfbfbf", input: "#BBBEBF", editor: "#BBBEBF", editorBg: "#121314", sidebarBg: "#191A1B", widgetBg: "#202122", widgetFg: "#bfbfbf", inputBg: "#191A1B", menuBg: "#202122", menuFg: "#bfbfbf", selectedFg: "#bfbfbf", selectedBg: "#3994BC26", orange: "#CD861A", success: "#73c991", warning: "#E5BA7D", border: "#2A2B2C" } },
 		{ name: "High Contrast Light", className: "vscode-high-contrast-light", colors: { foreground: "#292929", input: "#292929", editor: "#292929", editorBg: "#FFFFFF", sidebarBg: "#FFFFFF", widgetBg: "#FFFFFF", widgetFg: "#292929", inputBg: "#FFFFFF", menuBg: "#FFFFFF", menuFg: "#292929", selectedFg: "#292929", selectedBg: "#0F4A851A", orange: "#d18616", success: "#007100", warning: "#895503", border: "#0F4A85" } },
 		{ name: "High Contrast Dark", className: "vscode-high-contrast", colors: { foreground: "#FFFFFF", input: "#FFFFFF", editor: "#FFFFFF", editorBg: "#000000", sidebarBg: "#000000", widgetBg: "#0C141F", widgetFg: "#FFFFFF", inputBg: "#000000", menuBg: "#000000", menuFg: "#FFFFFF", selectedFg: "#FFFFFF", selectedBg: "#000000", orange: "#CD861A", success: "#73c991", warning: "#FFD370", border: "#6FC3DF" } },
@@ -152,6 +152,8 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		else style.removeProperty("--vscode-contrastBorder");
 	}
 	function rgb(value: string): [number, number, number, number] {
+		const mixed = /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)\)$/.exec(value);
+		if (mixed) return [Number(mixed[1]) * 255, Number(mixed[2]) * 255, Number(mixed[3]) * 255, 1];
 		const match = value.match(/^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/);
 		check(match, `Expected a rendered RGB color, got ${value}`);
 		return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? 1 : Number(match[4])];
@@ -2476,9 +2478,12 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 					const button = setting.querySelector<HTMLElement>(".model-btn");
 					const value = setting.querySelector<HTMLElement>(".setting-value");
 					check(value && contrast(value) >= 4.5, `${theme.name}: ${selector} value text is below 4.5:1 on its actual rendered surface (${value ? contrast(value).toFixed(2) : "missing"}:1)`);
-					if (setting.dataset.overridden === "true") check(getComputedStyle(setting.querySelector(".setting-content")!, "::after").content.includes("Override") && button?.getAttribute("aria-description")?.includes("Override"), `${theme.name}: override is missing its visible and accessible marker`);
+					if (setting.dataset.overridden === "true") {
+						check(!getComputedStyle(setting.querySelector(".setting-content")!, "::after").content.includes("Override"), `${theme.name}: override added a second badge`);
+						check(button?.getAttribute("aria-description")?.includes("Override"), `${theme.name}: override is missing its accessible description`);
+					}
 				}
-				check(getComputedStyle(element(".thinking-setting .setting-value")).color === getComputedStyle(element(".model-setting .setting-value")).color, `${theme.name}: override changed the foreground from the normal editor text`);
+				check(getComputedStyle(element(".thinking-setting .setting-value")).color !== getComputedStyle(element(".model-setting .setting-value")).color, `${theme.name}: overridden value is indistinguishable from the default`);
 				send({ type: "models", models: [baseState.model], levels: ["low", "high"], starred: [] });
 				element<VscodeButton>(".model-setting .model-btn").click();
 				await updated();
@@ -4656,9 +4661,10 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 				await updated();
 				const shell = element(".model-setting");
 				check(shell.dataset.overridden === String(overridden), "Model override did not compare the complete known identity");
-				check(getComputedStyle(element(".model-setting .setting-value")).color === getComputedStyle(element(".thinking-setting .setting-value")).color, "Override changed model text from the normal editor foreground");
+				const highlighted = getComputedStyle(element(".model-setting .setting-value")).color !== getComputedStyle(element(".thinking-setting .setting-value")).color;
+				check(highlighted === overridden, "Model highlight did not follow the configured default");
 				check(element<VscodeButton>(".model-setting .model-btn").title.includes(`Default: ${model ? `${model.provider}/${model.id}` : "unknown"}`), "Model default is missing from the button description");
-				if (overridden) check(getComputedStyle(shell.querySelector(".setting-content")!, "::after").content.includes("Override") && element<VscodeButton>(".model-setting .model-btn").getAttribute("aria-description")?.includes("Override"), "An overridden model lacks a visible and accessible marker");
+				check(element(".model-setting .model-btn").hasAttribute("aria-description") === overridden, "Model override description did not follow the configured default");
 			}
 				send({ type: "models", models: [{ provider: "test", id: "original", name: "Selected model" }, { provider: "other", id: "original", name: "Favorite" }], levels: [], starred: ["other/original"] });
 				element<VscodeButton>(".model-setting .model-btn").click();
@@ -4694,10 +4700,12 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 				check(shell.dataset.overridden === String(overridden), `${name} has incorrect override state`);
 				const value = shell.querySelector<HTMLElement>(".setting-value");
 				if (value) {
-					probe.style.color = "var(--vscode-editor-foreground, var(--text))";
+					probe.style.color = overridden ? "var(--vscode-charts-orange)" : "var(--vscode-editor-foreground)";
 					const actual = getComputedStyle(value).color;
 					const expected = getComputedStyle(probe).color;
-					check(actual === expected, `${name} value color: expected ${expected}, got ${actual} (overridden=${overridden}, theme=${document.body.className})`);
+					if (overridden && document.body.classList.contains("vscode-high-contrast-light")) {
+						check(actual !== expected && actual !== getComputedStyle(shell.querySelector(".setting-content")!).color, `${name} needs a distinct light-theme accent`);
+					} else check(actual === expected, `${name} value color: expected ${expected}, got ${actual} (overridden=${overridden}, theme=${document.body.className})`);
 				}
 				probe.style.borderColor = overridden ? hc ? "var(--vscode-contrastBorder)" : "color-mix(in srgb, var(--vscode-charts-orange) 45%, transparent)" : "var(--footer-pill-border)";
 				// The probe is outside the footer, so copy its scoped neutral token.

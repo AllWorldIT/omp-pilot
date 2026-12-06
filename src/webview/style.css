@@ -639,8 +639,9 @@ vscode-textfield, vscode-textarea { --vscode-settings-textInputBackground: var(-
 .setting-value { min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
 .footer .pill { max-width: 100%; min-height: 22px; border-color: var(--footer-pill-border); line-height: 20px; }
 .footer .setting-pill[data-overridden="true"] { border-color: var(--vscode-contrastBorder, color-mix(in srgb, var(--agent) 45%, transparent)); }
-.setting-pill[data-overridden="true"] .setting-content::after { content: "Override" / ""; }
-.setting-pill[data-overridden="true"] .setting-content::after, .picker .pick.current .model-summary::after { border: 1px solid currentColor; border-radius: 999px; padding-inline: 5px; font-size: 0.9em; line-height: 1.4; }
+body:is(.vscode-light, .vscode-high-contrast-light) .footer { --override-value: color-mix(in srgb, var(--agent) 65%, var(--editor-text)); }
+.setting-pill[data-overridden="true"] .setting-label { color: var(--muted); }
+.setting-pill[data-overridden="true"] .setting-value { color: var(--override-value, var(--agent)); font-weight: 600; }
 .metric-value { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
 .mode-menu vscode-button::part(base) { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0; text-align: left; }
 .mode-option-content { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px; align-items: baseline; width: 100%; min-width: 0; }
@@ -739,7 +740,7 @@ vscode-textfield, vscode-textarea { --vscode-settings-textInputBackground: var(-
 /* Elements renders before/default/after slots; keep them in one row with a full-width default slot. */
 .picker .pick::part(base) { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0; width: 100%; text-align: left; }
 .picker .pick.current :is(.model-choice, .kbd) { color: var(--vscode-button-foreground); }
-.picker .pick.current .model-summary::after { content: "Current" / ""; }
+.picker .pick.current .model-summary::after { content: "Current" / ""; border: 1px solid currentColor; border-radius: 999px; padding-inline: 5px; font-size: 0.9em; line-height: 1.4; }
 .picker .model-choice { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; text-align: left; }
 .picker .model-summary { display: flex; flex: 0 1 auto; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
 .picker .model-name { min-width: 0; overflow-wrap: anywhere; }

@@ -63,16 +63,19 @@ export function watchScheduler(listener: (s: SchedulerSnapshot) => void): vscode
 	const poke = () => {
 		timer ??= setTimeout(check, 100);
 	};
+	const root = stateRoot();
+	const slots = slotsDir();
+	const waiting = path.join(slots, "waiting");
 	const watchers: fs.FSWatcher[] = [];
 	try {
-		fs.mkdirSync(path.join(slotsDir(), "waiting"), { recursive: true, mode: 0o700 });
+		fs.mkdirSync(waiting, { recursive: true, mode: 0o700 });
 	} catch {
 		/* polling still works once something creates it */
 	}
 	for (const [dir, wanted] of [
-		[stateRoot(), (name: string) => name === "scheduler.json"],
-		[slotsDir(), () => true],
-		[path.join(slotsDir(), "waiting"), () => true],
+		[root, (name: string) => name === "scheduler.json"],
+		[slots, () => true],
+		[waiting, () => true],
 	] as const) {
 		try {
 			const w = fs.watch(dir, (_e, name) => {

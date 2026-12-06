@@ -151,12 +151,14 @@ that already has access to them.
   create separate host or scheduler diagnostic files. systemd or launchd may
   collect scheduler stderr.
 
-Set `OMP_PILOT_HOME` in the workspace host environment before starting VS Code
-and any detached processes that should use the alternate root. A different root
-isolates OMP Pilot state; it neither migrates old sessions nor changes where OMP
-stores credentials or transcripts. Use the same root when reconnecting to
-existing hosts. Treat both OMP Pilot and OMP state as sensitive source and
-conversation data; OMP Pilot's state is not a credential store.
+Leave `OMP_PILOT_HOME` unset for the default. To override it, set **one absolute
+directory** in the workspace host environment for VS Code, session hosts and
+the scheduler. Pilot rejects relative paths rather than resolving them against
+each process’s working directory. To recover an existing installation, point
+all launchers at the absolute path of the original Pilot directory and restart
+them when idle. Selecting another root does not migrate old sessions or change
+where OMP stores credentials and transcripts. Treat both roots as sensitive
+source and conversation data; Pilot’s state is not a credential store.
 
 **Stop Session** keeps the OMP Pilot record and OMP transcript. **Remove Session**
 deletes the stopped session's Pilot state, including its queue and snapshots.

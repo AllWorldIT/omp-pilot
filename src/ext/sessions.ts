@@ -82,11 +82,12 @@ export class SessionManager implements vscode.Disposable {
 
 	constructor(private readonly hostScript: string, private readonly startupTraceClient: () => string | undefined) {
 		this.version = readHostVersion(hostScript);
-		fs.mkdirSync(sessionsRoot(), { recursive: true, mode: 0o700 });
+		const root = sessionsRoot();
+		fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 		this.refresh();
 		this.timer = setInterval(() => this.refresh(), 1000);
 		try {
-			this.watcher = fs.watch(sessionsRoot(), { recursive: true }, () => this.scheduleRefresh());
+			this.watcher = fs.watch(root, { recursive: true }, () => this.scheduleRefresh());
 		} catch {
 			/* polling still covers it */
 		}
@@ -101,10 +102,11 @@ export class SessionManager implements vscode.Disposable {
 	}
 
 	refresh(force = false): void {
+		const root = sessionsRoot();
 		const next = new Map<string, SessionMeta>();
 		let entries: string[] = [];
 		try {
-			entries = fs.readdirSync(sessionsRoot());
+			entries = fs.readdirSync(root);
 		} catch {
 			/* no sessions yet */
 		}

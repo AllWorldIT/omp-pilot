@@ -273,6 +273,7 @@ const quietExec: ServiceExec = (cmd, argv) => spawnSync(cmd, argv, { stdio: "ign
  * failed: the unit is written, the caller says how to load it.
  */
 export async function installServiceUnit(kind: "systemd" | "launchd", text: string, home = os.homedir(), exec: ServiceExec = quietExec): Promise<boolean> {
+	stateRoot();
 	const file = serviceUnitPaths(home)[kind];
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	fs.writeFileSync(file, text);
@@ -286,6 +287,7 @@ export async function installServiceUnit(kind: "systemd" | "launchd", text: stri
 
 /** Stops, disables and deletes a service unit (`name`: the systemd unit or launchd label). */
 export function removeServiceUnit(kind: "systemd" | "launchd", file: string, name: string, exec: ServiceExec = quietExec): void {
+	stateRoot();
 	if (kind === "systemd") exec("systemctl", ["--user", "disable", "--now", name]);
 	else quietExec("launchctl", ["bootout", `gui/${os.userInfo().uid}/${name}`]);
 	fs.rmSync(file, { force: true });

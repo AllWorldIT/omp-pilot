@@ -211,7 +211,7 @@ reconfigure an existing process.
 
 |Variable|Default|Effect|
 |---|---|---|
-|`OMP_PILOT_HOME`|`~/.omp/pilot`|OMP Pilot's state root. Changing it does not migrate sessions or move OMP's own data.|
+|`OMP_PILOT_HOME`|`~/.omp/pilot` when unset|Absolute Pilot state directory on the workspace host; use the same path for the editor, host and scheduler. Relative overrides are rejected. Changing it does not migrate sessions or move OMP’s own data.|
 |`OMP_PILOT_STARTUP_TIMEOUT_MS`|`60000`|OMP startup execution deadline, in milliseconds.|
 |`OMP_PILOT_RPC_TIMEOUT_MS`|`30000`|Deadline for RPC requests owned by the session host, in milliseconds.|
 

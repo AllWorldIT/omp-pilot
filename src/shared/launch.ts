@@ -201,8 +201,9 @@ export function hostAlive(meta: SessionMeta): boolean {
 
 /** Session metadata as written, without checking whether its host is alive. */
 export function readRawMeta(id: string): SessionMeta | undefined {
+	const file = path.join(sessionDir(id), "meta.json");
 	try {
-		return JSON.parse(fs.readFileSync(path.join(sessionDir(id), "meta.json"), "utf8")) as SessionMeta;
+		return JSON.parse(fs.readFileSync(file, "utf8")) as SessionMeta;
 	} catch {
 		return undefined;
 	}
@@ -236,9 +237,10 @@ export async function waitForPolicyReady(id: string, timeoutMs = 60_000): Promis
 
 /** Every session on disk (dead hosts settled to stopped). */
 export function listMetas(): SessionMeta[] {
+	const root = sessionsRoot();
 	let entries: string[] = [];
 	try {
-		entries = fs.readdirSync(sessionsRoot());
+		entries = fs.readdirSync(root);
 	} catch {
 		return [];
 	}
@@ -287,8 +289,9 @@ export function launcherSettingsPath(): string {
 }
 
 export function readLauncherSettings(): LauncherSettings {
+	const file = launcherSettingsPath();
 	try {
-		const raw: unknown = JSON.parse(fs.readFileSync(launcherSettingsPath(), "utf8"));
+		const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
 		if (!raw || typeof raw !== "object") return {};
 		const out: LauncherSettings = {};
 		if ("ompPath" in raw && typeof raw.ompPath === "string" && raw.ompPath.trim()) out.ompPath = raw.ompPath.trim();

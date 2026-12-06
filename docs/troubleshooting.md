@@ -38,6 +38,11 @@ Remote-SSH counterpart.
   long, use a shorter `TMPDIR` or `OMP_PILOT_HOME` on that host. OMP Pilot rejects
   unsafe socket directories; do not loosen permissions to make one work.
   Changing `OMP_PILOT_HOME` shows a different set of sessions, not migrated data.
+- **Relative `OMP_PILOT_HOME` rejected.** Find the original Pilot directory on
+  the workspace host. Set its full absolute path in the environment used to
+  launch VS Code, session hosts and the scheduler, or unset the variable if you
+  used the default. Restart those processes when idle. Do not copy, merge or
+  delete state trees just to clear this error.
 
 ## Upgrade or reconnect a session
 

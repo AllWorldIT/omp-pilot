@@ -10,7 +10,7 @@ import { type LaunchOptions, hostLockPath, readHostVersion, readMeta, sendToHost
 import { formatPathMention } from "../shared/mentions";
 import { OrganizeStore, organizeFile } from "../shared/organize";
 import { lockOwner } from "../shared/process-lock";
-import { type SessionMeta, sessionDir } from "../shared/protocol";
+import { type SessionMeta, sessionDir, stateRoot } from "../shared/protocol";
 import { cornerRollFirstFrame } from "../webview/spinner";
 import type { OmpApi } from "./api";
 import { registerBoard } from "./board";
@@ -146,6 +146,12 @@ function idFrom(arg: unknown): string | undefined {
 export function activate(context: vscode.ExtensionContext): void {
 	if (!vscode.workspace.isTrusted) {
 		void vscode.window.showWarningMessage("Trust this workspace before using OMP Pilot: OMP executes commands and loads workspace configuration.");
+		return;
+	}
+	try {
+		stateRoot();
+	} catch (error) {
+		void vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
 		return;
 	}
 	registerDevReload(context);

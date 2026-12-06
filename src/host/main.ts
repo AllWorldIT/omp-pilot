@@ -41,6 +41,7 @@ import {
 	type UiRequest,
 	blobPath,
 	sessionDir,
+	stateRoot,
 } from "../shared/protocol";
 import { QueueRunner } from "./queue-runner";
 import { EDIT_TOOLS, PLAN_PROMPT_PREFIX, type PermissionMode, PERMISSION_MODE_INFO, isPermissionMode, permissionModeInArgs, withoutApprovalArgs } from "../shared/permissions";
@@ -114,6 +115,7 @@ function parseArgs(argv: string[]): HostArgs {
 
 const rawArgs = process.argv.slice(2);
 if (rawArgs[0] === "--daemonize") {
+	stateRoot();
 	// Re-exec in a new session and exit, so the host is reparented to init: VS Code killing its
 	// extension-host process tree on disconnect/shutdown can no longer reach the host or omp.
 	spawn(process.execPath, [process.argv[1], ...rawArgs.slice(1)], { detached: true, stdio: "ignore", env: process.env, windowsHide: true }).unref();

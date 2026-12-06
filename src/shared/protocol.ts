@@ -324,7 +324,13 @@ export interface OmpFrame {
 }
 
 export function stateRoot(): string {
-	return process.env.OMP_PILOT_HOME || path.join(os.homedir(), ".omp", "pilot");
+	const home = process.env.OMP_PILOT_HOME;
+	if (!home) return path.join(os.homedir(), ".omp", "pilot");
+	// On Windows a rooted path without a drive or UNC share still depends on the current drive.
+	if (!path.isAbsolute(home) || (process.platform === "win32" && path.parse(home).root.length === 1)) {
+		throw new Error("OMP_PILOT_HOME must be an absolute path. Set it to the full path of your existing Pilot state directory in every editor, host, and scheduler environment, then restart them. Unset it only to use the default directory.");
+	}
+	return home;
 }
 
 export function sessionsRoot(): string {

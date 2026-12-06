@@ -485,8 +485,18 @@ export class Workbench {
 		}
 		const result = await this.request("Runtime.evaluate", {
 			expression: `({
-				focused: document.activeElement?.outerHTML.slice(0, 400),
-				pickers: [...document.querySelectorAll('.quick-input-widget input')].filter(input => input.checkVisibility()).map(input => input.placeholder),
+				window: { title: document.title, focused: document.hasFocus(), visibility: document.visibilityState },
+				focused: (() => {
+					const el = document.activeElement;
+					return el && { tag: el.localName, id: el.id, class: el.getAttribute('class'), label: el.getAttribute('aria-label'), placeholder: el.getAttribute('placeholder') };
+				})(),
+				pickers: [...document.querySelectorAll('.quick-input-widget')].filter(widget => widget.checkVisibility()).slice(0, 5).map(widget => ({
+					title: widget.querySelector('.quick-input-title')?.textContent.slice(0, 120),
+					placeholder: widget.querySelector('input')?.placeholder.slice(0, 120),
+					items: [...widget.querySelectorAll('.quick-input-list .monaco-list-row')].slice(0, 8).map(row => ({
+						label: row.querySelector('.label-name')?.textContent.trim().slice(0, 120), focused: row.classList.contains('focused'),
+					})),
+				})),
 				dialogs: [...document.querySelectorAll('.monaco-dialog-box')].filter(el => el.checkVisibility()).map(el => el.innerText),
 				selectedSessionsRows: [...document.querySelectorAll('.customview-tree [role="tree"][aria-label="Sessions"] [role="treeitem"][aria-selected="true"]')].filter(row => row.checkVisibility()).map(row => row.innerText),
 				notifications: [...document.querySelectorAll('.notification-toast-container .notification-list-item-message')].filter(item => item.checkVisibility()).map(item => item.textContent),

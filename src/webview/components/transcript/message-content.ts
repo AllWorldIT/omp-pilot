@@ -52,13 +52,13 @@ export function renderUser(m: Record<string, unknown>): HTMLElement {
 		});
 		bubble.append(details);
 	}
+	const userAuthored = m.attribution !== "agent";
 	const media = Array.isArray(m.content) ? m.content.filter(block => rec(block)?.type !== "text") : [];
 	if (media.length) {
 		const row = h("div", { class: "user-images" });
-		renderContentInto(row, media);
+		renderContentInto(row, media, userAuthored ? "sent" : "text");
 		bubble.append(row);
 	}
-	const userAuthored = m.attribution !== "agent";
 	el.append(
 		h("div", { class: "user-bubble-row" }, cardIcon(userAuthored ? "person" : "agent"), bubble),
 		h(

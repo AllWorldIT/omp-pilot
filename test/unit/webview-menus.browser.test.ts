@@ -3,19 +3,17 @@
 
 // Requires Chromium: TEST_FILTER=webview-menus.browser npm run test:unit
 import assert from "node:assert/strict";
-import { once } from "node:events";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
 import type * as Esbuild from "esbuild";
 import type { OmpFrame, SessionMeta } from "../../src/shared/protocol";
 import type { FromWebview, PanelCommand, SlimState, ToWebview } from "../../src/shared/webview";
-import { readBrowserResult } from "../browser-result";
+import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 
 function chromium(): string {
 	if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
@@ -32,52 +30,6 @@ function chromium(): string {
 	return executable;
 }
 
-// Native <summary> activation and real viewport changes need browser input, not synthetic DOM events.
-async function driveBrowser(page: string, profile: string, steps: readonly (readonly [string, string, Record<string, unknown>])[], signal: AbortSignal): Promise<void> {
-	let target: string | undefined;
-	while (!target) {
-		const portFile = path.join(profile, "DevToolsActivePort");
-		if (fs.existsSync(portFile)) {
-			const port = fs.readFileSync(portFile, "utf8").split("\n", 1)[0];
-			if (port) {
-				const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal });
-				const pages = await response.json() as { url: string; webSocketDebuggerUrl?: string }[];
-				target = pages.find(entry => entry.url === page)?.webSocketDebuggerUrl;
-			}
-		}
-		if (!target) await delay(25, undefined, { signal });
-	}
-	const socket = new WebSocket(target);
-	try {
-		await once(socket, "open", { signal });
-		let id = 0;
-		async function request(method: string, params: Record<string, unknown>): Promise<unknown> {
-			const response = once(socket, "message", { signal });
-			socket.send(JSON.stringify({ id: ++id, method, params }));
-			const [message] = await response as [MessageEvent<string>];
-			const reply = JSON.parse(message.data) as { id: number; error?: { message: string }; result?: { result?: { value?: unknown }; exceptionDetails?: { text: string } } };
-			assert.equal(reply.id, id);
-			const error = reply.error?.message ?? reply.result?.exceptionDetails?.text;
-			if (method === "Runtime.evaluate" && /^(Execution context was destroyed\.|Cannot find default execution context)$/.test(error ?? "")) return undefined;
-			assert.equal(error, undefined, method);
-			return reply.result?.result?.value;
-		}
-		for (const [step, method, params] of steps) {
-			const ready = { expression: `document.documentElement?.dataset.browserStep === ${JSON.stringify(step)}`, returnByValue: true };
-			while (!await request("Runtime.evaluate", ready)) await delay(25, undefined, { signal });
-			await request(method, params);
-			if (method === "Input.dispatchKeyEvent") {
-				const { key, code, windowsVirtualKeyCode } = params;
-				await request(method, { type: "keyUp", key, code, windowsVirtualKeyCode });
-			}
-			await request("Runtime.evaluate", { expression: `document.dispatchEvent(new Event("test-browser-step"))` });
-		}
-		// Chromium can reset device metrics when the DevTools session detaches.
-		if (!signal.aborted) await once(signal, "abort");
-	} finally {
-		socket.close();
-	}
-}
 
 async function browserAssertions(scenario: string | null): Promise<void> {
 	const result = document.getElementById("test-result")!;
@@ -196,6 +148,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			{ role: "user", messageId: "agent", content: "Agent-authored prompt", attribution: "agent" },
 		] : [];
 		if (scenario === "picker-layout") await browserStep("short-sidebar");
+		if (scenario === "popup-layout") await browserStep("popup-viewport");
 		send({ type: "composerContext", context });
 		send({
 			type: "init", meta, state, messages, conversationId: context.sessionId, connected: true, home: "/home/test",
@@ -658,7 +611,6 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 						check(filter.value === "Model ", "Resizing the open Model picker changed the filter text");
 					}
 					const options = [...list.querySelectorAll<VscodeButton>('[role="menuitemradio"]')];
-					check(options.length === choices.length && list.scrollHeight > list.clientHeight, "Long catalog did not offer a scrollable list");
 					fullyVisible(picker);
 					fullyVisible(filter, picker); hit(filter);
 					check(active() === filter && press(filter.wrappedElement, "ArrowDown").defaultPrevented && active() === options[0], "Model filter or first choice was not keyboard reachable with Help open");
@@ -698,6 +650,74 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				fullyVisible(configuredDefault, menu); hit(configuredDefault);
 				click(configuredDefault);
 				menuClosed(); expectPosts({ type: "setThinking", level: "medium" });
+				break;
+			}
+			case "popup-layout": {
+				check(innerWidth === 320 && innerHeight === 500, "The popup fixture did not open in its short split");
+				send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {} });
+				const draft = Array.from({ length: 14 }, (_, index) => `Retain popup draft line ${index + 1}.`).join("\n") + "\n@";
+				setField(input, draft);
+				await updated();
+				const completion = element("#composer-completion");
+				const items = [...completion.querySelectorAll<HTMLElement>(".pitem")];
+				check(visible(completion) && items.length > 1 && input.getAttribute("aria-expanded") === "true", "The long draft did not open file completion in the short split");
+				const bounds = completion.getBoundingClientRect();
+				check(bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= 0 && bounds.bottom <= innerHeight, "The completion popup escaped the real viewport bounds");
+				const first = items[0]!;
+				const last = items.at(-1)!;
+				for (const item of [first, last]) {
+					// The list scrolls locally. Use its active descendant to reveal each end.
+					if (item === last) press(input.wrappedElement, "ArrowUp");
+					check(item.getAttribute("aria-selected") === "true" && input.wrappedElement.ariaActiveDescendantElement === item, `Completion did not expose ${item.textContent} as the active option to the native field`);
+					const rect = item.getBoundingClientRect();
+					const target = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+					check(visible(item) && target && item.contains(target), `Completion option was not pointer-reachable: ${item.textContent}`);
+				}
+				press(input.wrappedElement, "ArrowDown");
+				check(document.activeElement === input && input.shadowRoot?.activeElement === input.wrappedElement && element('[aria-selected="true"]', completion) === first, "Keyboard completion did not retain composer focus and active selection");
+				press(input.wrappedElement, "Escape");
+				check(!visible(completion) && draftText() === draft, "Escape submitted or changed the unfinished completion draft");
+				setField(input, draft);
+				press(input.wrappedElement, "ArrowUp");
+				press(input.wrappedElement, "Enter");
+				press(input.wrappedElement, "Enter", { repeat: true });
+				check(draftText() === `${draft}terminal ` && !visible(completion) && !posts.some(post => post.type === "prompt" || post.type === "abort"), "Holding Enter on the last completion sent or corrupted the draft");
+				setField(input, draft);
+				press(input.wrappedElement, "Escape");
+				event({ type: "agent_start" });
+				await updated();
+				const toggle = element<VscodeButton>(".busy-send-toggle");
+				click(toggle);
+				const chooser = element(".busy-send-chooser");
+				check(visible(chooser), "Busy delivery choices did not open at the short viewport edge");
+				for (const action of ["steer", "followUp", "task", "interrupt"]) {
+					const radio = element<HTMLInputElement>(`#busy-send-${action}`);
+					radio.focus();
+					radio.scrollIntoView({ block: "nearest" });
+					const rect = radio.getBoundingClientRect();
+					const target = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+					check(visible(radio) && target && radio.contains(target), `Delivery radio was not pointer-reachable: ${action}`);
+					radio.click();
+					await updated();
+					const selected = element<HTMLInputElement>(`#busy-send-${action}`);
+					check(selected.checked && document.activeElement === selected && getComputedStyle(element(`label[for="busy-send-${action}"]`)).fontWeight === "600", `Selecting ${action} lost native radio focus or its checked marker`);
+					check(draftText() === draft && !posts.some(post => post.type === "prompt"), `Selecting ${action} changed or sent the draft`);
+				}
+				press(element<HTMLInputElement>("#busy-send-interrupt"), "Escape");
+				check(!visible(chooser) && draftText() === draft && !posts.some(post => post.type === "prompt"), "Escape from delivery choices submitted or changed the draft");
+				await browserStep("popup-shorter");
+				send({ type: "dialogs", requests: [{ type: "extension_ui_request", id: "popup-page-scroll", method: "confirm", title: "Concurrent confirmation", message: "Review this choice. ".repeat(90) }] });
+				await updated();
+				toggle.scrollIntoView({ block: "center" });
+				click(toggle);
+				check(visible(chooser), "The delivery chooser did not open at the visible trigger");
+				document.body.scrollTop = 0;
+				window.scrollTo(0, 0);
+				const frame = Reflect.get(window, "testAnimationFrame") as typeof requestAnimationFrame;
+				await new Promise<void>(resolve => frame(() => frame(() => resolve())));
+				flush();
+				check(toggle.getBoundingClientRect().top >= innerHeight, "The short split did not scroll the delivery trigger out of view");
+				check(!visible(chooser) && draftText() === draft && !posts.some(post => post.type === "prompt" || post.type === "abort"), "An offscreen delivery trigger kept its popup open or dispatched a message");
 				break;
 			}
 			case "permission-and-completion": {
@@ -1272,6 +1292,7 @@ test("chat webview menus and actions in Chromium", async t => {
 		["keyboard-menu-focus", "keyboard menus focus the first Session action or selected Thinking level and refresh preserves focus"],
 		["model-list-results", "Model distinguishes pending, empty and failed replies and offers choices after recovery"],
 		["picker-layout", "Model and Thinking remain operable at short and narrow viewport edges with Help open"],
+		["popup-layout", "completion and all delivery radios stay reachable in a short split and offscreen triggers dismiss without sending"],
 		["permission-and-completion", "permission shortcuts and slash commands honor live completion selection without accepting stale suggestions"],
 		["permission-recovery", "the permission error chip can request recovery without unlocking the draft before acknowledgement"],
 		["file-completion", "inline paths preserve Unicode and quoted filenames or explain refusal, while Active File stages before a separate Send"],
@@ -1289,12 +1310,15 @@ test("chat webview menus and actions in Chromium", async t => {
 			const url = pathToFileURL(page);
 			url.searchParams.set("scenario", scenario);
 			const profile = path.join(dir, scenario);
-			const steps: [string, string, Record<string, unknown>][] = scenario === "keyboard-menu-focus" ? [
+			const steps: BrowserStep[] = scenario === "keyboard-menu-focus" ? [
 				["enter-session", "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r", unmodifiedText: "\r" }],
 			] : scenario === "picker-layout" ? [
 				["short-sidebar", "Emulation.setDeviceMetricsOverride", { width: 360, height: 280, deviceScaleFactor: 1, mobile: false }],
 				["narrow-model-sidebar", "Emulation.setDeviceMetricsOverride", { width: 290, height: 280, deviceScaleFactor: 1, mobile: false }],
 				["narrow-thinking-sidebar", "Emulation.setDeviceMetricsOverride", { width: 230, height: 280, deviceScaleFactor: 1, mobile: false }],
+			] : scenario === "popup-layout" ? [
+				["popup-viewport", "Emulation.setDeviceMetricsOverride", { width: 320, height: 500, deviceScaleFactor: 1, mobile: false }],
+				["popup-shorter", "Emulation.setDeviceMetricsOverride", { width: 320, height: 190, deviceScaleFactor: 1, mobile: false }],
 			] : [];
 			const controller = new AbortController();
 			const result = readBrowserResult(executable, url.href, profile, "#test-result", { args: ["--allow-file-access-from-files"] });

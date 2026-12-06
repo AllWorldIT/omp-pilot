@@ -7,6 +7,7 @@ import type { FileAttachment, ImageAttachment } from "../../../shared/webview";
 import { WEBVIEW_LIMITS } from "../../../shared/webview-message";
 import { h, icon } from "../../dom";
 import { attachmentName } from "../../attachment-name";
+import { zoomImage } from "../image-preview";
 import { contextPill, filePillLabel } from "./context-pill";
 
 const MAX_IMAGE_EDGE = 2048;
@@ -209,7 +210,7 @@ export class AttachmentTray {
 				h(
 					"div",
 					{ class: "att att-image", title: img.name ?? "image" },
-					h("img", { src: `data:${img.mimeType};base64,${img.data}`, alt: img.name ?? "image" }),
+					zoomImage(`data:${img.mimeType};base64,${img.data}`, img.name ?? "image"),
 					this.removeImageBtn(img.name ?? "image", () => this.items.images.splice(i, 1)),
 				),
 			);

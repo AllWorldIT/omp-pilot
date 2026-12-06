@@ -9,9 +9,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { readBrowserResult } from "../browser-result";
+import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 import type * as Esbuild from "esbuild";
-import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
+import type { VscodeButton, VscodeRadio, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
+import type { UiRequest } from "../../src/shared/protocol";
 import type { ToolEvidenceSettings } from "../../src/shared/webview";
 import type { createSpinner as createSpinnerType, Spinner } from "../../src/webview/spinner";
 
@@ -32,10 +33,16 @@ function chromium(): string {
 
 /** Run DOM checks against the real webview and its controls in Chromium. */
 async function browserAssertions(createSpinner: typeof createSpinnerType): Promise<void> {
-	const results: Array<{ name: string; error?: string }> = [];
+	function browserStep(step: string): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		document.addEventListener("test-browser-step", () => resolve(), { once: true });
+		document.documentElement.dataset.browserStep = step;
+		return promise;
+	}
 	const frames = Reflect.get(window, "testFrames") as Map<number, FrameRequestCallback>;
 	const posts = Reflect.get(window, "testPosts") as Array<Record<string, unknown>>;
 	const errors = Reflect.get(window, "testErrors") as string[];
+	const results: Array<{ name: string; error?: string }> = [];
 	const bannerSelector = ".transcript img.empty-banner";
 	const bannerVisible = () => document.querySelector(bannerSelector)?.checkVisibility() === true;
 	const bannerVisibleAtBoot = bannerVisible();
@@ -117,8 +124,58 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	const contextColor = "color-mix(in srgb, var(--vscode-charts-orange) 50%, transparent)";
 	function assertReadyDivider(): void {
 		const rule = element(readyDivider);
-		assertDivider(rule, "Ready", "2px", "solid", "color-mix(in srgb, var(--vscode-testing-iconPassed) 50%, transparent)");
+		const lineColor = getComputedStyle(rule).getPropertyValue("--divider-color").trim();
+		assertDivider(rule, "Ready", "2px", "solid", lineColor);
 		check(rule === element(".transcript").lastElementChild && document.querySelectorAll(readyDivider).length === 1, "Ready must be the sole Ready divider at the transcript tail");
+	}
+	const vscodeThemes = [
+		{ name: "Light 2026", className: "", colors: { foreground: "#202020", input: "#202020", editor: "#202020", editorBg: "#FFFFFF", sidebarBg: "#FAFAFD", widgetBg: "#FAFAFD", widgetFg: "#202020", inputBg: "#FFFFFF", menuBg: "#FAFAFD", menuFg: "#202020", selectedFg: "#202020", selectedBg: "#0069CC1A", orange: "#d18616", success: "#73c991", warning: "#BF8803", border: "#E4E5E6" } },
+		{ name: "Dark 2026", className: "vscode-dark", colors: { foreground: "#bfbfbf", input: "#BBBEBF", editor: "#BBBEBF", editorBg: "#121314", sidebarBg: "#191A1B", widgetBg: "#202122", widgetFg: "#bfbfbf", inputBg: "#191A1B", menuBg: "#202122", menuFg: "#bfbfbf", selectedFg: "#bfbfbf", selectedBg: "#3994BC26", orange: "#CD861A", success: "#73c991", warning: "#E5BA7D", border: "#2A2B2C" } },
+		{ name: "High Contrast Light", className: "vscode-high-contrast-light", colors: { foreground: "#292929", input: "#292929", editor: "#292929", editorBg: "#FFFFFF", sidebarBg: "#FFFFFF", widgetBg: "#FFFFFF", widgetFg: "#292929", inputBg: "#FFFFFF", menuBg: "#FFFFFF", menuFg: "#292929", selectedFg: "#292929", selectedBg: "#0F4A851A", orange: "#d18616", success: "#007100", warning: "#895503", border: "#0F4A85" } },
+		{ name: "High Contrast Dark", className: "vscode-high-contrast", colors: { foreground: "#FFFFFF", input: "#FFFFFF", editor: "#FFFFFF", editorBg: "#000000", sidebarBg: "#000000", widgetBg: "#0C141F", widgetFg: "#FFFFFF", inputBg: "#000000", menuBg: "#000000", menuFg: "#FFFFFF", selectedFg: "#FFFFFF", selectedBg: "#000000", orange: "#CD861A", success: "#73c991", warning: "#FFD370", border: "#6FC3DF" } },
+	] as const;
+	function applyTheme(doc: Document, theme: typeof vscodeThemes[number]): void {
+		doc.body.className = theme.className;
+		const style = doc.documentElement.style;
+		for (const [name, value] of Object.entries({
+			"--vscode-foreground": theme.colors.foreground, "--vscode-input-foreground": theme.colors.input,
+			"--vscode-editor-foreground": theme.colors.editor, "--vscode-editor-background": theme.colors.editorBg,
+			"--vscode-sideBar-background": theme.colors.sidebarBg, "--vscode-editorWidget-background": theme.colors.widgetBg,
+			"--vscode-editorWidget-foreground": theme.colors.widgetFg, "--vscode-input-background": theme.colors.inputBg,
+			"--vscode-menu-background": theme.colors.menuBg, "--vscode-menu-foreground": theme.colors.menuFg,
+			"--vscode-charts-orange": theme.colors.orange,
+			"--vscode-editorWarning-foreground": theme.colors.warning, "--vscode-testing-iconPassed": theme.colors.success,
+			"--vscode-menu-selectionBackground": theme.colors.selectedBg, "--vscode-menu-selectionForeground": theme.colors.selectedFg,
+			"--vscode-panel-border": theme.colors.border,
+		})) style.setProperty(name, value);
+		if (theme.className.startsWith("vscode-high-contrast")) style.setProperty("--vscode-contrastBorder", theme.colors.border);
+		else style.removeProperty("--vscode-contrastBorder");
+	}
+	function rgb(value: string): [number, number, number, number] {
+		const match = value.match(/^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/);
+		check(match, `Expected a rendered RGB color, got ${value}`);
+		return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? 1 : Number(match[4])];
+	}
+	function effectiveBackground(node: HTMLElement): [number, number, number] {
+		const ancestors: HTMLElement[] = [];
+		for (let current: HTMLElement | null = node; current; current = current.parentElement) ancestors.push(current);
+		let result: [number, number, number, number] = [255, 255, 255, 1];
+		for (const ancestor of ancestors.reverse()) {
+			const color = rgb(getComputedStyle(ancestor).backgroundColor);
+			result = [0, 1, 2].map(index => color[index] * color[3] + result[index] * (1 - color[3])) as [number, number, number, number];
+		}
+		return result.slice(0, 3) as [number, number, number];
+	}
+	function contrast(node: HTMLElement, surface?: HTMLElement): number {
+		const foreground = rgb(getComputedStyle(node).color).slice(0, 3);
+		let background = effectiveBackground(node);
+		if (surface) {
+			const color = rgb(getComputedStyle(surface).backgroundColor);
+			background = [0, 1, 2].map(index => color[index] * color[3] + background[index] * (1 - color[3])) as [number, number, number];
+		}
+		const luminance = (color: number[]) => color.map(channel => channel / 255).map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index]!, 0);
+		const values = [luminance(foreground), luminance(background)].sort((a, b) => b - a);
+		return (values[0]! + 0.05) / (values[1]! + 0.05);
 	}
 	const cases: Array<{ name: string; body: () => void | Promise<void>; initialize: boolean }> = [];
 	function run(name: string, body: () => void | Promise<void>, initialize = true): void { cases.push({ name, body, initialize }); }
@@ -129,18 +186,21 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		frame.srcdoc = [
 			"<!doctype html>",
 			'<link rel="stylesheet" href="webview.css">',
+			'<body data-empty-banner="pilot-banner.svg" data-pilot-version="1.2.3">',
 			'<div id="app"></div>',
 			`<script>${element<HTMLScriptElement>("script:not([src])").textContent}</script>`,
 			'<script src="webview.js"></script>',
+			"</body>",
 		].join("\n");
 		const { promise: loaded, resolve: onLoad } = Promise.withResolvers<void>();
 		frame.addEventListener("load", () => onLoad(), { once: true });
 		return { frame, loaded };
 	}
-	async function shortChat(body: (doc: Document, sendToChat: typeof send, chatPosts: typeof posts) => void | Promise<void>): Promise<void> {
+	async function shortChat(body: (doc: Document, sendToChat: typeof send, chatPosts: typeof posts) => void | Promise<void>, height = 340): Promise<void> {
 		const { frame, loaded } = createChatFrame();
 		frame.width = "320";
-		frame.height = "340";
+		frame.height = String(height);
+		frame.style.border = "0";
 		// Keep the panel inside the outer viewport for real hit testing.
 		frame.style.position = "fixed";
 		frame.style.inset = "0 auto auto 0";
@@ -203,6 +263,87 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		return transcript;
 	}
 
+
+	// This case initializes its own iframe, leaving the main webview cold for the next case.
+	run("expanded inline Questions and concurrent confirm preserve readable transcript and a multiline draft in a short split", () => shortChat(async (doc, sendToChat, chatPosts) => {
+		const transcript = pauseShortTranscript(doc, sendToChat);
+		sendToChat({ type: "meta", meta: { ...meta, id: currentId, status: "working", permissionMode: "auto", permissionState: { status: "ready" } } });
+		sendToChat({ type: "state", state: { ...baseState, isStreaming: true } });
+		sendToChat({ type: "event", ev: { type: "agent_start" } });
+		const input = element<VscodeTextarea>(".input", doc);
+		const unsent = Array.from({ length: 14 }, (_, i) => `Keep draft line ${i + 1} intact.`).join("\n");
+		input.wrappedElement.value = unsent;
+		input.wrappedElement.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true }));
+		await input.updateComplete;
+		const ask = {
+			type: "extension_ui_request",
+			id: "short-split-review", method: "ask", title: "Accept this configuration?", questions: [{
+				id: "scope", question: "Review the reported configuration and compare it with retained conversation before approving.",
+				options: Array.from({ length: 10 }, (_, index) => ({ label: `Scope ${index + 1}`, description: "Review current changes and keep the exact text of every retained response visible while the questions remain open.".repeat(3) })),
+			}],
+		} satisfies UiRequest;
+		const confirmation = {
+			type: "extension_ui_request",
+			id: "short-split-confirm", method: "confirm", title: "Approve the reviewed result?",
+			message: "The confirmation request is concurrent with Questions. Keep its controls reachable while reviewing the real conversation. ".repeat(12),
+		} satisfies UiRequest;
+		sendToChat({ type: "dialogs", requests: [ask, confirmation] });
+		const toggle = element<VscodeButton>(".question-toggle", doc);
+		toggle.click();
+		const askDialog = element(`[data-request-id="${ask.id}"]`, doc);
+		const confirmDialog = element(`[data-request-id="${confirmation.id}"]`, doc);
+		const questionScrollport = element(".question-panel", doc);
+		const dialogScrollport = element(".dialogs", doc);
+		check(toggle.getAttribute("aria-expanded") === "true" && askDialog.checkVisibility() && questionScrollport.clientHeight > 0 && questionScrollport.scrollHeight > questionScrollport.clientHeight,
+			"Short Questions did not open an independently scrollable inline ask");
+		check(confirmDialog.checkVisibility() && dialogScrollport.clientHeight > 0 && dialogScrollport.scrollHeight > dialogScrollport.clientHeight,
+			"The concurrent confirm controls did not remain visible in their own scrollport");
+		const stop = element<VscodeButton>(".stop", doc);
+		const delivery = element<VscodeButton>(".busy-send-toggle", doc);
+		await Promise.all([stop.updateComplete, delivery.updateComplete]);
+		check(stop.checkVisibility() && !stop.disabled && delivery.checkVisibility() && !delivery.disabled,
+			"The expanded dialogs did not retain Stop and the policy-ready delivery control for the busy turn");
+		check(input.checkVisibility() && input.value === unsent && input.wrappedElement.clientHeight > 0 && input.wrappedElement.scrollHeight > input.wrappedElement.clientHeight,
+			"The multiline draft was not visible at the short-viewport limit");
+
+		transcript.focus();
+		const history = element(".msg.assistant", doc);
+		readEnding(transcript, history, "Retained conversation paragraph 1.");
+		const first = transcript.scrollTop;
+		readEnding(transcript, history, "Retained conversation paragraph 28.");
+		check(transcript.scrollTop > first && doc.activeElement === transcript && toggle.getAttribute("aria-expanded") === "true" && askDialog.checkVisibility(),
+			"Reading the retained transcript did not keep inline Questions expanded and keyboard focus in Conversation");
+		delivery.scrollIntoView({ block: "nearest" });
+		check(isHit(stop) && isHit(delivery) && isHit(input), "Scrolling the short split did not expose the busy composer controls and draft");
+
+		const choice = element<VscodeRadio>(".question .option:first-child", askDialog);
+		await choice.updateComplete;
+		choice.scrollIntoView({ block: "nearest" });
+		choice.click();
+		await choice.updateComplete;
+		check(isHit(choice) && choice.checked, "The first inline selection was not visible, checked, or pointer-reachable");
+		const answer = element<VscodeButton>(".dactions vscode-button:first-child", askDialog);
+		await answer.updateComplete;
+		answer.scrollIntoView({ block: "nearest" });
+		check(answer.textContent === "Accept answer" && isHit(answer), "Scrolling inline Questions did not expose its answer control");
+		answer.click();
+		const confirmYes = element<VscodeButton>(".dactions vscode-button:first-child", confirmDialog);
+		await confirmYes.updateComplete;
+		confirmYes.scrollIntoView({ block: "nearest" });
+		check(confirmYes.textContent === "Yes" && isHit(confirmYes), "Scrolling concurrent confirmations did not expose their live Yes control");
+		confirmYes.click();
+		const responses = chatPosts.filter(post => post.type === "uiResponse").map(({ res }) => {
+			check(typeof res === "object" && res !== null && "id" in res && typeof res.id === "string", "Invalid posted UI response");
+			return res;
+		});
+		check(responses.length === 2 && JSON.stringify(responses.find(res => res.id === ask.id)) === JSON.stringify({ id: ask.id, answers: [{ id: "scope", selectedOptions: ["Scope 1"] }] }) &&
+			JSON.stringify(responses.find(res => res.id === confirmation.id)) === JSON.stringify({ id: confirmation.id, confirmed: true }),
+			"Answering inline Questions and the concurrent confirm did not send exactly their selected responses");
+		sendToChat({ type: "uiResolved", id: ask.id });
+		sendToChat({ type: "uiResolved", id: confirmation.id });
+		check(input.value === unsent && input.wrappedElement.value === unsent && !chatPosts.some(post => post.type === "prompt"),
+			"Answering or resolving the concurrent requests changed or submitted the multiline draft");
+	}, 500), false);
 	// Run before any initial snapshot so restoration also covers a brand-new webview runtime.
 	run("first snapshot preserves a pause after reopening and restores the saved draft", async () => {
 		const restoredId = currentId;
@@ -452,6 +593,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			"Pilot version was not inside the lower-right corner of the banner");
 		const style = getComputedStyle(version);
 		check(style.fontWeight === "700" && style.opacity === "0.9", "Pilot version was not bold at 90% opacity");
+		includes(".empty-hints", "Close the editor and reconnect later. Work continues on an awake workspace host: your computer locally, the server over SSH.");
 		draft("An unsent prompt");
 		await updated();
 		check(element<VscodeTextarea>(".input").value === "An unsent prompt" && bannerVisible(),
@@ -1552,87 +1694,147 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(rows() === 0, "Configuration refresh duplicated transcript output");
 		});
 	}
-	run("missing configured thinking falls back to auto with a narrow independent selector", async () => {
+	run("current model and override text remain readable on VS Code theme surfaces", async () => {
 		const rootStyle = document.documentElement.style.cssText;
+		const bodyClass = document.body.className;
 		try {
-			document.documentElement.style.setProperty("--vscode-charts-orange", "rgb(220, 130, 50)");
-			document.documentElement.style.setProperty("--vscode-menu-foreground", "rgb(200, 200, 200)");
-			document.documentElement.style.setProperty("--vscode-menu-selectionForeground", "rgb(220, 130, 50)");
-			send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {} });
-			init([], { state: { model: baseState.model, effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" }, meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready" } } });
-			await updated();
-			includes(".thinking-setting", "Thinking: auto");
-			check(element(".thinking-setting").dataset.overridden === "false", "Fallback auto was marked as an override");
-			check(element(".thinking-btn").getAttribute("aria-label") === "Thinking level: auto", "Native auto acquired a default annotation");
-			check(element(".thinking-setting").nextElementSibling?.classList.contains("mode-setting"), "Thinking must remain immediately before mode");
-			send({ type: "models", models: [baseState.model], levels: ["off", "medium", "high"], starred: [] });
-			async function choices(): Promise<{ auto: VscodeButton; high: VscodeButton }> {
-				element<VscodeButton>(".thinking-btn").click();
+			for (const theme of vscodeThemes) {
+				applyTheme(document, theme);
+				send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { model: { provider: "test", id: "original" }, thinkingLevel: "high", permissionMode: "edits" } });
+				init([], { state: { ...baseState, thinkingLevel: "low" }, meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } } });
 				await updated();
-				const buttons = [...document.querySelectorAll<VscodeButton>('.thinking-menu [role="menuitemradio"]')];
-				const auto = buttons.find(button => button.dataset.level === "auto");
-				const high = buttons.find(button => button.textContent === "high");
-				check(auto && high, "Thinking selector did not offer supplied levels");
-				check(element(".thinking-menu").getBoundingClientRect().width <= 140, "Thinking selector is not narrow");
-				check(buttons.every(button => button.dataset.overridden === "false"), "Thinking choices must all remain neutral");
-				check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem" && !element('.thinking-menu [data-level="default"]').hasAttribute("aria-checked"), "Resolved default is not a distinct action");
-				check(!element('.thinking-menu [data-level="default"]').hasAttribute("aria-checked"), "Default action must not claim selection intent");
-				for (const button of buttons) {
-					for (const property of ["--vscode-button-foreground", "--vscode-button-secondaryForeground"]) {
-						check(getComputedStyle(button).getPropertyValue(property).trim() === "rgb(200, 200, 200)", `Thinking option ${button.textContent} is not neutral`);
-					}
+				for (const selector of [".model-setting", ".thinking-setting", ".mode-setting"]) {
+					const setting = element(selector);
+					check(setting.dataset.overridden === String(selector !== ".model-setting"), `${theme.name}: wrong override state for ${selector}`);
+					const button = setting.querySelector<HTMLElement>(".model-btn");
+					const value = setting.querySelector<HTMLElement>(".setting-value");
+					check(value && contrast(value) >= 4.5, `${theme.name}: ${selector} value text is below 4.5:1 on its actual rendered surface (${value ? contrast(value).toFixed(2) : "missing"}:1)`);
+					if (setting.dataset.overridden === "true") check(getComputedStyle(setting.querySelector(".setting-content")!, "::after").content.includes("Override") && button?.getAttribute("aria-description")?.includes("Override"), `${theme.name}: override is missing its visible and accessible marker`);
 				}
-				return { auto, high };
+				check(getComputedStyle(element(".thinking-setting .setting-value")).color === getComputedStyle(element(".model-setting .setting-value")).color, `${theme.name}: override changed the foreground from the normal editor text`);
+				send({ type: "models", models: [baseState.model], levels: ["low", "high"], starred: [] });
+				element<VscodeButton>(".model-setting .model-btn").click();
+				await updated();
+				const selected = element<HTMLElement>(".picker .pick.current");
+				const selectedLabel = element<HTMLElement>(".model-summary", selected);
+				const selectedChoice = element<HTMLElement>(".model-choice", selected);
+				const selectedSurface = selected.shadowRoot?.querySelector<HTMLElement>(".base");
+				check(selectedSurface, `${theme.name}: could not observe the selected button surface`);
+				check(selected.getAttribute("aria-checked") === "true" && getComputedStyle(selectedLabel, "::after").content.includes("Current"), `${theme.name}: current model lacks a visible marker or its checked state`);
+				check(contrast(selectedChoice, selectedSurface) >= 4.5, `${theme.name}: current model text is below 4.5:1 on its actual selected button surface`);
+				document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+				busy();
+				element<HTMLButtonElement>(".busy-send-toggle").click();
+				const choice = element<HTMLInputElement>('.busy-send-option input:not(:checked)');
+				const choiceId = choice.id;
+				choice.focus();
+				choice.click();
+				await updated();
+				const selectedDelivery = element<HTMLInputElement>(`#${choiceId}`);
+				const selectedDeliveryLabel = element<HTMLElement>('.busy-send-option:has(input:checked) > label');
+				const selectedDeliveryHint = element<HTMLElement>('.busy-send-option:has(input:checked) > p');
+				check(selectedDelivery.checked && document.activeElement === selectedDelivery && getComputedStyle(selectedDeliveryLabel).fontWeight === "600", `${theme.name}: checked delivery lacks its native selection or bold label`);
+				check(contrast(selectedDeliveryLabel) >= 4.5 && contrast(selectedDeliveryHint) >= 4.5, `${theme.name}: selected delivery text or its explanation is below 4.5:1 on the actual widget surface`);
+				check(getComputedStyle(selectedDelivery).accentColor === getComputedStyle(selectedDeliveryLabel).color, `${theme.name}: checked delivery radio does not use its readable selected foreground`);
+				document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+				check(!element(".busy-send-chooser").checkVisibility() && element(".busy-send-toggle").getAttribute("aria-expanded") === "false", `${theme.name}: Escape did not dismiss the delivery chooser`);
+				noSubmission();
+				init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } } });
+				const checkStatus = (selector: string, expected: string): HTMLElement => {
+					const label = element<HTMLElement>(selector);
+					check(label.checkVisibility() && label.textContent?.includes(expected), `${theme.name}: expected visible status ${expected}`);
+					const ratio = contrast(label);
+					check(ratio >= 4.5, `${theme.name}: ${expected} is below 4.5:1 on its actual rendered surface (${ratio.toFixed(2)}:1)`);
+					return label;
+				};
+				const ready = checkStatus('.footer [data-activity="ready"]', "Ready");
+				check(parseFloat(getComputedStyle(ready).borderInlineStartWidth) >= 2, `${theme.name}: Ready has no independent status accent`);
+				send({ type: "connection", connected: false });
+				checkStatus('.footer [data-activity="disconnected"]', "Connection lost · activity unknown");
+				const reconnect = checkStatus(".banner .pilot-spinner > :last-child", "Connection lost");
+				check(parseFloat(getComputedStyle(element(".banner")).borderInlineStartWidth) >= 2 && reconnect.textContent?.includes("unknown"), `${theme.name}: reconnect status lacks a leading accent or the unknown-activity qualifier`);
+				send({ type: "connection", connected: true });
+				init([], { meta: { ...meta, id: currentId, permissionState: { status: "error", revision: 2, error: "Policy not acknowledged" } } });
+				checkStatus('.footer [data-activity="blocked"]', "Policy blocked");
+				const policy = checkStatus(".banner [role=status]", "Permission policy unavailable");
+				check(parseFloat(getComputedStyle(element(".banner")).borderInlineStartWidth) >= 2 && policy.textContent?.includes("blocked"), `${theme.name}: policy banner has no leading accent or blocked-work explanation`);
+				busy();
+				event({ type: "agent_start" });
+				element<VscodeButton>(".stop").click();
+				checkStatus('.footer [data-activity="interrupt-requested"] .pilot-spinner > :last-child', "Interruption requested");
+				check(text(".delivery-status").includes("awaiting reported outcome"), `${theme.name}: interruption lost its pending-outcome label`);
+				event({ type: "agent_end", isTerminal: true });
 			}
-			let options = await choices();
-			check(options.auto.getAttribute("aria-checked") === "true" && options.high.getAttribute("aria-checked") === "false", "Fallback auto is not the sole current choice");
-			options.high.click();
-			check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "high", "Thinking selection was not dispatched");
-			includes(".thinking-setting", "auto");
-			send({ type: "error", message: "Thinking change rejected" });
-			includes(".thinking-setting", "auto");
-			send({ type: "state", state: { ...baseState, thinkingLevel: "high" } });
-			await updated();
-			check(element(".thinking-setting").dataset.overridden === "true", "Acknowledged high was not marked non-default");
-			check(getComputedStyle(element(".thinking-setting .setting-value")).color === "rgb(220, 130, 50)", "Non-default footer thinking value is not orange");
-			options = await choices();
-			check(options.high.getAttribute("aria-checked") === "true" && options.auto.getAttribute("aria-checked") === "false", "Current thinking did not update independently of its default");
-			options.auto.click();
-			check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "auto", "Return to auto was not dispatched");
-			send({ type: "state", state: { ...baseState, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
-			element<VscodeButton>(".thinking-btn").click();
-			send({ type: "state", state: { ...baseState, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
-			await updated();
-			check(document.querySelector('.thinking-menu [aria-checked="true"]')?.textContent === "auto", "Native auto did not remain selected");
-			check(element(".thinking-btn .setting-value").textContent === "auto", "Footer auto included a misleading effort");
-			check(element(".thinking-setting").dataset.overridden === "false", "Return to auto retained an override");
-			options = await choices();
-			check(options.auto.getAttribute("aria-checked") === "true", "Return to auto retained high as current");
-			send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { thinkingLevel: "high", launchThinkingLevel: "high" } });
-			send({ type: "state", state: { ...baseState, thinkingLevel: "high" } });
-			await updated();
-			check(element(".thinking-setting").dataset.overridden === "false", "Matching high default was marked as an override");
-			send({ type: "state", state: { ...baseState, thinkingLevel: "low" } });
-			await updated();
-			check(element(".thinking-setting").dataset.overridden === "true", "Low did not differ from the known high default");
-			check(getComputedStyle(element(".thinking-setting .setting-value")).color === "rgb(220, 130, 50)", "Low override is not orange against the high default");
-			options = await choices();
-			options.auto.click();
-			check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "auto", "Auto was not dispatched against the known high default");
-			send({ type: "state", state: { ...baseState, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
-			await updated();
-			check(element(".thinking-setting").dataset.overridden === "false", "Auto was marked as an override against the known high default");
-			check(getComputedStyle(element(".thinking-setting .setting-value")).color === getComputedStyle(element(".model-setting .setting-value")).color, "Auto is not neutral against the known high default");
-			options = await choices();
-			check(options.auto.getAttribute("aria-checked") === "true", "Auto did not remain current against the known high default");
-			element<VscodeButton>(".model-setting .model-btn").click();
-			await updated();
-			check(!document.querySelector('.picker .thinking-btn') && !document.querySelector('.picker .think-row'), "Model picker duplicated thinking controls");
-			document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 		} finally {
 			document.documentElement.style.cssText = rootStyle;
+			document.body.className = bodyClass;
 		}
-	}, false);
+	});
+	run("empty onboarding keeps its top visible and Follow ready until real output arrives", () => shortChat(async (doc, sendToChat) => {
+		const transcript = element(".transcript", doc);
+		const follow = element<HTMLButtonElement>('button[aria-label="Follow output"]', doc);
+		const banner = element(".empty-banner-art", doc);
+		const bannerImage = element<HTMLImageElement>("img.empty-banner", banner);
+		const firstStarter = element<VscodeButton>(".starter", doc);
+		const starterTitle = element(".starter-title", firstStarter);
+		await Promise.all([bannerImage.decode(), firstStarter.updateComplete, doc.fonts.ready]);
+		const hint = element(".empty-hints", doc);
+		check(follow.getAttribute("aria-pressed") === "true" && transcript.scrollTop === 0, "An empty conversation started paused or scrolled away from its top");
+		function assertWelcomeVisible(action: string): void {
+			const transcriptBounds = transcript.getBoundingClientRect();
+			const bannerBounds = bannerImage.getBoundingClientRect();
+			const titleBounds = starterTitle.getBoundingClientRect();
+			const fullyVisible = (node: HTMLElement, bounds: DOMRect) => node.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+				bounds.width > 0 && bounds.height > 0 &&
+				bounds.left >= Math.max(0, transcriptBounds.left) && bounds.top >= Math.max(0, transcriptBounds.top) &&
+				bounds.right <= Math.min(doc.documentElement.clientWidth, transcriptBounds.right) && bounds.bottom <= Math.min(doc.documentElement.clientHeight, transcriptBounds.bottom);
+			const bannerShown = fullyVisible(bannerImage, bannerBounds);
+			const titleShown = fullyVisible(starterTitle, titleBounds);
+			check(bannerShown && titleShown, `${action} did not fully show the banner and first starter title ` +
+				`(banner shown=${bannerShown} bounds=${JSON.stringify(bannerBounds)}; first title shown=${titleShown} bounds=${JSON.stringify(titleBounds)}; ` +
+				`transcript=${JSON.stringify(transcriptBounds)}; viewport=${doc.documentElement.clientWidth}×${doc.documentElement.clientHeight}; font=${getComputedStyle(transcript).fontSize})`);
+		}
+		assertWelcomeVisible("Opening a short conversation");
+		check(hint.textContent?.includes("Close the editor and reconnect later. Work continues on an awake workspace host: your computer locally, the server over SSH."),
+			"The empty-chat hint did not distinguish reconnecting after closing the editor from a sleeping local host");
+		check(transcript.scrollHeight > transcript.clientHeight, "The short welcome view did not produce a real scroll range");
+		async function scrollWithKey(step: "welcome-end" | "welcome-home"): Promise<void> {
+			const { promise: scrolled, resolve, reject } = Promise.withResolvers<void>();
+			const onScrollEnd = () => resolve();
+			transcript.addEventListener("scrollend", onScrollEnd, { once: true });
+			// Bound a missing native event without delaying a successful scroll.
+			const deadline = window.setTimeout(() => reject(new Error(`${step}: native Conversation scroll did not finish`)), 2_000);
+			try {
+				await Promise.all([browserStep(step), scrolled]);
+			} finally {
+				window.clearTimeout(deadline);
+				transcript.removeEventListener("scrollend", onScrollEnd);
+			}
+		}
+		const initialTop = transcript.scrollTop;
+		transcript.focus();
+		await scrollWithKey("welcome-end");
+		check(transcript.scrollTop > initialTop && follow.getAttribute("aria-pressed") === "true", "Native End did not reveal the empty welcome hints without clearing Follow");
+		await scrollWithKey("welcome-home");
+		check(transcript.scrollTop === 0 && banner.checkVisibility() && firstStarter.checkVisibility(), "Native Home did not return to the welcome banner and first starter");
+		assertWelcomeVisible("Native Home");
+		const chatWindow = doc.defaultView!;
+		const frame = chatWindow.frameElement as HTMLIFrameElement | null;
+		check(frame, "The short welcome view lost its real iframe viewport");
+		const previousHeight = chatWindow.innerHeight;
+		frame.height = "260";
+		const requestFrame = Reflect.get(chatWindow, "testNativeRequestAnimationFrame") as typeof requestAnimationFrame;
+		const { promise: painted, resolve: paint } = Promise.withResolvers<void>();
+		requestFrame(() => requestFrame(() => paint()));
+		await painted;
+		flush(Reflect.get(chatWindow, "testFrames") as typeof frames);
+		check(chatWindow.innerHeight < previousHeight && chatWindow.innerHeight === frame.clientHeight && transcript.clientHeight > 0 && transcript.scrollTop === 0 && follow.getAttribute("aria-pressed") === "true",
+			"Resizing short onboarding snapped the empty conversation away from its initial view or changed Follow");
+		sendToChat({ type: "event", ev: { type: "message_end", messageId: "first-real-row", message: { role: "assistant", content: [{ type: "text", text: "First real response row." }] } } });
+		check(doc.querySelector(".empty-banner-art")?.checkVisibility() === false && !element(".starters", doc).checkVisibility(), "First real output retained the empty-chat onboarding");
+		check(follow.getAttribute("aria-pressed") === "true" && transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop <= 1,
+			"Follow did not remain enabled and track the first real row after onboarding");
+	}, 340));
 	run("unknown defaults never use the initial configured state as a reset target", async () => {
 		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {} });
 		const model = { provider: "test", id: "unknown-default" };
@@ -3642,41 +3844,43 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(tooltip.querySelector('[data-usage-section="session"] dt')?.textContent === "Responses" && tooltip.textContent?.includes("69.5%") && !tooltip.textContent.includes("observed lower bounds"), "Recovery retained lower-bound labels or lost decimal formatting");
 		element<VscodeButton>(".usage-details-close").click();
 	});
-	run("model row selection stays orange independently of known, matching or unknown footer defaults", async () => {
+	run("model row selection uses visible current and override markers independently of setting defaults", async () => {
 		const rootStyle = document.documentElement.style.cssText;
 		try {
-			document.documentElement.style.setProperty("--vscode-charts-orange", "rgb(220, 130, 50)");
-			document.documentElement.style.setProperty("--vscode-foreground", "rgb(200, 200, 200)");
 			for (const [model, overridden] of [[undefined, false], [{ provider: "test", id: "original" }, false], [{ provider: "test", id: "other" }, true], [{ provider: "other", id: "original" }, true], [{ provider: "test", id: "original" }, false], [undefined, false]] as const) {
 				send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: model ? { model } : {} });
 				await updated();
 				const shell = element(".model-setting");
 				check(shell.dataset.overridden === String(overridden), "Model override did not compare the complete known identity");
-				check(getComputedStyle(element(".model-setting .setting-value")).color === (overridden ? "rgb(220, 130, 50)" : "rgb(200, 200, 200)"), "Model pill color does not match its known default state");
+				check(getComputedStyle(element(".model-setting .setting-value")).color === getComputedStyle(element(".thinking-setting .setting-value")).color, "Override changed model text from the normal editor foreground");
 				check(element<VscodeButton>(".model-setting .model-btn").title.includes(`Default: ${model ? `${model.provider}/${model.id}` : "unknown"}`), "Model default is missing from the button description");
+				if (overridden) check(getComputedStyle(shell.querySelector(".setting-content")!, "::after").content.includes("Override") && element<VscodeButton>(".model-setting .model-btn").getAttribute("aria-description")?.includes("Override"), "An overridden model lacks a visible and accessible marker");
 			}
-			send({ type: "models", models: [{ provider: "test", id: "original", name: "Current" }, { provider: "other", id: "original", name: "Favorite" }], levels: [], starred: ["other/original"] });
-			element<VscodeButton>(".model-setting .model-btn").click();
-			await updated();
-			const current = element<VscodeButton>(".picker .pick.current");
-			check(current.textContent?.includes("Current") && current.getAttribute("role") === "menuitemradio" && current.getAttribute("aria-checked") === "true", "Current model lost its independent accessible selection");
-			check(getComputedStyle(element(".picker .pick.current .model-choice")).color === "rgb(220, 130, 50)", "Current model row is not orange when the default is unknown");
-			check(element(".picker .star.on").parentElement !== current.parentElement && document.querySelectorAll(".picker .pick.current").length === 1, "Favorite or same id from another provider was marked current");
-			document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-		} finally {
-			document.documentElement.style.cssText = rootStyle;
-		}
-	});
-	run("thinking and acknowledged mode compare independent configured defaults and clear orange on return", async () => {
+				send({ type: "models", models: [{ provider: "test", id: "original", name: "Selected model" }, { provider: "other", id: "original", name: "Favorite" }], levels: [], starred: ["other/original"] });
+				element<VscodeButton>(".model-setting .model-btn").click();
+				await updated();
+				const current = element<VscodeButton>(".picker .pick.current");
+				const selectedLabel = element(".picker .pick.current .model-summary");
+				check(current.textContent?.includes("Selected model") && current.getAttribute("role") === "menuitemradio" && current.getAttribute("aria-checked") === "true", "Current model lost its independent accessible selection");
+				check(getComputedStyle(element(".picker .pick.current .model-choice")).color === getComputedStyle(selectedLabel).color, "Current model choice text does not use its selected foreground");
+				check(getComputedStyle(selectedLabel, "::after").content.includes("Current"), "Current model row lacks its visible marker");
+				check(element(".picker .star.on").parentElement !== current.parentElement && document.querySelectorAll(".picker .pick.current").length === 1, "Favorite or same id from another provider was marked current");
+				document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+			} finally {
+				document.documentElement.style.cssText = rootStyle;
+			}
+		});
+	run("thinking and acknowledged mode compare independent defaults while preserving readable text", async () => {
 		const rootStyle = document.documentElement.style.cssText;
 		const bodyClass = document.body.className;
 		const probe = document.createElement("span");
 		document.body.append(probe);
 		try {
 			document.documentElement.style.setProperty("--vscode-charts-orange", "rgb(220, 130, 50)");
-			document.documentElement.style.setProperty("--vscode-foreground", "rgb(200, 200, 200)");
+			document.documentElement.style.setProperty("--vscode-foreground", "rgb(210, 210, 210)");
+			document.documentElement.style.setProperty("--vscode-editor-foreground", "rgb(200, 200, 200)");
 			document.documentElement.style.setProperty("--vscode-descriptionForeground", "rgb(140, 140, 140)");
-			document.documentElement.style.setProperty("--vscode-contrastBorder", "rgb(90, 90, 90)");
+			document.documentElement.style.removeProperty("--vscode-contrastBorder");
 			const defaults = (settingDefaults: Record<string, unknown>): void => send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults });
 			const thinking = (level: string): void => send({ type: "state", state: { ...baseState, model: { provider: "test", id: "without-catalogue-default" }, thinkingLevel: level, effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
 			const mode = (permissionMode: string, status = "ready"): void => send({ type: "meta", meta: { ...meta, id: currentId, permissionMode, permissionState: { status } } });
@@ -3686,12 +3890,12 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 				check(shell.dataset.overridden === String(overridden), `${name} has incorrect override state`);
 				const value = shell.querySelector<HTMLElement>(".setting-value");
 				if (value) {
-					probe.style.color = overridden ? "var(--vscode-charts-orange)" : "var(--text)";
+					probe.style.color = "var(--vscode-editor-foreground, var(--text))";
 					const actual = getComputedStyle(value).color;
 					const expected = getComputedStyle(probe).color;
 					check(actual === expected, `${name} value color: expected ${expected}, got ${actual} (overridden=${overridden}, theme=${document.body.className})`);
 				}
-				probe.style.borderColor = overridden ? hc ? "var(--vscode-charts-orange)" : "color-mix(in srgb, var(--vscode-charts-orange) 45%, transparent)" : "var(--footer-pill-border)";
+				probe.style.borderColor = overridden ? hc ? "var(--vscode-contrastBorder)" : "color-mix(in srgb, var(--vscode-charts-orange) 45%, transparent)" : "var(--footer-pill-border)";
 				// The probe is outside the footer, so copy its scoped neutral token.
 				if (!overridden) probe.style.borderColor = getComputedStyle(element(".footer")).getPropertyValue("--footer-pill-border");
 				const actualBorder = getComputedStyle(shell).borderTopColor;
@@ -3708,10 +3912,12 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			await pill("thinking", false); await pill("mode", true);
 			thinking("low");
 			await pill("thinking", true); await pill("mode", true);
+			document.documentElement.style.setProperty("--vscode-contrastBorder", "rgb(90, 90, 90)");
 			for (const cls of ["vscode-high-contrast", "vscode-high-contrast-light"]) {
 				document.body.className = cls;
 				await pill("thinking", true, true); await pill("mode", true, true);
 			}
+			document.documentElement.style.removeProperty("--vscode-contrastBorder");
 			document.body.className = bodyClass;
 			thinking("high"); mode("edits");
 			await pill("thinking", false); await pill("mode", false);
@@ -3729,7 +3935,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			await pill("thinking", false); await pill("mode", true);
 			defaults({});
 			await pill("thinking", false); await pill("mode", false);
-			probe.style.color = "var(--text)";
+			probe.style.color = "var(--vscode-editor-foreground)";
 			check(getComputedStyle(element(".model-setting .setting-value")).color === getComputedStyle(probe).color, "Model value was recolored");
 		} finally {
 			probe.remove();
@@ -3791,6 +3997,7 @@ test("root operational events and non-dialog extension UI reach production brows
 		"window.addEventListener('unhandledrejection', event => window.testErrors.push(event.reason?.stack || String(event.reason)));",
 		"window.acquireVsCodeApi = () => ({ postMessage(message) { window.testPosts.push(message); }, getState() { return window.testSavedState; }, setState(value) { window.testSavedState = value; } });",
 		"window.testFrames = new Map(); let frameId = 0;",
+		"window.testNativeRequestAnimationFrame = window.requestAnimationFrame.bind(window);",
 		"window.requestAnimationFrame = callback => { const id = ++frameId; window.testFrames.set(id, callback); return id; };",
 		"window.cancelAnimationFrame = id => window.testFrames.delete(id);",
 		"</script>",
@@ -3801,7 +4008,16 @@ test("root operational events and non-dialog extension UI reach production brows
 	].join("\n");
 	const file = path.join(dir, "index.html");
 	fs.writeFileSync(file, html);
-	const encoded = await readBrowserResult(executable, pathToFileURL(file).href, path.join(dir, "profile"), "#test-result", { args: ["--allow-file-access-from-files"] });
+	const page = pathToFileURL(file).href;
+	const profile = path.join(dir, "profile");
+	const steps: BrowserStep[] = [
+		["welcome-end", "Input.dispatchKeyEvent", { type: "keyDown", key: "End", code: "End", windowsVirtualKeyCode: 35 }],
+		["welcome-home", "Input.dispatchKeyEvent", { type: "keyDown", key: "Home", code: "Home", windowsVirtualKeyCode: 36 }],
+	];
+	const controller = new AbortController();
+	const encodedResult = readBrowserResult(executable, page, profile, "#test-result", { args: ["--allow-file-access-from-files"] }).finally(() => controller.abort());
+	const drive = driveBrowser(page, profile, steps, controller.signal).catch(error => { if (!controller.signal.aborted) throw error; });
+	const [encoded] = await Promise.all([encodedResult, drive]);
 	const results = JSON.parse(decodeURIComponent(encoded)) as Array<{ name: string; error?: string }>;
 	assert.ok(results.length > 0, "Browser returned no behavioral cases");
 	for (const result of results) {

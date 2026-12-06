@@ -6,12 +6,23 @@ import { supportedLinkKind } from "../../../shared/link-kind";
 import { OrderedDiagnostics, sameReceived as sameValue, type DiagnosticHistory } from "../../../shared/tool-result";
 import { projectServerTool, readableFields } from "../../../shared/transcript-presentation";
 import { hasAnsi, renderAnsi } from "../../ansi";
-import { cardIcon, copyButton, escapeHtml, h, rec, str } from "../../dom";
-import type { VscodeButton } from "../../controls";
+import { cardIcon, copyButton, escapeHtml, h, icon, rec, str } from "../../dom";
 import { highlight, languageFor } from "../../highlight";
 import { linkify, wrapTextLinks } from "../../links";
+import { showImagePreview, zoomImage } from "../image-preview";
 import { receivedDataText, updateOwnedText } from "./received-text";
 import { renderThinkingSummary } from "./thinking-summary";
+
+function remoteImageConsent(src: string, alt: string, label?: HTMLElement): HTMLButtonElement {
+	const load = document.createElement("button");
+	load.type = "button";
+	load.className = "md-img-load";
+	load.dataset.src = src;
+	load.dataset.alt = alt;
+	if (label) load.append(...label.childNodes);
+	else load.textContent = `Load image from ${src}`;
+	return load;
+}
 
 const md = new Marked({ gfm: true, breaks: false });
 md.use({
@@ -30,10 +41,14 @@ md.use({
 		},
 		image(token: Tokens.Image) {
 			const href = (token.href ?? "").trim();
-			if (/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z\d+/]+={0,2}$/i.test(href)) return `<img class="md-img" src="${escapeHtml(href)}" alt="${escapeHtml(token.text)}">`;
-			// A remote image loads only when clicked: fetching it on render would let the agent send data to any server unseen.
-			if (supportedLinkKind(href) === "web") return `<vscode-button type="button" secondary class="md-img-load" data-src="${escapeHtml(href)}" data-alt="${escapeHtml(token.text)}" aria-label="Load image from the web" title="Load this image from the web">Load image ${escapeHtml(token.text ? `“${token.text}” ` : "")}from <span class="md-img-url">${escapeHtml(href)}</span></vscode-button>`;
-			if (!supportedLinkKind(href)) return escapeHtml(token.text || href);
+			// Parsing is also used by Find. Keep image URLs inert until mounting or explicit consent.
+			if (/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z\d+/]+={0,2}$/i.test(href)) return `<span class="md-image-source" data-src="${href}" data-alt="${escapeHtml(token.text)}"></span>`;
+			const kind = supportedLinkKind(href);
+			if (kind === "web") {
+				const label = token.text ? `Load image “${token.text}” from ` : "Load image from ";
+				return `<span class="md-image-source no-link" data-remote data-src="${escapeHtml(href)}" data-alt="${escapeHtml(token.text)}">${escapeHtml(label)}<span class="md-img-url">${escapeHtml(href)}</span></span>`;
+			}
+			if (!kind) return escapeHtml(token.text || href);
 			return `<a class="ext-link" role="link" tabindex="0" data-url="${escapeHtml(href)}">${escapeHtml(token.text || href)}</a>`;
 		},
 		code(token: Tokens.Code) {
@@ -67,6 +82,21 @@ export function markdownSearchText(text: string): string {
 
 export function renderMarkdownInto(el: HTMLElement, text: string): void {
 	setMarkdown(el, text);
+	for (const source of el.querySelectorAll<HTMLElement>(".md-image-source")) {
+		const src = source.dataset.src!;
+		const alt = source.dataset.alt ?? "";
+		const control = source.hasAttribute("data-remote") ? remoteImageConsent(src, alt, source) : zoomImage(src, alt, "md-img");
+		const link = source.closest("a.ext-link");
+		if (link && el.contains(link)) {
+			// Preserve linked-image navigation without nesting two interactive controls.
+			link.before(control);
+			source.remove();
+			if (!link.textContent?.trim() && !link.querySelector(".md-image-source")) {
+				link.setAttribute("aria-label", alt.trim() ? `Open link for ${alt}` : "Open image link");
+				link.append(icon("link"));
+			}
+		} else source.replaceWith(control);
+	}
 	for (const block of el.querySelectorAll<HTMLElement>(".codeblock")) {
 		const code = block.querySelector("code");
 		block.querySelector(".code-actions")?.append(copyButton(() => code?.textContent ?? "", "Copy code"));
@@ -201,10 +231,12 @@ export function updateBlockEvidence(host: HTMLElement, block: Record<string, unk
 		updateEvidence(evidence, additional);
 	}
 }
-const contentValues = new WeakMap<HTMLElement, { raw: unknown; markdown: boolean; error: boolean }>();
+type ContentMode = "text" | "markdown" | "task-history" | "sent";
+
+const contentValues = new WeakMap<HTMLElement, { raw: unknown; mode: ContentMode; error: boolean }>();
 
 /** Received blocks are data, never executable renderer code. Remote media requires consent. */
-export function renderContentInto(host: HTMLElement, content: unknown, mode: "text" | "markdown" | "task-history" = "text", error = false): void {
+export function renderContentInto(host: HTMLElement, content: unknown, mode: ContentMode = "text", error = false): void {
 	const markdown = mode === "markdown";
 	const blocks = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : content === undefined ? [] : [content];
 	blocks.forEach((raw, index) => {
@@ -224,8 +256,8 @@ export function renderContentInto(host: HTMLElement, content: unknown, mode: "te
 		}
 		if (kind === "redactedThinking" || kind === "fallback") { child.hidden = true; return; }
 		const previous = contentValues.get(child);
-		if (previous && previous.markdown === markdown && previous.error === error && sameValue(previous.raw, raw)) return;
-		contentValues.set(child, { raw, markdown, error });
+		if (previous && previous.mode === mode && previous.error === error && sameValue(previous.raw, raw)) return;
+		contentValues.set(child, { raw, mode, error });
 		if (kind === "text") {
 			const text = str(block?.text);
 			child.dataset.output = text;
@@ -254,8 +286,9 @@ export function renderContentInto(host: HTMLElement, content: unknown, mode: "te
 			const mime = str(block?.mimeType);
 			const data = str(block?.data);
 			const source = str(block?.url) || str(rec(block?.source)?.url);
-			if (data && /^image\/(?:png|jpeg|gif|webp)$/i.test(mime) && /^[a-z\d+/\s]*={0,2}$/i.test(data)) child.replaceChildren(h("img", { class: "md-img", src: `data:${mime};base64,${data}`, alt: str(block?.alt) || "Received image" }));
-			else if (supportedLinkKind(source) === "web") child.replaceChildren(h("button", { class: "md-img-load", type: "button", "data-src": source, "data-alt": str(block?.alt) || "Received image" }, `Load image from ${source}`));
+			const alt = str(block?.alt) || (mode === "sent" ? "Sent image" : "Received image");
+			if (data && /^image\/(?:png|jpeg|gif|webp)$/i.test(mime) && /^[a-z\d+/\s]*={0,2}$/i.test(data)) child.replaceChildren(zoomImage(`data:${mime};base64,${data}`, alt, "md-img"));
+			else if (supportedLinkKind(source) === "web") child.replaceChildren(remoteImageConsent(source, alt));
 			else {
 				const evidence = h("details", {}, h("summary", {}, "Image bytes unavailable or unsupported media type — raw evidence"), h("pre", { class: "out" }));
 				child.replaceChildren(evidence);
@@ -298,23 +331,19 @@ export function prepareEvidenceSearch(transcript: HTMLElement, query: string, fi
 }
 
 export function bindImageInteractions(): void {
-	// A remote markdown image loads when its placeholder is clicked.
-	document.addEventListener("click", e => {
-		const load = (e.target as HTMLElement | null)?.closest<VscodeButton>(".md-img-load");
-		const src = load?.dataset.src;
-		if (!load || !src || supportedLinkKind(src) !== "web") return;
-		e.preventDefault();
-		load.replaceWith(h("img", { class: "md-img", src, alt: load.dataset.alt ?? "" }));
-	});
-
-	// Click any chat image to view it full size.
-	document.addEventListener("click", e => {
-		const img = (e.target as HTMLElement | null)?.closest<HTMLImageElement>(".thumb, .att-image img, .md-img");
-		if (!img?.src) return;
-		e.preventDefault();
-		const overlay = h("div", { class: "lightbox", title: "Click to close" }, h("img", { src: img.src, alt: "" }));
-		overlay.addEventListener("click", () => overlay.remove());
-		document.body.append(overlay);
+	document.addEventListener("click", event => {
+		if (!(event.target instanceof Element)) return;
+		const load = event.target.closest<HTMLButtonElement>("button.md-img-load");
+		if (load) {
+			const { src, alt } = load.dataset;
+			if (!src || supportedLinkKind(src) !== "web") return;
+			const zoom = zoomImage(src, alt ?? "", "md-img");
+			load.replaceWith(zoom);
+			zoom.focus();
+			return;
+		}
+		const opener = event.target.closest<HTMLButtonElement>("button.image-zoom");
+		if (opener) showImagePreview(opener);
 	});
 }
 

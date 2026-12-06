@@ -48,10 +48,11 @@ an optional goal. Sessions can share a checkout. For separate Git checkouts, use
 On Remote-SSH, the working directory, OMP executable, configuration and session
 state are on the **remote** machine. Reopen a window connected to that host and
 use its **Sessions** view or **OMP Pilot: Open Session…**. Reconnecting does
-not move a session to the desktop or another host. Closing the editor or losing
-SSH does not itself stop the detached process. Host sleep suspends work and a
-reboot ends the process; disconnection alone tells you neither whether the turn
-finished nor whether an interruption succeeded.
+not move a session to the desktop or another host. You can close the editor
+or let your SSH client sleep: work continues while the workspace host stays
+awake. For a local session, that host is your computer. Host sleep pauses the
+work; a reboot ends the process. A lost connection alone does not tell you
+whether the turn finished or an interruption succeeded.
 
 |What you want|What to use|
 |---|---|
@@ -138,8 +139,8 @@ attachment without editing the message text. Cancelling replacement leaves
 the original and the rest of the draft unchanged. Neither replacing nor removing
 sends the draft. The **Active File** pill cannot be replaced: it uses the
 editor’s contents when you send.
-Pasted and dropped file pills also support replacement. Image previews have
-only a remove button.
+Pasted and dropped file pills also support replacement. Open an image preview
+to inspect it, or use its separate remove button to take it out of the draft.
 
 By default, `ompPilot.attachDirtyBuffers` includes labelled unsaved text and
 notebook content from the session folder in prompts. The capture is bounded to
@@ -267,6 +268,10 @@ message accepts up to 20 attachments; inline data is capped at 20 MiB per
 attachment and 40 MiB total.
 Attachments cannot go through the background task queue. Review what you attach:
 inline images and anything OMP reads may reach your provider.
+
+To inspect an image in a draft or conversation, focus its preview and press
+`Enter`. Press `Escape` to close it. A remote image does not load until you
+choose to load it from the displayed address.
 
 The microphone button or `/voice start` starts OMP's realtime voice. Use
 `/voice stop`, `/voice mute` or `/voice unmute` to control it. Voice needs a

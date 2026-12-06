@@ -19,6 +19,12 @@ const statusLabels = {
 	ready: ["Ready", "omp is ready"],
 } as const;
 
+function renderOverride(setting: HTMLElement, button: HTMLElement, overridden: boolean): void {
+	setting.dataset.overridden = String(overridden);
+	if (overridden) button.setAttribute("aria-description", "Overrides the configured default");
+	else button.removeAttribute("aria-description");
+}
+
 export function createSessionFooter({ session, usage, modelPicker, permissions, statuses, runtimeStatuses, getComposerActivity, updateBusySend, renderWarnings, renderActivity, announce, updateSendState }: {
 	session: SessionState;
 	usage: ReturnType<typeof createContextUsage>;
@@ -115,16 +121,16 @@ export function createSessionFooter({ session, usage, modelPicker, permissions, 
 		modelBtn.title = modelTitle;
 		modelBtn.setAttribute("aria-label", modelTitle);
 		modelValue.textContent = model ? model.name || model.id : "unknown";
-		modelSetting.dataset.overridden = String(modelOverridden);
+		renderOverride(modelSetting, modelBtn, modelOverridden);
 		const thinkingLevel = session.state?.thinkingLevel || "auto";
 		const defaultThinkingLevel = resolvedThinkingDefault();
 		thinkingBtn.setAttribute("aria-label", `Thinking level: ${thinkingLevel}`);
 		thinkingValue.textContent = thinkingLevel;
-		thinkingSetting.dataset.overridden = String(thinkingLevel !== "auto" && defaultThinkingLevel !== undefined && thinkingLevel !== defaultThinkingLevel);
+		renderOverride(thinkingSetting, thinkingBtn, thinkingLevel !== "auto" && defaultThinkingLevel !== undefined && thinkingLevel !== defaultThinkingLevel);
 		const modeControl = modeButton();
 		thinkingBtn.title = [`Configured: ${thinkingLevel}`, `Default: ${defaultThinkingLevel ?? "unknown"}`, session.state?.effectiveThinkingLevel ? `Effective: ${String(session.state.effectiveThinkingLevel)}` : "", session.state?.resolvedThinkingLevel ? `Resolved: ${String(session.state.resolvedThinkingLevel)}` : ""].filter(Boolean).join(" · ");
 		if (modeControl) {
-			modeSetting.dataset.overridden = String(session.settingDefaults.permissionMode !== undefined && session.meta?.permissionState?.status === "ready" && session.meta.permissionMode !== undefined && session.meta.permissionMode !== session.settingDefaults.permissionMode);
+			renderOverride(modeSetting, modeControl, session.settingDefaults.permissionMode !== undefined && session.meta?.permissionState?.status === "ready" && session.meta.permissionMode !== undefined && session.meta.permissionMode !== session.settingDefaults.permissionMode);
 			if (modeControl.parentElement !== modeSetting) modeSetting.append(modeControl);
 			if (!modeSetting.parentElement) footerSettings.append(modeSetting);
 		} else modeSetting.remove();

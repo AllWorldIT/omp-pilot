@@ -102,7 +102,9 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		() => input.focus(),
 		(file, button) => reselect({ kind: "attachment", file }, button),
 	);
-	const inputBox = h("div", { class: "input-box" }, h("div", { class: "draft-context-pills" }, tray.el, mentionChips), input, h("div", { class: "input-actions" }, attachBtn, voiceBtn, h("span", { class: "spacer" }), deliveryChooser.hint, stopBtn, sendBtn, deliveryChooser.toggle));
+	const inputBox = h("div", { class: "input-box", onkeydown: event => {
+		if (event.target === attachBtn || event.target === deliveryChooser.toggle) consumeButtonActivation(event);
+	} }, h("div", { class: "draft-context-pills" }, tray.el, mentionChips), input, h("div", { class: "input-actions" }, attachBtn, voiceBtn, h("span", { class: "spacer" }), deliveryChooser.hint, stopBtn, sendBtn, deliveryChooser.toggle));
 	const attachmentReadStatus = h("div", { class: "attachment-read-status hidden", role: "status", "aria-live": "polite" }, "Reading attachments… Send or queue again when they are ready.");
 
 	let composerContext: ComposerContext | undefined;
@@ -422,10 +424,10 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			if (e.key === "Enter" && (e.altKey || ((e.metaKey || e.ctrlKey) && e.shiftKey)) && !e.isComposing) {
 				// Alt+Enter / Cmd+Shift+Enter: queue instead of sending now.
 				e.preventDefault();
-				queueComposer();
+				if (!e.repeat) queueComposer();
 			} else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
 				e.preventDefault();
-				send();
+				if (!e.repeat) send();
 			} else if (e.key === "Escape" && !e.repeat && (session.agentBusy || session.state?.isStreaming)) {
 				e.preventDefault();
 				requestInterruption();
@@ -477,7 +479,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 				input.wrappedElement?.setSelectionRange(caret, caret);
 			});
 		}
-		attachBtn.addEventListener("click", completion.openContext);
+		attachBtn.addEventListener("click", () => completion.openContext(attachBtn));
 		sendBtn.addEventListener("click", () => send());
 		stopBtn.addEventListener("click", requestInterruption);
 		document.addEventListener("keydown", e => {

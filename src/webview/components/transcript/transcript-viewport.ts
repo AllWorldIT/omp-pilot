@@ -37,7 +37,7 @@ export function createTranscriptViewport(bannerUrl: string, version: string | un
 		banner,
 		h("div", { class: "empty-title" }, "What should omp do?"),
 		starters,
-		h("div", { class: "empty-hints" }, "Runs in the background on this machine — close the laptop, come back later.", h("br"), "/ commands · @ files & context (@selection @file @problems @git @terminal) · ! shell · paste images & files"),
+		h("div", { class: "empty-hints" }, "Close the editor and reconnect later. Work continues on an awake workspace host: your computer locally, the server over SSH.", h("br"), "/ commands · @ files & context (@selection @file @problems @git @terminal) · ! shell · paste images & files"),
 	);
 	const transcriptHeading = h("h2", { class: "sr-only transcript-heading" }, "Conversation");
 	const activityItems = h("div", { class: "compaction-progress" });
@@ -82,7 +82,7 @@ export function createTranscriptViewport(bannerUrl: string, version: string | un
 			if (delta) onScroll(delta);
 		});
 		transcript.addEventListener("keydown", event => {
-			if (event.target === transcript && !event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "Home" || event.key === "End")) {
+			if (navigationReady && rows.size > 0 && event.target === transcript && !event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "Home" || event.key === "End")) {
 				event.preventDefault();
 				jump(event.key === "Home" ? "start" : "latest");
 			} else rows.onKey(event);
@@ -189,7 +189,11 @@ export function createTranscriptViewport(bannerUrl: string, version: string | un
 	}
 
 	function updateEmpty(): void {
-		emptyState.classList.toggle("hidden", rows.size > 0);
+		if (rows.size > 0) emptyState.classList.add("hidden");
+		else if (emptyState.classList.contains("hidden")) {
+			emptyState.classList.remove("hidden");
+			transcript.scrollTop = 0;
+		}
 		if (!emptyState.isConnected) transcript.prepend(emptyState);
 		updateJumpButtons();
 	}
@@ -204,6 +208,7 @@ export function createTranscriptViewport(bannerUrl: string, version: string | un
 		rows.clear();
 		pendingCompactions.clear();
 		transcript.replaceChildren(transcriptHeading, emptyState, start, end);
+		transcript.scrollTop = 0;
 	}
 
 	return { el: transcript, rows, followButton, setStartersHidden: (hidden: boolean) => {

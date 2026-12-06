@@ -67,7 +67,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 
 	// Layout can clamp the scroll offset even when the extent returns to its
 	// previous value before scroll fires. Only reader input may pause Follow.
-	const noteScrollIntent = () => { scrollIntentUntil = performance.now() + 150; };
+	const noteScrollIntent = () => { if (visibleRows) scrollIntentUntil = performance.now() + 150; };
 	host.addEventListener("wheel", noteScrollIntent, { passive: true });
 	// Focusing a row can scroll it into view without a keydown in the transcript.
 	host.addEventListener("focusin", event => {
@@ -318,7 +318,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 	function refresh(target?: Row): void {
 		const promoted = applyPromotions();
 		rebuild();
-		const followTail = !target && following();
+		const followTail = !target && visibleRows > 0 && following();
 		const height = host.clientHeight;
 		const max = Math.max(0, index.totalHeight - height);
 		const top = target ? index.offsetAt(target.index) : followTail ? max : anchor ? index.offsetAt(anchor.row.index) + anchor.offset : base + host.scrollTop - origin();
@@ -376,12 +376,14 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 			}
 			next = node;
 		}
-		const anchoredElement = anchor?.row.element;
 		if (followTail) host.scrollTop = host.scrollHeight;
-		else if (!target && anchor && anchoredElement && !anchoredElement.classList.contains("transcript-pinned")) {
-			const viewportTop = host.getBoundingClientRect().top + host.clientTop;
-			host.scrollTop += rowBounds(anchoredElement).top - viewportTop + anchor.offset;
-		} else host.scrollTop = geometry.top + origin() + (base === 0 ? Math.min(0, top) : 0);
+		else if (visibleRows > 0) {
+			const anchoredElement = anchor?.row.element;
+			if (!target && anchor && anchoredElement && !anchoredElement.classList.contains("transcript-pinned")) {
+				const viewportTop = host.getBoundingClientRect().top + host.clientTop;
+				host.scrollTop += rowBounds(anchoredElement).top - viewportTop + anchor.offset;
+			} else host.scrollTop = geometry.top + origin() + (base === 0 ? Math.min(0, top) : 0);
+		}
 		appliedTop = host.scrollTop;
 		const limit = host.scrollHeight - host.clientHeight;
 		extentChanged = limit !== appliedLimit;
@@ -391,6 +393,8 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 	}
 
 	function onScroll(): number {
+		// Reading onboarding content is native scrolling, not pausing Follow.
+		if (!visibleRows) return 0;
 		const top = host.scrollTop;
 		const delta = top - appliedTop;
 		if (Math.abs(delta) < 1) return 0;

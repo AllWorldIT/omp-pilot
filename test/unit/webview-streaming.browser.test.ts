@@ -3,19 +3,24 @@
 
 // Requires Chromium: TEST_FILTER=webview-streaming.browser npm run test:unit (override with CHROMIUM_BIN).
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import * as fs from "node:fs";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type * as Esbuild from "esbuild";
-import { readBrowserResult } from "../browser-result";
+import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 import { rpcFrameNames } from "./event-output-cases";
 import { representativeTranscriptFixture, type TranscriptPresentationFixture } from "../fixtures/transcript-presentation";
 import type { ReadEvidenceSettings, ToolEvidenceSettings } from "../../src/shared/webview";
 
 import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
+
+const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf1sAAAAASUVORK5CYII=";
+
 function chromium(): string {
 	if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
 	const names = process.platform === "win32" ? ["chrome.exe", "chromium.exe"] : ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"];
@@ -31,7 +36,7 @@ function chromium(): string {
 	return executable;
 }
 
-async function browserAssertions(invalidNestedTypes: readonly string[]): Promise<void> {
+async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng: string, remoteImageUrl: string): Promise<void> {
 	type Data = Record<string, unknown>;
 	const results: { name: string; error?: string }[] = [];
 	const frames = Reflect.get(window, "testFrames") as Map<number, FrameRequestCallback>;
@@ -82,9 +87,9 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		}
 		throw new Error('Find did not settle');
 	}
-	function event(ev: Data): void {
+	function event(ev: Data, drain = true): void {
 		window.dispatchEvent(new MessageEvent("message", { data: { type: "event", ev } }));
-		flush();
+		if (drain) flush();
 	}
 	function configureEvidence(toolEvidence?: ToolEvidenceSettings, readEvidence?: ReadEvidenceSettings): void {
 		window.dispatchEvent(new MessageEvent("message", { data: { type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {}, toolEvidence, readEvidence } }));
@@ -167,7 +172,6 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 	});
 
 	const large = `BEGIN ${"all received bytes ".repeat(9_000)} END`;
-	const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf1sAAAAASUVORK5CYII=";
 	// Valid PNG bytes, with trailing data beyond the old output thresholds.
 	const imageData = btoa(atob(tinyPng) + "\0".repeat(150_000));
 	const image = { type: "image", mimeType: "image/png", data: imageData, alt: "Complete received PNG" };
@@ -2573,6 +2577,103 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			} finally { transcript.removeAttribute("style"); }
 		});
 	}
+	const localImageUrl = `data:image/png;base64,${tinyPng}`;
+	const conversation = () => element('[role="region"][aria-label="Conversation"]');
+	const zoom = (label: string, scope: ParentNode) => element<HTMLButtonElement>(`button[aria-label=${JSON.stringify(`Zoom image: ${label}`)}]`, scope);
+	async function browserStep(step: "Tab" | "Shift+Tab" | "Enter" | "Escape" | "Home" | "image-requests"): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		document.addEventListener("test-browser-step", () => resolve(), { once: true });
+		document.documentElement.dataset.browserStep = step;
+		await promise;
+		await nextPaint();
+	}
+	async function tabToImage(control: HTMLButtonElement): Promise<void> {
+		await updated();
+		conversation().focus();
+		equal(document.activeElement, conversation(), "Keyboard traversal starts in Conversation");
+		for (let i = 0; i < 24 && document.activeElement !== control; i++) await browserStep("Tab");
+		equal(document.activeElement, control, `Tab must reach ${control.getAttribute("aria-label") ?? control.textContent}`);
+	}
+	async function openPreview(label: string, src: string): Promise<HTMLDialogElement> {
+		await browserStep("Enter");
+		const preview = element<HTMLDialogElement>(`dialog:modal[aria-label=${JSON.stringify(`Image preview: ${label}`)}]`);
+		const close = [...preview.querySelectorAll("button")].find(button => (button.getAttribute("aria-label") ?? button.textContent) === "Close image preview");
+		check(close, "Preview offers a named Close button");
+		equal(document.activeElement, close, "Opening an image focuses its Close button");
+		equal(element<HTMLImageElement>("img", preview).src, src, "Preview displays the selected image");
+		return preview;
+	}
+	async function closePreview(preview: HTMLDialogElement, key: "Enter" | "Escape", focus: HTMLElement): Promise<void> {
+		await browserStep(key);
+		await observe(`preview dismissal and focus on ${focus.getAttribute("aria-label")}`, () => !preview.open && document.activeElement === focus);
+	}
+	for (const [surface, label] of [
+		["draft", "draft.png"], ["sent", "Sent image"], ["received Markdown", "Received screenshot"], ["received structured", "Received image"],
+	] as const) {
+		run(`${surface} image opens by keyboard and restores the original zoom button`, async () => {
+			const block = { type: "image", mimeType: "image/png", data: tinyPng };
+			if (surface === "draft") {
+				event({ type: "message_end", messageId: "draft-image-context", message: assistant("Attach a screenshot") });
+				// Use the second of two identically named attachments to distinguish identity from a name match.
+				const attachment = { name: label, data: tinyPng, mimeType: "image/png" };
+				window.dispatchEvent(new MessageEvent("message", { data: { type: "attachFiles", images: [attachment, { ...attachment }], files: [] } }));
+				flush();
+			} else {
+				const message = surface === "sent"
+					? { role: "user", timestamp: ++sequence, content: [{ type: "text", text: "Here is my screenshot" }, block] }
+					: surface === "received Markdown" ? assistant(`![${label}](${localImageUrl})`) : assistant("", [block]);
+				event({ type: "message_end", messageId: "image-message", message });
+			}
+			const opener = zoom(label, surface === "draft" ? element(".attachments .att-image:nth-child(2)") : conversation());
+			await tabToImage(opener);
+			const preview = await openPreview(label, localImageUrl);
+			for (const key of ["Tab", "Shift+Tab"] as const) {
+				await browserStep(key);
+				check(preview.contains(document.activeElement), `${key} escaped the modal into the chat`);
+			}
+			await closePreview(preview, surface === "sent" ? "Enter" : "Escape", opener);
+		});
+	}
+	for (const format of ["Markdown", "structured"] as const) {
+		run(`remote ${format} image is not fetched until consent, then focuses its named zoom action`, async () => {
+			const label = "Remote screenshot";
+			const src = `${remoteImageUrl}?${format}`;
+			const message = format === "Markdown" ? assistant(`![${label}](${src})`) : assistant("", [{ type: "image", url: src, alt: label }]);
+			event({ type: "message_end", messageId: "remote-image", message });
+			const consent = element<HTMLButtonElement>("button.md-img-load", conversation());
+			check(consent.textContent?.includes(src), "Consent discloses the image source");
+			await tabToImage(consent);
+			const url = new URL(src);
+			document.documentElement.dataset.imageRequestPath = url.pathname + url.search;
+			await browserStep("image-requests");
+			check(!conversation().querySelector(`img[src=${JSON.stringify(src)}]`), "Remote image is not rendered before consent");
+			equal(Number(document.documentElement.dataset.imageRequests), 0, "Rendering and tabbing to consent must not request the remote image");
+			await browserStep("Enter");
+			const opener = zoom(label, conversation());
+			equal(document.activeElement, opener, "Consent transfers focus to the replacement zoom action");
+			check(!consent.isConnected && !document.querySelector("dialog:modal"), "Consent must load the image without opening the preview");
+			await element<HTMLImageElement>("img", opener).decode();
+			await browserStep("image-requests");
+			check(Number(document.documentElement.dataset.imageRequests) > 0, "The local image server must receive the consented request");
+			await closePreview(await openPreview(label, src), "Escape", opener);
+		});
+	}
+	run("image preview returns focus to Conversation when following new output evicts its opener", async () => {
+		const label = "Earlier screenshot";
+		event({ type: "message_end", messageId: "earlier-image", message: assistant(`![${label}](${localImageUrl})`) });
+		const transcript = conversation();
+		const opener = zoom(label, transcript);
+		await tabToImage(opener);
+		const preview = await openPreview(label, localImageUrl);
+		for (let i = 0; i < 60; i++) {
+			event({ type: "message_end", messageId: `later-output-${i}`, message: assistant(`Later output ${i}`) }, false);
+		}
+		await observe("the original zoom button to leave the mounted transcript", () => !opener.isConnected);
+		await closePreview(preview, "Escape", transcript);
+		await browserStep("Home");
+		check(zoom(label, transcript).checkVisibility(), "The original image is still available in retained conversation history");
+	});
+
 	run("production streaming renderer has no uncaught browser errors", () => {
 		const errors = Reflect.get(window, "testErrors") as string[];
 		equal(errors.length, 0, errors.join("; "));
@@ -2592,6 +2693,8 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			results.push({ name });
 		} catch (error) {
 			results.push({ name, error: error instanceof Error ? error.stack : String(error) });
+		} finally {
+			document.querySelector<HTMLDialogElement>("dialog.lightbox:modal")?.close();
 		}
 	}
 	document.getElementById("test-result")!.textContent = JSON.stringify(results);
@@ -2643,8 +2746,26 @@ test("production streaming and nested RpcAgentEvent browser coverage", async t =
 	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
 	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
 	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
+	const imageRequests = new Map<string, number>();
+	const imagePath = "/pilot-image.png";
+	const png = Buffer.from(tinyPng, "base64");
+	const imageServer = createServer((request, response) => {
+		const route = request.url ?? "";
+		if (!route.startsWith(`${imagePath}?`)) { response.writeHead(404).end(); return; }
+		imageRequests.set(route, (imageRequests.get(route) ?? 0) + 1);
+		response.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "max-age=60" }).end(png);
+	}).listen(0, "127.0.0.1");
+	t.after(() => {
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		imageServer.close(error => error ? reject(error) : resolve());
+		return promise;
+	});
+	await once(imageServer, "listening");
+	const address = imageServer.address();
+	assert.ok(address && typeof address !== "string");
+	const remoteImageUrl = `http://127.0.0.1:${address.port}${imagePath}`;
 	fs.writeFileSync(path.join(dir, "assertions.js"), [
-		`(${browserAssertions.toString()})(${JSON.stringify(rpcFrameNames)})`,
+		`(${browserAssertions.toString()})(${JSON.stringify(rpcFrameNames)}, ${JSON.stringify(tinyPng)}, ${JSON.stringify(remoteImageUrl)})`,
 		".catch(error => {",
 		'  document.getElementById("test-result").textContent = JSON.stringify([{ name: "browser fixture setup", error: error.stack ?? String(error) }]);',
 		"});",
@@ -2673,7 +2794,26 @@ test("production streaming and nested RpcAgentEvent browser coverage", async t =
 	const file = path.join(dir, "index.html");
 	fs.writeFileSync(file, html);
 	if (process.env.PRESENTATION_BROWSER_DIR) fs.writeFileSync(path.join(dir, "visual.html"), html.replace('src="assertions.js"', 'src="visual.js"'));
-	const resultText = await readBrowserResult(executable, pathToFileURL(file).href, path.join(dir, "profile"), "#test-result");
+	const page = pathToFileURL(file).href;
+	const profile = fs.mkdtempSync(path.join(os.tmpdir(), "omp-streaming-profile-"));
+	t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+	const steps: BrowserStep[] = ([
+		["Tab", "Tab", 9, 0], ["Shift+Tab", "Tab", 9, 8], ["Enter", "Enter", 13, 0], ["Escape", "Escape", 27, 0], ["Home", "Home", 36, 0],
+	] as const).map(([step, key, windowsVirtualKeyCode, modifiers]) => [step, "Input.dispatchKeyEvent", {
+		type: key === "Enter" ? "keyDown" : "rawKeyDown", key, code: key, windowsVirtualKeyCode, modifiers,
+		...(key === "Enter" ? { text: "\r", unmodifiedText: "\r" } : {}),
+	}]);
+	steps.push(["image-requests", async request => {
+		const route = await request("Runtime.evaluate", { expression: "document.documentElement.dataset.imageRequestPath", returnByValue: true });
+		assert.ok(typeof route === "string");
+		await request("Runtime.evaluate", { expression: `document.documentElement.dataset.imageRequests = ${imageRequests.get(route) ?? 0}` });
+	}]);
+	const controller = new AbortController();
+	const result = readBrowserResult(executable, page, profile, "#test-result");
+	const driving = driveBrowser(page, profile, steps, controller.signal).catch(error => {
+		if (!controller.signal.aborted) throw error;
+	});
+	const [resultText] = await Promise.all([result.finally(() => controller.abort()), driving]);
 	const results = JSON.parse(resultText) as { name: string; error?: string }[];
 	assert.ok(results.length > 0, "Browser must report runnable named cases");
 	for (const result of results) await t.test(result.name, () => assert.equal(result.error, undefined, result.error));

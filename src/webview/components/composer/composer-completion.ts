@@ -8,6 +8,7 @@ import { CONTEXT_DISPLAY } from "./context-pill";
 import { h, post } from "../../dom";
 import type { VscodeTextarea } from "../../controls";
 import type { SlashCommand } from "../../../shared/webview";
+import { createPopupPosition, revealPopupItem } from "./popup-position";
 
 const PICK_FILE: CompletionItem = { label: "@File…", detail: "Search files to attach", insert: "" };
 const CONTEXT_ITEMS: CompletionItem[] = [PICK_FILE, ...CONTEXT_MENTIONS.map(c => ({
@@ -22,11 +23,15 @@ export function createComposerCompletion({ input, getCommands, replaceComposerRa
 	pickFiles: () => boolean;
 	notice: (message: string) => void;
 }) {
-	const popup = h("div", { class: "popup hidden", id: "composer-completion", role: "listbox", "aria-label": "Completions" });
+	const popup = h("div", { class: "popup hidden", id: "composer-completion", role: "listbox", "aria-label": "Completions", onmousedown: e => {
+		// Keep the draft focused during pointer interaction with the list.
+		if (e instanceof MouseEvent && e.button === 0) e.preventDefault();
+	} });
 
 	let popupKind: "slash" | "file" | null = null;
 	let popupItems: CompletionItem[] = [];
 	let popupIndex = 0;
+	const positioning = createPopupPosition(popup, () => popup.children[popupIndex], hidePopup, input);
 	let fileReq = 0;
 	let fileTimer: number | undefined;
 	let mentionItems: CompletionItem[] = [];
@@ -38,11 +43,16 @@ export function createComposerCompletion({ input, getCommands, replaceComposerRa
 		return fileQuery?.text === input.value && fileQuery.selectionStart === field?.selectionStart && fileQuery.end === field?.selectionEnd ? fileQuery : undefined;
 	}
 
-	function hidePopup(): void {
+	function resetQueries(): void {
 		clearTimeout(fileTimer);
 		fileReq++;
 		fileQuery = undefined;
 		slashQuery = undefined;
+	}
+
+	function closePopup(): void {
+		if (!popupKind) return;
+		positioning.close();
 		popup.classList.add("hidden");
 		input.setAttribute("aria-expanded", "false");
 		input.removeAttribute("aria-activedescendant");
@@ -56,7 +66,12 @@ export function createComposerCompletion({ input, getCommands, replaceComposerRa
 		popupIndex = 0;
 	}
 
-	function showPopup(kind: "slash" | "file", items: typeof popupItems): void {
+	function hidePopup(): void {
+		resetQueries();
+		closePopup();
+	}
+
+	function showPopup(kind: "slash" | "file", items: typeof popupItems, anchor: HTMLElement = input): void {
 		if (!items.length) {
 			hidePopup();
 			return;
@@ -66,14 +81,17 @@ export function createComposerCompletion({ input, getCommands, replaceComposerRa
 		popupIndex = Math.min(popupIndex, items.length - 1);
 		popup.classList.remove("hidden");
 		input.setAttribute("aria-expanded", "true");
-		input.setAttribute("aria-activedescendant", `completion-${popupIndex}`);
 		popup.replaceChildren(
 			...items.map((it, i) =>
 				h(
 					"div",
 					{
-						id: `completion-${i}`, class: `pitem${i === popupIndex ? " active" : ""}`, role: "option", "aria-selected": String(i === popupIndex),
-						onmousedown: (e: Event) => { if (popupItems[i] === it && e instanceof MouseEvent && e.button === 0) { e.preventDefault(); acceptPopup(i); } },
+						id: `completion-${i}`, class: "pitem", role: "option", "aria-selected": "false",
+						onmousedown: e => {
+							if (popupItems[i] !== it || !(e instanceof MouseEvent) || e.button !== 0) return;
+							e.preventDefault();
+							acceptPopup(i);
+						},
 						onclick: () => { if (popupItems[i] === it) acceptPopup(i); },
 					},
 					h("span", { class: "plabel" }, it.label),
@@ -82,14 +100,26 @@ export function createComposerCompletion({ input, getCommands, replaceComposerRa
 				),
 			),
 		);
-		const active = popup.children[popupIndex];
-		const field = input.wrappedElement;
-		if (field) {
-			field.setAttribute("aria-expanded", "true");
-			// The textarea's shadow root cannot resolve an external ID reference.
-			field.ariaActiveDescendantElement = active;
+		input.wrappedElement?.setAttribute("aria-expanded", "true");
+		positioning.open(anchor);
+		if (popupKind) setActiveItem(popupIndex);
+	}
+
+	function setActiveItem(index: number): void {
+		if (index !== popupIndex) {
+			const previous = popup.children[popupIndex];
+			previous.classList.remove("active");
+			previous.setAttribute("aria-selected", "false");
+			popupIndex = index;
 		}
-		active.scrollIntoView({ block: "nearest" });
+		const active = popup.children[index];
+		active.classList.add("active");
+		active.setAttribute("aria-selected", "true");
+		input.setAttribute("aria-activedescendant", active.id);
+		const field = input.wrappedElement;
+		// The textarea's shadow root cannot resolve an external ID reference.
+		if (field) field.ariaActiveDescendantElement = active;
+		revealPopupItem(popup, active);
 	}
 
 	function acceptPopup(i = popupIndex): void {
@@ -144,9 +174,10 @@ export function createComposerCompletion({ input, getCommands, replaceComposerRa
 	}
 
 	function updateCompletion(): void {
-		hidePopup();
 		const field = input.wrappedElement;
-		if (!field) return;
+		resetQueries();
+		if (!field) { closePopup(); return; }
+		popupIndex = 0;
 		const { selectionStart: pos, selectionEnd } = field;
 		const text = input.value;
 		const before = text.slice(0, pos);
@@ -157,49 +188,46 @@ export function createComposerCompletion({ input, getCommands, replaceComposerRa
 			return;
 		}
 		const at = /(?:^|\s)@([\p{L}\p{M}\p{N}_./-]*)$/u.exec(before);
-		if (!at || pos !== selectionEnd) return;
+		if (!at || pos !== selectionEnd) { closePopup(); return; }
 		const q = at[1].toLowerCase();
 		fileQuery = { text, start: pos - at[1].length - 1, end: pos, selectionStart: pos };
 		mentionItems = q ? CONTEXT_ITEMS.filter(item => (item === PICK_FILE ? "file" : item.insert).startsWith(q)) : CONTEXT_ITEMS;
 		if (mentionItems.length) showPopup("file", mentionItems);
-		if (q) {
+		else closePopup();
+		if (q && fileQuery) {
 			const reqId = fileReq;
 			fileTimer = window.setTimeout(() => post({ type: "suggestFiles", reqId, query: at[1] }), 120);
 		}
 	}
 
-	function openContext(): void {
+	function openContext(anchor: HTMLElement): void {
 		input.focus();
 		const field = input.wrappedElement;
 		if (!field) return;
 		hidePopup();
 		// Use an insertion point after the selection without putting a temporary @ in the draft.
 		fileQuery = { text: input.value, start: field.selectionEnd, end: field.selectionEnd, selectionStart: field.selectionStart };
-		showPopup("file", CONTEXT_ITEMS);
+		showPopup("file", CONTEXT_ITEMS, anchor);
 	}
 
 	function onKeydown(e: KeyboardEvent): boolean {
-		if (e.isComposing || (popupKind === "file" && !currentFileQuery())) {
+		if (e.isComposing) { hidePopup(); return false; }
+		if (!popupKind || !popupItems.length) return false;
+		if (e.key === "Escape") {
+			e.preventDefault();
 			hidePopup();
-			return false;
+			return true;
 		}
-		if (popupKind && popupItems.length) {
-			if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-				e.preventDefault();
-				popupIndex = (popupIndex + (e.key === "ArrowDown" ? 1 : -1) + popupItems.length) % popupItems.length;
-				showPopup(popupKind, popupItems);
-				return true;
-			}
-			if (!e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey))) {
-				e.preventDefault();
-				acceptPopup();
-				return true;
-			}
-			if (e.key === "Escape") {
-				e.preventDefault();
-				hidePopup();
-				return true;
-			}
+		if (!e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey))) {
+			e.preventDefault();
+			if (!e.repeat) acceptPopup();
+			return true;
+		}
+		if (popupKind === "file" && !currentFileQuery()) { hidePopup(); return false; }
+		if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+			e.preventDefault();
+			setActiveItem((popupIndex + (e.key === "ArrowDown" ? 1 : -1) + popupItems.length) % popupItems.length);
+			return true;
 		}
 		return false;
 	}

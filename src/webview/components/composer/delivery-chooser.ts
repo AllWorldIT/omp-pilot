@@ -6,6 +6,7 @@ import type { BusySendAction, ComposerContext } from "../../../shared/webview";
 import type { VscodeButton, VscodeTextarea } from "../../controls";
 import { h, post } from "../../dom";
 import type { SessionState } from "../../session-state";
+import { createPopupPosition, revealPopupItem } from "./popup-position";
 
 const BUSY_SEND_ACTIONS: ReadonlyArray<{ action: BusySendAction; label: string; detail: string }> = [
 	{ action: "steer", label: "Steer current turn", detail: "Consumed live where supported, or at a turn/tool-batch boundary; not necessarily immediate." },
@@ -29,7 +30,16 @@ export function createDeliveryChooser({ input, sendBtn, session, getContext, isI
 		if (busyChooserOpen) closeBusyChooser("toggle");
 		else openBusyChooser();
 	} }, "⌄");
-	const busyChooser = h("div", { class: "busy-send-chooser hidden", id: "busy-send-chooser", tabindex: "-1", "aria-label": "Send while working" });
+	const busyChooser = h("div", { class: "busy-send-chooser hidden", id: "busy-send-chooser", tabindex: "-1", "aria-label": "Send while working", onfocusin: () => {
+		const item = focusedItem();
+		if (item) revealPopupItem(busyChooser, item);
+	} });
+	function focusedItem(): Element | null {
+		const active = document.activeElement;
+		if (!active || !busyChooser.contains(active)) return null;
+		return active.closest(".busy-send-option > label") ?? active;
+	}
+	const positioning = createPopupPosition(busyChooser, focusedItem, closeBusyChooser);
 	const deliveryHint = h("span", { class: "busy-send-hint hidden" });
 	const deliveryStatus = h("div", { class: "delivery-status hidden", role: "status", "aria-live": "polite" });
 
@@ -49,7 +59,9 @@ export function createDeliveryChooser({ input, sendBtn, session, getContext, isI
 		busyChooser.classList.remove("hidden");
 		busySendToggle.setAttribute("aria-expanded", "true");
 		updateBusySend();
-		busyChooser.querySelector<HTMLInputElement>("input:checked")?.focus();
+		positioning.open(busySendToggle);
+		if (!busyChooserOpen) return;
+		busyChooser.querySelector<HTMLInputElement>("input:checked")?.focus({ preventScroll: true });
 	}
 
 	function closeBusyChooser(restoreFocus?: "toggle" | "composer"): void {
@@ -59,6 +71,7 @@ export function createDeliveryChooser({ input, sendBtn, session, getContext, isI
 		const native = ownedFocus && restoreFocus === "composer" ? input.wrappedElement : undefined;
 		const selection = native && [native.selectionStart, native.selectionEnd, native.selectionDirection] as const;
 		busyChooserOpen = false;
+		positioning.close();
 		busyChooser.classList.add("hidden");
 		busySendToggle.setAttribute("aria-expanded", "false");
 		if (!ownedFocus) return;
@@ -100,8 +113,10 @@ export function createDeliveryChooser({ input, sendBtn, session, getContext, isI
 			const context = getContext();
 			if (context) post({ type: "deliverySettings", context });
 		} }, "Delivery settings…"), h("p", { class: "dim small" }, session.meta?.permissionMode === "plan" ? "Unavailable: the native Plan policy denies delivery setters." : "Settings affect this session only and never send or clear the draft."));
-		if (previousFocus?.dataset.delivery) busyChooser.querySelector<HTMLInputElement>(`[data-delivery="${previousFocus.dataset.delivery}"]`)?.focus();
-		else if (previousFocus?.classList.contains("delivery-settings")) busyChooser.querySelector<VscodeButton>(".delivery-settings")?.focus();
+		positioning.position();
+		if (!busyChooserOpen) return;
+		if (previousFocus?.dataset.delivery) busyChooser.querySelector<HTMLInputElement>(`[data-delivery="${previousFocus.dataset.delivery}"]`)?.focus({ preventScroll: true });
+		else if (previousFocus?.classList.contains("delivery-settings")) busyChooser.querySelector<VscodeButton>(".delivery-settings")?.focus({ preventScroll: true });
 	}
 
 	function bindDeliveryDismissal(): void {

@@ -3,8 +3,10 @@
 Start with **OMP Pilot: Run Doctor** in the affected window. It checks the
 workspace host's OMP executable, state-directory access, session status,
 scheduler and login service. **OMP Pilot: Show Output** opens the shared
-**OMP Pilot** log channel. For queues, **Show omp-pilot Status in Output** adds
-scheduler and machine status to that channel without starting the scheduler.
+**OMP Pilot** log channel. At **Info** or more verbose, **Show omp-pilot Status
+in Output** prints scheduler and machine status (or a read error) without
+starting the scheduler. At **Warning**, **Error** or **Off**, use Doctor's
+**Scheduler** row instead; Output may open without a fresh result.
 Use the window that owns the workspace: a local window does not diagnose its
 Remote-SSH counterpart.
 
@@ -15,24 +17,40 @@ Remote-SSH counterpart.
   whose code and configuration you intend to let OMP use. Reload the window if
   needed to activate OMP Pilot. See [getting started](getting-started.md) for local
   VSIX and remote installation.
-- **OMP is missing or Doctor cannot run it.** Run `omp --version` in a terminal
-  on the workspace machine. An executable available to an interactive shell
-  may be missing from the extension host's PATH, or its launcher may not find
-  its runtime there. Use **Set omp Executable Path…** to select the executable,
-  or set `ompPilot.path` in the local User or Remote settings. Run Doctor again
-  to see which executable it resolves.
-- **A model is unavailable or authentication fails.** Use **Log In to a Model
-  Provider** or `/login` in a running chat. Check the provider, model and native
-  OMP profile used by the session. If the session uses a named profile, make sure
-  you log in to that same profile. A login on the local desktop does not
-  authenticate the remote host. OMP Pilot does not repair provider credentials.
-- **The OMP startup or RPC deadline expires.** Open the affected chat to check
-  for a pending native startup dialog and inspect **OMP Pilot** Output and
-  Doctor's exit reason. Try native OMP on that machine in the same folder and
-  profile to isolate startup errors. If OMP is genuinely slow, use the bounded
-  [host timeout overrides](reference.md#host-environment-variables) before
-  starting a fresh process. A longer timeout does not fix protocol or policy
-  incompatibility.
+- **OMP is missing or Doctor cannot run it.** If OMP is not installed on the
+  workspace host, use **Install omp…** in that window. If it is installed but
+  Pilot cannot find it, select the existing binary with **Set omp Executable
+  Path…** or set `ompPilot.path` in local User or Remote settings. If Doctor
+  resolves a binary but cannot run it, use its error to diagnose the executable
+  or its runtime. Run Doctor again after making a change. A failed `omp --version`
+  in an integrated terminal alone does not distinguish these cases.
+- **A model is unavailable or authentication fails.** Check the provider,
+  model and OMP profile used by the affected chat. Use `/login` in that running
+  chat if its permission mode allows it. Otherwise authenticate in native OMP
+  on the workspace host. **Log In to a Model Provider** opens a terminal in
+  its default profile; for a named-profile chat, explicitly select that profile
+  with `--profile` in native OMP for login and model checks. Palette setup and
+  model browsing also use the window's defaults, not the chat's profile.
+  Confirm that the intended model works in the affected chat. A successful
+  login in another profile is not enough, and a local login does not configure
+  a remote host. See [provider setup](getting-started.md#connect-omp-and-a-provider).
+- **The OMP startup or RPC deadline expires.** Check the affected chat for a
+  pending startup dialog, and read **OMP Pilot** Output and Doctor's exit
+  reason. Try native OMP on that host in the same folder and profile. For a
+  genuinely slow startup or host-owned RPC, set the bounded [host timeout
+  overrides](reference.md#host-environment-variables) in the environment of the
+  launcher before starting a fresh host. A VS Code launch inherits the
+  extension host's environment; an automatic queue launch inherits the
+  scheduler's. Installing the login service again does not copy VS Code's
+  timeout overrides. Longer host deadlines do not fix protocol or policy
+  incompatibility or extend the VS Code client's wait for acknowledgement.
+
+  An explicit rejection that says nothing was admitted lets you fix the cause
+  before retrying. A client timeout or lost connection while waiting for an
+  acknowledgement does not cancel the request: the outcome may be unknown and
+  Pilot does not replay it. Check **Tasks** for background work, even if the
+  draft remains and chat shows nothing. For a prompt, check the chat, its
+  message queue and any changes or external effects before resending.
 - **Doctor reports that Unix socket paths are too long.** OMP Pilot uses a shorter
   temporary socket path when the state path is too long. If both paths are too
   long, use a shorter `TMPDIR` or `OMP_PILOT_HOME` on that host. OMP Pilot rejects
@@ -58,43 +76,62 @@ possible: **Restart Now** interrupts the current turn, which must be continued
 explicitly after checking its effects. For stopped sessions, **Resume Session**
 starts the current host version. For a scheduler mismatch use **Restart
 omp-pilot Server** instead. Do not delete state or weaken compatibility checks.
-An open Doctor report refreshes in the background without taking focus from chat.
-**Upgrade idle sessions** upgrades the hosts Doctor finds idle. It does not
-schedule busy hosts to restart when their turns finish.
+An open Doctor report refreshes in the background after the initial bulk pass
+without taking focus from chat. Choose **Re-run** after an individual upgrade
+or after a deferred restart finishes, whether it was queued with **Upgrade
+When Idle** or **Upgrade All Session Hosts**. **Upgrade idle sessions** only
+upgrades idle hosts; it does not schedule busy hosts for later.
 
-If a live session does not reappear, confirm that you are in the intended
+If a session does not reappear, confirm that you are in the intended
 local/remote window and using the same `OMP_PILOT_HOME`. Check whether the list
 is limited to the current workspace and use **Show All Sessions** if needed.
-Run Doctor to distinguish a stopped host from one with a socket problem.
-**Open Session…** attaches to an existing running session; it does not replay
-its last prompt.
+In a folderless window, all-session scope removes the workspace filter, not
+each view's eligibility rules. For example, a stopped, unarchived session with
+an empty queue can appear in **Sessions** but not in **Tasks** or the running
+session count. Run Doctor to distinguish a stopped host from one with a socket
+problem. **Open Session…** attaches to a running session or opens a stopped
+session read-only. Neither opening nor resuming a session replays its last prompt.
 
 If a transcript jump or page reports that history is unavailable while chat
-is disconnected, you can still read the rows already loaded. Wait for the same
-host to reconnect and retry. An unavailable page does not mean the conversation
-is empty or that the retained history was deleted.
+is disconnected, you can still read the rows already loaded. If the same host
+is still running, wait for it to reconnect and retry. An unavailable page does
+not mean the conversation is empty or that the retained history was deleted.
 
 If the **resume transcript is missing or corrupt**, restore the actual OMP
-transcript from a trusted backup or choose an intact one with **Resume omp
-Transcript in Background…**. OMP profiles and `--session-dir` can change its
-location. Preserve the failed record for diagnosis. OMP Pilot deliberately does
-not open a replacement conversation. After a crash, only OMP's saved history
-can restore chat output; unsaved live previews are not recoverable on reconnect
-to a new process.
+transcript from a trusted backup. Preserve the failed record for diagnosis;
+OMP Pilot does not open a replacement conversation. To open another intact
+transcript, use **Resume omp Transcript in Background…** and select the folder
+recorded in the transcript. In a running chat, **Switch to earlier transcript…**
+uses that chat's folder. Both pickers use the current profile and session
+directories, including overrides in `ompPilot.extraArgs`. For a transcript
+stored elsewhere, select its original profile with `--profile` or point
+`--session-dir` at its original directory on the workspace host.
+
+Both pickers offer only the newest 200 eligible transcripts before filtering
+the list as you type. If the limit hides an older conversation, use
+[**Search Session History…**](sessions-and-chat.md#read-evidence-and-recover-history)
+to search for distinctive saved user or assistant text. For an unimported
+transcript with a recorded folder, choose **Resume in Background** from the
+search result. Background import creates a separate Pilot record; it does not
+change the current chat. Exit any other writer before opening the transcript.
 
 ## Recover a queue
 
-1. Open the session's queue in **Tasks** or **Open Sessions Board**. Check the
-   queue's pause state and scheduled time, any waiting approval or question,
-   and whether the session's permission policy is ready. At machine level, check
-   scheduler pause and concurrency slots using **Show omp-pilot Status in
-   Output**. A stopped session with a runnable queue needs the scheduler to start
-   it automatically; use **Start omp-pilot Server** if the scheduler is offline.
+1. Use **Open Sessions Board** to check queue summaries. Opening a card opens
+   chat, not the queue. For recovery, switch to **Tasks** in the OMP Pilot
+   sidebar, expand the session, and find the affected task. Check the queue's
+   pause state and scheduled time, any waiting approval or question, and
+   whether the session's permission policy is ready. Check scheduler pause
+   and concurrency slots in Doctor's **Scheduler** row or with **Show
+   omp-pilot Status in Output** at **Info** or more verbose. Neither starts the
+   scheduler. If you want a stopped session's runnable queue to launch
+   automatically and the scheduler is offline, use **Start omp-pilot Server**.
 2. If a task is **interrupted**, inspect its changes and external effects
    first. **Run Now** retries the selected entry and enables later eligible
-   work in the same queue; it is not a one-task run. **Start Queue** enables
-   dispatch but does not clear an interruption. **Schedule Queue Start…** can
-   clear every ordinary interrupted entry in that queue, not just the first.
+   work in the same queue; other interrupted tasks stay blocked.
+   **Start Queue** enables dispatch but does not clear an interruption.
+   **Schedule Queue Start…** can clear every ordinary interrupted entry in
+   that queue, not just the first.
    Review the count before confirming. Dismiss to keep the entries and time as
    they were. To remove just the time, choose **Cancel scheduled start**; this
    does not start the queue. If an effect is already accounted for, complete or
@@ -106,6 +143,10 @@ to a new process.
    space, permissions or corruption problem before restarting. Use a trusted
    backup or seek help for uncertain recovery state. Do not delete a marker
    merely to clear a warning; it may be the only evidence that a task ran.
+
+If the session is archived, its stopped host will not launch automatically.
+Unarchive it only after checking what is ready to run. Archiving a running
+session does not pause its queue. See [queue dispatch and Board status](tasks-and-reviews.md#control-dispatch-and-inspect-the-board).
 
 ### Login service stopped starting
 
@@ -128,8 +169,23 @@ policy files to force readiness or open a terminal to bypass a failed change.
 [Permission modes and the Plan gate](how-it-works.md#workspace-trust-and-permissions)
 explain what OMP Pilot verifies before sending work.
 
+Even with an acknowledged **Plan** footer, the host denies some visible
+actions, including **Prewalk**, **Advisor**, **Skillful**, chat `/login` and
+sharing commands, queued-message removal, and voice startup. If a removal is
+denied or unconfirmed, the message may still be delivered. Stopping existing
+voice and sending ordinary text with a usable model are allowed in Plan.
+Palette login uses a separate native terminal flow; palette **Share Session…**
+asks for separate confirmation before publishing. Neither makes the equivalent
+chat command available in Plan.
+
 If you intend to leave Plan, explicitly select a non-Plan mode. If the policy
 is unknown, resume in Pilot and wait for acknowledgement before trying again.
+
+Terminal handoff continues saved history, not an in-flight turn or unanswered
+chat request. Back out of the confirmation to keep the request in Pilot. If
+you confirm, the active turn is interrupted. Exit any other writer and do not
+import the same transcript into another record during handoff; the reservation
+protects only this Pilot record.
 
 - **No terminal opened:** if the background host did not exit, inspect the
   session in Pilot and use **Stop Session**. A surviving OMP child still owns
@@ -163,28 +219,43 @@ OS level before any manual cleanup, particularly on Windows.
 
 ## Diagnose editor tools, voice or missing output
 
-- **Editor bridge unavailable or diagnostics absent.** Enable
-  `ompPilot.vscodeTools` outside Plan mode, open the matching trusted workspace
-  and an affected source file, and wait for its language server. Run **VS Code
-  Bridge: Show Status** for the connected windows and local tool checks. Another
-  project window cannot provide context for this session. The status report may
-  include paths and source excerpts; inspect it before sharing.
+- **Editor bridge unavailable or diagnostics absent.** Open the matching trusted
+  workspace and source file. Enable `ompPilot.vscodeTools` in that window and
+  use a mode that permits editor tools. **VS Code Bridge: Show Status** checks
+  the local window and may include paths or source excerpts; inspect it before
+  sharing. A passing local check does not register tools in a running OMP
+  process. Each window controls its own bridge listener, but windows sharing a
+  Pilot state root update one launch switch. Turning off one listener does not
+  unregister tools from the live session, which can still use another enabled
+  matching window. If the session started without editor tools, re-enable the
+  bridge and stop and resume the session, or start a new one. If the tools are
+  already registered and only diagnostics are missing, wait for the source
+  file's language server instead of restarting the session.
 - **No failed-terminal-command hint.** Verify VS Code shell integration in the
   terminal and its current directory. Hints also require `ompPilot.terminalHints`
   and a running session for the terminal folder. With hints off, **Fix Failed
   Command with omp** still works in the terminal that failed if its recorded
   session is live. Otherwise select the output you want to send and use **Send
   Terminal Selection to omp** to review it in a draft.
-- **Voice does not start.** Resume the session, confirm a compatible OMP
-  runtime with realtime voice support, and log in with OpenAI (ChatGPT). Check
-  microphone and speaker availability on the machine running OMP. Remote audio
-  is not forwarded from the desktop; headless hosts may have no audio device.
-- **OMP reports `rpc_frame_error` or a lost event.** OMP could not deliver that
-  event within the negotiated frame limit. OMP Pilot cannot reconstruct missing
-  bytes. For a preview or summary, follow the supplied artifact link if there is
-  one. On the same live host, reconnect can recover retained output; a restarted
-  host can load only history OMP saved. Use the diagnostics below if a chat looks
-  stuck or you need to distinguish an OMP transport failure from a UI issue.
+- **Voice does not start.** Resume the session and read the reported error. A
+  Plan refusal is not an audio or login failure: use text chat or deliberately
+  switch to a mode that permits voice and wait for acknowledgement. For an
+  unsupported voice command, use **Update omp**. For an authentication error
+  with the default realtime service, check the session profile’s OpenAI
+  (ChatGPT) login. For a custom `live.endpoint`, check the endpoint and its
+  `live.apiKey` if configured. For an audio device error, check the microphone
+  and speakers on the machine running OMP. Remote audio is not forwarded from
+  the desktop; headless hosts may have no audio device.
+  See [voice controls](sessions-and-chat.md#attach-files-or-use-voice).
+- **OMP reports `rpc_frame_error` or an explicit lost event.** This transport
+  failure stops the original host. Check Doctor's exit reason and inspect any
+  changes or external effects before using **Resume Session**. The new host
+  loads OMP's saved history; it cannot reconstruct missing bytes or unsaved
+  previews. Follow any available artifact link for output saved separately.
+- **Chat disconnected without a fatal host error.** If Doctor shows the same
+  host is still running, wait for the window to reconnect. Use **Open
+  Session…** if the chat is closed, then inspect retained output and the
+  message queue before resending.
 
 ## Collect diagnostics
 
@@ -217,9 +288,12 @@ scheduler stderr.
 - **Trace** only for raw OMP traffic. Use **Developer: Set Log Level…** or the
   Output channel's **Set Log Level** action to select **Trace** for **OMP Pilot**.
   The channel's effective level (including inherited Trace) controls capture.
-  Set it before launching a session if you need startup traffic; those frames
-  arrive after the first snapshot. Otherwise capture is live for sessions
-  attached to the window, even with chats closed, and does not backfill gaps.
+  For startup traffic, turn on Trace before you launch or resume from the
+  same window that will collect it, and keep it enabled through the first
+  connection. Buffered frames arrive after the first snapshot. A scheduler
+  launch or a launch from another window does not backfill startup traffic
+  when you attach later. Once attached, live Trace works after either kind of
+  launch, even with chats closed.
 
 Trace logs logical frames as `[sessionId] recv <JSON>` or `[sessionId] send
 <JSON>`, including internal OMP traffic. Send trace covers calls written to OMP,

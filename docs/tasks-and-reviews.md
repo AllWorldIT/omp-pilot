@@ -151,13 +151,18 @@ final output. **Snapshot source** shows the retained text before formatting.
 |To see|Use|What is compared|
 |---|---|---|
 |What a particular tool call reported|**Diff** on the tool card, when available|Historical evidence for that call, not a live-file comparison.|
-|How a tracked session file looks now|`/changes` in chat, **OMP Pilot: Review Changes**, or **OMP Pilot: Show Changed Files…** for one file|The captured content before the session first touched the file versus the current file. This is not all repository changes or a rollback.|
+|How a tracked session file looks now|`/changes` in chat, **OMP Pilot: Review Changes**, or **OMP Pilot: Show Changed Files…** for one file|The content before the first captured edit versus the live file. This is not a checkout-wide review or a rollback.|
 |What OMP recorded for a specific change|**OMP Pilot: Review Recorded Changes…** → **Compare Recorded Change**|That journal entry's recorded before and after, independently of the current file.|
-|What is in a worktree compared with its Git base|**OMP Pilot: Compare Worktree Branch with Base**|Committed, uncommitted and untracked changes in that checkout, not just OMP's edits.|
+|What changed in a worktree relative to its Git base|**OMP Pilot: Compare Worktree Branch with Base**|The net change from the Git merge base to the working tree, plus nonignored untracked files. This is not a separate index diff.|
 
 For a single file, run **OMP Pilot: Show Changed Files…**, then pick the session
 and file. The **Session Start vs. Current** editor puts the captured version on
 the left and the live file on the right.
+
+A file changed only by a shell command may not appear in the session list. If
+a shell command changes the file before the first captured edit, that shell
+change is already part of the baseline. For checkout-wide review, use Git or
+the [worktree comparison](#work-in-a-git-worktree).
 
 ![VS Code diff for the Weather Notes README: the old quick-start line on the left, and the new install and start commands on the right.](screenshots/review-diff.png)
 
@@ -194,6 +199,17 @@ session and use `/share` or **Share Session…** to review the possible recipien
 
 In **Sessions**, use **Open Worktree in New Window** to inspect the checkout or
 **Compare Worktree Branch with Base** to open all changes or a selected file.
+Pilot-created worktrees use their recorded base. If an adopted worktree has no
+recorded base, Pilot finds the merge base using the primary checkout's current
+branch (or its commit if `HEAD` is detached). Check the `branch vs base` title in
+the picker: this fallback can show inherited commits as changes.
+
+This compares against files on disk, not a separate view of staged changes. If
+you staged a change but then reverted it only on disk, the comparison can omit
+it. Check **Staged Changes** in Source Control or run `git diff --cached` before
+a manual commit. Ignored untracked files are not listed, so do not use the
+comparison to decide what is safe to remove.
+
 Before reviewing the final diff, use **Pause Queue** in Tasks for **every
 session sharing the checkout**. Verify that scheduled starts have cleared and
 wait for active work to finish. Stop alone leaves schedules in place. Now
@@ -204,9 +220,9 @@ open. If the checkout, target branch or tip, source revision, or target
 cleanliness has changed, Pilot refuses the merge. Review the current diff and
 start the command again.
 
-If the worktree has uncommitted changes, **Commit and Merge** commits them all,
-including untracked files, before the final merge prompt. If you want only
-some changes, review and commit those files yourself.
+If the worktree has uncommitted changes, **Commit and Merge** stages from disk
+again, including nonignored untracked files, and commits before the final merge
+prompt. To commit only selected changes, review and commit them yourself.
 
 **Remove Worktree and Session…** is a separate confirmed cleanup action. Preserve
 wanted files first. Pilot checks for [native history](how-it-works.md#where-data-lives)
@@ -227,7 +243,13 @@ checkouts and Best-of-N cannot opt in. On Windows extension hosts the wizard has
 three steps; new sessions are review only, and checkpoint file **Restore** and
 **Redo** are unchanged.
 
-1. Pause the queue and let the session settle. Open the live file in a visible
+Another VS Code window connected to the same session hides **Restore Hunk…**
+and **Restore File…**, even if its chat is not open. **Compare Recorded Change**
+still works. Close the other window to disconnect it, then reopen the review
+actions in the window where you want to restore.
+
+1. Pause the queue and let the session settle. Turn off VS Code **Auto Save**
+   if you plan to restore more than one hunk. Open the live file in a visible
    normal text editor. Return to its review actions and choose **Restore Hunk…**
    for just that hunk, or **Restore File…** for the complete recorded before
    image, including Reviewed hunks.
@@ -237,13 +259,17 @@ three steps; new sessions are review only, and checkpoint file **Restore** and
    **Restore in Editor**. If the file or session changes or the preview
    expires, start over with a new preview. Use **OMP Pilot: Cancel Recorded
    Restore** to abandon the preview without an edit.
-3. Inspect the edited buffer before saving. OMP Pilot does not save it, but VS Code
-   Auto Save still applies. Ordinary editor Undo can undo the edit. If OMP Pilot
-   reports an uncertain outcome, inspect both the buffer and disk; it will not
-   retry the edit automatically.
+3. If you want more hunks from the same recording, repeat the preview and
+   confirmation in the same unsaved buffer without making other edits. Saving
+   between hunks, including through Auto Save, prevents the next restore.
+   Inspect the edited buffer before saving. OMP Pilot does not save it, and
+   ordinary editor Undo can undo the edit. If OMP Pilot reports an uncertain
+   outcome, inspect both the buffer and disk; it will not retry automatically.
 
 Restore requires a complete, eligible recording of the latest supported edit
-and an existing UTF-8 file whose live buffer and on-disk baseline still match.
+and an existing UTF-8 file. The file on disk must still contain the recorded
+after image. The editor must match it for the first restore; for later hunks,
+the editor must contain only the unsaved restores from that recording.
 It does not recreate, delete, move or restore binary files. Older recordings
 and entries imported on startup are for inspection, not restore. OMP Pilot refuses
 restore if it cannot verify exclusive access among its own sessions and writers,
@@ -258,10 +284,18 @@ resume the session if it is stopped. Comparisons and Reviewed state remain.
 Checkpoint file **Restore** and **Redo** are unavailable in opted-in sessions,
 even after disabling recorded restore. In other sessions, prompt checkpoints
 (`/undo`, `/redo` or the chat controls) restore only captured file snapshots and
-the conversation branch. They preserve conflicting newer edits and can report
-partial results; they are not a filesystem transaction or a rollback of
-arbitrary external effects. **Clean Up File Snapshots…** can remove the data
-needed for historical diffs and checkpoint restores, not just a disposable cache.
+the conversation branch. Confirming an overwrite can replace a conflicting
+saved change if it has not changed since the prompt. Cancel to leave it intact.
+Dirty editor buffers and edits made after confirmation are not overwritten.
+Checkpoints can report partial results; they are not a filesystem transaction or
+a rollback of arbitrary external effects.
+
+**Clean Up File Snapshots…** offers stopped sessions with snapshots whose last
+saved session update is older than the cutoff. The command starts with the
+configured cutoff (14 days by default), but you can enter a different number.
+Opening a stopped chat does not reset its age. Review the confirmation before
+deleting: cleanup can remove data needed for historical diffs and checkpoint
+restores, not just a disposable cache.
 
 Upgrade OMP Pilot and reload VS Code; use **OMP Pilot: Upgrade Session Host** for a
 running older host or **OMP Pilot: Resume Session** for a stopped one. Upgrading

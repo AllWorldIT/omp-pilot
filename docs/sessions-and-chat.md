@@ -8,9 +8,10 @@ it. For installation, workspace trust and provider login, see
 ## Start with an empty chat
 
 A new live chat shows the **Put OMP in the pilot seat!** banner above
-**What should omp do?**. Choose a starter card to fill the composer, or type
-your own prompt. Choosing a card does not send it. The banner and starters give
-way to the conversation when you send your first message.
+**What should omp do?**. Choose a starter card to fill an empty composer. If
+the composer already contains a draft, choose **Replace** to use the starter
+or **Cancel** to keep your text. Neither choice sends a message. The banner
+and starters give way to the conversation when you send your first message.
 
 ![An empty OMP Pilot chat showing “Put OMP in the pilot seat!” above five starter prompts and the message composer.](screenshots/empty-chat.png)
 
@@ -218,6 +219,8 @@ default, or `followUp`). Slash, shell and snippet drafts keep their own parsing.
 |**Interrupt and send**|Makes the new prompt's admission depend on aborting the current turn. It is not a hard kill or proof that the earlier work completed.|
 
 A rejected send keeps the draft and attachments and does not try another delivery.
+An accepted send removes only the attachments that went with that message;
+files you added or replaced while waiting stay in the composer.
 **Delivery settings…** changes the current session's **Steering queue** and
 **Follow-up queue** (`all` or `one-at-a-time`), or **Cooperative interruption**
 (`immediate` or `wait`). It doesn't send the draft, change the selected Enter
@@ -248,7 +251,10 @@ Choose [**@File…** from the context menu](#give-omp-editor-context), or paste 
 drop a file. PNG, JPEG, GIF and WebP can be sent as model vision input and show a
 preview in the attachment tray. Other pasted or dropped files are staged beside
 the session on the workspace host and listed in the prompt for OMP to read.
-Files selected in the picker can be attached by their existing host path.
+Wait for pasted or dropped files to finish loading, then choose **Send**.
+Nothing is sent automatically. Files selected in the picker can be attached by
+their existing host path, even when the path cannot be written as an inline
+`@` reference.
 Replacing an attachment with a supported image can show an image preview;
 replacing an inline path with that image leaves only a path in the draft.
 An Explorer drag can add an inline `@` path without attaching the file. A

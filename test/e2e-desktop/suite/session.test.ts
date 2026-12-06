@@ -219,6 +219,8 @@ describe("OMP Pilot — local desktop extension host", () => {
 		const editor = await Workbench.connect(liveEditor.title);
 		let sideId: string | undefined;
 		let client: HostClient | undefined;
+		const resultsBadge = '.activitybar .badge[aria-label^="OMP Pilot"][aria-label*="1 with new results"]';
+		let scenarioPassed = false;
 		try {
 			await config.update("chatLocation", "sidebar", target);
 			await config.update("groupBy", "none", target);
@@ -237,16 +239,18 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await sidebar.withRoomForSidebarChat(async () => {
 				await sidebar.waitForRootActivity("ready");
 				await editor.waitForRootActivity("ready");
-				for (const chat of [editor, sidebar, editor, sidebar]) {
+				for (const [iteration, chat] of [editor, sidebar, editor, sidebar].entries()) {
+					const surface = chat === editor ? "editor chat" : "sidebar chat";
+					const step = `${surface}, focus loop iteration ${iteration + 1}`;
 					await chat.activateChatControl("vscode-textarea.input", "Message omp");
-					await chat.waitForComposerFocus();
+					await chat.waitForComposerFocus(`${step}: after pointer activation`);
 					await chat.waitForWebview("move focus from the composer into this conversation", `
 						const transcript = doc.querySelector('.transcript');
 						transcript.focus();
 						return doc.hasFocus() && doc.activeElement === transcript;
 					`, true);
 					await chat.pressPilotShortcut("o");
-					await chat.waitForComposerFocus();
+					await chat.waitForComposerFocus(`${step}: after Ctrl+Alt+O from the transcript`);
 				}
 
 				// Forgetting the last-used sidebar would now make Focus Chat choose the editor default.
@@ -270,7 +274,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				}
 				// Reloading the visible editor chat must not supplant the sidebar’s last actual use.
 				await sidebar.pressPilotShortcut("o");
-				await sidebar.waitForComposerFocus();
+				await sidebar.waitForComposerFocus("sidebar chat: after Ctrl+Alt+O following passive reload and source typing");
 				assert.ok(!vscode.window.tabGroups.all.flatMap(group => group.tabs).some(tab => tab.label === title && tab.input instanceof vscode.TabInputWebview),
 					"Focus Chat must return to the last-used sidebar rather than opening its session in the editor");
 			});
@@ -298,7 +302,6 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await sidebar.waitForSessionUnread(title, false);
 			const notification = `omp finished: ${title}`;
 			await sidebar.waitForNativeControl(".notification-toast-container .notification-list-item-message", notification, false);
-			const resultsBadge = '.activitybar .badge[aria-label^="OMP Pilot"][aria-label*="1 with new results"]';
 			await sidebar.waitForNativeControl(resultsBadge, "1", false);
 
 			const sidebarTitle = `${layout}[aria-expanded="true"] h3.title + .description`;
@@ -324,17 +327,34 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
 			await sidebar.withRoomForSidebarChat(() => sidebar.chooseChatSessionAction("Close session"));
 			await sidebar.waitForNativeControl(resultsBadge, "1", false);
+			scenarioPassed = true;
 		} finally {
-			client?.close();
+			const session = sideId;
 			try {
-				const session = sideId;
+				if (client) {
+					client.send({ t: "stop" });
+					client.close();
+				} else if (session) await vscode.commands.executeCommand("ompPilot.stopSession", session);
 				if (session) {
-					await vscode.commands.executeCommand("ompPilot.stopSession", session);
-					await waitFor("sidebar fixture stopped", () => readMeta(session)?.status === "stopped");
+					const stopped = await waitFor("sidebar fixture processes exited", () => {
+						const m = readMeta(session);
+						return m?.status === "stopped" && !pidAlive(m.pid) && !pidAlive(m.ompPid) ? m : undefined;
+					});
+					// Removing this fixture by ID also releases a reader left open by a failed assertion.
+					await vscode.commands.executeCommand("ompPilot.refresh");
+					if (!scenarioPassed) await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
+					await Promise.all([
+						vscode.commands.executeCommand("ompPilot.deleteSession", session),
+						sidebar.confirm("Remove", `Remove "${stopped.title}" from the list?`),
+					]);
+					assert.ok(!readMeta(session), "sidebar fixture not removed");
 				}
+			} catch (error) {
+				if (scenarioPassed) throw error;
+				console.error("Failed to clean up the sidebar attention fixture:", error);
+			} finally {
 				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.input instanceof vscode.TabInputText && tab.input.uri.fsPath === file);
 				if (tabs.length) await vscode.window.tabGroups.close(tabs);
-			} finally {
 				await config.update("chatLocation", originalLocation, target);
 				await config.update("groupBy", originalGrouping, target);
 				fs.rmSync(directory, { recursive: true, force: true });
@@ -496,7 +516,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 		try {
 			assert.equal(snapshot.meta.id, id);
 			assert.equal(snapshot.meta.status, "idle");
-			workbench = await Workbench.connect();
+			workbench = await Workbench.connect(meta.title);
 			await workbench.waitForSessionCost(0);
 			// Use a visible per-assistant price for the tool call and final answer; the fixture's default is sub-cent.
 			const testAssistantCost = 0.068;
@@ -507,13 +527,19 @@ describe("OMP Pilot — local desktop extension host", () => {
 				type: "model_usage", purpose: "title", provider: "test", model: "title-model", timestamp: new Date().toISOString(),
 				usage: { input: 90, output: 10, totalTokens: 100, cost: { total: sideCost } },
 			})}\n`);
-			client.send({ t: "rpc", cmd: { id: "p1", type: "prompt", message: "write hello.txt hi", testAssistantCost } });
+			const firstPrompt = "write hello.txt hi";
+			client.send({ t: "rpc", cmd: { id: "p1", type: "prompt", message: firstPrompt, testAssistantCost } });
 			const change = await client.next("change broadcast", m => m.t === "change");
 			assert.equal(change.t === "change" && change.change.files[0]?.path, helloFile);
 			await waitFor("hello.txt written", () => fs.existsSync(helloFile) && fs.readFileSync(helloFile, "utf8") === "hi\n");
 			const nativeCost = 2 * testAssistantCost;
 			const estimate = nativeCost + sideCost;
-			await client.next("idle meta with the broad estimated cost", m => m.t === "meta" && m.meta.status === "idle" && m.meta.cost?.toFixed(4) === estimate.toFixed(4));
+			const settled = await client.next("titled idle session with the broad estimated cost", m => m.t === "meta" && m.meta.title === firstPrompt && m.meta.status === "idle" && m.meta.cost?.toFixed(4) === estimate.toFixed(4));
+			assert.ok(settled.t === "meta");
+			// The first prompt changes the title used to identify the editor chat.
+			const updatedWorkbench = await Workbench.connect(settled.meta.title);
+			workbench.close();
+			workbench = updatedWorkbench;
 			await workbench.waitForSessionCost(estimate);
 			await workbench.showSessionStats();
 			await workbench.waitForSessionCost(estimate, nativeCost);
@@ -2534,10 +2560,19 @@ describe("OMP Pilot — local desktop extension host", () => {
 	});
 
 	after(async () => {
-		// The runner checks, after VS Code exits, that this host is still alive, then stops it.
-		if (id && pidAlive(hostPid)) {
-			const meta = readMeta(id);
-			fs.writeFileSync(stateFile, JSON.stringify({ id, pid: hostPid, ompPid, socket: meta?.socket, protocolVersion: HOST_PROTOCOL_VERSION }));
+		// Only the unfiltered desktop runner takes ownership of a surviving host.
+		const survivor = id ? readMeta(id) : undefined;
+		if (process.env.OMP_E2E_GREP) {
+			if (survivor) {
+				if (survivor.status !== "stopped" && pidAlive(survivor.pid)) {
+					const { client } = await HostClient.connect(survivor.socket, "e2e-filtered-cleanup");
+					client.send({ t: "stop" });
+					client.close();
+				}
+				await waitFor("filtered session fixture processes exited", () => !pidAlive(survivor.pid) && !pidAlive(survivor.ompPid));
+			}
+		} else if (id && pidAlive(hostPid)) {
+			fs.writeFileSync(stateFile, JSON.stringify({ id, pid: hostPid, ompPid, socket: survivor?.socket, protocolVersion: HOST_PROTOCOL_VERSION }));
 		}
 		// Do not leave fixtures from this suite in the native views used by later suites.
 		const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>

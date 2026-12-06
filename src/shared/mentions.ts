@@ -46,9 +46,23 @@ const BARE_PATH = /[.\/\\]/;
 const LEADING_PATH_PUNCTUATION = /^[`"'([{<]+/;
 const TRAILING_PATH_PUNCTUATION = /[)\]}>.,;:!?"'`]+$/;
 
-export function formatPathMention(path: string): string {
-	if (BARE_PATH.test(path) && !/[\s@]/.test(path) && !LEADING_PATH_PUNCTUATION.test(path) && !TRAILING_PATH_PUNCTUATION.test(path)) return `@${path}`;
-	return path.includes('"') ? `@'${path}'` : `@"${path}"`;
+/** Formats an exact lexical path reference, or rejects paths the mention syntax cannot represent. */
+export function formatPathMention(path: string, quoted = false): string | undefined {
+	// An unmatched backtick in one path can mask adjacent references as inline code.
+	if (path.includes("`")) return;
+	if (!quoted && BARE_PATH.test(path) && !/[\s@]/.test(path) && !LEADING_PATH_PUNCTUATION.test(path) && !TRAILING_PATH_PUNCTUATION.test(path)) {
+		const token = `@${path}`;
+		if (pathMentionMatches(token, path)) return token;
+	}
+	const quote = path.includes('"') ? "'" : '"';
+	if (path.includes(quote)) return;
+	const token = `@${quote}${path}${quote}`;
+	return pathMentionMatches(token, path) ? token : undefined;
+}
+
+function pathMentionMatches(token: string, path: string): boolean {
+	const [mention] = findDraftMentions(token);
+	return mention !== undefined && "path" in mention && mention.start === 0 && mention.end === token.length && mention.path === path;
 }
 
 export type DraftMention = { start: number; end: number } & ({ kind: MentionKind } | { path: string });

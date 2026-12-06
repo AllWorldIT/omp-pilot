@@ -11,7 +11,7 @@ import { sessionTranscripts, TranscriptUsage } from "../../../src/shared/cost";
 import { sendToHost } from "../../../src/shared/launch";
 import { OrganizeStore } from "../../../src/shared/organize";
 import { type SessionMeta, sessionDir } from "../../../src/shared/protocol";
-import { env, hostPids, joinEditorGroups, readMeta, sessionIds, waitFor } from "./util";
+import { HostClient, env, hostPids, joinEditorGroups, readMeta, sessionIds, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
@@ -137,6 +137,96 @@ describe("OMP Pilot — Webview workflows", () => {
 				return message?.role === "assistant" && message.provider === "fake" && message.model === "fake-mini" && message.content.some(part => part.text === token);
 			});
 		});
+	}));
+
+	it("drops selected transcript prose at the native composer caret", () => withChat(async () => {
+		const prose = "Selected transcript prose";
+		const draft = ["Before", "", "After"].join("\n");
+		await workbench.sendComposerMessage(`echo ${prose}`);
+		await workbench.waitForDraft("");
+		await workbench.waitForRestoredAssistant(prose);
+		await workbench.waitForRootActivity("ready");
+		await workbench.activateChatControl("vscode-textarea.input", "Message omp");
+		await workbench.waitForComposerFocus();
+		await workbench.insertText(draft);
+		await workbench.waitForDraft(draft);
+
+		const drag = await workbench.dragAssistantProseToDraftLine(prose, 1);
+
+		const expected = ["Before", prose, "After"].join("\n");
+		try {
+			await workbench.waitForDraft(expected);
+			await waitForChatView("the native textarea contains the exact draft after the drop", `
+				return doc.querySelector('vscode-textarea.input')?.shadowRoot?.querySelector('textarea')?.value === ${JSON.stringify(expected)};
+			`);
+		} catch (cause) {
+			throw new Error(`${String(cause)}; drag=${JSON.stringify(drag)}`, { cause });
+		}
+	}));
+
+	it("requires explicit replacement when Enter or Space activates a starter with a draft", () => withChat(async () => {
+		const draft = "Keep my existing draft.";
+		const starter = "Explain this project";
+		const staged = "Explain this project: what it does, how the code is organized, the main entry points, and how to build, run and test it.";
+		async function activateStarter(key: "Enter" | "Space"): Promise<void> {
+			await waitForChatView(`focus starter “${starter}” before pressing ${key}`, `
+				const button = [...doc.querySelectorAll('.starter')].find(el =>
+					el.querySelector('.starter-title')?.textContent === ${JSON.stringify(starter)});
+				if (!button?.checkVisibility()) return false;
+				button.focus();
+				return doc.hasFocus() && doc.activeElement === button;
+			`);
+			await workbench.pressActivationKey(key);
+		}
+		const dialog = "dialog[open]";
+		async function activateDialogButton(label: "Cancel" | "Replace", key: "Enter" | "Space"): Promise<void> {
+			await waitForChatView(`focus ${label} before trusted ${key} activation`, `
+				const button = [...doc.querySelectorAll('dialog[open] vscode-button')].find(el => el.textContent.trim() === ${JSON.stringify(label)});
+				if (!button?.checkVisibility()) return false;
+				button.focus();
+				return doc.hasFocus() && doc.activeElement === button;
+			`);
+			await workbench.pressActivationKey(key);
+		}
+		const confirmationVisible = `
+			const dialog = doc.querySelector(${JSON.stringify(dialog)});
+			return !!dialog?.checkVisibility() && dialog.textContent.includes('Replace draft?');
+		`;
+
+		await workbench.waitForEmptyChatBanner();
+		await workbench.activateChatControl("vscode-textarea.input", "Message omp");
+		await workbench.waitForComposerFocus();
+		await workbench.insertText(draft);
+		await workbench.waitForDraft(draft);
+
+		await activateStarter("Enter");
+		await waitForChatView("Enter opens the draft replacement confirmation", confirmationVisible);
+		await workbench.waitForDraft(draft);
+		await activateDialogButton("Cancel", "Enter");
+		await workbench.waitForComposerFocus();
+		await workbench.waitForDraft(draft);
+
+		const since = Date.now();
+		await vscode.commands.executeCommand("workbench.action.webview.reloadWebviewAction");
+		await waitForChatView("reloaded chat initialized after canceling the starter", `
+			const perf = doc.defaultView.performance;
+			return perf.timeOrigin >= ${since} && perf.getEntriesByName('omp-pilot:webview:init').length > 0;
+		`);
+		await workbench.waitForDraft(draft);
+
+		await activateStarter("Space");
+		await waitForChatView("Space opens the draft replacement confirmation", confirmationVisible);
+		await workbench.waitForDraft(draft);
+		await activateDialogButton("Replace", "Space");
+		await workbench.waitForDraft(staged);
+		await workbench.waitForEmptyChatBanner();
+
+		await workbench.clearDraft();
+		await activateStarter("Enter");
+		await workbench.waitForDraft(staged);
+		await waitForChatView("an empty draft stages the starter without confirmation", `
+			return !doc.querySelector(${JSON.stringify(dialog)});
+		`);
 	}));
 
 	it("sends a file selected through the chat attachment picker", () => withChat(async (id, cwd) => {
@@ -363,23 +453,66 @@ describe("OMP Pilot — Webview workflows", () => {
 		}));
 	}
 
-	it("starts, mutes, unmutes, and ends fixture voice from the chat controls", () => withChat(async () => {
-		await clickControl(workbench, "Start voice mode", '[aria-label="Start voice mode"]', true);
-		await waitForChatView("both spoken turns are rendered and the fixture is listening again", `
-			const voice = doc.querySelector('.voicebar');
-			return voice?.checkVisibility() && voice.querySelector('.vb-phase')?.textContent === 'Listening' &&
-				voice.textContent.includes('fake spoken words') && voice.textContent.includes('fake spoken reply');
-		`);
+	it("starts, mutes, unmutes, and ends fixture voice from the chat controls", () => withChat(async id => {
+		const meta = readMeta(id);
+		assert.ok(meta);
+		const { client } = await HostClient.connect(meta.socket, "e2e-voice-keyboard");
+		const start = '[aria-label="Start voice mode"]';
 		const mute = '.voicebar [title="Mute or unmute the microphone"]';
-		await clickControl(workbench, "Mute microphone", mute, true);
-		await waitForChatView("OMP acknowledged muting", `return doc.querySelector(${JSON.stringify(mute)})?.textContent === 'Unmute';`);
-		await clickControl(workbench, "Unmute microphone", mute, true);
-		await waitForChatView("OMP acknowledged unmuting", `return doc.querySelector(${JSON.stringify(mute)})?.textContent === 'Mute';`);
-		await clickControl(workbench, "End voice mode", '.voicebar [title="End voice mode"]', true);
-		await waitForChatView("voice session ended and the spoken turns remain in chat", `
-			const entry = doc.querySelector('.transcript .pilot-voice');
-			return !doc.querySelector('.voicebar')?.checkVisibility() && entry?.textContent.includes('fake spoken reply');
-		`);
+		const end = '.voicebar [title="End voice mode"]';
+		async function activateAfterUpdates(selector: string, label: string, turn: number): Promise<void> {
+			const button = `doc.querySelector(${JSON.stringify(selector)})`;
+			await waitForChatView(`focus ${label} before the voice updates`, `
+				const button = ${button};
+				if (!button?.checkVisibility()) return false;
+				button.focus();
+				return doc.hasFocus() && doc.activeElement === button;
+			`);
+			client.send({ t: "rpc", cmd: { type: "test_emit", id: `voice-phase-${turn}`, frames: [{ type: "live_phase", phase: "speaking" }] } });
+			await waitForChatView(`${label} retains keyboard focus during the new voice phase`, `
+				return doc.querySelector('.voicebar .vb-phase')?.textContent === 'Speaking'
+					&& doc.hasFocus() && doc.activeElement === ${button};
+			`);
+			const text = `Unfinished voice input ${turn}`;
+			client.send({ t: "rpc", cmd: { type: "test_emit", id: `voice-partial-${turn}`, frames: [
+				{ type: "live_transcript", role: "user", turn, text, final: false },
+			] } });
+			await waitForChatView(`${label} retains keyboard focus while the partial transcript is rendered`, `
+				return doc.querySelector('.voicebar .vb-text')?.textContent.includes(${JSON.stringify(text)})
+					&& doc.hasFocus() && doc.activeElement === ${button};
+			`);
+			await workbench.pressActivationKey("Enter");
+		}
+		try {
+			client.send({ t: "trace", enabled: true });
+			await clickControl(workbench, "Start voice mode", start, true);
+			await waitForChatView("both spoken turns are rendered and the fixture is listening again", `
+				const voice = doc.querySelector('.voicebar');
+				return voice?.checkVisibility() && voice.querySelector('.vb-phase')?.textContent === 'Listening' &&
+					voice.textContent.includes('fake spoken words') && voice.textContent.includes('fake spoken reply');
+			`);
+			await activateAfterUpdates(mute, "Mute", 2);
+			await waitForChatView("OMP acknowledges Mute and the renamed Unmute button keeps focus", `
+				const button = doc.querySelector(${JSON.stringify(mute)});
+				return button?.textContent === 'Unmute' && doc.hasFocus() && doc.activeElement === button;
+			`);
+			await workbench.pressActivationKey("Enter");
+			await waitForChatView("OMP acknowledges Unmute", `return doc.querySelector(${JSON.stringify(mute)})?.textContent === 'Mute';`);
+			await activateAfterUpdates(end, "End", 3);
+			await waitForChatView("ending voice retains the spoken turns and returns focus to Start voice mode", `
+				const entry = doc.querySelector('.transcript .pilot-voice[data-status="completed"]');
+				return !doc.querySelector('.voicebar')?.checkVisibility() && entry?.textContent.includes('fake spoken reply')
+					&& doc.hasFocus() && doc.activeElement === doc.querySelector(${JSON.stringify(start)});
+			`);
+			client.send({ t: "rpc", cmd: { type: "get_state", id: "after-voice-keyboard" } });
+			await client.next("OMP processes the voice controls", message =>
+				message.t === "response" && message.res.id === "after-voice-keyboard" && message.res.success === true, 5_000);
+			const activations = client.received.flatMap(message => message.t === "trace" && message.direction === "send"
+				&& (message.frame.type === "live_mute" || message.frame.type === "live_stop") ? [message.frame.type] : []);
+			assert.deepEqual(activations, ["live_mute", "live_mute", "live_stop"]);
+		} finally {
+			client.close();
+		}
 	}));
 
 	for (const mode of ["alsa-with-end", "alsa-without-end"]) {
@@ -662,7 +795,22 @@ describe("OMP Pilot — Webview workflows", () => {
 				const card = (session: string, lane: string) => JSON.stringify(`${board} .zone[data-column="lane:${lane}"] .card[data-id="${session}"]`);
 				async function chooseLane(label: string): Promise<void> {
 					await open("Set Board Lane…");
-					await workbench.pickByPlaceholder("Move which session to a board lane?", title);
+					const sessionPicker = "Move which session to a board lane?";
+					if (source === "Command Center") {
+						const focusedPicker = `.quick-input-widget input:focus[placeholder=${JSON.stringify(sessionPicker)}]`;
+						await workbench.waitForNativeControl(focusedPicker, "");
+						const comparison = readMeta(other);
+						assert.ok(comparison);
+						const refreshedTitle = `${comparison.title} updated`;
+						// Simulate a background session update while the native picker owns focus.
+						fs.writeFileSync(path.join(sessionDir(other), "meta.json"), JSON.stringify({ ...comparison, title: refreshedTitle }));
+						await workbench.waitForWebview(`comparison card reflects the background update before choosing “${label}”`, `
+							const title = doc.querySelector(${card(other, first.id)})?.querySelector('.title');
+							return title?.checkVisibility() && title.textContent === ${JSON.stringify(refreshedTitle)};
+						`);
+						await workbench.waitForNativeControl(focusedPicker, "");
+					}
+					await workbench.pickByPlaceholder(sessionPicker, title);
 					await workbench.pickByPlaceholder("Board lane", label);
 				}
 				async function expectCards(lane: string): Promise<void> {
@@ -678,7 +826,10 @@ describe("OMP Pilot — Webview workflows", () => {
 				});
 				await expectCards(target.id);
 				await chooseLane("No Lane");
-				await waitFor("the selected session's lane assignment is cleared", () => new OrganizeStore().session(id).lane === undefined);
+				await waitFor("neither session has an assigned lane after clearing", () => {
+					const store = new OrganizeStore();
+					return store.session(id).lane === undefined && store.session(other).lane === undefined;
+				});
 				await expectCards(first.id);
 			});
 		}

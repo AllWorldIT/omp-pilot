@@ -1067,11 +1067,13 @@ test("host voice history updates stable running records and keeps separate conve
 		{ type: "live_end", sessionId: "first", error: "microphone disconnected" },
 		{ type: "live_phase", sessionId: "second", phase: "listening" },
 		{ type: "live_transcript", sessionId: "second", role: "user", turn: 1, text: "second conversation partial", final: false },
+		{ type: "live_phase", sessionId: "second", phase: "muted" },
 		{ type: "dictation_state", captureId: "dictation-one", state: "recording" },
 		{ type: "dictation_transcript", captureId: "dictation-one", text: "complete dictated text", final: true },
 		{ type: "dictation_end", captureId: "dictation-one", text: "complete dictated text" },
 	] });
-	const { snapshot: running } = await h.connect();
+	const { client: observer, snapshot: running } = await h.connect();
+	assert.equal(running.presentation.voicePhase, "muted");
 	const records = running.messages.filter(isRecord).filter(message => message.customType === "pilot-voice");
 	assert.equal(records.length, 2);
 	assert.ok(isRecord(records[0].record));
@@ -1081,6 +1083,12 @@ test("host voice history updates stable running records and keeps separate conve
 	assert.ok(isRecord(records[1].record) && records[1].record.status === "running");
 	assert.ok(!running.runtimeEvents?.some(event => event.type.startsWith("live_") || event.type.startsWith("dictation_")));
 	assert.ok(!JSON.stringify(running.messages).includes("complete dictated text"));
+	await observer.close();
+	await client.rpc({ id: "end-while-detached", type: "test_emit", frames: [{ type: "live_end", sessionId: "second" }] });
+	const { snapshot: afterEnd } = await h.connect();
+	assert.equal(afterEnd.presentation.voicePhase, null);
+	const lastRecord = afterEnd.messages.filter(isRecord).filter(message => message.customType === "pilot-voice").at(-1)?.record;
+	assert.ok(isRecord(lastRecord) && lastRecord.status === "completed");
 });
 
 for (const mode of ["alsa-with-end", "alsa-without-end"] as const) {

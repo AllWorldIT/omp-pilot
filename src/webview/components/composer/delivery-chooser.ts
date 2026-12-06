@@ -14,7 +14,7 @@ const BUSY_SEND_ACTIONS: ReadonlyArray<{ action: BusySendAction; label: string; 
 	{ action: "interrupt", label: "Interrupt and send", detail: "Waits for abort before admission; not a hard kill or proof of completed work." },
 ];
 
-export function createDeliveryChooser({ input, sendBtn, session, getContext, isInterrupted, deliveryAvailable, busySendAction, selectAction }: {
+export function createDeliveryChooser({ input, sendBtn, session, getContext, isInterrupted, deliveryAvailable, busySendAction, sendsCommand, selectAction }: {
 	input: VscodeTextarea;
 	sendBtn: VscodeButton;
 	session: SessionState;
@@ -22,9 +22,13 @@ export function createDeliveryChooser({ input, sendBtn, session, getContext, isI
 	isInterrupted: () => boolean;
 	deliveryAvailable: () => boolean;
 	busySendAction: () => BusySendAction;
+	sendsCommand: () => boolean;
 	selectAction: (action: BusySendAction) => boolean;
 }) {
-	const busySendToggle = h("button", { class: "busy-send-toggle hidden", "aria-label": "Choose delivery for this session", "aria-expanded": "false", "aria-controls": "busy-send-chooser", onclick: () => setBusyChooser(!busyChooserOpen) }, "⌄");
+	const busySendToggle = h("button", { class: "busy-send-toggle hidden", "aria-label": "Choose delivery for this session", "aria-expanded": "false", "aria-controls": "busy-send-chooser", onclick: () => {
+		if (busyChooserOpen) closeBusyChooser("toggle");
+		else openBusyChooser();
+	} }, "⌄");
 	const busyChooser = h("div", { class: "busy-send-chooser hidden", id: "busy-send-chooser", tabindex: "-1", "aria-label": "Send while working" });
 	const deliveryHint = h("span", { class: "busy-send-hint hidden" });
 	const deliveryStatus = h("div", { class: "delivery-status hidden", role: "status", "aria-live": "polite" });
@@ -38,32 +42,49 @@ export function createDeliveryChooser({ input, sendBtn, session, getContext, isI
 		deliveryStatus.classList.toggle("hidden", !text);
 	}
 
-	function setBusyChooser(open: boolean, restoreFocus = true): void {
-		busyChooserOpen = open;
-		busyChooser.classList.toggle("hidden", !open);
-		busySendToggle.setAttribute("aria-expanded", String(open));
-		const context = getContext();
-		if (open && context) {
-			busyChooserContext = context;
-			updateBusySend();
-			busyChooser.querySelector<HTMLInputElement>("input:checked")?.focus();
-		} else if (restoreFocus && !busySendToggle.classList.contains("hidden")) busySendToggle.focus();
+	function openBusyChooser(): void {
+		if (!deliveryAvailable()) return;
+		busyChooserOpen = true;
+		busyChooserContext = getContext();
+		busyChooser.classList.remove("hidden");
+		busySendToggle.setAttribute("aria-expanded", "true");
+		updateBusySend();
+		busyChooser.querySelector<HTMLInputElement>("input:checked")?.focus();
 	}
 
-	function labelForAction(): string {
-		return BUSY_SEND_ACTIONS.find(({ action }) => action === busySendAction())!.label;
+	function closeBusyChooser(restoreFocus?: "toggle" | "composer"): void {
+		// Hiding either control can move document.activeElement to the body.
+		const active = document.activeElement;
+		const ownedFocus = busyChooser.contains(active) || busySendToggle.contains(active);
+		const native = ownedFocus && restoreFocus === "composer" ? input.wrappedElement : undefined;
+		const selection = native && [native.selectionStart, native.selectionEnd, native.selectionDirection] as const;
+		busyChooserOpen = false;
+		busyChooser.classList.add("hidden");
+		busySendToggle.setAttribute("aria-expanded", "false");
+		if (!ownedFocus) return;
+		if (restoreFocus === "toggle") busySendToggle.focus();
+		else if (restoreFocus === "composer") {
+			input.focus();
+			if (selection) native?.setSelectionRange(...selection);
+		}
+	}
+
+	function invalidate(): void { closeBusyChooser("composer"); }
+
+	function sendDestination(): string {
+		return sendsCommand() ? "Send command" : BUSY_SEND_ACTIONS.find(({ action }) => action === busySendAction())!.label;
 	}
 
 	function updateBusySend(): void {
 		const available = deliveryAvailable();
+		if (!available && !busySendToggle.classList.contains("hidden")) invalidate();
 		const previousFocus = busyChooser.contains(document.activeElement) && document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
 		busySendToggle.classList.toggle("hidden", !available);
 		deliveryHint.classList.toggle("hidden", !available);
-		const destination = labelForAction();
+		const destination = sendDestination();
 		deliveryHint.textContent = `Enter: ${destination}`;
 		sendBtn.title = available ? `${destination} (Enter)` : isInterrupted() ? "Awaiting reported interruption outcome" : !session.connected ? "Connection unavailable" : "Send (Enter)";
 		sendBtn.setAttribute("aria-label", available ? `${destination} (Enter)` : isInterrupted() ? "Awaiting reported interruption outcome" : "Send message");
-		if (!available && busyChooserOpen) { setBusyChooser(false, false); if (busyChooser.contains(document.activeElement)) input.focus(); }
 		if (!busyChooserOpen) return;
 		const signature = JSON.stringify([getContext(), busySendAction(), session.meta?.permissionMode]);
 		if (busyChooserSignature === signature && busyChooser.childElementCount) return;
@@ -71,7 +92,7 @@ export function createDeliveryChooser({ input, sendBtn, session, getContext, isI
 		busyChooser.replaceChildren(h("fieldset", { class: "busy-send-options" }, h("legend", {}, "Send while working"), ...BUSY_SEND_ACTIONS.map(({ action, label, detail }) => {
 			const id = `busy-send-${action}`;
 			const select = () => {
-				if (!deliveryAvailable() || !sameValue(busyChooserContext, getContext())) { showDeliveryStatus("Session changed. Choose delivery again on the current session. Nothing was sent."); setBusyChooser(false); return; }
+				if (!deliveryAvailable() || !sameValue(busyChooserContext, getContext())) { showDeliveryStatus("Session changed. Choose delivery again on the current session. Nothing was sent."); invalidate(); return; }
 				if (selectAction(action)) updateBusySend();
 			};
 			return h("div", { class: "busy-send-option" }, h("label", { for: id }, h("input", { type: "radio", name: "busy-send-action", id, "data-delivery": action, checked: action === busySendAction(), "aria-describedby": `${id}-description`, onclick: select, onchange: select }), label), h("p", { class: "dim small", id: `${id}-description` }, detail));
@@ -85,18 +106,18 @@ export function createDeliveryChooser({ input, sendBtn, session, getContext, isI
 
 	function bindDeliveryDismissal(): void {
 		document.addEventListener("pointerdown", event => {
-			if (busyChooserOpen && !busyChooser.contains(event.target as Node) && !busySendToggle.contains(event.target as Node)) setBusyChooser(false);
+			if (busyChooserOpen && !busyChooser.contains(event.target as Node) && !busySendToggle.contains(event.target as Node)) closeBusyChooser();
 		});
 	}
 
 	function dismissOnEscape(event: KeyboardEvent): boolean {
-		if (event.key !== "Escape" || !busyChooserOpen) return false;
+		if (event.isComposing || event.key !== "Escape" || !busyChooserOpen) return false;
 		event.preventDefault();
 		event.stopPropagation();
-		setBusyChooser(false);
+		closeBusyChooser("toggle");
 		return true;
 	}
 
 	return { toggle: busySendToggle, el: busyChooser, hint: deliveryHint, status: deliveryStatus,
-		setBusyChooser, updateBusySend, showDeliveryStatus, bindDeliveryDismissal, dismissOnEscape, labelForAction };
+		close: closeBusyChooser, invalidate, updateBusySend, showDeliveryStatus, bindDeliveryDismissal, dismissOnEscape, sendDestination };
 }

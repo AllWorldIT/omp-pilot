@@ -669,8 +669,14 @@ export function activate(context: vscode.ExtensionContext): void {
 		const rel = doc.uri.scheme === "file" ? path.relative(cwd, doc.uri.fsPath) : doc.uri.toString();
 		const shown = rel.startsWith("..") ? doc.uri.fsPath : rel;
 		let text: string;
-		if (sel.isEmpty) text = `${doc.uri.scheme === "file" ? formatPathMention(shown) : `@${shown}`} `;
-		else {
+		if (sel.isEmpty) {
+			const mention = doc.uri.scheme === "file" ? formatPathMention(shown) : `@${shown}`;
+			if (mention === undefined) {
+				void vscode.window.showWarningMessage("This path cannot be inserted as an @ reference. Use Add context to attach the file by path.");
+				return;
+			}
+			text = `${mention} `;
+		} else {
 			const a = sel.start.line + 1;
 			const b = sel.end.character === 0 && sel.end.line > sel.start.line ? sel.end.line : sel.end.line + 1;
 			text = `${shown}:${a}${b !== a ? `-${b}` : ""}\n\`\`\`${doc.languageId}\n${doc.getText(sel)}\n\`\`\`\n`;

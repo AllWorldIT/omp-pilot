@@ -117,6 +117,14 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 		const original = { provider: "primary", id: "shared", name: "Original" };
 		const state: SlimState = { model: original, isStreaming: false, fastModeEnabled: false, autoCompactionEnabled: true };
 		const promptText = "Compare the second result.\n\nKeep the exact text.";
+		const restoredDraft = "Keep this draft.\n  The spacing matters. ";
+		const otherSession = { id: "other-chat-session", draft: "Keep the other session's draft." };
+		if (scenario === "starter-replacement") {
+			Reflect.set(window, "testState", { composerDrafts: {
+				[context.sessionId]: { text: restoredDraft },
+				[otherSession.id]: { text: otherSession.draft },
+			} });
+		}
 		const messages = scenario === "prompt-actions" ? [
 			{ role: "user", messageId: "first", content: "First prompt" },
 			{ role: "user", messageId: "second", content: promptText },
@@ -133,6 +141,19 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 		posts.length = 0;
 		const input = element<VscodeTextarea>('vscode-textarea[aria-label="Message omp"]');
 		function draftText(): string { return input.value; }
+		function savedDraftText(sessionId = context.sessionId): string | undefined {
+			const saved = Reflect.get(window, "testState") as { composerDrafts?: Record<string, { text: string }> } | undefined;
+			return saved?.composerDrafts?.[sessionId]?.text;
+		}
+		function fileReviewStarter(): VscodeButton {
+			const starter = [...document.querySelectorAll<VscodeButton>(".starter")].find(choice => choice.querySelector(".starter-title")?.textContent === "Find bugs in the open file");
+			check(starter, "The empty conversation did not offer its file-review starter");
+			return starter;
+		}
+		const mixedQuotePath = `release's "draft" notes.md`;
+		function checkAttachByPathNotice(): void {
+			check([...document.querySelectorAll<HTMLElement>(".notice.warning")].some(notice => visible(notice) && /attach .*by path/i.test(notice.textContent ?? "")), "Refusing an inline path did not explain how to attach it by path");
+		}
 
 		switch (scenario) {
 			case "session-commands": {
@@ -399,13 +420,40 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				press(chosen, "Escape"); menuClosed();
 				check(document.activeElement === input, "Escape did not return from the menu to the composer");
 				expectPosts();
-				setField(input, "/insp");
+				setField(input, "/insp src/entry.ts --verbose", "/insp".length);
 				const list = element('#composer-completion[role="listbox"]');
 				check(visible(list) && input.getAttribute("aria-expanded") === "true", "Typing a slash query did not expose suggestions");
 				press(input.wrappedElement, "ArrowDown");
 				check(element('[aria-selected="true"] .plabel', list).textContent === "/inspect-short", "ArrowDown did not select the command alias");
 				press(input.wrappedElement, "Tab", { shiftKey: true });
-				check(!visible(list) && draftText() === "/inspect-short " && document.activeElement === input, "Shift+Tab did not accept the completion into the focused draft");
+				check(!visible(list) && draftText() === "/inspect-short src/entry.ts --verbose" && document.activeElement === input, "Shift+Tab did not stage the selected alias and preserve its arguments");
+				expectPosts();
+				const field = input.wrappedElement;
+				for (const activation of ["Tab", "mousedown", "click", "Enter"]) {
+					setField(input, "/inspect");
+					const option = element('[aria-selected="true"]', list);
+					check(visible(option) && option.querySelector(".plabel")?.textContent === "/inspect", "No /inspect suggestion was offered before moving the caret");
+					press(field, "Home");
+					// Synthetic keydown does not perform Home's native caret movement.
+					field.setSelectionRange(0, 0);
+					if (activation === "mousedown") {
+						mouseDown(option);
+					} else if (activation === "click") {
+						option.click();
+					} else {
+						const event = press(field, activation);
+						if (activation === "Enter") check(event.defaultPrevented, "Rejecting a stale completion did not consume Enter");
+					}
+					check(draftText() === "/inspect" && field.selectionStart === 0 && field.selectionEnd === 0, `Home then ${activation} accepted a stale slash completion`);
+					expectPosts();
+				}
+				const command = "/insp src/entry.ts";
+				const caret = "/insp".length;
+				setField(input, command, caret);
+				check(visible(list), "No slash completion was offered before extending the selection");
+				press(field, "End", { shiftKey: true });
+				field.setSelectionRange(caret, command.length);
+				check(press(field, "Enter").defaultPrevented && draftText() === command && field.selectionStart === caret && field.selectionEnd === command.length, "Extending only the selection end allowed a stale completion to overwrite or send the draft");
 				expectPosts();
 				setField(input, "/insp"); press(input.wrappedElement, "Escape");
 				check(!visible(list) && draftText() === "/insp", "Escape accepted or discarded the unfinished slash draft");
@@ -452,18 +500,23 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				break;
 			}
 			case "file-completion": {
-				const { promise: posted, resolve } = Promise.withResolvers<FromWebview>();
-				window.addEventListener("test-post", event => resolve((event as CustomEvent<FromWebview>).detail), { once: true });
-				setField(input, "Compare @fi");
+				async function requestFiles(draft: string, query: string): Promise<number> {
+					const { promise: posted, resolve } = Promise.withResolvers<FromWebview>();
+					window.addEventListener("test-post", event => resolve((event as CustomEvent<FromWebview>).detail), { once: true });
+					setField(input, draft);
+					const request = await posted;
+					check(request.type === "suggestFiles" && request.query === query, `File completion did not request paths for ${query}`);
+					expectPosts(request);
+					return request.reqId;
+				}
+				const fileRequest = requestFiles("Compare @fi", "fi");
 				const list = element('#composer-completion[role="listbox"]');
 				const initialLabels = [...list.querySelectorAll('[role="option"] .plabel')].map(option => option.textContent);
 				check(visible(list) && initialLabels.join("|") === "@File…|@Active File", "Typing a partial mention did not immediately offer @File… before @Active File");
-				const request = await posted;
-				check(request.type === "suggestFiles" && request.query === "fi", "File completion did not request paths for the active query");
-				expectPosts({ type: "suggestFiles", reqId: request.reqId, query: "fi" });
-				send({ type: "fileSuggestions", reqId: request.reqId + 1, files: ["stale.ts"] });
+				const reqId = await fileRequest;
+				send({ type: "fileSuggestions", reqId: reqId + 1, files: ["stale.ts"] });
 				check(!list.textContent?.includes("stale.ts"), "An unrelated file response contaminated the active menu");
-				send({ type: "fileSuggestions", reqId: request.reqId, files: ["fixtures/source.ts"] });
+				send({ type: "fileSuggestions", reqId, files: ["fixtures/source.ts"] });
 				const options = [...list.querySelectorAll<HTMLElement>('[role="option"]')];
 				const labels = options.map(option => option.querySelector(".plabel")?.textContent);
 				check(labels.join("|") === "@File…|@Active File|@fixtures/source.ts" && options.every(visible), "Matching @path suggestions did not appear after both picker actions");
@@ -473,6 +526,30 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(!visible(list) && draftText() === "Compare @fixtures/source.ts " && document.activeElement === input, "Picking a file did not replace just the active mention and return focus to the draft");
 				check(visible(element('[aria-label="Remove @fixtures/source.ts"]', filePill)), "The inline path pill lost its accessible token");
 				check(element('.draft-context-label', filePill).textContent === "source.ts" && element('.draft-context-location', filePill).textContent === "fixtures", "The inline path pill did not distinguish the filename and its parent");
+				const unicodeReqId = await requestFiles("Compare @設", "設");
+				send({ type: "fileSuggestions", reqId: unicodeReqId, files: ["設計.md"] });
+				const unicodeOption = element('[aria-selected="true"]', list);
+				check(visible(unicodeOption) && unicodeOption.querySelector(".plabel")?.textContent === "@設計.md", "Typing @設 did not offer @設計.md");
+				check(press(input.wrappedElement, "Enter").defaultPrevented && draftText() === "Compare @設計.md ", "Selecting @設計.md did not stage the exact path");
+				check(visible(element('.mention-chips .mchip[title="設計.md"]')), "The Unicode mention did not resolve to the exact inline reference");
+				expectPosts();
+				const releasePath = "release notes.md";
+				for (const [file, expectedDraft] of [[releasePath, 'Compare @"release notes.md" '], [mixedQuotePath, "Compare @release"]] as const) {
+					const releaseReqId = await requestFiles("Compare @release", "release");
+					send({ type: "fileSuggestions", reqId: releaseReqId, files: [releasePath, mixedQuotePath] });
+					const option = [...list.querySelectorAll<HTMLElement>('[role="option"]')].find(item => item.querySelector(".plabel")?.textContent === `@${file}`);
+					check(option && visible(option), `The file suggestion did not offer ${file}`);
+					mouseDown(option);
+					await updated();
+					check(draftText() === expectedDraft && savedDraftText() === expectedDraft && !visible(list), `Selecting ${file} did not preserve the expected visible and saved draft`);
+					if (file === mixedQuotePath) {
+						check(!document.querySelector(".mention-chips .mchip"), "Refusing the mixed-quote suggestion left a bogus file pill");
+						checkAttachByPathNotice();
+					} else {
+						check(visible(element('.mention-chips .mchip[title="release notes.md"]')), "The quoted mention did not resolve to the exact inline reference");
+					}
+					expectPosts();
+				}
 				setField(input, "Compare @fi");
 				press(input.wrappedElement, "ArrowDown");
 				check(press(input.wrappedElement, "Enter").defaultPrevented, "Enter did not accept Active File");
@@ -643,9 +720,12 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			case "file-reference-pills": {
 				setField(input, "Compare @file and `@literal.ts`.");
 				send({ type: "insertText", text: '@"brief @git notes.txt" ' });
-				const transfer = new DataTransfer();
-				transfer.setData("text/uri-list", "file:///project/README\r\nfile:///project/docs/a%20b.md");
-				element(".input-box").dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: transfer }));
+				function dropExplorerFiles(...uris: string[]): void {
+					const transfer = new DataTransfer();
+					transfer.setData("text/uri-list", uris.join("\r\n"));
+					element(".input-box").dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: transfer }));
+				}
+				dropExplorerFiles("file:///project/README", "file:///project/docs/a%20b.md");
 				await updated();
 				const chips = element(".mention-chips");
 				const file = element('[title="brief @git notes.txt"]', chips);
@@ -655,16 +735,36 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(draftText() === 'Compare @file and `@literal.ts`.\n@"brief @git notes.txt" @"README" @"docs/a b.md" ', "File paths did not remain intact and editable in the draft");
 				click(element('[aria-label="Remove @brief @git notes.txt"]', chips));
 				check(draftText() === 'Compare @file and `@literal.ts`.\n@"README" @"docs/a b.md" ' && !chips.querySelector('[title="brief @git notes.txt"]') && document.activeElement === input, "Removing the file pill changed unrelated text or left the file in the draft");
+				const before = draftText();
+				dropExplorerFiles(`file:///project/${encodeURIComponent(mixedQuotePath)}`);
+				await updated();
+				check(draftText() === before && savedDraftText() === before, "Dropping a path with mixed quotes changed the draft instead of refusing it");
+				check(chips.querySelectorAll(".mchip").length === 3 && visible(element('[title="README"]', chips)) && visible(element('[title="docs/a b.md"]', chips)), "Refusing the mixed-quote drop changed the existing file pills");
+				checkAttachByPathNotice();
+				const mixed = new DataTransfer();
+				mixed.setData("text/plain", "Review this:\n/project/a.ts");
+				const prose = new DragEvent("drop", { bubbles: true, composed: true, cancelable: true, dataTransfer: mixed });
+				const cancelWebviewDrop = (event: DragEvent) => event.preventDefault();
+				window.addEventListener("drop", cancelWebviewDrop);
+				try { input.wrappedElement.dispatchEvent(prose); }
+				finally { window.removeEventListener("drop", cancelWebviewDrop); }
+				check(!prose.defaultPrevented && draftText() === before, "Mixed prose and a path did not reach the native textarea unchanged");
+				for (const [type, value, name] of [["ResourceURLs", "file:///project/first.ts", "first.ts"], ["CodeFiles", "/project/second.ts", "second.ts"]]) {
+					const transfer = new DataTransfer();
+					transfer.setData(type, JSON.stringify([value]));
+					const drop = new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer });
+					element(".transcript").dispatchEvent(drop);
+					check(drop.defaultPrevented && draftText().includes(`@${name}`) && visible(element(`[title="${name}"]`, chips)), `Explorer ${type} did not stage its path`);
+				}
 				expectPosts();
 				break;
 			}
 			case "starter-context": {
-				const starter = [...document.querySelectorAll<VscodeButton>(".starter")].find(choice => choice.querySelector(".starter-title")?.textContent === "Find bugs in the open file");
-				check(starter, "The empty conversation did not offer its file-review starter");
-				click(starter);
+				click(fileReviewStarter());
 				const chips = element(".mention-chips");
 				const active = element('.mchip:has([aria-label="Remove @file"])', chips);
 				check(document.activeElement === input && draftText().includes("Find bugs in @file") && visible(active) && active.textContent?.includes("Active File"), "The starter did not stage its prompt and Active File context in the composer");
+				check(savedDraftText() === draftText() && !document.querySelector("dialog[open]"), "An empty draft did not stage and persist the starter in one action");
 				expectPosts();
 				setField(input, "Review @file with @selection today.");
 				await updated();
@@ -672,6 +772,60 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(draftText() === "Review with @selection today." && !chips.textContent?.includes("Active File") && chips.textContent?.includes("Editor Selection") && visible(element('[aria-label="Remove @selection"]', chips)), "Removing one editor context changed unrelated text or removed the other context");
 				check(document.activeElement === input, "Removing editor context did not return focus to the draft");
 				expectPosts();
+				break;
+			}
+			case "starter-replacement": {
+				const field = input.wrappedElement;
+				const selection = [5, 14, "backward"] as const;
+				function checkKeptDraft(expected: string): void {
+					check(draftText() === expected && savedDraftText() === expected, "Closing starter confirmation changed the visible or saved draft");
+					check(document.activeElement === input && field.selectionStart === selection[0] && field.selectionEnd === selection[1] && field.selectionDirection === selection[2], "Cancelling starter replacement did not restore the draft selection");
+					expectPosts();
+				}
+				function dialogButton(dialog: HTMLDialogElement, label: string): HTMLElement {
+					const button = [...dialog.querySelectorAll<HTMLElement>("button, vscode-button")].find(control => control.textContent?.trim() === label);
+					check(button, `Starter confirmation does not offer ${label}`);
+					return button;
+				}
+				async function openReplacement(expected: string): Promise<HTMLDialogElement> {
+					field.setSelectionRange(...selection);
+					click(fileReviewStarter());
+					await updated();
+					const dialog = element<HTMLDialogElement>("dialog[open]");
+					check(visible(dialog) && dialog.textContent?.includes("Replace draft?") && document.activeElement === dialogButton(dialog, "Cancel"), "Starter did not ask before replacing the draft with focus on Cancel");
+					check(draftText() === expected && savedDraftText() === expected, "Opening starter confirmation already replaced the draft");
+					expectPosts();
+					return dialog;
+				}
+				check(draftText() === restoredDraft, "The prior draft was not restored before activating the starter");
+				const restoredConfirmation = await openReplacement(restoredDraft);
+				press(dialogButton(restoredConfirmation, "Cancel"), "Enter");
+				check(press(field, "Enter", { repeat: true }).defaultPrevented, "Holding Enter on Cancel sent the kept draft");
+				field.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true, composed: true }));
+				check(!restoredConfirmation.open, "Cancel left the starter confirmation open");
+				checkKeptDraft(restoredDraft);
+				const typedDraft = "Keep my newly typed draft.";
+				setField(input, typedDraft);
+				const typedConfirmation = await openReplacement(typedDraft);
+				// Exercise native dialog cancellation, also used by Escape.
+				typedConfirmation.requestClose();
+				check(!typedConfirmation.open, "A close request did not cancel starter replacement");
+				checkKeptDraft(typedDraft);
+				const confirmed = await openReplacement(typedDraft);
+				click(dialogButton(confirmed, "Replace"));
+				const stagedDraft = draftText();
+				check(!confirmed.open && document.activeElement === input && stagedDraft.includes("Find bugs in @file") && !stagedDraft.includes(typedDraft) && savedDraftText() === stagedDraft, "Explicit Replace did not replace and persist the draft with the starter");
+				expectPosts();
+				const whitespaceDraft = "        \n        ";
+				setField(input, whitespaceDraft);
+				const whitespaceConfirmation = await openReplacement(whitespaceDraft);
+				click(dialogButton(whitespaceConfirmation, "Cancel"));
+				check(!whitespaceConfirmation.open, "Cancel left the whitespace draft confirmation open");
+				checkKeptDraft(whitespaceDraft);
+				check(savedDraftText(otherSession.id) === otherSession.draft, "Starter confirmation changed the saved draft of another session");
+				setField(input, typedDraft);
+				press(field, "Enter");
+				expectPosts({ type: "prompt", requestId: 1, context: { sessionId: "chat-menu-session", generation: 1 }, text: typedDraft, images: [], files: [] });
 				break;
 			}
 			case "prompt-actions": {
@@ -775,10 +929,10 @@ test("chat webview menus and actions in Chromium", async t => {
 		'<link rel="stylesheet" href="webview.css">',
 		'<div id="app"></div><pre id="test-result" hidden>PENDING</pre>',
 		"<script>",
-		"window.testErrors = []; window.testPosts = []; let saved;",
+		"window.testErrors = []; window.testPosts = [];",
 		"window.addEventListener('error', event => window.testErrors.push(event.error?.stack || event.message));",
 		"window.addEventListener('unhandledrejection', event => window.testErrors.push(event.reason?.stack || String(event.reason)));",
-		"window.acquireVsCodeApi = () => ({ postMessage(message) { const detail = structuredClone(message); window.testPosts.push(detail); window.dispatchEvent(new CustomEvent('test-post', { detail })); }, getState() { return saved; }, setState(state) { saved = state; } });",
+		"window.acquireVsCodeApi = () => ({ postMessage(message) { const detail = structuredClone(message); window.testPosts.push(detail); window.dispatchEvent(new CustomEvent('test-post', { detail })); }, getState() { return window.testState; }, setState(state) { window.testState = state; } });",
 		"window.testFrames = new Map(); let frameId = 0;",
 		"window.testAnimationFrame = window.requestAnimationFrame.bind(window);",
 		"window.requestAnimationFrame = callback => { const id = ++frameId; window.testFrames.set(id, callback); return id; };",
@@ -799,13 +953,14 @@ test("chat webview menus and actions in Chromium", async t => {
 		["prewalk", "Prewalk offers native arm and disarm actions without submitting or altering the draft"],
 		["tool-cards", "the menu and Alt+T toggle all tool cards and reveal their retained output"],
 		["model-picker", "model filtering, favorites, keyboard focus and selection retain provider identity"],
-		["permission-and-completion", "permission modes, command completion and snippets respect selection and shortcut precedence"],
+		["permission-and-completion", "permission shortcuts and slash commands honor live completion selection without accepting stale suggestions"],
 		["permission-recovery", "the permission error chip can request recovery without unlocking the draft before acknowledgement"],
-		["file-completion", "inline paths and Active File stage mentions, while a separate Enter sends the unchanged context token"],
+		["file-completion", "inline paths preserve Unicode and quoted filenames or explain refusal, while Active File stages before a separate Send"],
 		["file-picker", "typed @File… and Add context open the picker only on selection, keep the draft, and show wrapping pills"],
 		["file-reselection", "replacing an attachment or inline reference preserves its kind and cancel keeps the original draft"],
-		["file-reference-pills", "inserted and dropped references show removable pills above the input"],
+		["file-reference-pills", "inserted and dropped references show exact removable pills and mixed-quote drops explain refusal"],
 		["starter-context", "a starter stages editor context and removing one mention retains the rest of the draft"],
+		["starter-replacement", "starter cancellation keeps restored and newly typed drafts, and explicit Replace never sends"],
 		["prompt-actions", "prompt row actions target only the selected user message"],
 		["transcript-links", "resolved transcript paths open the exact editor position and missing paths remain text"],
 		["attachment-and-voice", "attachment selection, image previews and voice controls follow confirmed availability"],

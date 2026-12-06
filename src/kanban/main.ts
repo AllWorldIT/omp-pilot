@@ -252,7 +252,7 @@ filterInput.addEventListener("keydown", ev => {
 
 function startLaneEdit(id: string | null, value: string): void {
 	editingLane = { id, value };
-	render();
+	render("lane-editor");
 }
 
 function commitLaneEdit(value: string): void {
@@ -304,7 +304,7 @@ function projectRows(cards: readonly BoardCard[], columnsFor: (cards: BoardCard[
 		.sort((a, b) => a.title.localeCompare(b.title) || a.key.localeCompare(b.key));
 }
 
-function render(): void {
+function render(focus?: "lane-editor"): void {
 	if (dragging) {
 		renderPending = true;
 		return;
@@ -324,9 +324,12 @@ function render(): void {
 		}
 	}
 	const canResume = selected.size > 0 && visible.some(c => c.status === "stopped" && selected.has(c.id));
+	// An inactive webview can still report a card or body as its active element.
+	// A passive refresh must not take focus from a native workbench picker.
+	const ownsFocus = document.hasFocus();
 	toolbar.render(view, visible.length, selected.size, canResume, scheduler);
 
-	const hadFocus = document.activeElement instanceof HTMLElement && (document.activeElement.classList.contains("card") || document.activeElement === document.body);
+	const hadFocus = ownsFocus && document.activeElement instanceof HTMLElement && (document.activeElement.classList.contains("card") || document.activeElement === document.body);
 	if (focusedId && !rowOf(focusedId)) focusedId = undefined;
 	focusedId ??= rows.filter(row => !collapsed.has(row.key)).flatMap(row => row.columns.flatMap(c => c.sections.filter(sectionVisible).flatMap(s => s.cards)))[0]?.id;
 
@@ -352,7 +355,7 @@ function render(): void {
 	boardEl.scrollTop = scrollTop;
 	boardEl.scrollLeft = scrollLeft;
 	const laneEdit = boardEl.querySelector<HTMLInputElement>(".lane-input");
-	if (laneEdit) {
+	if (laneEdit && (ownsFocus || focus === "lane-editor")) {
 		laneEdit.focus();
 		laneEdit.setSelectionRange(laneEdit.value.length, laneEdit.value.length);
 	} else if (hadFocus && focusedId) cardEl(focusedId)?.focus({ preventScroll: true });

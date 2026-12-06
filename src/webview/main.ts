@@ -107,7 +107,13 @@ const modelPicker = createModelPicker(session, menus);
 const permissions = createPermissionMenu(session, menus);
 const viewport = createTranscriptViewport(document.body.dataset.emptyBanner ?? "", document.body.dataset.pilotVersion, text => composer.fillComposer(text));
 const tasks = createTaskSurfaces(session);
-const voice = createLiveVoice();
+const voice = createLiveVoice(() => {
+	if (meta?.status !== "stopped") input.focus();
+	else queueMicrotask(() => {
+		// Session-stop chrome is replaced after retiring the old control bar.
+		if (meta?.status === "stopped" && document.activeElement === document.body) header.banner.querySelector<HTMLElement>("vscode-button")?.focus();
+	});
+});
 const usage = createContextUsage(session);
 const liveRegion = createAnnouncementRegion();
 
@@ -116,6 +122,7 @@ const composer = createComposer({
 	getSessionMenu: (): HTMLDetailsElement | null => header.disclosure(), setMode: permissions.setMode,
 	appendNotice, shortPath, queueScroll: viewport.queueScroll,
 	onPromptSent: clearReadyDivider,
+	onDraftChange: (previous, next, change) => dictation.onDraftChange(previous, next, change),
 });
 const { input } = composer;
 const activeTasks = createActiveTasks(() => input.focus());
@@ -265,6 +272,7 @@ function resetTranscript(): void {
 	inFlightTools.clear();
 	dialogView.clearAskPreviews();
 	runtimeStatuses.clear();
+	voice.clear(connected && meta?.status !== "stopped");
 	dictation.reset();
 	composer.clearPromptHistory();
 }
@@ -279,6 +287,8 @@ function* reconcileSnapshot(msg: SnapshotMessage, messages: unknown[], events: r
 		if (msg.type === "reset") dialogView.replace([]);
 	}
 	snapshotConversation = identity;
+	// Retained frames are history; only the connected host's current presentation can restore controls.
+	if (connected && meta?.status !== "stopped") voice.restore(msg.presentation.voicePhase);
 	if (same) {
 		yield* tools.preserveSnapshotExecutions(msg.runningTools, events, messages);
 		return [true, yield* transcript.refreshMessages(messages, msg.transcriptPage?.subagents ?? msg.subagents, msg.inflight, events, msg.transcriptPage)];
@@ -645,7 +655,7 @@ function handleEvent(ev: OmpFrame, replayingRuntime = false, snapshotFrame = fal
 		case "dictation_state":
 		case "dictation_transcript":
 		case "dictation_end":
-			if (!replayingRuntime) dictation.onEvent(ev);
+			if (!replayingRuntime && connected && meta?.status !== "stopped") dictation.onEvent(ev);
 			return;
 		case "notice":
 			addMessage({ ...ev, role: "notice" }, str(ev.messageId) || undefined);
@@ -666,7 +676,7 @@ function handleEvent(ev: OmpFrame, replayingRuntime = false, snapshotFrame = fal
 				rawVoiceEvents.push(ev);
 				for (const message of projectRawVoiceHistory(rawVoiceEvents, canonicalVoiceMessages)) { rawVoiceMessages.set(message.messageId, message); addMessage(message, message.messageId, false); }
 			}
-			voice.onEvent(ev);
+			if (!replayingRuntime && connected && meta?.status !== "stopped") voice.onEvent(ev);
 			return;
 		default: return "unsupported-event";
 	}
@@ -738,6 +748,10 @@ function setConnected(value: boolean): void {
 		hasConnected = true;
 	}
 	connected = value;
+	if (!connected) {
+		voice.clear(false);
+		dictation.reset();
+	}
 }
 
 function resolveDialog(id: string): void {
@@ -759,6 +773,8 @@ function bindSession(msg: Extract<ToWebview, { type: "bootstrap" | "init" }>): v
 		activeTasks.queue(null);
 		// A newly loaded surface can receive its own assignments before its first bootstrap.
 		if (meta) {
+			voice.clear(msg.connected && msg.meta.status !== "stopped");
+			dictation.reset();
 			dialogView.clearAskPreviews();
 			dialogView.replace([]);
 		}
@@ -1428,6 +1444,10 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			meta = msg.meta;
 			agentBusy = meta.status === "working" || (agentBusy && meta.status !== "idle" && meta.status !== "stopped");
 			restoreActivityPhase(meta);
+			if (sessionChanged && meta.status !== "stopped") {
+				voice.clear(connected);
+				dictation.reset();
+			}
 			if (sessionChanged || meta.status === "stopped") {
 				dialogView.clearAskPreviews();
 				dialogView.replace([]);
@@ -1438,7 +1458,6 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 				hasConnected = false;
 				activeTaskSnapshotReady = false;
 				inFlightTools.clear();
-				voice.clear();
 			}
 			renderHeader();
 			renderFooter();

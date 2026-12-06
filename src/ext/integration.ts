@@ -166,6 +166,10 @@ export function registerEditorIntegration(context: vscode.ExtensionContext, api:
 				return formatPathMention(dir && !p.endsWith("/") ? `${p}/` : p);
 			}),
 		);
+		if (refs.includes(undefined)) {
+			void vscode.window.showWarningMessage("A selected path cannot be inserted as an @ reference. The draft was not changed. Use Add context to attach files by path.");
+			return;
+		}
 		panel.reveal();
 		panel.insertText(`${refs.join(" ")} `);
 		panel.focusComposer();

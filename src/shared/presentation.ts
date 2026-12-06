@@ -11,11 +11,15 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 export function emptyPresentation(): SessionPresentation {
-	return { statuses: {}, widgets: {} };
+	return { statuses: {}, widgets: {}, voicePhase: null };
 }
 
 /** Apply native runtime UI mutations without retaining dialog answers or secrets. */
 export function reducePresentation(current: SessionPresentation, frame: OmpFrame): SessionPresentation {
+	if (frame.type === "live_end" || frame.type === "live_phase") {
+		const phase = frame.type === "live_end" || frame.phase === "error" ? null : typeof frame.phase === "string" && frame.phase ? frame.phase : "listening";
+		return current.voicePhase === phase ? current : { ...current, voicePhase: phase };
+	}
 	if (frame.type !== "extension_ui_request") return current;
 	switch (frame.method) {
 		case "setStatus": {

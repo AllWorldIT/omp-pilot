@@ -28,6 +28,7 @@ function blobToBase64(blob: Blob): Promise<string> {
 	const reader = new FileReader();
 	reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ""));
 	reader.onerror = () => reject(reader.error);
+	reader.onabort = () => reject(reader.error);
 	reader.readAsDataURL(blob);
 	return promise;
 }
@@ -59,10 +60,18 @@ async function prepareImage(file: Blob): Promise<{ data: string; mimeType: strin
 	return { data: await blobToBase64(file), mimeType: type };
 }
 
+/** Tray records have distinct identities even when their names and bytes match. */
+function removeSubmitted<T>(tray: T[], submitted: T[]): void {
+	for (const item of submitted) {
+		const i = tray.indexOf(item);
+		if (i !== -1) tray.splice(i, 1);
+	}
+}
+
 export class AttachmentTray {
 	readonly el = h("div", { class: "attachments hidden", role: "group", "aria-label": "Attachments" });
 	private items: Attachments = { images: [], files: [] };
-	private changeRevision = 0;
+	private fileReads = { pending: 0 };
 	private onChange: () => void;
 	private notify: (msg: string) => void;
 
@@ -75,20 +84,25 @@ export class AttachmentTray {
 		return this.items.images.length + this.items.files.length;
 	}
 
-	get revision(): number {
-		return this.changeRevision;
+	get readingFiles(): boolean {
+		return this.fileReads.pending > 0;
 	}
 
 	peek(): Attachments {
 		return { images: [...this.items.images], files: [...this.items.files] };
 	}
 
-	take(): Attachments {
-		const out = this.items;
+	acknowledge(submitted: Attachments): void {
+		const count = this.count;
+		removeSubmitted(this.items.images, submitted.images);
+		removeSubmitted(this.items.files, submitted.files);
+		if (count !== this.count) this.render();
+	}
+
+	clear(): void {
 		this.items = { images: [], files: [] };
-		this.changeRevision++;
+		this.fileReads = { pending: 0 };
 		this.render();
-		return out;
 	}
 
 	add(att: Partial<Attachments>): void {
@@ -107,7 +121,6 @@ export class AttachmentTray {
 			const prepared = this.prepare(kind, item);
 			if (!prepared) continue;
 			tray.push(prepared);
-			this.changeRevision++;
 		}
 	}
 
@@ -125,7 +138,6 @@ export class AttachmentTray {
 			this.items.files.splice(index, 1);
 			this.items.images.push(prepared);
 		} else return;
-		this.changeRevision++;
 		this.render();
 	}
 
@@ -155,27 +167,37 @@ export class AttachmentTray {
 	}
 
 	/** Accepts browser File objects from paste, drop or an <input type=file>. */
-	async addFiles(list: Iterable<File>): Promise<void> {
-		for (const file of list) {
-			if (file.size > WEBVIEW_LIMITS.attachmentBytes) {
-				this.notify(`${file.name || "file"} was not attached: inline attachments must be 20 MiB or smaller. Use 📎 to pick it by path from the remote disk instead.`);
-				continue;
-			}
-			if (this.count >= WEBVIEW_LIMITS.attachments) {
-				this.notify(`${file.name || "file"} was not attached: at most ${WEBVIEW_LIMITS.attachments} attachments can be sent at once. Remove an attachment and try again.`);
-				continue;
-			}
-			try {
-				if (VISION_TYPES[file.type]) {
-					const img = await prepareImage(file);
-					this.add({ images: [{ ...img, name: file.name || `pasted-${this.items.images.length + 1}.png` }] });
-				} else {
-					if (file.type.startsWith("image/")) this.notify(`${file.name || "image"} uses an unsupported vision format and will be attached as a file, not an image.`);
-					this.add({ files: [{ name: file.name || "pasted-file", mimeType: file.type || undefined, size: file.size, data: await blobToBase64(file) }] });
+	async addFiles(list: readonly File[]): Promise<void> {
+		const reads = this.fileReads;
+		if (++reads.pending === 1) this.onChange();
+		try {
+			for (const file of list) {
+				if (file.size > WEBVIEW_LIMITS.attachmentBytes) {
+					this.notify(`${file.name || "file"} was not attached: inline attachments must be 20 MiB or smaller. Use 📎 to pick it by path from the remote disk instead.`);
+					continue;
 				}
-			} catch {
-				this.notify(`${file.name || "file"} could not be read and was not attached. Try again or use 📎 to pick it by path from the remote disk.`);
+				if (this.count >= WEBVIEW_LIMITS.attachments) {
+					this.notify(`${file.name || "file"} was not attached: at most ${WEBVIEW_LIMITS.attachments} attachments can be sent at once. Remove an attachment and try again.`);
+					continue;
+				}
+				try {
+					if (VISION_TYPES[file.type]) {
+						const img = await prepareImage(file);
+						if (reads !== this.fileReads) return;
+						this.add({ images: [{ ...img, name: file.name || `pasted-${this.items.images.length + 1}.png` }] });
+					} else {
+						const data = await blobToBase64(file);
+						if (reads !== this.fileReads) return;
+						if (file.type.startsWith("image/")) this.notify(`${file.name || "image"} uses an unsupported vision format and will be attached as a file, not an image.`);
+						this.add({ files: [{ name: file.name || "pasted-file", mimeType: file.type || undefined, size: file.size, data }] });
+					}
+				} catch {
+					if (reads !== this.fileReads) return;
+					this.notify(`${file.name || "file"} could not be read and was not attached. Try again or use 📎 to pick it by path from the remote disk.`);
+				}
 			}
+		} finally {
+			if (reads === this.fileReads && --reads.pending === 0) this.onChange();
 		}
 	}
 
@@ -211,7 +233,6 @@ export class AttachmentTray {
 
 	private remove(remove: () => void): void {
 		remove();
-		this.changeRevision++;
 		this.render();
 		this.focusComposer();
 	}

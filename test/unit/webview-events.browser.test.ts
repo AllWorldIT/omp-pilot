@@ -1892,6 +1892,32 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(!element(".voicebar").classList.contains("hidden"), "Voice capture surface is hidden");
 		check(rows() === 0, "Phase transitions duplicated conversation");
 	});
+	for (const [label, title, command] of [
+		["Mute", "Mute or unmute the microphone", "voiceMute"],
+		["End", "End voice mode", "voiceStop"],
+	] as const) {
+		run(`voice ${label} stays focused and activates after partial and phase updates`, async () => {
+			event({ type: "live_phase", phase: "listening" });
+			const selector = `.voicebar vscode-button[title="${title}"]`;
+			const button = element<VscodeButton>(selector);
+			await button.updateComplete;
+			button.focus();
+			check(document.activeElement === button, `Could not focus ${label}`);
+			event({ type: "live_transcript", role: "user", turn: 1, text: "Still talking", final: false });
+			check(element(selector) === button && document.activeElement === button, `Partial update displaced focused ${label}`);
+			includes(".vb-line.user", "Still talking");
+			event({ type: "live_phase", phase: label === "Mute" ? "muted" : "speaking" });
+			await updated();
+			check(document.activeElement === button && element(selector) === button && !button.disabled, `Phase update displaced or disabled focused ${label}`);
+			check(text(selector) === (label === "Mute" ? "Unmute" : label), "Phase update did not update the control in place");
+			button.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+			check(posts.filter(post => post.type === "command" && post.name === command).length === 1, `Focused ${label} did not activate exactly once`);
+			if (command === "voiceStop") {
+				event({ type: "live_end" });
+				check(document.activeElement === element(".voice-btn") && !element(".voicebar").checkVisibility(), "Ending voice did not return focus to the start control");
+			}
+		});
+	}
 	run("live_phase: error clears the active microphone and controls before a terminal diagnostic arrives", async () => {
 		const mic = element(".voice-btn");
 		event({ type: "live_phase", phase: "connecting" });
@@ -1980,6 +2006,56 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		init(prefix, { messages: [canonical] });
 		check(document.querySelectorAll(".pilot-voice").length === 2, "Canonical snapshot replaces matching fallback without deleting unrelated retained recording");
 		check(!document.querySelector(".pilot-voice button, .pilot-voice audio, .pilot-voice video"), "Recovered history must remain inert");
+	});
+	run("voice availability follows authoritative reconnect and reset without disturbing connected refresh", async () => {
+		const segment = { voiceSegment: "remote-voice" };
+		const listening = { type: "live_phase", phase: "listening", ...segment };
+		const history = [
+			{ type: "live_phase", phase: "connecting", ...segment }, listening,
+			{ type: "live_transcript", role: "user", turn: 0, text: "Keep the remote turn", final: true, ...segment },
+		];
+		const mic = element<VscodeButton>(".voice-btn");
+		const endSelector = '.voicebar vscode-button[title="End voice mode"]';
+		const bar = element(".voicebar");
+		const noControls = () => !bar.checkVisibility() && !bar.querySelector("vscode-button, button");
+		const presentation = { statuses: {}, widgets: {} };
+		event(listening);
+		const end = element<VscodeButton>(endSelector);
+		await end.updateComplete;
+		end.focus();
+		check(document.activeElement === end, "Could not focus the initial End control");
+		init(history);
+		await updated();
+		check(bar.checkVisibility() && element(endSelector) === end && document.activeElement === end, "Connected same-conversation refresh displaced active voice controls");
+		includes(".vb-phase", "Listening");
+		send({ type: "connection", connected: false });
+		await updated();
+		check(noControls() && mic.disabled && mic.tabIndex === -1, "Disconnected voice still offered live commands");
+		mic.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		check(!posts.some(post => post.type === "command" && post.name === "voiceStart"), "Disconnected microphone dispatched a start");
+		init(history, { presentation: { ...presentation, voicePhase: "muted" } });
+		const restoredEnd = element<VscodeButton>(endSelector);
+		await restoredEnd.updateComplete;
+		check(restoredEnd.checkVisibility() && text('.voicebar vscode-button[title="Mute or unmute the microphone"]') === "Unmute", "Authoritative muted reconnect did not restore End and Unmute");
+		restoredEnd.focus();
+		check(document.activeElement === restoredEnd && !restoredEnd.disabled, "Restored End was not focusable and enabled");
+		restoredEnd.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		check(posts.filter(post => post.type === "command" && post.name === "voiceStop").length === 1, "Restored End did not dispatch exactly one command");
+		send({ type: "connection", connected: false });
+		init([...history, { type: "live_end", ...segment }], { presentation: { ...presentation, voicePhase: null } });
+		check(noControls() && !mic.disabled, "Ended remote voice was restored as active after reconnect");
+		includes(".pilot-voice .record-turn pre", "Keep the remote turn");
+		send({ type: "connection", connected: false });
+		init(history);
+		check(noControls(), "Legacy historical replay resurrected stale microphone controls without live state");
+		event({ type: "live_phase", phase: "listening", voiceSegment: "fresh-live-voice" });
+		check(element(endSelector).checkVisibility(), "Current live voice phase did not restore capture controls");
+		init(history, { presentation: { ...presentation, voicePhase: null } });
+		check(noControls(), "An explicit inactive refresh did not retire active controls while connected");
+		event({ type: "live_phase", phase: "listening", voiceSegment: "reset-live-voice" });
+		check(element(endSelector).checkVisibility(), "Capture was not active before changing conversations");
+		send({ type: "reset", conversationId: `${currentId}-replacement`, messages: [], subagents: [], state: baseState, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation, runtimeEvents: [] });
+		check(noControls() && !document.querySelector(".pilot-voice"), "Replacement conversation inherited stale live or historical voice");
 	});
 	run("wrong-job task evidence cannot create subagents or mutate settled invocation", () => {
 		event({ type: "tool_execution_start", toolCallId: "guarded-task", toolName: "task", args: {} });
@@ -2324,6 +2400,103 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(!text(".footer").includes("Dictation:"), "Terminal dictation left capture active");
 		noSubmission();
 	});
+	run("dictation final replaces its preview in place while preserving a later note", () => {
+		draft("Draft");
+		const captureId = "capture-note";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "hello" });
+		check(element<VscodeTextarea>(".input").value === "Draft hello", "Dictation did not render its preview");
+		draft("Draft hello [note]");
+		const terminal = { type: "dictation_end", captureId, text: "hello world" };
+		event(terminal);
+		check(element<VscodeTextarea>(".input").value === "Draft hello world [note]", "Final dictation did not replace only its preview");
+		event(terminal);
+		check(element<VscodeTextarea>(".input").value === "Draft hello world [note]", "Duplicate terminal dictation changed the edited draft");
+		noSubmission();
+	});
+	run("dictation final does not treat matching user prose as a removed preview", () => {
+		draft("Draft hello");
+		const captureId = "capture-repeated-prose";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "hello" });
+		const input = element<VscodeTextarea>(".input");
+		check(input.value === "Draft hello hello", "Dictation did not add its separate preview");
+		input.focus();
+		input.wrappedElement.setSelectionRange("Draft hello".length, input.value.length);
+		check(document.execCommand("delete"), "Could not remove the dictated preview");
+		check(element<VscodeTextarea>(".input").value === "Draft hello", "Removing the preview changed matching user prose");
+		event({ type: "dictation_end", captureId, text: "hello world" });
+		check(element<VscodeTextarea>(".input").value === "Draft hello", "Final dictation overwrote user prose or revived the removed preview");
+		noSubmission();
+	});
+	run("dictation final preserves a completed context mention after its preview", () => {
+		draft("Draft");
+		const captureId = "capture-context";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "hello" });
+		const input = element<VscodeTextarea>(".input");
+		input.focus();
+		input.wrappedElement.setSelectionRange(input.value.length, input.value.length);
+		check(document.execCommand("insertText", false, " @"), "Could not start a mention after the dictation preview");
+		const activeFile = [...document.querySelectorAll<HTMLElement>('#composer-completion [role="option"]')]
+			.find(option => option.querySelector(".plabel")?.textContent === "@Active File");
+		check(activeFile && activeFile.checkVisibility(), "Missing Active File completion after the preview");
+		activeFile.click();
+		check(element<VscodeTextarea>(".input").value === "Draft hello @file ", "Accepting the mention did not preserve the dictated preview");
+		event({ type: "dictation_end", captureId, text: "hello world" });
+		check(element<VscodeTextarea>(".input").value === "Draft hello world @file ", "Final dictation did not preserve the completed mention");
+		noSubmission();
+	});
+	run("dictation final does not overwrite a completion that replaced its preview", () => {
+		draft("Draft");
+		const captureId = "capture-context-overlap";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "@f" });
+		const input = element<VscodeTextarea>(".input");
+		input.focus();
+		input.wrappedElement.setSelectionRange(input.value.length, input.value.length);
+		check(document.execCommand("insertText", false, "i"), "Could not extend the dictated mention to @fi");
+		check(input.value === "Draft @fi", "Typing did not extend the dictated mention");
+		const activeFile = [...document.querySelectorAll<HTMLElement>('#composer-completion [role="option"]')]
+			.find(option => option.querySelector(".plabel")?.textContent === "@Active File");
+		check(activeFile && activeFile.checkVisibility(), "Missing Active File completion for @fi");
+		activeFile.click();
+		check(element<VscodeTextarea>(".input").value === "Draft @file ", "Accepting the mention did not replace @fi");
+		event({ type: "dictation_end", captureId, text: "hello" });
+		check(element<VscodeTextarea>(".input").value === "Draft @file ", "Final dictation rewrote a completed mention that replaced its preview");
+		noSubmission();
+	});
+	run("dictation final still updates its preview after undoing a later note", () => {
+		draft("Draft");
+		const captureId = "capture-undo";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "hello" });
+		const input = element<VscodeTextarea>(".input");
+		const field = input.wrappedElement;
+		input.focus();
+		field.setSelectionRange(input.value.length, input.value.length);
+		check(document.execCommand("insertText", false, " [note]"), "Could not enter the later note");
+		check(element<VscodeTextarea>(".input").value === "Draft hello [note]", "Typing the note changed the preview");
+		// Scripted undo does not always dispatch beforeinput, but keyboard Undo supplies this intent.
+		field.dispatchEvent(new InputEvent("beforeinput", { inputType: "historyUndo", bubbles: true, composed: true, cancelable: true }));
+		check(document.execCommand("undo"), "Could not undo the note");
+		check(element<VscodeTextarea>(".input").value === "Draft hello", "Undo did not remove only the note");
+		event({ type: "dictation_end", captureId, text: "hello world" });
+		check(element<VscodeTextarea>(".input").value === "Draft hello world", "Undo caused final dictation to lose its surviving preview");
+		noSubmission();
+	});
+	run("dictation does not rewrite matching prose in an authoritative replacement draft", () => {
+		draft("Draft");
+		const captureId = "capture-host-draft";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "hello" });
+		const replacement = "Draft hello from the editor";
+		ui("set_editor_text", { id: "dictation-editor-replacement", text: replacement });
+		check(element<VscodeTextarea>(".input").value === replacement, "Host editor text was not applied during capture");
+		event({ type: "dictation_end", captureId, text: "hello world" });
+		check(element<VscodeTextarea>(".input").value === replacement, "Final dictation rewrote a host-owned replacement");
+		noSubmission();
+	});
 
 	run("btw_delta: complete answers accumulate only in matching side-question records", () => {
 		for (const id of ["first", "second"]) event({ type: "btw_record", record: { id, question: id, status: "running" } });
@@ -2491,6 +2664,35 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(!posts.some(post => post.type === "abort"), "Closing delivery chooser interrupted the agent");
 		noSubmission();
 	});
+	for (const chooserOwnedFocus of [true, false]) {
+		run(`delivery invalidation ${chooserOwnedFocus ? "restores composer typing at the caret" : "does not steal focus"}`, async () => {
+			busy(); draft("Draft tail");
+			const input = element<VscodeTextarea>(".input");
+			input.focus();
+			input.wrappedElement.setSelectionRange(6, 6);
+			element<VscodeButton>(".busy-send-toggle").click();
+			const chooser = element("#busy-send-chooser");
+			check(chooser.checkVisibility() && chooser.contains(document.activeElement), "Opening the chooser did not focus a delivery option");
+			const outside = element<HTMLButtonElement>('button[aria-label="Follow output"]');
+			if (!chooserOwnedFocus) {
+				outside.focus();
+				check(document.activeElement === outside && chooser.checkVisibility(), "External focus did not leave the chooser open");
+			}
+			// A connection loss invalidates admission before the connection update arrives.
+			send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber + 1 } });
+			send({ type: "connection", connected: false });
+			await updated();
+			check(!chooser.checkVisibility() && input.value === "Draft tail", "Invalidating the chooser left it open or changed the draft");
+			if (chooserOwnedFocus) {
+				check(input.shadowRoot?.activeElement === input.wrappedElement, "Invalidation did not return focus to the composer textarea");
+				check(input.wrappedElement.selectionStart === 6 && input.wrappedElement.selectionEnd === 6, "Invalidation moved the caret");
+				check(document.execCommand("insertText", false, "new "), "Typing into the refocused composer failed");
+				check(element<VscodeTextarea>(".input").value === "Draft new tail", "Typing did not resume at the saved caret");
+			} else check(document.activeElement === outside, "Invalidation stole external focus");
+			noSubmission();
+			check(!posts.some(post => post.type === "abort"), "Invalidation interrupted current work");
+		});
+	}
 	for (const delivery of ["steer", "followUp", "task", "interrupt"] as const) {
 		run(`busy ${delivery} radio selects without sending; Send and Enter retain its session choice`, async () => {
 			busy("followUp");
@@ -2614,6 +2816,35 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(element<VscodeTextarea>(".input").value === command && posts.filter(post => post.type === "prompt").length === 1, "Rejected command lost draft or retried another action");
 		});
 	}
+	run("busy slash command and ordinary message advertise the action they actually send", async () => {
+		busy();
+		element<VscodeButton>(".busy-send-toggle").click();
+		element<HTMLInputElement>('[data-delivery="interrupt"]').click();
+		const button = element<VscodeButton>(".send");
+		for (const [message, label, delivery] of [["/tasks", "Send command", undefined], ["Ordinary request", "Interrupt and send", "interrupt"]] as const) {
+			draft(message);
+			await updated();
+			const hint = element(".busy-send-hint");
+			check(hint.checkVisibility() && hint.textContent === `Enter: ${label}`, "Visible delivery hint advertised the wrong action");
+			check(button.title === `${label} (Enter)` && button.getAttribute("aria-label") === `${label} (Enter)`, "Send tooltip or accessible name advertised the wrong action");
+			const disclosure = element<HTMLDetailsElement>(".session-menu");
+			disclosure.open = true;
+			disclosure.dispatchEvent(new Event("toggle"));
+			await updated();
+			const help = [...disclosure.querySelectorAll<VscodeButton>(".menu vscode-button")].find(control => control.querySelector(":scope > span")?.textContent === "Help");
+			check(help, "Missing composer Help");
+			help.click();
+			await updated();
+			includes("#composer-shortcuts .composer-shortcuts-body > p", `Enter: ${label}`);
+			element<VscodeButton>("#composer-shortcuts vscode-button").click();
+			button.click();
+			const prompt = posts.filter(post => post.type === "prompt").at(-1);
+			check(prompt?.text === message && prompt.delivery === delivery, `Incorrect delivery posted for ${message}`);
+			check(!posts.some(post => post.type === "abort"), "Send requested an independent abort");
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		}
+		check(posts.filter(post => post.type === "prompt").length === 2, "Command and ordinary message did not each send once");
+	});
 	run("task shortcut overrides selected busy action without changing session selection", () => {
 		busy(); draft("Shortcut task");
 		element<VscodeButton>(".busy-send-toggle").click();
@@ -2661,6 +2892,113 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		await updated();
 		check(element<VscodeTextarea>(".input").value === "Newer unsent edits" && !element<VscodeButton>(".send").disabled, "Rejected admission discarded draft or prevented retry");
 		includes(".delivery-status", "Delivery rejected");
+	});
+	for (const accepted of [true, false]) {
+		run(`${accepted ? "accepted" : "rejected"} attachment admission ${accepted ? "removes only the submitted attachment" : "retains both attachments and the newer draft"}`, async () => {
+			busy(); draft("First draft");
+			const fileA = { name: "A.txt", path: "/project/A.txt", mimeType: "text/plain" };
+			const fileB = { name: "B.txt", path: "/project/B.txt", mimeType: "text/plain" };
+			send({ type: "attachFiles", images: [], files: [fileA] });
+			await updated();
+			element<VscodeButton>(".send").click();
+			const first = posts.find(post => post.type === "prompt");
+			check(first?.text === "First draft" && Array.isArray(first.files) && first.files.length === 1 && first.files[0]?.path === fileA.path, "First admission did not include only A");
+			send({ type: "attachFiles", images: [], files: [fileB] });
+			if (!accepted) draft("Newer draft");
+			send({ type: "promptResult", requestId: first.requestId, accepted });
+			await updated();
+			const chips = text(".attachments");
+			check(chips.includes(fileB.name) && chips.includes(fileA.name) === !accepted, "Admission acknowledged the wrong attachment chips");
+			if (accepted) draft("Send B next");
+			await updated();
+			element<VscodeButton>(".send").click();
+			const prompts = posts.filter(post => post.type === "prompt");
+			const next = prompts[1];
+			const expected = accepted ? [fileB.path] : [fileA.path, fileB.path];
+			const files = next?.files;
+			check(prompts.length === 2 && next?.text === (accepted ? "Send B next" : "Newer draft"), "Next send used the wrong draft");
+			check(Array.isArray(files) && files.length === expected.length && expected.every(path => files.some(file => file?.path === path)), "Next send used the wrong attachment payload");
+			send({ type: "promptResult", requestId: next.requestId, accepted: true });
+		});
+	}
+	for (const ingress of ["paste", "drop", "failed paste"] as const) {
+		run(`${ingress} blocks sending and queueing until all attachment reads settle`, async () => {
+			busy(); draft("Keep this text");
+			const input = element<VscodeTextarea>(".input");
+			const button = element<VscodeButton>(".send");
+			const statusSelector = '.attachment-read-status[role="status"]';
+			await updated();
+			check(!button.disabled, "Draft was not sendable before attaching a file");
+			const attachments = [{ name: "pending.txt", contents: "contents" }];
+			if (ingress === "drop") attachments.push({ name: "second.txt", contents: "other bytes" });
+			const transfer = new DataTransfer();
+			for (const { name, contents } of attachments) transfer.items.add(new File([contents], name, { type: "text/plain" }));
+			const nativeRead = FileReader.prototype.readAsDataURL;
+			const reads: Array<{ reader: FileReader; blob: Blob }> = [];
+			FileReader.prototype.readAsDataURL = function (this: FileReader, blob: Blob) { reads.push({ reader: this, blob }); };
+			try {
+				const options = { bubbles: true, composed: true, cancelable: true };
+				if (ingress === "drop") element(".transcript").dispatchEvent(new DragEvent("drop", { ...options, dataTransfer: transfer }));
+				else input.wrappedElement.dispatchEvent(new ClipboardEvent("paste", { ...options, clipboardData: transfer }));
+				await updated();
+				check(reads.length > 0, "File event did not begin reading the attached file");
+				const status = element(statusSelector);
+				check(status.checkVisibility() && status.textContent?.includes("Reading attachments") && button.disabled, "Pending file read did not show visible progress and disable Send");
+				button.click();
+				for (const altKey of [false, true]) input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { ...options, key: "Enter", altKey }));
+				noSubmission();
+				if (ingress === "failed paste") reads[0].reader.dispatchEvent(new ProgressEvent("error"));
+				else {
+					for (const [index, attachment] of attachments.entries()) {
+						const read = reads.shift();
+						check(read, `No pending read for ${attachment.name}`);
+						if (index > 0) {
+							send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber + 1 } });
+							check(element(statusSelector).checkVisibility() && button.disabled, "Finishing one read released Send before the remaining file was ready");
+							input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { ...options, key: "Enter" }));
+							noSubmission();
+						}
+						const { promise: loaded, resolve } = Promise.withResolvers<void>();
+						read.reader.addEventListener("loadend", () => resolve(), { once: true });
+						nativeRead.call(read.reader, read.blob);
+						await loaded;
+						await updated();
+					}
+				}
+				await updated();
+				flush();
+				noSubmission();
+				check(!document.querySelector(statusSelector)?.checkVisibility() && !button.disabled && input.value === "Keep this text", "Settled read left Send blocked or lost the draft");
+				if (ingress === "failed paste") {
+					includes(".notice.warning", "pending.txt could not be read and was not attached");
+					check(element(".notice.warning").checkVisibility(), "Read failure warning was not visible");
+					check(!text(".attachments").includes(attachments[0].name), "A failed read appeared as a staged file");
+				} else {
+					for (const { name } of attachments) includes(".attachments", name);
+					button.click();
+					const prompts = posts.filter(post => post.type === "prompt");
+					const prompt = prompts[0];
+					check(prompts.length === 1 && prompt?.text === "Keep this text", "Explicit Send lost the draft or submitted more than once");
+					const files = prompt.files;
+					check(Array.isArray(files) && files.length === attachments.length && attachments.every(({ name, contents }) => files.some(file => file?.name === name && file.data === btoa(contents))), "Explicit Send lost or misread attachment bytes");
+					send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+				}
+			} finally {
+				FileReader.prototype.readAsDataURL = nativeRead;
+			}
+		});
+	}
+	run("composing Escape is left to the IME; ordinary Escape interrupts once", () => {
+		busy(); draft("Draft while working");
+		const input = element<VscodeTextarea>(".input");
+		input.focus();
+		const options = { key: "Escape", bubbles: true, composed: true, cancelable: true };
+		const composing = new KeyboardEvent("keydown", { ...options, isComposing: true });
+		input.wrappedElement.dispatchEvent(composing);
+		check(!composing.defaultPrevented && !posts.some(post => post.type === "abort"), "Composing Escape was consumed or interrupted active work");
+		const ordinary = new KeyboardEvent("keydown", options);
+		input.wrappedElement.dispatchEvent(ordinary);
+		check(ordinary.defaultPrevented && posts.filter(post => post.type === "abort").length === 1, "Ordinary Escape did not request exactly one interruption");
 	});
 	run("interruption acknowledgement is pending outcome and prevents duplicate interruption", async () => {
 		busy(); draft("Retained while interrupting");

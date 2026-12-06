@@ -255,6 +255,8 @@ export type HostToClient =
 export interface SessionPresentation {
 	statuses: Record<string, string>;
 	widgets: Record<string, { lines: string[]; placement: "aboveEditor" | "belowEditor" }>;
+	/** Current realtime voice phase; null means inactive, absent on older hosts. */
+	voicePhase?: string | null;
 	title?: string;
 	composerText?: string;
 	/** Stable native UI request ID; prevents old snapshots overwriting a newer editor draft. */

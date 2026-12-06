@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import { createRequire } from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import type * as Esbuild from "esbuild";
@@ -22,8 +24,12 @@ async function harness() {
 		ThemeIcon: class {}, ThemeColor: class {},
 		DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
 		LogLevel: { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 },
-		workspace: { getConfiguration: () => ({ get: (name: string) => name === "sendWhileBusy" ? "followUp" : name === "path" ? process.execPath : undefined }) },
+		workspace: {
+			getConfiguration: () => ({ get: (name: string) => name === "sendWhileBusy" ? "followUp" : name === "path" ? process.execPath : undefined }),
+			fs: { stat: async () => ({ size: 1 }), readFile: async () => Uint8Array.of(105) },
+		},
 		window: { showQuickPick: async (_items: unknown[]) => undefined as unknown },
+		pickedFiles: [] as { fsPath: string }[],
 		discovery,
 		readFlags,
 		parseConfigList,
@@ -47,12 +53,15 @@ async function harness() {
 					'export const runOmp = async (_omp, args) => { api.discovery.calls.push(args); return args[0] === "config" ? api.discovery.config : api.discovery.models; };',
 				].join("\n") }));
 				builder.onResolve({ filter: /^vscode$/ }, () => ({ path: "vscode", namespace: "busy-send" }));
+				builder.onResolve({ filter: /^\.\/file-picker$/ }, () => ({ path: "file-picker", namespace: "busy-send-picker" }));
+				builder.onLoad({ filter: /.*/, namespace: "busy-send-picker" }, () => ({ loader: "js", contents: 'export const pickSessionFiles = async () => Reflect.get(globalThis, "busySendVscode").pickedFiles;' }));
 				builder.onLoad({ filter: /.*/, namespace: "busy-send" }, () => ({ loader: "js", contents: [
 					'const api = Reflect.get(globalThis, "busySendVscode");',
 					'export const workspace = api.workspace;',
 					'export const window = api.window;',
 					'export const LogLevel = api.LogLevel;',
 					'export class EventEmitter { event() { return { dispose() {} }; } fire() {} dispose() {} }',
+					'export class CancellationTokenSource { token = { isCancellationRequested: false }; cancel() { this.token.isCancellationRequested = true; } dispose() {} }',
 					...["commands", "env", "Uri", "RelativePattern", "ThemeIcon", "ThemeColor", "TreeItem", "TreeItemCollapsibleState", "ViewColumn", "StatusBarAlignment", "QuickPickItemKind", "DiagnosticSeverity", "ConfigurationTarget", "ProgressLocation", "languages", "Position", "Range", "SymbolKind", "Location", "MarkdownString", "SymbolInformation", "DocumentSymbol", "Disposable", "TreeItemCheckboxState", "DataTransferItem", "FileType", "TabInputText"].map(name => `export const ${name} = api[${JSON.stringify(name)}];`),
 				].join("\n") }));
 			} }],
@@ -430,6 +439,41 @@ for (const [delivery, expectedType, behavior] of [["steer", "prompt", "steer"], 
 		assert.equal(h.posts.some(message => message.type === "event"), false, "admission is not completion evidence");
 	});
 }
+
+test("a mixed file pick warns about an unsupported path and sends only the valid picks", async t => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilot-picked-files-"));
+	const previousHome = process.env.OMP_PILOT_HOME;
+	process.env.OMP_PILOT_HOME = path.join(root, "state");
+	t.after(() => {
+		if (previousHome === undefined) delete process.env.OMP_PILOT_HOME;
+		else process.env.OMP_PILOT_HOME = previousHome;
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+	const h = await harness();
+	Object.assign(h.panel, { webviewReady: true, composerBound: true });
+	h.state.isStreaming = false;
+	const validPath = path.join(root, "report.txt");
+	const invalidPath = path.join(root, "skip\nreport.txt");
+	h.api.pickedFiles = [validPath, invalidPath, path.join(root, "snapshot.png")].map(fsPath => ({ fsPath }));
+
+	await h.send({ type: "pickFiles" });
+	assert.ok(h.posts.some(message => message.type === "notice" && message.level === "warning" && message.text.includes("skip\\nreport.txt")));
+	assert.ok(!h.posts.some(message => message.type === "insertText"));
+	assert.equal(h.calls.length, 0, "picking files should not send the draft");
+	const staged = h.posts.find(message => message.type === "attachFiles");
+	assert.deepEqual(staged?.files, [{ name: "report.txt", path: validPath, size: 1 }]);
+	assert.deepEqual(staged?.images, [{ data: "aQ==", mimeType: "image/png", name: "snapshot.png" }]);
+
+	const prompt = parseFromWebview({ type: "prompt", text: "Review this report.", files: staged?.files, images: staged?.images, requestId: 7, context });
+	assert.ok(prompt, "the staged files should pass the send payload validator");
+	await h.send(prompt);
+	assert.deepEqual(h.calls.at(-1)?.command, {
+		type: "prompt",
+		message: ["Review this report.", "", "Attached files (read them with your read tool):", `- ${validPath} (1 KB)`].join("\n"),
+		images: [{ type: "image", data: "aQ==", mimeType: "image/png" }],
+	});
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 7, accepted: true });
+});
 
 test("implicit prompts use configured follow-up delivery and explicit actions do not mutate configuration", async () => {
 	const h = await harness();

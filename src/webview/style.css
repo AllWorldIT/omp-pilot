@@ -469,7 +469,7 @@ pre.out.error { color: var(--danger); }
 .question-panel > .dialog { margin: 0; border: 0; border-radius: 0 0 var(--radius) var(--radius); background: transparent; box-shadow: none; }
 .question-panel > .dialog:focus-visible { outline: 1px solid var(--focus); outline-offset: -2px; }
 .queued-ask .question-summary { margin-block: 8px; }
-.dialog {
+.dialog, .starter-confirmation {
 	border: 1px solid var(--focus);
 	border-radius: var(--radius);
 	background: var(--vscode-editorWidget-background);
@@ -477,6 +477,7 @@ pre.out.error { color: var(--danger); }
 	margin: 6px 0 0;
 	box-shadow: 0 4px 12px var(--vscode-widget-shadow, transparent);
 }
+.starter-confirmation { margin: auto; max-width: calc(100vw - 24px); color: var(--text); }
 .dtitle { font-weight: 600; margin-bottom: 8px; white-space: pre-wrap; }
 .dheader { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin-bottom: 8px; }
 .dheader > .dtitle { min-width: 0; margin-bottom: 0; overflow-wrap: anywhere; }

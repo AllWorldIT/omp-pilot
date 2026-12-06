@@ -568,6 +568,7 @@ function bindConversation(id: unknown, nextState: typeof state = null): void {
 	btwHistoryFailure = undefined;
 	if (voiceRun?.nativeId) retiredVoiceIds.add(voiceRun.nativeId);
 	voiceNeedsStart ||= voiceRun !== undefined;
+	if (voiceRun && conversationId === undefined) presentation.voicePhase = null;
 	voiceRun = undefined;
 	pendingVoiceStarts.clear();
 	pendingVoiceStops.clear();
@@ -1758,6 +1759,7 @@ function isVoiceStartCancellation(error: string): boolean {
 
 function publishVoiceFrame(run: VoiceRun, frame: OmpFrame): void {
 	if (frame.type !== "live_levels") {
+		presentation = reducePresentation(presentation, frame);
 		if (!run.segment) {
 			run.segment = `${conversationId ?? "unbound"}:${messageNamespace}:voice:${++voiceSequence}`;
 			publishTranscript(transcriptOutput.beginVoice(run.segment));

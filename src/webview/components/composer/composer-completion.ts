@@ -14,12 +14,13 @@ const CONTEXT_ITEMS: CompletionItem[] = [PICK_FILE, ...CONTEXT_MENTIONS.map(c =>
 	label: `@${CONTEXT_DISPLAY[c.name].label}`, detail: `@${c.name} · ${c.description}`, insert: c.name, badge: "context",
 }))];
 
-export function createComposerCompletion({ input, getCommands, setComposer, autosize, pickFiles }: {
+export function createComposerCompletion({ input, getCommands, replaceComposerRange, autosize, pickFiles, notice }: {
 	input: VscodeTextarea;
 	getCommands: () => SlashCommand[];
-	setComposer: (text: string) => void;
+	replaceComposerRange: (start: number, end: number, text: string) => void;
 	autosize: () => void;
 	pickFiles: () => boolean;
+	notice: (message: string) => void;
 }) {
 	const popup = h("div", { class: "popup hidden", id: "composer-completion", role: "listbox", "aria-label": "Completions" });
 
@@ -29,6 +30,7 @@ export function createComposerCompletion({ input, getCommands, setComposer, auto
 	let fileReq = 0;
 	let fileTimer: number | undefined;
 	let mentionItems: CompletionItem[] = [];
+	let slashQuery: { text: string; selectionStart: number; selectionEnd: number } | undefined;
 	let fileQuery: { text: string; start: number; end: number; selectionStart: number } | undefined;
 
 	function currentFileQuery(): typeof fileQuery {
@@ -40,6 +42,7 @@ export function createComposerCompletion({ input, getCommands, setComposer, auto
 		clearTimeout(fileTimer);
 		fileReq++;
 		fileQuery = undefined;
+		slashQuery = undefined;
 		popup.classList.add("hidden");
 		input.setAttribute("aria-expanded", "false");
 		input.removeAttribute("aria-activedescendant");
@@ -70,7 +73,7 @@ export function createComposerCompletion({ input, getCommands, setComposer, auto
 					"div",
 					{
 						id: `completion-${i}`, class: `pitem${i === popupIndex ? " active" : ""}`, role: "option", "aria-selected": String(i === popupIndex),
-						onmousedown: (e: Event) => { if (e instanceof MouseEvent && e.button === 0) { e.preventDefault(); acceptPopup(i); } },
+						onmousedown: (e: Event) => { if (popupItems[i] === it && e instanceof MouseEvent && e.button === 0) { e.preventDefault(); acceptPopup(i); } },
 						onclick: () => { if (popupItems[i] === it) acceptPopup(i); },
 					},
 					h("span", { class: "plabel" }, it.label),
@@ -92,18 +95,24 @@ export function createComposerCompletion({ input, getCommands, setComposer, auto
 	function acceptPopup(i = popupIndex): void {
 		const it = popupItems[i];
 		if (!it) return;
-		const pos = input.wrappedElement?.selectionStart ?? input.value.length;
 		const file = popupKind === "file" ? currentFileQuery() : undefined;
 		if (popupKind === "file" && !file) { hidePopup(); return; }
-		const after = input.value.slice(pos);
-		if (popupKind === "slash" && it.insert.startsWith(`/${SNIPPET_PREFIX}`)) {
-			// Snippets replace the command with their text (placeholders filled by the extension).
-			setComposer(after.trimStart());
-			input.wrappedElement?.setSelectionRange(0, 0);
-			post({ type: "expandSnippet", name: it.insert.slice(SNIPPET_PREFIX.length + 1) });
-		} else if (popupKind === "slash") {
-			setComposer(`${it.insert} ${after.trimStart()}`);
-			input.wrappedElement?.setSelectionRange(it.insert.length + 1, it.insert.length + 1);
+		if (popupKind === "slash") {
+			const field = input.wrappedElement;
+			if (!slashQuery || !field || slashQuery.text !== input.value || slashQuery.selectionStart !== field.selectionStart || slashQuery.selectionEnd !== field.selectionEnd) {
+				hidePopup();
+				return;
+			}
+			const after = slashQuery.text.slice(slashQuery.selectionStart);
+			if (it.insert.startsWith(`/${SNIPPET_PREFIX}`)) {
+				// Snippets replace the command with their text (placeholders filled by the extension).
+				replaceComposerRange(0, slashQuery.text.length - after.trimStart().length, "");
+				field.setSelectionRange(0, 0);
+				post({ type: "expandSnippet", name: it.insert.slice(SNIPPET_PREFIX.length + 1) });
+			} else {
+				replaceComposerRange(0, slashQuery.selectionStart, `${it.insert}${/^\s/.test(after) ? "" : " "}`);
+				field.setSelectionRange(it.insert.length + 1, it.insert.length + 1);
+			}
 		} else if (file) {
 			const fromButton = file.start === file.end;
 			const prefix = input.value.slice(0, file.start);
@@ -111,15 +120,22 @@ export function createComposerCompletion({ input, getCommands, setComposer, auto
 			if (it === PICK_FILE) {
 				if (!pickFiles()) return;
 				if (!fromButton) {
-					setComposer(prefix + suffix);
+					replaceComposerRange(file.start, file.end, "");
 					input.wrappedElement?.setSelectionRange(prefix.length, prefix.length);
 				}
 			} else {
+				const token = it.badge === "context" ? `@${it.insert}` : formatPathMention(it.insert);
+				if (token === undefined) {
+					hidePopup();
+					notice("This path cannot be inserted as a mention. Attach it by path instead.");
+					return;
+				}
 				const spaceBefore = fromButton && /\S$/.test(prefix) ? " " : "";
 				const spaceAfter = fromButton && /^\s/.test(suffix) ? "" : " ";
-				const next = `${prefix}${spaceBefore}${it.badge === "context" ? `@${it.insert}` : formatPathMention(it.insert)}${spaceAfter}`;
-				setComposer(next + suffix);
-				input.wrappedElement?.setSelectionRange(next.length, next.length);
+				const replacement = `${spaceBefore}${token}${spaceAfter}`;
+				replaceComposerRange(file.start, file.end, replacement);
+				const caret = file.start + replacement.length;
+				input.wrappedElement?.setSelectionRange(caret, caret);
 			}
 		}
 		hidePopup();
@@ -129,17 +145,21 @@ export function createComposerCompletion({ input, getCommands, setComposer, auto
 
 	function updateCompletion(): void {
 		hidePopup();
-		const pos = input.wrappedElement?.selectionStart ?? 0;
-		const before = input.value.slice(0, pos);
+		const field = input.wrappedElement;
+		if (!field) return;
+		const { selectionStart: pos, selectionEnd } = field;
+		const text = input.value;
+		const before = text.slice(0, pos);
 		const slash = /^\/([\w:.-]*(?:\s+[\w:.-]*)?)$/.exec(before);
 		if (slash) {
+			slashQuery = { text, selectionStart: pos, selectionEnd };
 			showPopup("slash", slashCompletions(getCommands(), slash[1]));
 			return;
 		}
-		const at = /(?:^|\s)@([\w./-]*)$/.exec(before);
-		if (!at || pos !== input.wrappedElement?.selectionEnd) return;
+		const at = /(?:^|\s)@([\p{L}\p{M}\p{N}_./-]*)$/u.exec(before);
+		if (!at || pos !== selectionEnd) return;
 		const q = at[1].toLowerCase();
-		fileQuery = { text: input.value, start: pos - at[1].length - 1, end: pos, selectionStart: pos };
+		fileQuery = { text, start: pos - at[1].length - 1, end: pos, selectionStart: pos };
 		mentionItems = q ? CONTEXT_ITEMS.filter(item => (item === PICK_FILE ? "file" : item.insert).startsWith(q)) : CONTEXT_ITEMS;
 		if (mentionItems.length) showPopup("file", mentionItems);
 		if (q) {

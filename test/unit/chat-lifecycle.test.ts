@@ -109,7 +109,7 @@ async function extension(api: unknown): Promise<typeof Extension> {
 	return import(`data:text/javascript;base64,${Buffer.from(bundle).toString("base64")}#${++moduleId}`) as Promise<typeof Extension>;
 }
 
-async function harness(t: TestContext, selection?: string, chatLocation = "editor") {
+async function harness(t: TestContext, selection?: string, chatLocation = "editor", filename = "selection.ts") {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilot-chat-lifecycle-"));
 	const previousHome = process.env.OMP_PILOT_HOME;
 	process.env.OMP_PILOT_HOME = path.join(root, "state");
@@ -136,8 +136,8 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 	class ThemeIcon { static File = new ThemeIcon("file"); constructor(readonly id: string, readonly color?: unknown) {} }
 	const folder = { uri: Uri.file(root), name: "workspace", index: 0 };
 	const activeTextEditor = selection === undefined ? undefined : {
-		document: { uri: Uri.file(path.join(root, "selection.ts")), languageId: "typescript", getText: () => selection },
-		selection: { isEmpty: false, start: { line: 0, character: 0 }, end: { line: 0, character: selection.length } },
+		document: { uri: Uri.file(path.join(root, filename)), languageId: "typescript", getText: () => selection },
+		selection: { isEmpty: selection.length === 0, start: { line: 0, character: 0 }, end: { line: 0, character: selection.length } },
 	};
 	const settings: Record<string, unknown> = { vscodeTools: false, "server.autoStart": false, notifications: false, chatLocation, sessionScope: "all" };
 	const api = {
@@ -389,6 +389,37 @@ for (const command of ["askAboutSelection", "sendSelection"]) test(`${command} w
 	assert.equal(bound?.meta.id, "a");
 	assert.ok(side.messages.indexOf(bound!) < side.messages.indexOf(delivered));
 	assert.deepEqual(h.panels, []);
+});
+
+for (const command of ["addToChat", "sendSelection"]) test(`${command} leaves the draft unchanged when a file path cannot be inserted exactly`, async t => {
+	const filename = `release's "draft" notes.md`;
+	const h = await harness(t, "", "editor", filename);
+	h.record("a", "idle");
+	await h.refresh();
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	const ready = webviewMessage(editor, "bootstrap");
+	editor.received.fire({ type: "ready" });
+	await ready;
+	if (command === "addToChat") {
+		await h.command(command, undefined, [Uri.file(path.join(h.root, "valid.md")), Uri.file(path.join(h.root, filename))]);
+	} else await h.command(command);
+	assert.match(h.warnings.at(-1) ?? "", /attach.*by path/i);
+	assert.equal(editor.messages.some(message => message.type === "insertText"), false);
+});
+
+test("Add to Chat does not join filenames into a Markdown code span", async t => {
+	const h = await harness(t, "");
+	h.record("a", "idle");
+	await h.refresh();
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	const ready = webviewMessage(editor, "bootstrap");
+	editor.received.fire({ type: "ready" });
+	await ready;
+	await h.command("addToChat", undefined, ["a.md`v1", "b.md`v2"].map(name => Uri.file(path.join(h.root, name))));
+	assert.match(h.warnings.at(-1) ?? "", /attach.*by path/i);
+	assert.equal(editor.messages.some(message => message.type === "insertText"), false);
 });
 
 for (const replacement of ["session", "view"] as const) test(`a replacement sidebar ${replacement} never receives the unready chat's selection draft`, { timeout: 2_000 }, async t => {

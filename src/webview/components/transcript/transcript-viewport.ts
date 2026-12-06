@@ -1,7 +1,7 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
-import { h, icon } from "../../dom";
+import { consumeButtonActivation, h, icon } from "../../dom";
 import { createSpinner, workingSpinner, type Spinner } from "../../spinner";
 import { createTranscriptRows } from "./transcript-rows";
 
@@ -22,7 +22,7 @@ export function createTranscriptViewport(bannerUrl: string, version: string | un
 	const transcript = h("div", { class: "transcript", role: "region", "aria-label": "Conversation", tabindex: "0" });
 	const starters = h(
 		"div",
-		{ class: "starters" },
+		{ class: "starters", onkeydown: consumeButtonActivation },
 		...STARTERS.map(s => h("button", { class: "starter", onclick: () => fillComposer(s.prompt) }, h("span", { class: "starter-title" }, s.title), h("span", { class: "starter-detail" }, s.detail))),
 	);
 	const banner = bannerUrl ? h(

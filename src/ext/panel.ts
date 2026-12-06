@@ -1313,8 +1313,10 @@ export class ChatPanel implements vscode.Disposable {
 			if (!current() || !picked?.length || operationId !== undefined && picked.length !== 1) return;
 			const images: ImageAttachment[] = [];
 			const files: (FileAttachment & { path: string })[] = [];
+			let rejected: string[] | undefined;
 			for (const uri of picked) {
-				const name = path.basename(uri.fsPath);
+				const filePath = uri.fsPath;
+				const name = path.basename(filePath);
 				const mimeType = IMAGE_MIME[path.extname(name).toLowerCase()];
 				const stat = await vscode.workspace.fs.stat(uri);
 				if (!current()) return;
@@ -1323,12 +1325,17 @@ export class ChatPanel implements vscode.Disposable {
 					if (!current()) return;
 					images.push({ data: Buffer.from(bytes).toString("base64"), mimeType, name });
 				} else {
-					if (operationId !== undefined && (!boundedString(uri.fsPath, WEBVIEW_LIMITS.path, 1) || /[\r\n]/.test(uri.fsPath))) throw new Error("The selected path cannot be used in the composer.");
-					files.push({ name, path: uri.fsPath, size: stat.size });
+					if (!boundedString(filePath, WEBVIEW_LIMITS.path, 1) || /[\r\n]/.test(filePath)) {
+						if (operationId !== undefined) throw new Error("The selected path cannot be used in the composer.");
+						(rejected ??= []).push(JSON.stringify(filePath));
+						continue;
+					}
+					files.push({ name, path: filePath, size: stat.size });
 				}
 			}
 			if (target !== "reference") for (const file of files) this.pickedAttachments.add(file.path);
-			result = { images, files };
+			if (images.length || files.length) result = { images, files };
+			if (rejected) this.post({ type: "notice", level: "warning", text: `Files not attached because their paths are unsupported: ${rejected.join(", ")}.` });
 		} catch (error) {
 			if (current()) throw error;
 		} finally {

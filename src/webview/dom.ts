@@ -22,6 +22,23 @@ function isButton(el: HTMLElement): el is VscodeButton {
 	return el.localName === "vscode-button";
 }
 
+/** Elements activates on keydown; do not type the same key into a newly focused textarea. */
+export function consumeButtonActivation(event: Event): void {
+	if (!(event instanceof KeyboardEvent) || (event.key !== "Enter" && event.key !== " ") || !(event.target instanceof HTMLElement) || !isButton(event.target)) return;
+	event.preventDefault();
+	const key = event.key;
+	const held = new AbortController();
+	const options = { capture: true, signal: held.signal };
+	window.addEventListener("keydown", next => {
+		if (next.key !== key) return;
+		if (!next.repeat) { held.abort(); return; }
+		next.preventDefault();
+		next.stopPropagation();
+	}, options);
+	window.addEventListener("keyup", next => { if (next.key === key) held.abort(); }, options);
+	window.addEventListener("blur", () => held.abort(), { signal: held.signal, once: true });
+}
+
 function isTextField(el: HTMLElement): el is VscodeTextarea | VscodeTextfield {
 	return el.localName === "vscode-textfield" || el.localName === "vscode-textarea";
 }

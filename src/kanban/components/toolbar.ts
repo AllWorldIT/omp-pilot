@@ -95,7 +95,7 @@ export function createToolbar(initialFilter: string, actions: ToolbarActions): T
 			);
 			const children: Node[] = [modes, filterInput, toggles, right];
 			if (selectionCount) children.push(renderBulk(selectionCount, canResume, actions));
-			const keepFilterFocus = document.activeElement === filterInput;
+			const keepFilterFocus = document.hasFocus() && document.activeElement === filterInput;
 			status.textContent = "";
 			element.replaceChildren(...children, status);
 			if (keepFilterFocus) filterInput.focus();

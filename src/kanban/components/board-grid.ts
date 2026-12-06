@@ -44,6 +44,7 @@ export function mountBoard(toolbar: HTMLElement): HTMLElement {
 function swimlaneHeader(row: BoardRow, collapsed: boolean, toggleCollapse: GridActions["toggleCollapse"]): HTMLButtonElement {
 	const n = row.columns.reduce((s, c) => s + c.count, 0);
 	const t = button("swim-head", collapsed ? "Expand" : "Collapse", [icon("chevron", `chev${collapsed ? "" : " open"}`), icon("folder"), el("span", "swim-title", row.title), el("span", "badge", String(n))], () => toggleCollapse(row.key));
+	t.setAttribute("aria-label", row.title);
 	t.setAttribute("aria-expanded", String(!collapsed));
 	return t;
 }

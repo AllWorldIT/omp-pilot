@@ -25,7 +25,7 @@ function post(msg: ToBoard): void {
 function refresh(api: OmpApi): void {
 	if (!panel) return;
 	const s = schedulerSnapshot();
-	post({ type: "data", data: buildData(api), scheduler: s.error ? null : { running: s.running, max: s.maxConcurrent, waiting: s.waiting, paused: s.paused } });
+	post({ type: "data", data: buildData(api), scheduler: s.error === undefined ? { running: s.running, max: s.maxConcurrent, waiting: s.waiting, paused: s.paused } : { error: s.error } });
 }
 
 function buildData(api: OmpApi): BoardData {
@@ -187,7 +187,9 @@ async function handle(api: OmpApi, msg: FromBoard): Promise<void> {
 			break;
 		}
 		case "maximize":
-			panel?.reveal(panel.viewColumn === vscode.ViewColumn.Beside ? vscode.ViewColumn.One : vscode.ViewColumn.Beside);
+			if (!panel) break;
+			if (!panel.active) panel.reveal();
+			await vscode.commands.executeCommand("workbench.action.toggleMaximizeEditorGroup");
 			break;
 	}
 }

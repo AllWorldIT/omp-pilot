@@ -6,7 +6,7 @@
 // No DOM, vscode or node imports (type-only): it is bundled into the webview too.
 
 import type { OrgColor, OrgGroup, OrgLane, Priority } from "../shared/organize";
-import type { SessionStatus } from "../shared/protocol";
+import type { SessionMeta, SessionStatus } from "../shared/protocol";
 
 export type { OrgColor, Priority };
 export type BoardMode = "status" | "lane" | "group" | "priority";
@@ -28,7 +28,7 @@ export interface BoardCard {
 	status: SessionStatus;
 	lastText?: string;
 	cost?: number;
-	queue?: { pending: number; running: number; done: number; total: number };
+	queue?: Pick<NonNullable<SessionMeta["queue"]>, "pending" | "running" | "done" | "total" | "autoRun" | "startAt">;
 	/** Set while the session waits for a global concurrency slot. */
 	waiting?: { position: number; since: number };
 	createdAt: number;
@@ -423,7 +423,7 @@ export function filterCards(cards: BoardCard[], f: BoardFilter): BoardCard[] {
 
 // ---------- extension <-> board webview ----------
 
-export interface SchedulerInfo {
+interface SchedulerSlots {
 	/** Queued tasks holding a global slot now. */
 	running: number;
 	/** 0 = unlimited. */
@@ -432,6 +432,9 @@ export interface SchedulerInfo {
 	waiting: number;
 	paused: boolean;
 }
+
+/** Capacity is unavailable when the scheduler cannot read its state. */
+export type SchedulerInfo = SchedulerSlots | { error: string };
 
 export type ToBoard = { type: "data"; data: BoardData; scheduler: SchedulerInfo | null } | { type: "focusFilter" };
 

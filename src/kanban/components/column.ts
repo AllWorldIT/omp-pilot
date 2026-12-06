@@ -25,7 +25,7 @@ export interface LaneActions {
 function laneHeaderControls(col: BoardColumn, index: number, total: number, actions: LaneActions): HTMLElement | null {
 	const id = col.value;
 	if (id === undefined) return null;
-	return button("icon-btn col-menu", "Lane actions", [icon("more")], anchor =>
+	const control = button("icon-btn col-menu", "Lane actions", [icon("more")], anchor =>
 		actions.showMenu(anchor, [
 			{ label: "Rename…", run: () => actions.startEdit(id, col.title) },
 			...(index > 0 ? [{ label: "Move left", run: () => actions.move(id, -1) }] : []),
@@ -33,6 +33,8 @@ function laneHeaderControls(col: BoardColumn, index: number, total: number, acti
 			...(total > 1 ? [{ label: "Delete lane…", danger: true, run: () => actions.delete(id) }] : []),
 		]),
 	);
+	control.dataset.lane = id;
+	return control;
 }
 
 function laneInput(value: string, actions: LaneActions): HTMLInputElement {
@@ -106,7 +108,9 @@ function appendSection(cell: HTMLElement, col: BoardColumn, sec: BoardSection, r
 		const head = el("div", `section-head${sec.color ? ` c-${sec.color}` : ""}`);
 		head.style.setProperty("--depth", String(sec.depth));
 		const chev = icon("chevron", `chev${isCollapsed ? "" : " open"}`);
-		const toggleBtn = button("section-toggle", isCollapsed ? "Expand" : "Collapse", [chev, sec.color ? el("span", `dot c-${sec.color}`) : null, el("span", "section-title", sec.title ?? ""), el("span", "badge", String(sec.cards.length))], () => actions.toggleCollapse(sec.id));
+		const title = sec.title ?? "";
+		const toggleBtn = button("section-toggle", isCollapsed ? "Expand" : "Collapse", [chev, sec.color ? el("span", `dot c-${sec.color}`) : null, el("span", "section-title", title), el("span", "badge", String(sec.cards.length))], () => actions.toggleCollapse(sec.id));
+		toggleBtn.setAttribute("aria-label", title);
 		toggleBtn.setAttribute("aria-expanded", String(!isCollapsed));
 		head.append(toggleBtn);
 		if (hidden) head.hidden = true;

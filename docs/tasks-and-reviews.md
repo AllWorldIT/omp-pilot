@@ -71,14 +71,21 @@ slot, not every session with pending tasks. **Lanes**, **Groups** and **Priority
 organize the same sessions. Reordering waiting sessions within **Queued** can
 change their scheduler rank and priority, not the ordering inside their task
 queues. Lane and group membership does not create dependencies or separate
-checkouts. Check capacity in the board toolbar or VS Code status bar, then open
-chat to inspect a session that needs input.
+checkouts. The board toolbar shows shared queue capacity or a scheduler error.
+For a queue with pending tasks, check its state on the card: a paused queue will not start,
+a scheduled queue has a start time, and an armed queue is enabled even if no
+task is running yet. Open chat to inspect a session that needs input.
 In **Groups** view, collapse a group to hide its cards and nested sections
 without changing assignments or hiding cards in other groups.
 Project swimlanes group sessions from the same repository, including sessions
 started in subdirectories. Bulk actions accept up to 256 sessions at a time.
 Deleting a shared lane keeps the sessions but clears their lane assignments,
 including assignments outside the current workspace. At least one lane remains.
+
+In the board filter, press `Down` to focus the first visible match. Collapsed
+sections stay collapsed. `Escape` dismisses an open card or bulk-action menu
+without clearing the selection. **Toggle full width** maximizes or restores
+the board’s current editor group without moving its tabs.
 
 ![The Tasks sidebar lists individual work items; the Sessions Board shows four sessions grouped by status, with one running slot in use and one session waiting.](screenshots/sessions-board.png)
 

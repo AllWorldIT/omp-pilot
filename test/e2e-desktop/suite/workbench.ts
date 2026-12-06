@@ -486,6 +486,29 @@ export class Workbench {
 		const result = await this.request("Runtime.evaluate", {
 			expression: `({
 				window: { title: document.title, focused: document.hasFocus(), visibility: document.visibilityState },
+				editorGroups: [...document.querySelectorAll('.part.editor .editor-group-container')].map(group => {
+					const tab = group.querySelector('.tabs-container .tab.active');
+					return {
+						class: group.className,
+						active: group.classList.contains('active'),
+						focused: document.activeElement?.closest('.editor-group-container') === group,
+						tab: tab && { label: (tab.getAttribute('aria-label') ?? tab.textContent.trim()).slice(0, 120), class: tab.className },
+					};
+				}),
+				focusedEditorGroup: (() => {
+					const group = document.activeElement?.closest('.editor-group-container');
+					if (!group) return;
+					const tab = group.querySelector('.tabs-container .tab.active');
+					return { class: group.className, tab: tab && { label: (tab.getAttribute('aria-label') ?? tab.textContent.trim()).slice(0, 120), class: tab.className } };
+				})(),
+				activeWebview: (() => {
+					const frame = document.activeElement?.matches('iframe.webview') ? document.activeElement : undefined;
+					if (!frame) return;
+					const group = frame.closest('.editor-group-container');
+					const tab = group?.querySelector('.tabs-container .tab.active');
+					return { name: frame.name, title: frame.title.slice(0, 120), groupClass: group?.className,
+						tab: tab && (tab.getAttribute('aria-label') ?? tab.textContent.trim()).slice(0, 120) };
+				})(),
 				focused: (() => {
 					const el = document.activeElement;
 					return el && { tag: el.localName, id: el.id, class: el.getAttribute('class'), label: el.getAttribute('aria-label'), placeholder: el.getAttribute('placeholder') };

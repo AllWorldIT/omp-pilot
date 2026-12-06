@@ -20,6 +20,7 @@ import type { ReadEvidenceSettings, ToolEvidenceSettings } from "../../src/share
 import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
 
 const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf1sAAAAASUVORK5CYII=";
+const scenarioTimeoutMs = 5_000;
 
 function chromium(): string {
 	if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
@@ -36,7 +37,7 @@ function chromium(): string {
 	return executable;
 }
 
-async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng: string, remoteImageUrl: string): Promise<void> {
+async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng: string, remoteImageUrl: string, scenarioTimeoutMs: number): Promise<void> {
 	type Data = Record<string, unknown>;
 	const results: { name: string; error?: string }[] = [];
 	const frames = Reflect.get(window, "testFrames") as Map<number, FrameRequestCallback>;
@@ -3359,24 +3360,50 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		const errors = Reflect.get(window, "testErrors") as string[];
 		equal(errors.length, 0, errors.join("; "));
 	});
-	await updated();
+	const progress = document.documentElement.dataset;
+	progress.browserScenarioTotal = String(cases.length);
+	progress.browserScenariosCompleted = "0";
+	class ScenarioTimeout extends Error {}
+	async function withWatchdog(name: string, work: () => void | Promise<void>): Promise<void> {
+		progress.browserScenario = name;
+		let timer: number | undefined;
+		try {
+			const { promise: deadline, reject } = Promise.withResolvers<never>();
+			// These scenarios await real Chromium input and paint events, so the wall-clock guard is intentional.
+			timer = window.setTimeout(() => {
+				const input = progress.browserStep ? `; pending native input: ${progress.browserStep}` : "";
+				reject(new ScenarioTimeout(`Timed out after ${scenarioTimeoutMs}ms in ${name} (${progress.browserScenariosCompleted}/${cases.length} scenarios completed${input})`));
+			}, scenarioTimeoutMs);
+			await Promise.race([deadline, Promise.resolve().then(work)]);
+		} finally {
+			window.clearTimeout(timer);
+		}
+	}
+	await withWatchdog("browser fixture setup", updated);
+	delete progress.browserScenario;
 	for (const { name, scenario } of cases) {
 		try {
-			// Cases share the production runtime, not an accumulated scroll position.
-			conversationId = `streaming-scenario-${++sequence}`;
-			window.getSelection()?.removeAllRanges();
-			document.querySelector<HTMLElement>('.find-bar:not(.hidden) [aria-label="Close find"]')?.click();
-			element<VscodeTextfield>(".find-input").value = "";
-			resetFixture();
-			configureEvidence();
-			await scenario();
-			await updated();
+			await withWatchdog(name, async () => {
+				// Cases share the production runtime, not an accumulated scroll position.
+				conversationId = `streaming-scenario-${++sequence}`;
+				window.getSelection()?.removeAllRanges();
+				document.querySelector<HTMLElement>('.find-bar:not(.hidden) [aria-label="Close find"]')?.click();
+				element<VscodeTextfield>(".find-input").value = "";
+				resetFixture();
+				configureEvidence();
+				await scenario();
+				await updated();
+			});
 			results.push({ name });
 		} catch (error) {
 			results.push({ name, error: error instanceof Error ? error.stack : String(error) });
+			// The timed-out work may still be awaiting CDP or a browser event. Do not start another fixture on the same page.
+			if (error instanceof ScenarioTimeout) break;
 		} finally {
 			document.querySelector<HTMLDialogElement>("dialog.lightbox:modal")?.close();
 		}
+		progress.browserScenariosCompleted = String(results.length);
+		delete progress.browserScenario;
 	}
 	document.getElementById("test-result")!.textContent = JSON.stringify(results);
 	document.querySelector(".transcript")?.replaceChildren();
@@ -3419,7 +3446,7 @@ function visualFixture(fixture: TranscriptPresentationFixture): void {
 	document.getElementById("test-result")?.remove();
 }
 
-test("production streaming and nested RpcAgentEvent browser coverage", async t => {
+test("production streaming and nested RpcAgentEvent browser coverage", { timeout: 120_000 }, async t => {
 	const executable = chromium();
 	const dir = process.env.PRESENTATION_BROWSER_DIR ? path.resolve(process.env.PRESENTATION_BROWSER_DIR) : fs.mkdtempSync(path.join(os.tmpdir(), "omp-streaming-browser-"));
 	fs.mkdirSync(dir, { recursive: true });
@@ -3446,7 +3473,7 @@ test("production streaming and nested RpcAgentEvent browser coverage", async t =
 	assert.ok(address && typeof address !== "string");
 	const remoteImageUrl = `http://127.0.0.1:${address.port}${imagePath}`;
 	fs.writeFileSync(path.join(dir, "assertions.js"), [
-		`(${browserAssertions.toString()})(${JSON.stringify(rpcFrameNames)}, ${JSON.stringify(tinyPng)}, ${JSON.stringify(remoteImageUrl)})`,
+		`(${browserAssertions.toString()})(${JSON.stringify(rpcFrameNames)}, ${JSON.stringify(tinyPng)}, ${JSON.stringify(remoteImageUrl)}, ${scenarioTimeoutMs})`,
 		".catch(error => {",
 		'  document.getElementById("test-result").textContent = JSON.stringify([{ name: "browser fixture setup", error: error.stack ?? String(error) }]);',
 		"});",
@@ -3522,7 +3549,7 @@ test("production streaming and nested RpcAgentEvent browser coverage", async t =
 		await request("Runtime.evaluate", { expression: `document.documentElement.dataset.imageRequests = ${imageRequests.get(route) ?? 0}` });
 	}]);
 	const controller = new AbortController();
-	const result = readBrowserResult(executable, page, profile, "#test-result");
+	const result = readBrowserResult(executable, page, profile, "#test-result", { timeout: 110_000 });
 	const driving = driveBrowser(page, profile, steps, controller.signal).catch(error => {
 		if (!controller.signal.aborted) throw error;
 	});

@@ -13,13 +13,17 @@ import { POLICY_SYNC_COMMAND } from "../../../src/shared/native-policy";
 import { ompPaths } from "../../../src/shared/omp-paths";
 import { OrganizeStore } from "../../../src/shared/organize";
 import { type SessionMeta, sessionDir } from "../../../src/shared/protocol";
-import { HostClient, env, hostPids, joinEditorGroups, readMeta, sessionIds, waitFor } from "./util";
+import { readScheduler, schedulerPath, writeScheduler } from "../../../src/shared/scheduler";
+import { MAX_CONCURRENT } from "../../../src/shared/scheduler-limit";
+import { DevTools } from "./history-probe";
+import { HostClient, env, hostPids, joinEditorGroups, readMeta, readQueue, sessionIds, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
 const board = 'main[aria-label="Sessions board"]';
 const global = vscode.ConfigurationTarget.Global;
-const sessionOverflow = '.pane-header [aria-label="Sessions actions"] .codicon-toolbar-more';
+const sessionHeader = '.pane-header:has([aria-label="Sessions actions"])';
+const sessionOverflow = `${sessionHeader} .action-item:has(.codicon-toolbar-more)`;
 
 function webviewTabs(...labels: string[]): vscode.Tab[] {
 	return vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
@@ -49,7 +53,8 @@ describe("OMP Pilot — Webview workflows", () => {
 
 	async function openFromSessions(label: string): Promise<void> {
 		await vscode.commands.executeCommand("ompPilot.sessions.focus");
-		await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
+		await workbench.waitForNativeListSettled(sessionHeader);
+		await workbench.useNativeControl(sessionHeader, undefined, "hover");
 		await workbench.useNativeControl(sessionOverflow);
 		await workbench.chooseNativeMenu(label);
 	}
@@ -881,6 +886,43 @@ describe("OMP Pilot — Webview workflows", () => {
 	describe("Sessions Board", () => {
 		const fixtureIds: string[] = [];
 		let laneName: string | undefined;
+		const moreSlots = 'button[aria-label="More concurrent tasks"]';
+		const fewerSlots = 'button[aria-label="Fewer concurrent tasks"]';
+
+		async function withScheduler(run: () => Promise<void>): Promise<void> {
+			const file = schedulerPath();
+			const original = fs.existsSync(file) ? readScheduler() : undefined;
+			try {
+				writeScheduler({ maxConcurrent: 2 });
+				await run();
+			} finally {
+				if (original) writeScheduler(original);
+				else fs.rmSync(file, { force: true });
+			}
+		}
+
+		function capacityIs(max: number): string {
+			const limit = max === 0 ? "∞" : String(max);
+			const pattern = JSON.stringify(`^Running \\d+ / ${limit}$`);
+			return `(() => {
+				const panel = doc.querySelector(${JSON.stringify(board)});
+				const toolbar = panel?.parentElement?.querySelector('header.bar');
+				return new RegExp(${pattern}).test(toolbar?.querySelector('.slots-value')?.textContent);
+			})()`;
+		}
+
+		function expectCapacity(max: number): Promise<void> {
+			return workbench.waitForWebview(`capacity ${max} with scheduler controls`, `
+				const panel = doc.querySelector(${JSON.stringify(board)});
+				const toolbar = panel?.parentElement?.querySelector('header.bar');
+				const more = toolbar?.querySelector(${JSON.stringify(moreSlots)});
+				const fewer = toolbar?.querySelector(${JSON.stringify(fewerSlots)});
+				return ${capacityIs(max)} && more?.checkVisibility() && fewer?.checkVisibility()
+					&& more.disabled === ${max === 0 || max >= MAX_CONCURRENT}
+					&& fewer.disabled === ${max === 1};
+			`);
+		}
+
 
 		function stoppedSession(title: string, cwd = workspace): string {
 			const id = randomUUID();
@@ -946,6 +988,261 @@ describe("OMP Pilot — Webview workflows", () => {
 			});
 		}
 
+		it("maximizes and restores the native Board editor group without moving any tab", async () => {
+			const dir = fs.mkdtempSync(path.join(workspace, "board-editor-groups-"));
+			const files = ["left.txt", "right.txt"].map(name => vscode.Uri.file(path.join(dir, name)));
+			const desktop = await DevTools.connect();
+			try {
+				for (const file of files) fs.writeFileSync(file.fsPath, [file.path, ""].join("\n"));
+				await vscode.window.showTextDocument(files[1], { viewColumn: vscode.ViewColumn.Beside, preview: false });
+				await vscode.window.showTextDocument(files[0], { viewColumn: vscode.ViewColumn.One, preview: false });
+				await vscode.commands.executeCommand("ompPilot.board");
+				const boardTab = await waitFor("Board active in the existing right group", () => {
+					const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+					return tab?.label === "OMP Pilot" && tab.input instanceof vscode.TabInputWebview
+						&& tab.group.viewColumn === vscode.ViewColumn.Two ? tab : undefined;
+				});
+				const groups = vscode.window.tabGroups.all.map(group => ({ group, column: group.viewColumn, tabs: group.tabs }));
+				assert.equal(groups.length, 2);
+				const assertUnchangedTabs = () => {
+					const current = vscode.window.tabGroups.all;
+					assert.equal(current.length, groups.length, "native maximize must not create or remove an editor group");
+					for (const { group, column, tabs } of groups) {
+						assert.ok(current.includes(group), "the original editor group still exists");
+						assert.equal(group.viewColumn, column);
+						assert.equal(group.tabs.length, tabs.length);
+						for (const [index, tab] of tabs.entries()) assert.equal(group.tabs[index], tab, "each tab remains in its original group and order");
+					}
+					assert.equal(vscode.window.tabGroups.activeTabGroup.activeTab, boardTab);
+				};
+				const widths = async () => {
+					const reply = await desktop.request<{ result: { value: [number, number] } }>("Runtime.evaluate", {
+						expression: `(() => {
+							const groups = [...document.querySelectorAll('.part.editor .editor-group-container')];
+							const width = group => group?.checkVisibility() ? Math.round(group.getBoundingClientRect().width) : 0;
+							return [width(groups.find(group => group.classList.contains('active'))),
+								width(groups.find(group => !group.classList.contains('active')))];
+						})()`,
+						returnByValue: true,
+					});
+					return reply.result.value;
+				};
+				const [boardWidth, peerWidth] = await waitFor("both native editor groups visibly split", async () => {
+					const size = await widths();
+					return size.every(width => width > 0) ? size : undefined;
+				});
+				const toggle = 'button[aria-label="Toggle full width (maximize editor group)"]';
+				await clickControl(workbench, "maximize from the Board toolbar", toggle);
+				await waitFor("native Board group fills the editor area and hides its sibling", async () => {
+					const [active, sibling] = await widths();
+					return sibling === 0 && Math.abs(active - boardWidth - peerWidth) <= 2;
+				});
+				assertUnchangedTabs();
+				await clickControl(workbench, "restore from the same Board toolbar control", toggle);
+				await waitFor("original native editor split widths restored", async () => {
+					const [active, sibling] = await widths();
+					return active === boardWidth && sibling === peerWidth;
+				});
+				assertUnchangedTabs();
+			} finally {
+				desktop.close();
+				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
+					tab.input instanceof vscode.TabInputText && files.some(file => file.toString() === (tab.input as vscode.TabInputText).uri.toString()),
+				);
+				try {
+					await vscode.window.tabGroups.close(tabs);
+				} finally {
+					fs.rmSync(dir, { recursive: true, force: true });
+				}
+			}
+		});
+
+		it("retains lane selection, card actions, and toolbar keyboard focus through Board pushes", () => withScheduler(async () => {
+			const id = stoppedSession("Board keyboard focus fixture");
+			const background = stoppedSession("Board background redraw fixture");
+			const backgroundMeta = readMeta(background);
+			assert.ok(backgroundMeta);
+			const card = `${board} .card[data-id="${id}"]`;
+			const archive = `${card} button[aria-label="Archive"]`;
+			const archived = 'button[aria-label="Show archived sessions"]';
+			let max = 2;
+			let revision = 0;
+			async function focus(selector: string, before = ""): Promise<void> {
+				await workbench.waitForWebview(`focus ${selector}`, `
+					const control = doc.querySelector(${JSON.stringify(selector)});
+					if (!control?.checkVisibility() || control.disabled) return false;
+					control.focus();
+					${before}
+					return doc.hasFocus() && doc.activeElement === control;
+				`);
+			}
+			async function expectFocusAfterBothPushes(selector: string, state = "true"): Promise<void> {
+				const focused = `const control = doc.querySelector(${JSON.stringify(selector)});
+					if (!control?.checkVisibility() || control.disabled || !doc.hasFocus() || doc.activeElement !== control || !(${state})) return false;`;
+				const title = `Board background redraw ${++revision}`;
+				fs.writeFileSync(path.join(sessionDir(background), "meta.json"), JSON.stringify({ ...backgroundMeta, title }));
+				await workbench.waitForWebview(`${selector} retains focus after the new session title renders`, `
+					${focused}
+					return doc.querySelector(${JSON.stringify(`${board} .card[data-id="${background}"] .title`)})?.textContent === ${JSON.stringify(title)};
+				`);
+				max = max === 2 ? 3 : 2;
+				writeScheduler({ maxConcurrent: max });
+				await workbench.waitForWebview(`${selector} retains focus after capacity changes to ${max}`, `
+					${focused}
+					return ${capacityIs(max)};
+				`);
+			}
+
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			await vscode.commands.executeCommand("ompPilot.board");
+			await expectCapacity(max);
+			await clickControl(workbench, "Lanes mode", 'button[role="tab"][aria-label="Columns by lanes"]');
+			await clickControl(workbench, "Add lane button", `${board} button[aria-label="Add lane"]`);
+			const name = laneName = `Keyboard lane ${randomUUID().slice(0, 8)}`;
+			const laneInput = `${board} input[placeholder="Lane name"]`;
+			await workbench.insertText(name);
+			await focus(laneInput, "control.setSelectionRange(2, 7, 'backward');");
+			await expectFocusAfterBothPushes(laneInput, `control.value === ${JSON.stringify(name)} && control.selectionStart === 2
+				&& control.selectionEnd === 7 && control.selectionDirection === 'backward'`);
+			await workbench.pressActivationKey("Enter");
+			await waitFor("Enter saves the draft lane", () => new OrganizeStore().lanes().some(lane => lane.name === name));
+
+			await focus(archived);
+			await workbench.pressActivationKey("Enter");
+			await expectFocusAfterBothPushes(archived, "control.getAttribute('aria-pressed') === 'true'");
+			assert.equal(vscode.window.tabGroups.activeTabGroup.activeTab?.label, "OMP Pilot", "CDP Tab must target the visible Board workspace");
+			const desktop = await DevTools.connect();
+			try {
+				for (const type of ["rawKeyDown", "keyUp"]) {
+					await desktop.request("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+				}
+			} finally {
+				desktop.close();
+			}
+			await workbench.waitForWebview("Tab advances from Archived to Swimlanes", `
+				return doc.hasFocus() && doc.activeElement?.matches('button[aria-label="One row per project"]') === true;
+			`);
+
+			await focus(card);
+			await workbench.pressActivationKey("Space");
+			await focus(archive);
+			await expectFocusAfterBothPushes(archive, "control.closest('.card').classList.contains('selected') && doc.querySelector('.bulk-count')?.textContent === '1 selected'");
+			await workbench.pressActivationKey("Enter");
+			await waitFor("the retained Archive action archives the selected card", () => new OrganizeStore().session(id).archived === true);
+			assert.notEqual(new OrganizeStore().session(background).archived, true);
+
+			for (const [control, delta] of [[moreSlots, 1], [fewerSlots, -1]] as const) {
+				await focus(control);
+				await expectFocusAfterBothPushes(control);
+				await workbench.pressActivationKey("Enter");
+				max += delta;
+				await expectCapacity(max);
+			}
+			await focus(".slots-value");
+			await expectFocusAfterBothPushes(".slots-value");
+			await workbench.pressActivationKey("Enter");
+			const limitPicker = "Max concurrent queued tasks (0 = unlimited)";
+			const nextMax = max + 1;
+			await workbench.quickInput(limitPicker, { text: String(nextMax), accept: false });
+			const nativeWorkbench = await DevTools.connect();
+			try {
+				const pickerState = async () => {
+					const reply = await nativeWorkbench.request<{ result: { value: { focused: boolean; value: string; start: number | null; end: number | null } | null } }>("Runtime.evaluate", {
+						expression: `(() => {
+							const input = [...document.querySelectorAll('.quick-input-widget input')].find(input => input.checkVisibility());
+						return input ? { focused: document.activeElement === input, value: input.value, start: input.selectionStart, end: input.selectionEnd } : null;
+						})()`,
+						returnByValue: true,
+					});
+					return reply.result.value;
+				};
+				const before = await waitFor("native capacity input retains the entered limit", async () => {
+					const state = await pickerState();
+					return state?.focused && state.value === String(nextMax) ? state : undefined;
+				});
+				const title = `Board redraw while native capacity input is open ${++revision}`;
+				fs.writeFileSync(path.join(sessionDir(background), "meta.json"), JSON.stringify({ ...backgroundMeta, title }));
+				await workbench.waitForWebview("Board receives a session push while the native capacity input owns focus", `
+					return doc.querySelector(${JSON.stringify(`${board} .card[data-id="${background}"] .title`)})?.textContent === ${JSON.stringify(title)};
+				`);
+				assert.deepEqual(await pickerState(), before, "Board redraw must not steal native input focus, text, or selection");
+				await workbench.quickInput(limitPicker, { key: "Enter" });
+				max = nextMax;
+				await expectCapacity(max);
+			} finally {
+				nativeWorkbench.close();
+			}
+
+			const newSession = 'button[aria-label="New session"]';
+			await focus(newSession);
+			await expectFocusAfterBothPushes(newSession);
+			const previous = new Set(sessionIds());
+			const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
+			const launched = () => sessionIds().filter(id => !previous.has(id)).map(readMeta).find(meta => meta?.cwd === workspace);
+			try {
+				await workbench.pressActivationKey("Enter");
+				await waitFor("New opens its own live session from the retained keyboard focus", () => {
+					const meta = launched();
+					return meta?.status === "idle" && meta.ompPid ? meta : undefined;
+				});
+			} finally {
+				const meta = launched();
+				if (meta && meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
+				if (meta) {
+					fixtureIds.push(meta.id);
+					await waitFor("Board New fixture host exited", () => hostPids(meta.id).length === 0, 15_000);
+				}
+				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview);
+				if (tabs.length) await vscode.window.tabGroups.close(tabs);
+			}
+		}));
+
+		it("shows scheduler failure, then restores capacity without restarting the failed queue", () => withScheduler(() => withChat(async id => {
+			const meta = readMeta(id);
+			assert.ok(meta);
+			const { client } = await HostClient.connect(meta.socket, "e2e-board-scheduler-failure");
+			const error = "Queue paused: scheduler error";
+			const task = "echo board-scheduler-repaired";
+			try {
+				await vscode.commands.executeCommand("ompPilot.board");
+				await expectCapacity(2);
+				fs.writeFileSync(schedulerPath(), ["{broken", ""].join("\n"));
+				await workbench.waitForWebview("scheduler error and its repair detail replace the capacity controls", `
+					const panel = doc.querySelector(${JSON.stringify(board)});
+					const toolbar = panel?.parentElement?.querySelector('header.bar');
+					const warning = [...(toolbar?.querySelectorAll('*') ?? [])].find(element => element.textContent === ${JSON.stringify(error)});
+					return warning?.checkVisibility() && toolbar?.textContent.includes('Cannot read scheduler configuration')
+						&& !toolbar.querySelector('.slots-value, ' + ${JSON.stringify(moreSlots)} + ', ' + ${JSON.stringify(fewerSlots)});
+				`);
+				client.send({ t: "queue", ops: [{ op: "add", title: task }, { op: "run" }] });
+				const blocked = await waitFor("live queue reports scheduler failure without starting its pending task", () => {
+					if (!readMeta(id)?.queueError?.includes("Cannot read scheduler configuration")) return;
+					const queue = readQueue(id);
+					return queue?.autoRun === false && queue.tasks[0]?.status === "pending" ? queue : undefined;
+				});
+				assert.equal(blocked.tasks[0].startedAt, undefined);
+
+				writeScheduler({ maxConcurrent: 4 });
+				await expectCapacity(4);
+				await workbench.waitForWebview("scheduler error disappears once capacity is repaired", `
+					const panel = doc.querySelector(${JSON.stringify(board)});
+					const toolbar = panel?.parentElement?.querySelector('header.bar');
+					return !!toolbar && !toolbar.textContent.includes(${JSON.stringify(error)});
+				`);
+				assert.deepEqual(readQueue(id), blocked, "repairing scheduler configuration must not start a failed queue");
+				assert.match(readMeta(id)?.queueError ?? "", /explicitly restart the queue/);
+				client.send({ t: "queue", ops: [{ op: "run" }] });
+				const done = await waitFor("the task runs only after an explicit queue restart", () => {
+					const current = readQueue(id)?.tasks[0];
+					return current?.status === "done" ? current : undefined;
+				});
+				assert.equal(done.id, blocked.tasks[0].id);
+				assert.equal(done.summary, "board-scheduler-repaired");
+			} finally {
+				client.close();
+			}
+		})));
+
 		it("archives only the selected session through its card action", async () => {
 			const selectedId = stoppedSession("Board archive fixture");
 			const comparisonId = stoppedSession("Board comparison fixture");
@@ -956,14 +1253,14 @@ describe("OMP Pilot — Webview workflows", () => {
 			await workbench.waitForWebview("two unselected fixture cards in the Sessions Board", `
 				const card = doc.querySelector(${selected});
 				const other = doc.querySelector(${comparison});
-				if (!card?.checkVisibility() || !other?.checkVisibility() || card.ariaSelected !== 'false' || other.ariaSelected !== 'false') return false;
+				if (!card?.checkVisibility() || !other?.checkVisibility() || card.getAttribute('aria-label')?.endsWith(', selected') || other.getAttribute('aria-label')?.endsWith(', selected')) return false;
 				card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 				card.dispatchEvent(new doc.defaultView.MouseEvent('click', { bubbles: true, ctrlKey: true }));
 				return true;
 			`);
 			await workbench.waitForWebview("Archive action on the selected fixture card", `
 				const card = doc.querySelector(${selected});
-				if (card?.ariaSelected !== 'true' || doc.querySelector(${comparison})?.ariaSelected !== 'false') return false;
+				if (!card?.getAttribute('aria-label')?.endsWith(', selected') || doc.querySelector(${comparison})?.getAttribute('aria-label')?.endsWith(', selected')) return false;
 				card.focus(); // The card reveals its controls on focus as well as on hover.
 				const archive = card.querySelector('button[aria-label="Archive"]');
 				if (!archive?.checkVisibility()) return false;

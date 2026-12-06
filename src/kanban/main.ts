@@ -64,6 +64,7 @@ let focusedId: string | undefined;
 let rows: BoardRow[] = [];
 let dragging: { ids: string[]; moving: ReadonlySet<string>; row: string } | undefined;
 let renderPending = false;
+let replacingGrid = false;
 let editingLane: LaneEdit | undefined;
 
 const menu = createBoardMenu();
@@ -176,6 +177,17 @@ function rowOf(id: string): BoardRow | undefined {
 	});
 }
 
+/** First card that survives the grid's collapsed-row and collapsed-section rules. */
+function firstVisibleCardId(): string | undefined {
+	for (const row of rows) {
+		if (collapsed.has(row.key)) continue;
+		for (const column of row.columns) for (const section of column.sections) {
+			if (sectionVisible(section) && section.cards.length) return section.cards[0].id;
+		}
+	}
+	return undefined;
+}
+
 function moveSelection(id: string, row: BoardRow): string[] | undefined {
 	if (!selected.has(id)) return [id];
 	const ids = orderedSelection(row);
@@ -229,24 +241,31 @@ const toolbar = createToolbar(view.filter, {
 const boardEl = mountBoard(toolbar.element);
 const { filterInput } = toolbar;
 let filterTimer: number | undefined;
+function flushFilter(): void {
+	if (filterTimer !== undefined) window.clearTimeout(filterTimer);
+	filterTimer = undefined;
+	view.filter = filterInput.value;
+	saveState();
+	render();
+}
 filterInput.addEventListener("input", () => {
-	clearTimeout(filterTimer);
-	filterTimer = window.setTimeout(() => {
-		view.filter = filterInput.value;
-		saveState();
-		render();
-	}, 80);
+	if (filterTimer !== undefined) window.clearTimeout(filterTimer);
+	filterTimer = window.setTimeout(flushFilter, 80);
 });
 filterInput.addEventListener("keydown", ev => {
 	if (ev.key === "Escape" && filterInput.value) {
 		ev.stopPropagation();
 		filterInput.value = "";
-		view.filter = "";
-		saveState();
-		render();
+		flushFilter();
 	} else if (ev.key === "ArrowDown" || ev.key === "Enter") {
 		ev.preventDefault();
-		focusCard(rows[0]?.columns.flatMap(c => c.sections.filter(sectionVisible).flatMap(s => s.cards))[0]?.id);
+		ev.stopPropagation();
+		flushFilter();
+		const id = visibleBoardCards()[0]?.dataset.id;
+		if (id) {
+			focusCard(id);
+			if (ev.key === "Enter") post({ type: "open", id });
+		}
 	}
 });
 
@@ -274,7 +293,7 @@ const laneActions: LaneActions = {
 		render();
 	},
 	blurEdit(value) {
-		if (editingLane) commitLaneEdit(value);
+		if (editingLane && !replacingGrid) commitLaneEdit(value);
 	},
 	move: (id, delta) => post({ type: "moveLane", id, delta }),
 	delete: id => post({ type: "deleteLane", id }),
@@ -309,6 +328,13 @@ function render(focus?: "lane-editor"): void {
 		renderPending = true;
 		return;
 	}
+	const activeBefore = document.activeElement;
+	const ownsFocus = document.hasFocus();
+	const focusedCard = ownsFocus && activeBefore instanceof HTMLElement ? activeBefore.closest<HTMLElement>(".card") : null;
+	const focusedAction = focusedCard && activeBefore instanceof HTMLButtonElement ? activeBefore.dataset.action : undefined;
+	const laneInputBefore = ownsFocus && activeBefore instanceof HTMLInputElement && activeBefore.classList.contains("lane-input") ? activeBefore : null;
+	const laneSelection = laneInputBefore ? [laneInputBefore.selectionStart, laneInputBefore.selectionEnd, laneInputBefore.selectionDirection] as const : undefined;
+	if (focusedCard?.dataset.id) focusedId = focusedCard.dataset.id;
 	renderPending = false;
 	const visible = filterCards(data.cards, { text: view.filter, showArchived: view.showArchived, showStopped: view.showStopped });
 	const lanesData = { lanes: data.lanes, groups: data.groups };
@@ -324,15 +350,10 @@ function render(focus?: "lane-editor"): void {
 		}
 	}
 	const canResume = selected.size > 0 && visible.some(c => c.status === "stopped" && selected.has(c.id));
+	toolbar.render(view, visible.length, selected.size, canResume, scheduler);
 	// An inactive webview can still report a card or body as its active element.
 	// A passive refresh must not take focus from a native workbench picker.
-	const ownsFocus = document.hasFocus();
-	toolbar.render(view, visible.length, selected.size, canResume, scheduler);
-
-	const hadFocus = ownsFocus && document.activeElement instanceof HTMLElement && (document.activeElement.classList.contains("card") || document.activeElement === document.body);
-	if (focusedId && !rowOf(focusedId)) focusedId = undefined;
-	focusedId ??= rows.filter(row => !collapsed.has(row.key)).flatMap(row => row.columns.flatMap(c => c.sections.filter(sectionVisible).flatMap(s => s.cards)))[0]?.id;
-
+	const tabStopId = focusedId && rowOf(focusedId) ? focusedId : firstVisibleCardId();
 	const nextSpinners: Spinner[] = [];
 	const registerSpinner = (spinner: Spinner) => { nextSpinners.push(spinner); };
 	const grid = renderBoardGrid({
@@ -345,33 +366,57 @@ function render(focus?: "lane-editor"): void {
 		notice: !loaded ? "loading" : data.cards.length === 0 ? "empty" : visible.length === 0 ? "filtered" : undefined,
 	}, {
 		...gridActions,
-		renderCard: (card, row) => renderSessionCard(card, row, selected.has(card.id), card.id === focusedId, cardActions, registerSpinner),
+		renderCard: (card, row) => {
+			const element = renderSessionCard(card, row, selected.has(card.id), cardActions, registerSpinner);
+			if (card.id === tabStopId) {
+				element.tabIndex = 0;
+				focusedId = card.id;
+			}
+			return element;
+		},
 	});
 	const { scrollTop, scrollLeft } = boardEl;
 	for (const spinner of boardSpinners) spinner.stop();
-	boardEl.replaceChildren(grid);
-	boardSpinners = nextSpinners;
+	replacingGrid = true;
+	try {
+		boardEl.replaceChildren(grid);
+	} finally {
+		replacingGrid = false;
+	}
 	for (const spinner of boardSpinners) spinner.start();
 	boardEl.scrollTop = scrollTop;
 	boardEl.scrollLeft = scrollLeft;
 	const laneEdit = boardEl.querySelector<HTMLInputElement>(".lane-input");
-	if (laneEdit && (ownsFocus || focus === "lane-editor")) {
-		laneEdit.focus();
-		laneEdit.setSelectionRange(laneEdit.value.length, laneEdit.value.length);
-	} else if (hadFocus && focusedId) cardEl(focusedId)?.focus({ preventScroll: true });
+	if (laneEdit && (laneInputBefore || focus === "lane-editor")) {
+		laneEdit.focus({ preventScroll: true });
+		if (laneSelection) laneEdit.setSelectionRange(laneSelection[0], laneSelection[1], laneSelection[2] ?? "none");
+		else if (focus === "lane-editor") laneEdit.setSelectionRange(laneEdit.value.length, laneEdit.value.length);
+	} else if (focusedCard && focusedId) {
+		const card = cardEl(focusedId);
+		const action = focusedAction && focusedCard.dataset.id === focusedId ? card?.querySelector<HTMLButtonElement>(`button[data-action="${CSS.escape(focusedAction)}"]:enabled`) : undefined;
+		if (action && card) {
+			card.focus({ preventScroll: true });
+			action.focus({ preventScroll: true });
+		} else card?.focus({ preventScroll: true });
+	}
 }
 
 function cardEl(id: string): HTMLElement | null {
 	return boardEl.querySelector<HTMLElement>(`.card[data-id="${CSS.escape(id)}"]`);
 }
 
+/** Rendered cards in display order, excluding cards hidden by collapsed rows or sections. */
+function visibleBoardCards(): HTMLElement[] {
+	return Array.from(boardEl.querySelectorAll<HTMLElement>(".card")).filter(card => !card.closest("[hidden]"));
+}
+
 function focusCard(id: string | undefined): void {
 	if (!id) return;
+	const e = visibleBoardCards().find(card => card.dataset.id === id);
+	if (!e) return;
 	const prev = focusedId ? cardEl(focusedId) : null;
 	if (prev) prev.tabIndex = -1;
 	focusedId = id;
-	const e = cardEl(id);
-	if (!e) return;
 	e.tabIndex = 0;
 	e.focus();
 	e.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -462,8 +507,14 @@ boardEl.addEventListener("dragover", ev => {
 	const t = ev.target instanceof Element ? ev.target : null;
 	const zone = t?.closest<HTMLElement>(".zone") ?? (t?.closest<HTMLElement>(".col")?.querySelector<HTMLElement>(".zone:not([hidden])") ?? null);
 	const row = rows.find(r => r.key === zone?.dataset.row);
-	if (!zone || !row || zone.dataset.row !== dragging.row) {
+	if (!zone || !row) {
 		clearIndicator();
+		return;
+	}
+	if (zone.dataset.row !== dragging.row) {
+		clearIndicator();
+		zone.closest<HTMLElement>(".col")?.classList.add("reject");
+		if (ev.dataTransfer) ev.dataTransfer.dropEffect = "none";
 		return;
 	}
 	let beforeEl: HTMLElement | undefined;
@@ -491,6 +542,7 @@ boardEl.addEventListener("dragover", ev => {
 	zone.classList.add("over");
 	colEl?.classList.add("over");
 	indicator = renderDropIndicator();
+	indicator.style.top = `${beforeEl?.offsetTop ?? zone.clientHeight}px`;
 	zone.insertBefore(indicator, beforeEl ?? null);
 	lastDrop = { zone, target, columns: row.columns };
 });
@@ -543,13 +595,7 @@ document.addEventListener("keydown", ev => {
 		return;
 	}
 	const id = active instanceof HTMLElement && active.classList.contains("card") ? active.dataset.id : undefined;
-	if (!id) {
-		if (ev.key.startsWith("Arrow") && focusedId) {
-			ev.preventDefault();
-			focusCard(focusedId);
-		}
-		return;
-	}
+	if (!id) return;
 	const row = rowOf(id);
 	if (!row) return;
 	const at = findCard(row.columns, id);
@@ -609,8 +655,9 @@ document.addEventListener("keydown", ev => {
 	}
 });
 
+
 boardEl.addEventListener("focusin", ev => {
-	const card = ev.target instanceof HTMLElement && ev.target.classList.contains("card") ? ev.target : null;
+	const card = ev.target instanceof HTMLElement ? ev.target.closest<HTMLElement>(".card") : null;
 	if (card?.dataset.id && card.dataset.id !== focusedId) {
 		const prev = focusedId ? cardEl(focusedId) : null;
 		if (prev) prev.tabIndex = -1;

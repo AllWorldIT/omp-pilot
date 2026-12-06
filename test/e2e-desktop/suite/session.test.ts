@@ -1656,19 +1656,28 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.equal((await vscode.workspace.openTextDocument(diff.input.modified)).getText(), "edited line\n");
 			await vscode.window.tabGroups.close(diff);
 			async function assertAndCloseAggregateDiff(route: string): Promise<void> {
-				const { tab, entries } = await waitFor(`aggregate diff opened by ${route}`, () => {
+				const aggregateTitle = `Session Start vs. Current · ${title} (2 files)`;
+				const expectedPaths = [first, second].sort();
+				let observed: { title: string; paths: string[] }[] = [];
+				const { tab, entries } = await waitFor(`complete two-file aggregate diff opened by ${route}`, () => {
+					const candidates: { tab: vscode.Tab; entries: vscode.TabInputTextDiff[]; paths: string[] }[] = [];
 					for (const group of vscode.window.tabGroups.all) {
 						for (const tab of group.tabs) {
 							const input = tab.input;
 							if (tab.label.includes("Session Start vs. Current") && input && typeof input === "object" && "textDiffs" in input && Array.isArray(input.textDiffs)) {
 								const entries = input.textDiffs as vscode.TabInputTextDiff[];
-								if (entries.some(entry => entry.modified.fsPath === first)) return { tab, entries };
+								candidates.push({ tab, entries, paths: entries.map(entry => entry.modified.fsPath) });
 							}
 						}
 					}
+					observed = candidates.map(candidate => ({ title: candidate.tab.label, paths: candidate.paths }));
+					return candidates.find(candidate => candidate.tab.label === aggregateTitle && candidate.paths.length === expectedPaths.length &&
+						candidate.paths.slice().sort().every((file, index) => file === expectedPaths[index]));
+				}).catch((error: unknown) => {
+					throw new Error(`${String(error)}; aggregate tabs: ${JSON.stringify(observed)}`, { cause: error });
 				});
-				assert.equal(tab.label, `Session Start vs. Current · ${title} (2 files)`, route);
-				assert.deepEqual(entries.map(entry => entry.modified.fsPath).sort(), [first, second].sort(), route);
+				assert.equal(tab.label, aggregateTitle, route);
+				assert.deepEqual(entries.map(entry => entry.modified.fsPath).sort(), expectedPaths, route);
 				for (const entry of entries) {
 					const file = entry.modified.fsPath;
 					const [before, after] = file === first ? ["original line\n", "edited line\n"] : ["", "created\n"];
@@ -2149,6 +2158,18 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const file = path.join(fs.realpathSync.native(checkout), "review-desktop.txt");
 			const uri = fileUri = vscode.Uri.file(file);
 			await waitFor("review panel attached", () => (readMeta(reviewId)?.viewers ?? 0) === 1);
+			stage = "new worktree chat initialization";
+			await waitFor("new worktree chat tab is active", () => {
+				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+				return active?.input instanceof vscode.TabInputWebview && active.label === meta.title ? active : undefined;
+			});
+			await workbench.waitForWebview("new worktree chat renders the ready composer", `
+				const title = doc.querySelector('.header > .title');
+				const input = doc.querySelector('vscode-textarea.input');
+				return title?.textContent === ${JSON.stringify(meta.title)} && input?.checkVisibility()
+					&& input.shadowRoot?.querySelector('textarea')?.disabled === false
+					&& !!doc.querySelector('.footer [data-activity="ready"]')?.checkVisibility();
+			`);
 			writeNativeReviewFixture(meta.ompSessionFile, file);
 			const row = await waitFor("native journal fixture imported", () => new ReviewJournal(sessionDir(reviewId), checkout).update().entries.find(entry => entry.path === file && entry.available));
 

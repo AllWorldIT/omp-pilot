@@ -431,6 +431,13 @@ export class Workbench {
 				await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1,
 					x: start.x + (end.x - start.x) * f, y: start.y + (end.y - start.y) * f });
 			}
+			// Mouse movement alone doesn't mean Monaco accepted the drop on this row.
+			const target = `(${this.nativeControl(selector, to)})?.closest('[role="treeitem"].drop-target')`;
+			await waitFor(`drop feedback on “${to}” while dragging “${from}”`, async () => {
+				const result = await this.request("Runtime.evaluate", { returnByValue: true,
+					expression: `${target}?.contains(document.elementFromPoint(${end.x}, ${end.y})) === true` });
+				return result?.result?.value === true;
+			}, 7_000);
 		} finally {
 			await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...end, button: "left", buttons: 0, clickCount: 1 });
 		}

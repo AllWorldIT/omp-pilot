@@ -622,10 +622,16 @@ describe("OMP Pilot — Native queue", () => {
 		await resumeSelectionFixtures(target);
 		await workbench.waitForNativeListSettled(tasksTree);
 		await workbench.dragNativeRow(taskLabels, blocked.title, anchor.title);
-		await waitFor("move refused because the task is interrupted", async () => {
-			const context = await workbench.nativeContext() as { workbench: { notifications: string[] } };
-			return context.workbench.notifications.some(text => /interrupted/i.test(text));
-		});
+		// VS Code can suppress a toast in a burst of notices, but keeps the warning in the center.
+		await vscode.commands.executeCommand("notifications.showList");
+		try {
+			await workbench.waitForNativeControl(".notifications-center .notification-list-item-message",
+				`Could not move tasks from “${sessionTitle}” (${source}) to “${targetTitle}” (${target}): Running or interrupted tasks cannot be moved.`);
+		} finally {
+			await vscode.commands.executeCommand("notifications.hideList");
+		}
+		assert.deepEqual(readQueue(source)?.tasks, [blocked, item]);
+		assert.deepEqual(readQueue(target)?.tasks, [anchor]);
 		await workbench.dragNativeRow(taskLabels, item.title, anchor.title);
 		await waitFor("destination released the saved copy after source removal", () => {
 			const tasks = readQueue(target)?.tasks;

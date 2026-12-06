@@ -211,8 +211,36 @@ export async function localBranches(cwd: string): Promise<string[]> {
 
 /** Uncommitted changes; untracked files count unless `trackedOnly`. */
 export async function isDirty(cwd: string, trackedOnly = false): Promise<boolean> {
-	const res = await git(cwd, ["status", "--porcelain", ...(trackedOnly ? ["--untracked-files=no"] : [])]);
-	return res.code === 0 && res.stdout.trim() !== "";
+	return (await gitOk(cwd, ["status", "--porcelain", ...(trackedOnly ? ["--untracked-files=no"] : [])])) !== "";
+}
+
+export interface MergeTarget {
+	checkout: CheckoutIdentity;
+	rootIdentity: string;
+	branch: string;
+	tip: string;
+	dirty: boolean;
+}
+
+/** Snapshot the checkout Git would actually merge into; refuse to fall back to an enclosing repo. */
+export async function readMergeTarget(cwd: string): Promise<MergeTarget | undefined> {
+	const [root, gitDir, head] = await Promise.all([
+		gitOk(cwd, ["rev-parse", "--show-toplevel"]),
+		gitOk(cwd, ["rev-parse", "--absolute-git-dir"]),
+		git(cwd, ["symbolic-ref", "--quiet", "HEAD"]),
+	]);
+	const checkout = gitDirectoryIdentity(gitDir);
+	if (!checkout || !samePath(root, cwd)) throw new Error("The main Git checkout cannot be verified.");
+	// The checkout directory can be replaced without replacing a separate Git admin directory.
+	const stat = fs.statSync(root);
+	const rootIdentity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+	if (head.code === 1) return undefined;
+	const ref = head.stdout.trim();
+	const heads = "refs/heads/";
+	if (head.code !== 0 || !ref.startsWith(heads)) throw new Error("The main checkout's branch cannot be verified.");
+	const tip = await gitOk(cwd, ["rev-parse", "--verify", `${ref}^{commit}`]);
+	const dirty = (await gitOk(cwd, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])) !== "";
+	return { checkout, rootIdentity, branch: ref.slice(heads.length), tip, dirty };
 }
 
 // ---------- creating worktrees ----------
@@ -394,22 +422,29 @@ export interface CheckoutIdentity {
 	birthtime: number;
 }
 
-/** Capture the selected checkout, including adopted Git admin directories. */
-export function checkoutIdentity(worktree: string): CheckoutIdentity | undefined {
-	const linked = linkedWorktreeAt(worktree);
-	if (!linked) return undefined;
+function gitDirectoryIdentity(dir: string): CheckoutIdentity | undefined {
 	try {
-		const gitDir = fs.realpathSync.native(linked.gitDir);
+		const gitDir = fs.realpathSync.native(dir);
 		const stat = fs.statSync(gitDir);
 		return { gitDir, device: stat.dev, inode: stat.ino, birthtime: stat.birthtimeMs };
 	} catch { return undefined; }
+}
+
+/** Capture the selected checkout, including adopted Git admin directories. */
+export function checkoutIdentity(worktree: string): CheckoutIdentity | undefined {
+	const linked = linkedWorktreeAt(worktree);
+	return linked ? gitDirectoryIdentity(linked.gitDir) : undefined;
+}
+
+export function sameCheckoutIdentity(a: CheckoutIdentity | undefined, b: CheckoutIdentity | undefined): boolean {
+	return a !== undefined && b !== undefined && a.gitDir === b.gitDir && a.device === b.device && a.inode === b.inode && a.birthtime === b.birthtime;
 }
 
 export function checkoutIdentityProblem(info: WorktreeInfo, cwd: string, selected: CheckoutIdentity | undefined): string | undefined {
 	const problem = worktreeIdentityProblem(info, cwd);
 	if (problem) return problem;
 	const current = checkoutIdentity(info.worktree);
-	if (!selected || !current || current.gitDir !== selected.gitDir || current.device !== selected.device || current.inode !== selected.inode || current.birthtime !== selected.birthtime) return "The selected Git checkout was replaced. Select and confirm its removal again.";
+	if (!sameCheckoutIdentity(current, selected)) return "The selected Git checkout was replaced. Select and confirm its removal again.";
 	return info.ownership ? worktreeOwnershipProblem(info, cwd) : undefined;
 }
 

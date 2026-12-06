@@ -32,6 +32,7 @@ import {
 	linkedWorktreeAt,
 	mainRepoRoot,
 	parseNameStatus,
+	readMergeTarget,
 	readWorktreeInfo,
 	resolveBase,
 	slugify,
@@ -307,6 +308,16 @@ test("changedSince: commits, uncommitted edits, deletions, renames and untracked
 	]);
 	assert.equal(await isDirty(wt.worktree), true);
 	assert.equal(await isDirty(main), false);
+});
+
+test("merge target checks ignored submodule dirt without requesting a source-side commit for it", async () => {
+	const root = repo(), dependency = repo("dependency");
+	sh(root, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", dependency, "dep");
+	sh(root, "commit", "--quiet", "-m", "Add dependency");
+	sh(root, "config", "submodule.dep.ignore", "dirty");
+	fs.writeFileSync(path.join(root, "dep", "local-change"), "not staged by the parent repository");
+	assert.equal(await isDirty(root), false);
+	assert.equal((await readMergeTarget(root))?.dirty, true);
 });
 
 test("diffBase: falls back to the recorded commit when the base branch is gone", async () => {

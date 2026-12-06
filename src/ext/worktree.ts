@@ -23,6 +23,7 @@ import {
 	type CreatedWorktree,
 	type WorktreeInfo,
 	type CheckoutIdentity,
+	type MergeTarget,
 	checkoutIdentity,
 	checkoutIdentityProblem,
 	aheadCount,
@@ -38,8 +39,10 @@ import {
 	isDirty,
 	localBranches,
 	mainRepoRoot,
+	readMergeTarget,
 	readWorktreeInfo,
 	resolveBase,
+	sameCheckoutIdentity,
 	slugify,
 	taskTitle,
 	writeWorktreeInfo,
@@ -406,50 +409,91 @@ async function compareWithBase(api: OmpApi, arg: unknown): Promise<void> {
 	await vscode.commands.executeCommand("vscode.diff", left ?? gitUri(wt.worktree, "", pick.file.path), right ?? gitUri(wt.worktree, "", pick.file.path), `${path.basename(abs.fsPath)} (${label})`);
 }
 
-async function mergeIntoMain(api: OmpApi, arg: unknown): Promise<void> {
-	const picked = await pickWorktreeSession(api, arg, "Merge which worktree session's branch?");
-	if (!picked) return;
-	const { meta } = picked;
-	const wt = picked.wt;
-	if (!wt.branch || !(await branchExists(wt.mainRoot, wt.branch))) {
-		void vscode.window.showErrorMessage(plain(`Branch ${wt.branch || "(unknown)"} does not exist in ${wt.mainRoot}.`));
+async function mergeSourceTip(meta: SessionMeta, wt: SessionWorktree): Promise<string> {
+	const ref = `refs/heads/${wt.branch}`;
+	if (wt.present) {
+		if (checkoutIdentityProblem(wt, meta.cwd, wt.selectedIdentity) || (await gitOk(wt.worktree, ["symbolic-ref", "--quiet", "HEAD"])) !== ref) {
+			throw new Error("The selected source checkout or branch changed.");
+		}
+	} else if (fs.existsSync(wt.worktree)) {
+		throw new Error("The selected source checkout changed.");
+	}
+	return gitOk(wt.mainRoot, ["rev-parse", "--verify", `${ref}^{commit}`]);
+}
+
+async function revalidateMerge(meta: SessionMeta, wt: SessionWorktree, target: MergeTarget, sourceTip: string): Promise<boolean> {
+	try {
+		const [current, revision] = await Promise.all([readMergeTarget(wt.mainRoot), mergeSourceTip(meta, wt)]);
+		if (!current || current.rootIdentity !== target.rootIdentity || !sameCheckoutIdentity(target.checkout, current.checkout) || current.branch !== target.branch || current.tip !== target.tip) {
+			throw new Error("The target checkout, branch or branch tip changed.");
+		}
+		if (current.dirty) throw new Error("The target checkout now has uncommitted changes.");
+		if (revision !== sourceTip) throw new Error("The source branch tip changed.");
+		return true;
+	} catch (err) {
+		void vscode.window.showErrorMessage(plain(`Merge not started: ${errorText(err)} Review the merge again.`));
+		return false;
+	}
+}
+
+async function confirmMerge(meta: SessionMeta, wt: SessionWorktree): Promise<{ target: MergeTarget; sourceTip: string } | undefined> {
+	if (!wt.branch) {
+		void vscode.window.showErrorMessage(plain(`Branch (unknown) does not exist in ${wt.mainRoot}.`));
 		return;
 	}
 	if (meta.status === "working" && (await confirm(`"${meta.title}" is still working.`, "Merge what it has done so far?", "Merge Anyway")) !== "Merge Anyway") return;
-	if (wt.present && (await isDirty(wt.worktree))) {
-		const commit = await confirm(`${wt.branch} has uncommitted changes in its worktree.`, `Commit all of them (including untracked files) to ${wt.branch} and merge?`, "Commit and Merge");
-		if (commit !== "Commit and Merge") return;
-		try {
-			await gitOk(wt.worktree, ["add", "-A"]);
-			await gitOk(wt.worktree, ["commit", "-m", meta.title]);
-		} catch (err) {
-			void vscode.window.showErrorMessage(plain(`Could not commit in the worktree: ${errorText(err)}`));
+	try {
+		const target = await readMergeTarget(wt.mainRoot);
+		if (!target) {
+			void vscode.window.showErrorMessage(plain(`${wt.mainRoot} is not on a branch (detached HEAD). Check out the branch to merge into first.`));
 			return;
 		}
+		const into = target.branch;
+		if (into === wt.branch) {
+			void vscode.window.showErrorMessage(plain(`The main checkout already has ${wt.branch} checked out.`));
+			return;
+		}
+		if (target.dirty) {
+			const open = await vscode.window.showErrorMessage(plain(`${path.basename(wt.mainRoot)} has uncommitted changes. Commit or stash them before merging ${wt.branch}.`), "Open Source Control");
+			if (open) await vscode.commands.executeCommand("workbench.view.scm");
+			return;
+		}
+		let sourceTip = await mergeSourceTip(meta, wt);
+		const targetDetail = `Target: ${into} at ${target.tip} in ${wt.mainRoot}`;
+		if (wt.present && await isDirty(wt.worktree)) {
+			const commit = await confirm(`${wt.branch} has uncommitted changes in its worktree.`, `Commit all of them (including untracked files) to ${wt.branch} in ${wt.worktree}?\n\nCurrent source commit: ${sourceTip}\n${targetDetail}\n\nYou will confirm the resulting commit before merging.`, "Commit and Merge");
+			if (commit !== "Commit and Merge" || !(await revalidateMerge(meta, wt, target, sourceTip))) return;
+			try {
+				await gitOk(wt.worktree, ["add", "-A"]);
+				await gitOk(wt.worktree, ["commit", "-m", meta.title]);
+			} catch (err) {
+				void vscode.window.showErrorMessage(plain(`Could not commit in the worktree: ${errorText(err)}`));
+				return;
+			}
+			sourceTip = await mergeSourceTip(meta, wt);
+		}
+		const ahead = await aheadCount(wt.mainRoot, target.tip, sourceTip);
+		if (ahead === 0) {
+			void vscode.window.showInformationMessage(plain(`${into} already contains everything on ${wt.branch}.`));
+			return;
+		}
+		const note = wt.base && wt.base !== into ? `\n\nNote: the branch started from ${wt.base}, but the main checkout is on ${into}.` : "";
+		const sourceDetail = `Source: ${wt.branch} at ${sourceTip}${wt.present ? ` in ${wt.worktree}` : ""}`;
+		const go = await confirm(`Merge ${wt.branch} into ${into}?`, `${sourceDetail}\n${targetDetail}\n\n${ahead} commit${ahead === 1 ? "" : "s"}; runs \`git merge --no-ff ${sourceTip}\`.${note}`, "Merge");
+		if (go === "Merge") return { target, sourceTip };
+	} catch (err) {
+		void vscode.window.showErrorMessage(plain(`Could not prepare merge: ${errorText(err)}`));
 	}
-	const into = await currentBranch(wt.mainRoot);
-	if (!into) {
-		void vscode.window.showErrorMessage(plain(`${wt.mainRoot} is not on a branch (detached HEAD). Check out the branch to merge into first.`));
-		return;
-	}
-	if (into === wt.branch) {
-		void vscode.window.showErrorMessage(plain(`The main checkout already has ${wt.branch} checked out.`));
-		return;
-	}
-	const ahead = await aheadCount(wt.mainRoot, into, wt.branch);
-	if (ahead === 0) {
-		void vscode.window.showInformationMessage(plain(`${into} already contains everything on ${wt.branch}.`));
-		return;
-	}
-	if (await isDirty(wt.mainRoot, true)) {
-		const open = await vscode.window.showErrorMessage(plain(`${path.basename(wt.mainRoot)} has uncommitted changes. Commit or stash them before merging ${wt.branch}.`), "Open Source Control");
-		if (open) await vscode.commands.executeCommand("workbench.view.scm");
-		return;
-	}
-	const note = wt.base && wt.base !== into ? `\n\nNote: the branch started from ${wt.base}, but the main checkout is on ${into}.` : "";
-	const go = await confirm(`Merge ${wt.branch} into ${into}?`, `${ahead} commit${ahead === 1 ? "" : "s"}; runs \`git merge --no-ff ${wt.branch}\` in ${wt.mainRoot}.${note}`, "Merge");
-	if (go !== "Merge") return;
-	const res = await git(wt.mainRoot, ["merge", "--no-ff", "-m", `Merge branch '${wt.branch}': ${meta.title}`, wt.branch]);
+}
+
+async function mergeIntoMain(api: OmpApi, arg: unknown): Promise<void> {
+	const picked = await pickWorktreeSession(api, arg, "Merge which worktree session's branch?");
+	if (!picked) return;
+	const { meta, wt } = picked;
+	const reviewed = await confirmMerge(meta, wt);
+	if (!reviewed || !(await revalidateMerge(meta, wt, reviewed.target, reviewed.sourceTip))) return;
+	const into = reviewed.target.branch;
+	const res = await git(wt.mainRoot, ["merge", "--no-ff", "-m", `Merge branch '${wt.branch}': ${meta.title}`, reviewed.sourceTip]);
 	if (res.code !== 0) {
 		const conflicts = await conflictedFiles(wt.mainRoot);
 		if (!conflicts.length) {

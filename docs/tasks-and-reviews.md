@@ -175,12 +175,15 @@ session and use `/share` or **Share Session…** to review the possible recipien
 In **Sessions**, use **Open Worktree in New Window** to inspect the checkout or
 **Compare Worktree Branch with Base** to open all changes or a selected file.
 Check the worktree diff and stop work before merging. **Merge Worktree Branch
-into Main Checkout…** targets the branch currently checked out in the main
-checkout and requires explicit merge confirmation. If the worktree has
-uncommitted changes, **Commit and Merge** commits them all, including untracked
-files, before the final merge prompt; review and commit only the intended files
-yourself if you do not want that. Commit or stash local changes in the main
-checkout before merging.
+into Main Checkout…** names the target branch in the main checkout. Commit or
+stash local changes there first. Do not switch branches or change either
+reviewed revision while the prompt is open. If the checkout, target branch or
+tip, source revision, or target cleanliness has changed, Pilot refuses the
+merge. Review the current diff and start the command again.
+
+If the worktree has uncommitted changes, **Commit and Merge** commits them all,
+including untracked files, before the final merge prompt. If you want only
+some changes, review and commit those files yourself.
 
 **Remove Worktree and Session…** is a separate confirmed cleanup action. Preserve
 wanted files first. Pilot checks for [native history](how-it-works.md#where-data-lives)

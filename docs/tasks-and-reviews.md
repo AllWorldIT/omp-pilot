@@ -168,7 +168,9 @@ sending it. On hosts with a fourth step, keep **Review only** unless you need
 [guarded recorded restore](#restore-a-recorded-hunk-or-file). The worktree is a
 separate checkout, not a sandbox or a backup for shell, network, database or
 other external effects. **Best-of-N: Same Task in Parallel Worktrees…** starts
-independent alternatives from one base, without recorded restore.
+independent alternatives from one base, without recorded restore. Neither wizard
+publishes a conversation from its first task prompt. To share, open the intended
+session and use `/share` or **Share Session…** to review the possible recipients.
 
 In **Sessions**, use **Open Worktree in New Window** to inspect the checkout or
 **Compare Worktree Branch with Base** to open all changes or a selected file.

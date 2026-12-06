@@ -423,13 +423,24 @@ describe("OMP Pilot — Native menus", () => {
 			await open();
 			await workbench.pickByPlaceholder(`Share "${subject}": uploads its transcript`, mode);
 		}
-		try {
-			await chooseShare();
-			await workbench.confirm("Cancel", `Publish "${subject}" outside this machine?`);
-			await chooseShare();
+		const dialogButtons = ".monaco-dialog-box .monaco-button";
+		const title = `Publish "${subject}" outside this machine?`;
+		const details = [title, "secret GitHub Gist", "If Gist creation fails", "configured share server without asking again"];
+		function assertNotPublished(): void {
 			assert.deepEqual(shareRuns(), []);
 			assert.ok(vscode.window.terminals.every(terminal => terminals.has(terminal)));
-			await workbench.confirm("Publish with OMP", `Publish "${subject}" outside this machine?`);
+		}
+		try {
+			await chooseShare();
+			await workbench.waitForNativeControl(dialogButtons, "Publish with OMP");
+			assertNotPublished();
+			await workbench.confirm("Cancel", ...details);
+			await workbench.waitForNativeControl(dialogButtons, "Publish with OMP", false);
+			assertNotPublished();
+			await chooseShare();
+			await workbench.waitForNativeControl(dialogButtons, "Publish with OMP");
+			assertNotPublished();
+			await workbench.confirm("Publish with OMP", ...details);
 			await waitFor("local fake OMP receives the confirmed share request", () => shareRuns().length > 0);
 			assert.deepEqual(shareRuns().map(row => row.argv), [["share", transcript, ...flags]]);
 			assert.equal(readMeta(id)?.status, "stopped");

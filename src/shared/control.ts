@@ -17,6 +17,7 @@ import { newSessionLaunch, writeSessionToggles } from "./session-config";
 import { agentState } from "./session-report";
 import { assertSessionRemovalSafe } from "./session-removal";
 import { STOPPED_QUEUE_BUSY, queueFilePath, withStoppedQueue, writeStoppedQueueSummary } from "./stopped-queue";
+import { isNativeSharePrompt } from "./native-share";
 
 // ---------- pure planning ----------
 
@@ -424,6 +425,7 @@ export class Control {
 
 	/** Sends a prompt; a stopped session is resumed first. Busy omp gets it as a follow-up (or a steer). */
 	async prompt(args: ServerOps["prompt"]["args"]): Promise<Result<"prompt">> {
+		if (isNativeSharePrompt(args.text)) throw new Error("A noninteractive prompt cannot approve publication. Use Share Session… or send /share from Pilot chat and review the confirmation.");
 		let meta = this.meta(args.id);
 		if (meta.status === "stopped") {
 			this.resume({ id: meta.id });

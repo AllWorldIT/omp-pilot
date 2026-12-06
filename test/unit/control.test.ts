@@ -309,3 +309,9 @@ test("CLI removal preserves the record when resume begins during the history sca
 	assert.ok(fs.existsSync(file));
 	assert.ok(fs.existsSync(launchFile));
 });
+
+test("a noninteractive Pilot prompt cannot resume a stopped session to publish it", async t => {
+	const { control, id } = stoppedQueue(t, []);
+	await assert.rejects(control.prompt({ id, text: "/share:example" }), /Share Session/);
+	assert.equal(control.list({})[0].meta.status, "stopped");
+});

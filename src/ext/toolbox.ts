@@ -14,6 +14,7 @@ import { prepareResume } from "../shared/omp-paths";
 import type { SessionMeta } from "../shared/protocol";
 import { lockOwner, processStamp, stampAlive } from "../shared/process-lock";
 import type { OmpApi } from "./api";
+import { confirmSessionShare } from "./commands";
 import { plain } from "./plain";
 import { OmpMissingError, projectRoot, resolveOmpPath } from "./sessions";
 import {
@@ -462,18 +463,12 @@ export function registerToolbox(api: OmpApi): void {
 		if (!meta) return;
 		const how = await vscode.window.showQuickPick(
 			[
-				{ label: "$(link) Encrypted Share Link", description: "omp share server", args: [] },
-				{ label: "$(github) Secret GitHub Gist", args: ["--gist"] },
+				{ label: "$(link) Encrypted Share Link", description: "Use OMP share settings", destination: "configured" as const, args: [] },
+				{ label: "$(github) Secret GitHub Gist", description: "Prefer Gist; can fall back to the configured share server", destination: "gist" as const, args: ["--gist"] },
 			],
 			{ placeHolder: `Share "${meta.title}": uploads its transcript` },
 		);
-		if (!how) return;
-		const confirmed = await vscode.window.showWarningMessage(
-			plain(`Publish "${meta.title}" outside this machine?`),
-			{ modal: true, detail: "OMP uploads a snapshot of this conversation using your OMP share settings. Text, tool output and source code may be included. Anyone with the resulting link may be able to read it; secret redaction is not a guarantee." },
-			"Publish with OMP",
-		);
-		if (confirmed === "Publish with OMP") runInTerminal("share", ["share", meta.ompSessionFile, ...how.args], meta.cwd);
+		if (how && await confirmSessionShare(how.destination, meta.title)) runInTerminal("share", ["share", meta.ompSessionFile, ...how.args], meta.cwd);
 	});
 
 	reg("ompPilot.continueInTerminal", async (arg?: unknown) => {

@@ -191,9 +191,14 @@ this editor access, not access through tools or MCP servers that OMP loads
 independently. Editor language features may be unavailable with no matching
 window open, even while OMP continues working.
 
-**Share Session…** and native `/share` require confirmation before publishing
-through OMP's sharing configuration. The upload can contain conversation text,
-tool output and source code; a link recipient may be able to read it. Review
-what you share rather than relying on redaction. Treat copied diagnostics, voice
-text, attachments and any existing logs as potentially sensitive too. See
+When you use **Share Session…** or `/share` in Pilot chat, Pilot asks before
+OMP publishes a snapshot. It can contain conversation text, tool output and
+source code. A secret GitHub Gist is a preference, not the only possible
+recipient: if Gist creation fails, OMP can upload the encrypted snapshot to its
+configured share server without asking again. Cancel if either destination is
+unacceptable. Anyone with the link may be able to read it; redaction is not a
+guarantee. Noninteractive Pilot requests cannot approve sharing; use Pilot
+chat or **Share Session…** instead. Pilot does not control
+sharing in an independently opened terminal. Treat copied diagnostics, voice
+text, attachments and existing logs as sensitive. See
 [how to collect diagnostics safely](troubleshooting.md#collect-diagnostics).

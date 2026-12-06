@@ -1048,6 +1048,64 @@ describe("OMP Pilot — Webview workflows", () => {
 		}
 	}));
 
+	it("requires consent before chat composer sharing reaches fake OMP", async () => {
+		const configuration = vscode.workspace.getConfiguration("ompPilot.chat");
+		const previous = configuration.inspect<unknown[]>("snippets")?.globalValue;
+		const snippet = "/share:from-snippet";
+		try {
+			await configuration.update("snippets", [{ name: "publish-fixture", prompt: snippet }], global);
+			await withChat(async id => {
+				const pid = readMeta(id)?.ompPid;
+				assert.ok(pid);
+				const log = env("FAKE_OMP_LOG");
+				const start = fs.statSync(log).size;
+				const requests = () => fs.readFileSync(log).subarray(start).toString("utf8").split("\n").filter(Boolean).flatMap(line => {
+					const { pid: commandPid, kind, cmd } = JSON.parse(line) as { pid: number; kind: string; cmd?: { type: string; message?: string } };
+					if (commandPid !== pid || kind !== "cmd" || !cmd || cmd.message === `/${POLICY_SYNC_COMMAND}`) return [];
+					return cmd.type === "prompt" || cmd.type === "abort_and_prompt" ? [{ type: cmd.type, message: cmd.message }] : [];
+				});
+				const dialogButtons = ".monaco-dialog-box .monaco-button";
+				const publish = "Publish with OMP";
+				const title = "Publish this conversation outside this machine?";
+				const expected: { type: "prompt"; message: string }[] = [];
+				for (const [draft, forwarded] of [
+					["/share", "/share"],
+					["/share \tignored", "/share \tignored"],
+					["/share:ignored", "/share:ignored"],
+					["/p:publish-fixture extra text", `${snippet}\n\nextra text`],
+				] as const) {
+					await workbench.sendComposerMessage(draft);
+					await workbench.waitForNativeControl(dialogButtons, publish);
+					assert.deepEqual(requests(), expected, `before deciding on ${draft}`);
+					await workbench.confirm("Cancel", title);
+					await waitForChatView("cancelled share leaves the draft ready to submit again", `
+						const input = doc.querySelector('vscode-textarea.input');
+						const send = doc.querySelector('vscode-button[aria-label="Send message"]');
+						return input?.value === ${JSON.stringify(draft)} && !!send?.checkVisibility() && !send.disabled;
+					`);
+					assert.deepEqual(requests(), expected, `after cancelling ${draft}`);
+
+					await workbench.sendComposerMessage(draft);
+					await workbench.waitForNativeControl(dialogButtons, publish);
+					assert.deepEqual(requests(), expected, `before approving ${draft}`);
+					await workbench.confirm(publish, title);
+					await workbench.waitForDraft("");
+					expected.push({ type: "prompt", message: forwarded });
+					assert.deepEqual(requests(), expected, `after approving ${draft}`);
+				}
+
+				for (const ordinary of ["/advisor status", "/shareable"]) {
+					await workbench.sendComposerMessage(ordinary);
+					await workbench.waitForDraft("");
+					expected.push({ type: "prompt", message: ordinary });
+					assert.deepEqual(requests(), expected);
+				}
+			});
+		} finally {
+			await configuration.update("snippets", previous, global);
+		}
+	});
+
 	for (const [menu, command] of [["Advisor…", "advisor"], ["Skillful…", "skillful"]] as const) {
 		it(`runs the On, Off, and Status actions from ${menu}`, () => withChat(async id => {
 			const pid = readMeta(id)?.ompPid;

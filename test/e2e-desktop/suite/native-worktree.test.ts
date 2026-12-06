@@ -309,6 +309,34 @@ describe("OMP Pilot — Native worktree menus", () => {
 		}
 	});
 
+	for (const [command, label, bestOf] of [
+		["ompPilot.newWorktreeSession", "New Session in Git Worktree", false],
+		["ompPilot.bestOfN", "Best-of-N", true],
+	] as const) {
+		it(`refuses a publishing first prompt in ${label} before creating a worktree`, async () => {
+			const task = "/share:worktree-fixture";
+			const checkouts = await registeredWorktrees(repo);
+			const sessions = sessionIds().sort();
+			const log = env("FAKE_OMP_LOG");
+			const start = fs.existsSync(log) ? fs.statSync(log).size : 0;
+			const completion = vscode.commands.executeCommand(command, repo);
+			if (bestOf) {
+				await workbench.quickInput("Best-of-N in git worktrees (1/4)", { text: task });
+			} else {
+				const step = (n: number) => `New session in a git worktree (${n}/${recordedRestorePlatformSupported ? 4 : 3})`;
+				await workbench.quickInput(step(1), { text: task });
+				await workbench.pickByPlaceholder("Base branch (Enter = current); or type any branch, tag or commit", "main");
+				await workbench.quickInput(step(3), { key: "Enter", focusedItem: "Start working on it" });
+			}
+			await workbench.waitForNotification("Worktree tasks cannot publish a conversation.", "contains");
+			await completion;
+			assert.deepEqual(await registeredWorktrees(repo), checkouts);
+			assert.deepEqual(sessionIds().sort(), sessions);
+			const recorded = fs.existsSync(log) ? fs.readFileSync(log).subarray(start).toString("utf8") : "";
+			assert.ok(!recorded.includes(task), "fake OMP must not receive the publishing task");
+		});
+	}
+
 	for (const placement of ["Sessions toolbar", "project row", "Command Palette", "Command Center"] as const) {
 		const fromProject = placement === "project row";
 		it(`runs the same task in two distinct checkouts through Best-of-N from the ${placement}`, async () => {

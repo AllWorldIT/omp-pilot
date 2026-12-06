@@ -11,6 +11,7 @@ import { INLINE_DIFF_TEXT_LIMIT, inlineDiffTexts } from "../shared/diff";
 import { parseModels, resolveModelSelector } from "../shared/models";
 import { archivedTranscriptPath, locateTranscript } from "../shared/omp-paths";
 import { planCommandProblem } from "../shared/native-policy";
+import { isNativeSharePrompt } from "../shared/native-share";
 import { PLAN_PROMPT_PREFIX, permissionModeInArgs, permissionModeOf } from "../shared/permissions";
 import type { ChatTranscriptPage, FileChange, HostToClient, OmpFrame, SessionMeta, TaskQueue } from "../shared/protocol";
 import { DIALOG_METHODS, EMPTY_BLOB, blobPath, sessionDir } from "../shared/protocol";
@@ -29,7 +30,7 @@ import { LifecycleLog } from "./lifecycle-log";
 import { boundedString, integer, messageId, messageRecord, parseFromWebview, WEBVIEW_LIMITS } from "../shared/webview-message";
 import { prepareDirtyContext } from "./dirty-context";
 import { Checkpoints } from "./checkpoints";
-import { type CommandContext, LOCAL_COMMANDS, handleComposerInput, runSessionAction } from "./commands";
+import { type CommandContext, LOCAL_COMMANDS, confirmSessionShare, handleComposerInput, runSessionAction } from "./commands";
 import { readLauncherSettings, readRawMeta, setSessionPermissionMode } from "../shared/launch";
 import { parseTaskInput } from "./tasks";
 import { chatSymbolInfo, openChatSymbol } from "./bridge";
@@ -1296,7 +1297,7 @@ export class ChatPanel implements vscode.Disposable {
 					for (const u of expansion.unavailable) this.post({ type: "notice", level: "warning", text: `@${u.kind}: ${u.reason}` });
 					let message = expansion.text;
 					if (dirtyContext) message += `${message ? "\n\n" : ""}${dirtyContext}`;
-					const { state, meta } = await this.deliveryState(context, client, m.delivery !== undefined);
+					let { state, meta } = await this.deliveryState(context, client, m.delivery !== undefined);
 					const type = m.delivery === "interrupt" ? "abort_and_prompt" : "prompt";
 					if (meta.permissionMode === "plan") {
 						const problem = planCommandProblem({ type, message });
@@ -1304,6 +1305,13 @@ export class ChatPanel implements vscode.Disposable {
 					}
 					if (files.length) message += `${message ? "\n\n" : ""}Attached files (read them with your read tool):\n${this.storeAttachments(files).map(file => `- ${file}`).join("\n")}`;
 					if (!message.trim() && images.length) message = images.length === 1 ? "(see attached image)" : "(see attached images)";
+					if (type === "prompt" && isNativeSharePrompt(message)) {
+						if (!(await confirmSessionShare("configured"))) throw new Error("Session sharing cancelled.");
+						const current = await this.deliveryState(context, client, m.delivery !== undefined);
+						if (current.meta.ompSessionId !== meta.ompSessionId || current.meta.ompSessionFile !== meta.ompSessionFile) throw new Error("The active OMP conversation changed. Choose again on the current conversation.");
+						if (current.meta.permissionMode === "plan") throw new Error("Session sharing is unavailable in Plan mode.");
+						({ state, meta } = current);
+					}
 					const behavior = m.delivery ?? (vscode.workspace.getConfiguration("ompPilot").get<string>("sendWhileBusy") === "followUp" ? "followUp" : "steer");
 					const result = await client.rpc({ type, message, ...(images.length ? { images: images.map(image => ({ type: "image", data: image.data, mimeType: image.mimeType })) } : {}), ...(type === "prompt" && state.isStreaming ? { streamingBehavior: behavior } : {}) }, 60_000, { sessionId: meta.ompSessionId, sessionFile: meta.ompSessionFile, ...(m.delivery ? { busy: true } : {}) });
 					if (!result.success) throw new Error(String(result.error ?? "OMP rejected the prompt."));

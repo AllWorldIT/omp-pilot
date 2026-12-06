@@ -16,6 +16,7 @@ import { prepareResume } from "../shared/omp-paths";
 import { configuredOmpPaths, listOmpHistory } from "./sessions";
 import { pickPermissionMode } from "./permissions";
 import { sessionPermissionMode, setSessionPermissionMode } from "../shared/launch";
+import { plain } from "./plain";
 
 export interface CommandContext {
 	readonly client: HostClient | undefined;
@@ -106,6 +107,19 @@ function need(ctx: CommandContext): HostClient | undefined {
 	return ctx.client?.connected ? ctx.client : undefined;
 }
 
+/** Approval covers the native storage preference and every possible upload destination. */
+export async function confirmSessionShare(destination: "configured" | "gist", title?: string): Promise<boolean> {
+	const action = "Publish with OMP";
+	const recipient = destination === "gist"
+		? "OMP will try to upload the encrypted snapshot to a secret GitHub Gist."
+		: "Depending on your OMP share settings, OMP uploads the encrypted snapshot to its configured share server or tries a secret GitHub Gist.";
+	return await vscode.window.showWarningMessage(
+		title === undefined ? "Publish this conversation outside this machine?" : plain(`Publish "${title}" outside this machine?`),
+		{ modal: true, detail: `${recipient} If Gist creation fails or is unavailable, OMP can upload it to its configured share server without asking again. The snapshot can include conversation text, tool output and code. Anyone with the resulting link may be able to read it; secret redaction is not a guarantee.` },
+		action,
+	) === action;
+}
+
 /**
  * Handles composer input the extension owns: `/local-command …` and `!shell command`.
  * Returns false when the text should go to omp as a normal prompt.
@@ -141,14 +155,6 @@ export async function handleComposerInput(text: string, ctx: CommandContext, run
 	if (name === "tree") {
 		await navigateTree(ctx);
 		return true;
-	}
-	if (name === "share") {
-		const publish = await vscode.window.showWarningMessage(
-			"Publish this conversation outside this machine?",
-			{ modal: true, detail: "OMP's native /share uploads a session snapshot using your OMP share settings. Conversation text, tool output and code may be included. Anyone with the resulting link may be able to read it; secret redaction is not a guarantee." },
-			"Publish with OMP",
-		);
-		return publish !== "Publish with OMP";
 	}
 	if (name === "goal") {
 		await goal(ctx, args);

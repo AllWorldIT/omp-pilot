@@ -11,6 +11,7 @@ import * as vscode from "vscode";
 import { sendToHost, waitForPolicyReady } from "../shared/launch";
 import type { SessionMeta } from "../shared/protocol";
 import { recordedRestorePlatformSupported } from "../shared/review-platform";
+import { isNativeSharePrompt } from "../shared/native-share";
 import type { OmpApi } from "./api";
 import { loadModels } from "./launch-options";
 import { plain } from "./plain";
@@ -128,6 +129,12 @@ async function startPrompt(api: OmpApi, id: string, text: string): Promise<boole
 	const meta = await waitForPolicyReady(id);
 	if (!meta) return false;
 	return sendToHost(meta, { t: "rpc", cmd: { type: "prompt", message: text } });
+}
+
+function canStartWorktreeTask(text: string): boolean {
+	if (!isNativeSharePrompt(text)) return true;
+	void vscode.window.showWarningMessage("Worktree tasks cannot publish a conversation. Use /share in the chat or Share Session… instead.");
+	return false;
 }
 
 /** Stop every known user of this checkout and require both host and OMP death. */
@@ -249,7 +256,7 @@ async function newWorktreeSession(api: OmpApi, arg: unknown): Promise<void> {
 		],
 		{ title: step(3), ignoreFocusOut: true },
 	);
-	if (!start) return;
+	if (!start || (start.start && !canStartWorktreeTask(task))) return;
 	let reviewRestore = false;
 	if (recordedRestorePlatformSupported) {
 		const review = await vscode.window.showQuickPick(
@@ -282,7 +289,7 @@ async function bestOfN(api: OmpApi, arg: unknown): Promise<void> {
 	if (!folder) return;
 	const step = (n: number) => `Best-of-N in git worktrees (${n}/4)`;
 	const task = await askTask(step(1));
-	if (!task) return;
+	if (!task || !canStartWorktreeTask(task)) return;
 	const models = await askModels(folder, step(2));
 	if (!models) return;
 	const runsFor = (n: number) => Array.from({ length: n }, (_, i) => (models.length ? models[i % models.length] : undefined));

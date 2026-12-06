@@ -185,9 +185,11 @@ without changing it.
 - `!command` runs a shell command in the session. `!!command` excludes output
   from model context only if the runtime advertises that capability. OMP Pilot does
   not fall back to sharing the output. Both are subject to session policy.
-- **Share Session…** and `/share` require explicit confirmation. OMP uploads a
-  snapshot that may contain prompts, tool output and source code. Anyone with
-  the link may be able to read it; redaction is not guaranteed.
+- **Share Session…** and `/share` in Pilot chat ask before publishing. The
+  snapshot can contain prompts, tool output and source code. If OMP cannot
+  create a secret GitHub Gist, it can use its configured share server without a
+  second prompt. Cancel if that fallback is not acceptable. Anyone with the
+  link may be able to read the snapshot; redaction is not guaranteed.
 
 ### Arm a model handoff with Prewalk
 

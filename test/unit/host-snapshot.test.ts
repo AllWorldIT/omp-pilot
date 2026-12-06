@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HostSnapshot } from "../../src/ext/host-snapshot";
 import { HOST_PROTOCOL_VERSION, type HostToClient, type OmpFrame } from "../../src/shared/protocol";
-import { mergeBtwHistory, mergeRetainedHistory, reduceBtwRecord, RuntimeEventStore } from "../../src/shared/host-events";
+import { mergeBtwHistory, mergeRetainedHistory, reduceBtwRecord, revalidateTreeLeafAfterAppend, RuntimeEventStore } from "../../src/shared/host-events";
 import { getScaleWork, setScaleWorkEnabled } from "../../src/shared/scale-stats";
 import { projectRawVoiceHistory, TranscriptOutput } from "../../src/shared/transcript-output";
 import { subagentTranscript } from "../../src/shared/subagent-transcript";
@@ -14,6 +14,32 @@ import { matchesAssistantRetry, retryStatus } from "../../src/shared/assistant-r
 function initial(): Extract<HostToClient, { t: "snapshot" }> {
 	return { t: "snapshot", protocolVersion: HOST_PROTOCOL_VERSION, meta: { id: "session", cwd: "/project", title: "Session", status: "starting", pid: 1, socket: "socket", createdAt: 0, updatedAt: 0, changedFiles: 0 }, messages: [], inflight: null, runningTools: [], pendingUi: [], state: null, commands: [], changes: [], queue: null, presentation: { statuses: {}, widgets: {} }, subagents: [] };
 }
+
+test("retained tree markers revalidate temporal identity when a later row collides", () => {
+	const entryId = "selected-entry";
+	const messageId = "assistant:42";
+	const mirror = new HostSnapshot();
+	const snapshot = initial();
+	snapshot.meta.activeTreeEntry = { entryId, messageId };
+	snapshot.messages = [{ role: "assistant", timestamp: 42, content: "selected older row", pilotTreeEntryId: entryId }];
+	mirror.accept(snapshot);
+	mirror.accept({ t: "event", ev: { type: "message_end", messageId: "later-message", message: { role: "assistant", timestamp: 42, content: "different row with a colliding timestamp" } } });
+	const messages = mirror.current?.messages;
+	assert.ok(messages);
+	assert.equal(messages.length, 2);
+	const activeTreeEntry = mirror.current?.meta.activeTreeEntry;
+	assert.ok(activeTreeEntry);
+	const placement = revalidateTreeLeafAfterAppend(messages, activeTreeEntry, messageId, messages[1]);
+	assert.ok(placement);
+	assert.equal(placement.index, 0, "the already-stamped row remains known despite a later collision");
+	assert.deepEqual(placement.activeTreeEntry, { entryId }, "ambiguous temporal fallback is withheld while the journal entry ID stays verified");
+	assert.equal((messages[0] as Record<string, unknown>).pilotTreeEntryId, entryId);
+	assert.equal((messages[1] as Record<string, unknown>).pilotTreeEntryId, undefined);
+	const current = mirror.current;
+	assert.ok(current);
+	mirror.accept({ t: "meta", meta: { ...current.meta, activeTreeEntry: placement.activeTreeEntry } });
+	assert.deepEqual(mirror.current?.meta.activeTreeEntry, { entryId });
+});
 
 test("assistant retry helper matches exact visible failed diagnostics and formats status without its diagnostic", () => {
 	const failed = { role: "assistant", stopReason: "error", errorMessage: "rate limited", errorId: "provider-class", content: [{ type: "text", text: "partial" }] };

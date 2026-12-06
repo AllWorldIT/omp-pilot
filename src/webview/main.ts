@@ -53,6 +53,8 @@ const inlineDiffSources = new Map<string, InlineDiffSource>();
 let diffGeneration = -1;
 const statuses = new Map<string, string>();
 let runtimeTitle: string | undefined;
+let transcriptExcerpt = false;
+let findOpener: HTMLElement | null = null;
 
 let agentBusy = false;
 let awaitingAsyncWork = false;
@@ -132,7 +134,39 @@ const dialogView = new Dialogs(input);
 const transcript = createTranscript({
 	viewport, session, changesByTool, diffsByTool, shortPath, absPath, renderFooter,
 	inlineDiffSources, requestDiff: source => post({ type: "requestDiff", generation: diffGeneration, toolCallId: source.toolCallId, revision: source.revision }),
-	rememberPrompt: composer.rememberPrompt, focusComposer: () => input.focus(),
+	rememberPrompt: composer.rememberPrompt, focusComposer: opener => {
+		if (meta?.status !== "stopped") { input.focus(); return; }
+		if (!document.hasFocus()) return;
+		const target = opener ?? findOpener;
+		findOpener = null;
+		if (target && target !== document.body && target.isConnected && !("disabled" in target && target.disabled)) {
+			const rect = target.getBoundingClientRect();
+			let left = Math.max(0, rect.left);
+			let top = Math.max(0, rect.top);
+			let right = Math.min(window.innerWidth, rect.right);
+			let bottom = Math.min(window.innerHeight, rect.bottom);
+			if (viewport.el.contains(target)) {
+				for (let ancestor = target.parentElement; ancestor; ancestor = ancestor.parentElement) {
+					const style = getComputedStyle(ancestor);
+					const clipX = style.overflowX !== "visible";
+					const clipY = style.overflowY !== "visible";
+					if (clipX || clipY) {
+						const clip = ancestor.getBoundingClientRect();
+						if (clipX) { left = Math.max(left, clip.left); right = Math.min(right, clip.right); }
+						if (clipY) { top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom); }
+					}
+					if (ancestor === viewport.el) break;
+				}
+			}
+			const usable = rect.width > 0 && rect.height > 0 && right - left >= Math.min(24, rect.width) && bottom - top >= Math.min(24, rect.height);
+			if (usable) {
+				target.focus({ preventScroll: true });
+				if (document.activeElement === target) return;
+			}
+		}
+		viewport.el.focus({ preventScroll: true });
+	},
+
 	replayToolFrame: (event, retainedSnapshot) => reportEventDrop(handleEvent(event, true, retainedSnapshot)),
 });
 const { tools, subagentIngestion, sideQuestions, addMessage } = transcript;
@@ -142,7 +176,8 @@ const dictation = createDictation({ input, setComposer: composer.setComposer, ru
 const header = createSessionHeader({
 	session, dialogs: dialogView, menus, permissions, getRedoCount: () => redoCount, getTitle: () => runtimeTitle,
 	hasNativePrewalk: () => commands.some(command => command.name === "prewalk" && command.source === "builtin"),
-	openFind: () => transcript.findBar.open(), toggleAllCards: tools.toggleAllCards, openComposerHelp: composer.help.open,
+	openFind: opener => { findOpener = opener; transcript.findBar.open(opener); }, transcriptExcerpt: () => transcriptExcerpt,
+	toggleAllCards: tools.toggleAllCards, openComposerHelp: composer.help.open,
 	followButton: viewport.followButton,
 	jumpButtons: [viewport.jumpStart, viewport.jumpLatest],
 	setInputDisabled: disabled => { input.disabled = disabled; }, setStartersHidden: viewport.setStartersHidden,
@@ -170,7 +205,7 @@ composer.bindDeliveryDismissal();
 bindImageInteractions();
 viewport.bindScrolling(onTranscriptScroll, edge => { void jumpTranscript(edge); }, queuePrefetch);
 menus.bindDismissal();
-composer.bindInput({ transcript: viewport.el, closeOpenMenu: menus.closeOnEscape, openFind: () => transcript.findBar.open(), toggleAllCards: tools.toggleAllCards });
+composer.bindInput({ transcript: viewport.el, closeOpenMenu: menus.closeOnEscape, openFind: () => { findOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null; transcript.findBar.open(findOpener ?? undefined); }, toggleAllCards: tools.toggleAllCards });
 
 function renderHeader(): void {
 	header.render();
@@ -291,7 +326,8 @@ function* reconcileSnapshot(msg: SnapshotMessage, messages: unknown[], events: r
 	if (connected && meta?.status !== "stopped") voice.restore(msg.presentation.voicePhase);
 	if (same) {
 		yield* tools.preserveSnapshotExecutions(msg.runningTools, events, messages);
-		return [true, yield* transcript.refreshMessages(messages, msg.transcriptPage?.subagents ?? msg.subagents, msg.inflight, events, msg.transcriptPage)];
+		const separatedTail = !!edges.newer.cursor && !msg.transcriptPage?.after && !!snapshotPageAnchor && !!msg.transcriptPage?.anchor && compareTranscriptCursors(snapshotPageAnchor, msg.transcriptPage.anchor) !== undefined;
+		return [true, yield* transcript.refreshMessages(messages, msg.transcriptPage?.subagents ?? msg.subagents, msg.inflight, events, msg.transcriptPage, separatedTail ? gapKey : undefined)];
 	}
 	yield* transcript.loadMessages(messages, msg.transcriptPage?.subagents ?? msg.subagents, msg.inflight, events, msg.transcriptPage);
 	return [false, false];
@@ -788,6 +824,8 @@ function bindSession(msg: Extract<ToWebview, { type: "bootstrap" | "init" }>): v
 	}
 	composer.beginSession(msg.meta.id);
 	meta = msg.meta;
+	transcriptExcerpt = msg.type === "init" && msg.transcriptExcerpt === true;
+	transcript.setActiveTreeEntry(msg.meta.activeTreeEntry, msg.meta.status === "stopped");
 	setPathResolutionScope(meta.id, meta.cwd);
 	if (meta.status === "stopped") hasConnected = false;
 	if (meta.status === "starting") transcriptReady = false;
@@ -801,12 +839,13 @@ type SnapshotMessage = Extract<ToWebview, { type: "init" | "reset" }>;
 
 type PageReply = Extract<ToWebview, { type: "transcriptPage" }>;
 type PageEdge = "older" | "newer" | "startNewer" | "tailOlder";
+type PageLoadResult = "loaded" | "unavailable" | "cancelled";
 type PageMode = "read" | "start" | "tail" | PageEdge;
 type PendingPage = { mode: PageMode; cursor: string | null; finish: (page?: ChatTranscriptPage) => void };
 const pendingPages = new Map<number, PendingPage>();
 let pageGeneration: number | undefined;
 let pageWatermark = -1;
-const edges: Record<PageEdge, { cursor: string | null; work?: Promise<boolean>; failed?: string; latency?: number }> = {
+const edges: Record<PageEdge, { cursor: string | null; work?: Promise<PageLoadResult>; failed?: string; manualFailed?: string; latency?: number }> = {
 	older: { cursor: null }, newer: { cursor: null }, startNewer: { cursor: null }, tailOlder: { cursor: null },
 };
 const headGapKey = "transcript:earlier-gap";
@@ -814,14 +853,14 @@ const gapKey = "transcript:later-gap";
 const tailKey = "transcript:later-tail";
 let supportsOldest = false;
 let snapshotPageAnchor: string | null = null;
-const laterFindMatches = new Set<string>();
+let retainedHeadPageSeam = false;
+let scrollSample: { at: number; speed: number } | undefined;
 let pageRequest = 0;
 let loadingStart: Promise<boolean> | undefined;
 let loadingTail: Promise<ChatTranscriptPage | undefined> | undefined;
 let navigationId = 0;
 let prefetchFrame: number | undefined;
-let prefetched: Promise<boolean> | undefined;
-let scrollSample: { at: number; speed: number } | undefined;
+let prefetched: Promise<PageLoadResult> | undefined;
 
 type SavedTranscriptReader = { key: string; offset: number; pageAnchor: string; conversation: string };
 const savedTranscriptReader = (() => {
@@ -838,7 +877,7 @@ let readerSaveTimer: number | undefined;
 function saveTranscriptReader(): void {
 	if (readerSaveTimer !== undefined) window.clearTimeout(readerSaveTimer);
 	readerSaveTimer = undefined;
-	if (!snapshotConversation || restoringTranscript || !transcriptReady) return;
+	if (!snapshotConversation || restoringTranscript || !transcriptReady || transcriptExcerpt) return;
 	const anchor = viewport.rows.readerAnchor();
 	const storage = rec(vscode.getState()) ?? {};
 	const previous = rec(storage.transcriptReader);
@@ -874,9 +913,12 @@ function requestTranscriptPage(before: string | null, mode: PageMode, signal?: A
 }
 
 function cancelTranscriptPages(): void {
+	for (const pending of pendingPages.values()) pending.finish(undefined);
+	transcript.findBar.interrupt();
 	for (const edge of Object.values(edges)) {
 		edge.work = undefined;
 		edge.failed = undefined;
+		edge.manualFailed = undefined;
 		edge.latency = undefined;
 	}
 	loadingStart = undefined;
@@ -886,46 +928,56 @@ function cancelTranscriptPages(): void {
 	prefetchFrame = undefined;
 	scrollSample = undefined;
 	navigationId++;
-	loadingTail = undefined;
-	laterFindMatches.clear();
 }
 
 function updatePageNavigation(): void {
-	if (pageGeneration !== undefined) transcript.setPageNavigation(() => loadAdjacentPage("older"), edges.older.cursor !== null, searchEarlierPages, revealEarlierMatch, !edges.startNewer.cursor);
+	if (pageGeneration !== undefined) transcript.setPageNavigation(() => loadAdjacentPage("older", "navigation"), edges.older.cursor !== null, searchEarlierPages, revealEarlierMatch, !edges.startNewer.cursor);
 }
 
-function loadAdjacentPage(edge: PageEdge): Promise<boolean> {
+type PageLoadSource = "manual" | "find" | "navigation" | "prefetch";
+
+function loadAdjacentPage(edge: PageEdge, source: PageLoadSource = "prefetch"): Promise<PageLoadResult> {
 	const state = edges[edge];
-	if (state.work) return state.work;
+	const reportManualFailure = (work: Promise<PageLoadResult>) => work.then(result => {
+		if (result === "unavailable" && state.cursor !== null) {
+			state.manualFailed = state.cursor;
+			updateGaps();
+		}
+		return result;
+	});
+	if (state.work) return source === "manual" ? reportManualFailure(state.work) : state.work;
 	const cursor = state.cursor;
-	if (cursor === null || restoringTranscript) return Promise.resolve(false);
+	if (cursor === null || restoringTranscript) return Promise.resolve("cancelled");
 	const started = performance.now();
 	const direction = edge === "newer" || edge === "startNewer" ? "newer" : undefined;
 	const work = requestTranscriptPage(cursor, edge, undefined, direction).then(page => {
-		if (state.work !== work) return false;
+		if (state.work !== work) return "cancelled";
 		state.work = undefined;
 		const advanced = !!page && state.cursor !== cursor;
 		if (!advanced && state.cursor === cursor) state.failed = cursor;
 		if (advanced) {
+			state.failed = undefined;
+			state.manualFailed = undefined;
 			const elapsed = performance.now() - started;
 			state.latency = state.latency === undefined ? elapsed : state.latency * 0.75 + elapsed * 0.25;
 			if (transcript.findBar.isOpen) transcript.findBar.refresh({ reveal: false });
 			queuePrefetch();
 		}
 		updateGaps();
-		return advanced;
+		return advanced ? "loaded" : "unavailable";
 	});
 	state.work = work;
 	updateGaps();
-	return work;
+	return source === "manual" ? reportManualFailure(work) : work;
 }
 
-/** The two cursors face each other across an unloaded interval. */
 function closeCoveredGap(olderSide: PageEdge, newerSide: PageEdge): void {
 	const after = edges[olderSide].cursor;
 	const before = edges[newerSide].cursor;
 	if (after !== null && before !== null && (compareTranscriptCursors(after, before) ?? -1) < 0) return;
 	edges[olderSide].cursor = edges[newerSide].cursor = null;
+	if (olderSide === "startNewer") transcript.joinDayRanges("head");
+	else if (olderSide === "newer") transcript.joinDayRanges("tail");
 }
 
 function gapDirection(key: string, fromAbove: PageEdge, fromBelow: PageEdge): PageEdge {
@@ -946,20 +998,22 @@ function renderHistoryGap(key: string, fromAbove: PageEdge, fromBelow: PageEdge,
 	const busy = !!(edges[fromAbove].work || edges[fromBelow].work);
 	viewport.rows.set(key, current => {
 		const button = current ?? h("button", { class: "earlier-btn", type: "button", onclick: () => {
-			void loadAdjacentPage(gapDirection(key, fromAbove, fromBelow)).then(ok => {
-				if (!ok) liveRegion.announce("Transcript history is unavailable. Try again.");
-				else queuePrefetch();
+			void loadAdjacentPage(gapDirection(key, fromAbove, fromBelow), "manual").then(result => {
+				if (result === "unavailable") liveRegion.announce("Transcript history is unavailable. Try again.");
+				else if (result === "loaded") queuePrefetch();
 			});
 		} });
-		button.setAttribute("aria-busy", String(busy));
-		const label = busy ? "Loading transcript history…" : key === gapKey && !edges.tailOlder.cursor ? "Show later page" : "Show more history";
+		button.setAttribute("aria-live", "polite");
+		const failed = edges[fromAbove].manualFailed === edges[fromAbove].cursor || edges[fromBelow].manualFailed === edges[fromBelow].cursor;
+		const label = busy ? "Loading transcript history…" : failed ? "Transcript history unavailable. Try again." : key === gapKey && !edges.tailOlder.cursor ? "Show later page" : "Show more history";
 		if (button.textContent !== label) button.textContent = label;
 		return button;
 	}, undefined, before);
 }
 
 function updateGaps(): void {
-	if (viewport.rows.has(headGapKey)) renderHistoryGap(headGapKey, "startNewer", "older");
+	if (retainedHeadPageSeam && !edges.older.cursor && !edges.startNewer.cursor) viewport.rows.set(headGapKey, () => undefined, { hidden: true });
+	else if (viewport.rows.has(headGapKey)) renderHistoryGap(headGapKey, "startNewer", "older");
 	renderHistoryGap(gapKey, "newer", "tailOlder");
 	if (edges.newer.cursor || edges.tailOlder.cursor) viewport.rows.set(tailKey, () => undefined, { hidden: true });
 	else viewport.rows.remove(tailKey);
@@ -1003,9 +1057,19 @@ async function jumpTranscript(edge: "start" | "latest"): Promise<void> {
 	const navigation = ++navigationId;
 	if (edge === "start") {
 		if (pageGeneration === undefined) transcript.showAllEarlier();
-		else if (edges.older.cursor && !edges.startNewer.cursor && !await loadStartPage()) {
-			if (navigation === navigationId) liveRegion.announce("The start of the transcript is unavailable. Try again.");
-			return;
+		else {
+			while (retainedHeadPageSeam && edges.older.cursor) {
+				const result = await loadAdjacentPage("older", "manual");
+				if (navigation !== navigationId) return;
+				if (result !== "loaded") {
+					if (result === "unavailable") liveRegion.announce("The start of the transcript is unavailable. Try again.");
+					return;
+				}
+			}
+			if (!retainedHeadPageSeam && edges.older.cursor && !edges.startNewer.cursor && !await loadStartPage()) {
+				if (navigation === navigationId) liveRegion.announce("The start of the transcript is unavailable. Try again.");
+				return;
+			}
 		}
 	} else {
 		const work = fillCurrentTail();
@@ -1073,37 +1137,38 @@ function prefetchTranscript(): void {
 	});
 }
 
-async function* searchEarlierPages(signal: AbortSignal, query: string): AsyncGenerator<FindSearchEntry> {
-	laterFindMatches.clear();
+async function* searchEarlierPages(signal: AbortSignal, _query: string): AsyncGenerator<FindSearchEntry> {
 	let earlier: "next-page" | "older-page" = "next-page";
 	for (let cursor = edges.older.cursor; cursor !== null && !signal.aborted;) {
 		const page = await requestTranscriptPage(cursor, "read", signal);
 		if (signal.aborted) return;
 		if (!page) throw new Error("Earlier transcript page unavailable");
-		for (const entry of Array.from(transcript.searchPage(page)).reverse()) if (!viewport.rows.has(entry.key)) yield { ...entry, earlier };
+		for (const entry of Array.from(transcript.searchPage(page)).reverse()) if (!transcript.hasSearchRow(entry.key)) yield { ...entry, unloaded: { direction: "earlier", kind: earlier === "next-page" ? "target" : "page" } };
 		earlier = "older-page";
 		if (page.before === cursor || page.before && edges.startNewer.cursor && (compareTranscriptCursors(page.before, edges.startNewer.cursor) ?? 1) <= 0) break;
 		cursor = page.before;
 	}
-	const smartCase = query !== query.toLowerCase();
 	for (let cursor = edges.newer.cursor; cursor !== null && !signal.aborted;) {
 		const page = await requestTranscriptPage(cursor, "read", signal, "newer");
 		if (signal.aborted) return;
 		if (!page) throw new Error("Later transcript page unavailable");
 		for (const entry of Array.from(transcript.searchPage(page)).reverse()) {
-			if (viewport.rows.has(entry.key)) continue;
+			if (transcript.hasSearchRow(entry.key)) continue;
 			const text = typeof entry.text === "function" ? entry.text() : entry.text;
-			if ((smartCase ? text : text.toLowerCase()).includes(query)) laterFindMatches.add(entry.key);
-			yield { key: entry.key, text, earlier: "next-page" };
+			yield { key: entry.key, text, unloaded: { direction: "later", kind: "target" } };
 		}
 		if (page.after === cursor || page.after && edges.tailOlder.cursor && (compareTranscriptCursors(page.after, edges.tailOlder.cursor) ?? -1) >= 0) return;
 		cursor = page.after;
 	}
 }
 
-async function revealEarlierMatch(key: string, signal: AbortSignal): Promise<void> {
-	const edge = laterFindMatches.has(key) ? "newer" : "older";
-	while (!viewport.rows.has(key) && !signal.aborted && await loadAdjacentPage(edge)) { /* Keep each loaded interval contiguous. */ }
+async function revealEarlierMatch(key: string, signal: AbortSignal, direction: "earlier" | "later" = "earlier"): Promise<void> {
+	const edge = direction === "later" ? "newer" : "older";
+	while (!transcript.hasSearchRow(key) && !signal.aborted) {
+		const result = await loadAdjacentPage(edge, "find");
+		if (result === "unavailable") throw new Error("Transcript history is unavailable. Try again.");
+		if (result !== "loaded") return;
+	}
 }
 
 function* acceptTranscriptPage(msg: PageReply): Generator<void> {
@@ -1117,17 +1182,24 @@ function* acceptTranscriptPage(msg: PageReply): Generator<void> {
 		if (mode === "start" && !page.before && edges.older.cursor && !edges.startNewer.cursor) {
 			edges.startNewer.cursor = page.after;
 			renderHistoryGap(headGapKey, "startNewer", "older", viewport.rows.entries().next().value?.key);
-			yield* transcript.prependPage(page, headGapKey);
+			yield* transcript.prependPage(page, headGapKey, "start");
 			closeCoveredGap("startNewer", "older");
 		} else if (mode === "tail" && edges.newer.cursor !== null) {
-			yield* transcript.prependPage(page, tailKey);
+			yield* transcript.prependPage(page, tailKey, "tail");
 			edges.tailOlder.cursor = page.before;
 			closeCoveredGap("newer", "tailOlder");
 		} else if (mode !== "start" && mode !== "tail" && mode !== "read" && edges[mode].cursor === cursor) {
 			const insertBefore = mode === "older" ? viewport.rows.nextKey(headGapKey) : mode === "newer" ? gapKey : mode === "startNewer" ? headGapKey : viewport.rows.nextKey(gapKey);
-			yield* transcript.prependPage(page, insertBefore);
+			let overlapsSeam = false;
+			if (mode === "older") overlapsSeam = yield* transcript.prependPage(page, insertBefore, mode);
+			else yield* transcript.prependPage(page, insertBefore, mode);
 			edges[mode].cursor = mode === "older" || mode === "tailOlder" ? page.before : page.after;
-			if (viewport.rows.has(headGapKey)) closeCoveredGap("startNewer", "older");
+			if (mode === "older" && retainedHeadPageSeam && overlapsSeam) {
+				retainedHeadPageSeam = false;
+				viewport.rows.remove(headGapKey);
+			}
+			if (mode === "newer" && !edges.newer.cursor && !edges.tailOlder.cursor) transcript.joinDayRanges("tail");
+			if (viewport.rows.has(headGapKey) && !retainedHeadPageSeam) closeCoveredGap("startNewer", "older");
 			if (edges.tailOlder.cursor !== null || mode === "tailOlder") closeCoveredGap("newer", "tailOlder");
 		}
 		if (mode !== "read") updateGaps();
@@ -1144,6 +1216,7 @@ function acceptsTranscriptReceipt(receipt?: { generation: number; watermark: num
 
 function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 	const start = performance.now();
+	transcriptExcerpt = msg.type === "init" && msg.transcriptExcerpt === true;
 	if (msg.type === "init") {
 		bindSession(msg);
 		dialogView.replace(msg.pendingUi);
@@ -1155,7 +1228,6 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 	pageWatermark = page?.watermark ?? -1;
 	supportsOldest = page?.supportsOldest === true;
 	snapshotPageAnchor = page?.anchor ?? null;
-	// Keep the existing loading banner visible while the ordered replay yields.
 	state = msg.state;
 	restoringTranscript = true;
 	updateQueueAvailability();
@@ -1172,12 +1244,19 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 		viewport.renderReady(false);
 		replaceDiffSources(msg.diffGeneration, msg.changes, msg.inlineDiffSources);
 		const children = msg.transcriptPage?.subagents ?? msg.subagents;
+		const identity = msg.conversationId || str(msg.state?.sessionId) || meta?.ompSessionId || meta?.id || "unbound";
+		const sameConversationHint = snapshotConversation !== undefined && snapshotConversation === identity;
+		const sameIndexHint = sameConversationHint && previousAnchor && snapshotPageAnchor && compareTranscriptCursors(previousAnchor, snapshotPageAnchor) !== undefined;
+		const replacementHeadSeam = sameConversationHint && !sameIndexHint && !!page?.before && viewport.rows.has(headGapKey);
+		if (replacementHeadSeam && !retainedHeadPageSeam) yield* transcript.retainHeadPageSeam(headGapKey);
 		const messages = [...root, ...recoverVoiceHistory(events, root)];
 		[sameConversation, assistantRestarted] = yield* reconcileSnapshot(msg, messages, events);
-		// Cursor positions survive webview bindings only if the host index does, too.
+		transcript.setActiveTreeEntry(meta?.activeTreeEntry, meta?.status === "stopped");
 		const sameIndex = sameConversation && previousAnchor && snapshotPageAnchor && compareTranscriptCursors(previousAnchor, snapshotPageAnchor) !== undefined;
+		if (!sameConversation) retainedHeadPageSeam = false;
+		else if (replacementHeadSeam) retainedHeadPageSeam = true;
 		if (!sameIndex) {
-			viewport.rows.remove(headGapKey);
+			if (!retainedHeadPageSeam) viewport.rows.remove(headGapKey);
 			edges.older.cursor = page?.before ?? null;
 			edges.newer.cursor = page?.after ?? null;
 			edges.startNewer.cursor = edges.tailOlder.cursor = null;
@@ -1186,6 +1265,7 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 			edges.tailOlder.cursor ??= page?.before ?? null;
 			closeCoveredGap("newer", "tailOlder");
 		}
+
 		if (msg.inflight) {
 			const projected = yield* transcript.addMessageSteps(msg.inflight.message, msg.inflight.messageId, true);
 			assistantRestarted ||= projected === "restarted";
@@ -1231,6 +1311,14 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 	liveQueueSeen = false;
 	modelPicker.resetModels();
 	menus.refill();
+	if (transcriptExcerpt) {
+		initialTranscriptReader = null;
+		const storage = rec(vscode.getState());
+		if (storage?.transcriptReader) {
+			const { transcriptReader: _reader, ...remaining } = storage;
+			vscode.setState(remaining);
+		}
+	}
 	const reader = initialTranscriptReader;
 	initialTranscriptReader = undefined;
 	initialSnapshotPending = false;
@@ -1243,7 +1331,6 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 		performance.measure("omp-pilot:webview:init", { start });
 	}
 }
-
 const LIVE_MESSAGE_BUDGET_MS = 4;
 const SNAPSHOT_STEPS_PER_SLICE = 64;
 type MessageWork = { steps: Generator<void> } & (
@@ -1398,7 +1485,6 @@ window.addEventListener("message", (event: MessageEvent<IncomingMessage>) => {
 				inlineDiffSources: inlineDiffSources.size,
 				diffCache: diffsByTool.size,
 				pendingPages: pendingPages.size,
-				laterFindMatches: laterFindMatches.size,
 				// Include the active ordered message, but only its remaining events.
 				queueDepth: queuedMessages.length - queuedMessageIndex + Number(!!messageWork),
 				queuedEvents,
@@ -1462,6 +1548,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			setPathResolutionScope(meta.id, meta.cwd);
 			agentBusy = meta.status === "working" || (agentBusy && meta.status !== "idle" && meta.status !== "stopped");
 			restoreActivityPhase(meta);
+			transcript.setActiveTreeEntry(meta.activeTreeEntry, meta.status === "stopped");
 			if (sessionChanged && meta.status !== "stopped") {
 				voice.clear(connected);
 				dictation.reset();

@@ -176,7 +176,8 @@ export async function handleComposerInput(text: string, ctx: CommandContext, run
 async function navigateTree(ctx: CommandContext): Promise<void> {
 	const client = need(ctx);
 	if (!client) return;
-	const res = await client.rpc({ type: "get_tree" });
+	const guard = { sessionId: ctx.meta?.ompSessionId, sessionFile: ctx.meta?.ompSessionFile };
+	const res = await client.rpc({ type: "get_tree" }, 60_000, guard);
 	if (fail(ctx, res)) return;
 	const data = rec(res.data);
 	const items: Array<vscode.QuickPickItem & { entryId: string }> = [];
@@ -206,11 +207,12 @@ async function navigateTree(ctx: CommandContext): Promise<void> {
 		{ label: "Navigate without a summary", summarize: false },
 		{ label: "Summarize the branch being left", summarize: true },
 	], { placeHolder: "Preserve context from the branch being left?" });
-	if (!mode) return;
-	const result = await client.rpc({ type: "navigate_tree", entryId: target.entryId, summarize: mode.summarize }, 10 * 60_000);
+	if (!mode || ctx.client !== client) return;
+	const result = await client.rpc({ type: "navigate_tree", entryId: target.entryId, summarize: mode.summarize }, 10 * 60_000, guard);
 	if (fail(ctx, result)) return;
 	const navigation = rec(result.data);
-	if (!navigation?.cancelled && !navigation?.aborted && typeof navigation?.editorText === "string") ctx.insertText(navigation.editorText);
+	// A confirmed assistant selection does not return a draft. The host verifies the leaf separately.
+	if (ctx.client === client && navigation?.cancelled === false && !navigation.aborted && typeof navigation.editorText === "string") ctx.insertText(navigation.editorText);
 }
 
 async function goal(ctx: CommandContext, args: string): Promise<void> {

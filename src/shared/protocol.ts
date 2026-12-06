@@ -40,6 +40,8 @@ export interface SessionMeta {
 	/** Earlier omp transcripts of this session (a fresh-context task or /new switched files), oldest first. */
 	ompSessionFiles?: string[];
 	ompSessionId?: string;
+	/** Most recent verified /tree selection; messageId is the unique `${role}:${timestamp}` row key. */
+	activeTreeEntry?: { entryId: string | null; messageId?: string };
 	model?: string;
 	exitCode?: number | null;
 	exitReason?: string;

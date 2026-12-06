@@ -9,7 +9,7 @@ import type { Dialogs } from "./dialogs";
 import type { MenuItem, createPanelMenu } from "./panel-menu";
 import type { createPermissionMenu } from "./permission-menu";
 
-export function createSessionHeader({ session, dialogs, menus, permissions, getRedoCount, getTitle, hasNativePrewalk, openFind, toggleAllCards, openComposerHelp, followButton, jumpButtons, setInputDisabled, setStartersHidden, updateSendState, persistSessionId }: {
+export function createSessionHeader({ session, dialogs, menus, permissions, getRedoCount, getTitle, hasNativePrewalk, openFind, transcriptExcerpt, toggleAllCards, openComposerHelp, followButton, jumpButtons, setInputDisabled, setStartersHidden, updateSendState, persistSessionId }: {
 	session: SessionState;
 	dialogs: Dialogs;
 	menus: ReturnType<typeof createPanelMenu>;
@@ -17,7 +17,8 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 	getRedoCount: () => number;
 	getTitle: () => string | undefined;
 	hasNativePrewalk: () => boolean;
-	openFind: () => void;
+	openFind: (opener: HTMLElement) => void;
+	transcriptExcerpt: () => boolean;
 	toggleAllCards: () => void;
 	openComposerHelp: (origin: HTMLElement) => void;
 	followButton: HTMLButtonElement;
@@ -93,7 +94,7 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 			{ heading: "Context & execution" },
 			["Compact context", cmd("compact"), "/compact"],
 			["Collapse / expand all tool cards", toggleAllCards, "Alt+T"],
-			["Find in conversation", openFind, "Ctrl/⌘+F"],
+			["Find in conversation", () => openFind(menuBtn), "Ctrl/⌘+F"],
 			["Goal…", cmd("goal"), "/goal"],
 			["Subagents…", cmd("agents"), "/agents"],
 			["Permission mode…", () => showModeMenu(menuBtn), "Shift+Tab"],
@@ -161,7 +162,7 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 		if (!showLoading) loading.stop();
 		if (stopped) {
 			banner.className = "banner";
-			stoppedMessage.textContent = `Session stopped${session.meta?.exitReason && session.meta.exitReason !== "stopped" ? ` (${session.meta.exitReason})` : ""} — transcript is read-only.`;
+			stoppedMessage.textContent = `Session stopped${session.meta?.exitReason && session.meta.exitReason !== "stopped" ? ` (${session.meta.exitReason})` : ""} — ${transcriptExcerpt() ? "transcript excerpt (read-only). Full history is unavailable." : "transcript is read-only."}`;
 			if (resumeButton.parentElement !== banner) banner.replaceChildren(stoppedMessage, resumeButton);
 		} else if (waitingForInput) {
 			banner.className = "banner waiting";

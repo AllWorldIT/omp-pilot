@@ -802,6 +802,82 @@ async function browserAssertions(): Promise<void> {
 			event(childEvent(id, { type: "tool_execution_end", ...call, isError: true, result: { content: [{ type: "text", text: finalText }], details: { exitCode: 23 } } }));
 			check(status() === "Error" && shell.querySelector(".out")?.textContent === finalText && shell.innerText.includes("23") && !shell.innerText.includes("No final result received"), "The actual late outcome did not replace the unknown state on the same tool");
 		}
+		{
+			const snapshot = '.task-snapshot-card[data-agent-id="FindSnapshot"]';
+			const child = '.sa-entry[data-agent-id="FindChild"][data-entry-id="message:assistant:find-child"]';
+			const peer = '.sa-entry[data-agent-id="FindChild"]:has(.irc-body)';
+			const literalPeerText = "Peer **literal** &lt;report&gt;";
+			const delivery = outputSelector("FindDelivery");
+			const targetUrl = "https://example.test/hidden-find-destination";
+			transcript.style.cssText = "height: 320px; flex: 0 0 320px;";
+			try {
+				send({ ...reset, conversationId: "find-child-delivery", messages: [] });
+				event(startChild("FindSnapshot"));
+				event({ type: "subagent_progress", payload: { progress: { id: "FindSnapshot", status: "running", requests: 1,
+					recentOutput: [`[Guide](${targetUrl})`, "", "Open **the settings** now."],
+				} } });
+				event(startChild("FindChild"));
+				event(childEvent("FindChild", { type: "message_end", messageId: "find-child", message: {
+					role: "assistant", content: [{ type: "text", text: `Child [R&amp;D report](${targetUrl})` }],
+				} }));
+				event(childEvent("FindChild", { type: "message_end", messageId: "find-peer", message: {
+					role: "user", content: literalPeerText, parentIrc: { from: "Parent", body: literalPeerText },
+				} }));
+				event(startChild("FindDelivery"));
+				event({ type: "subagent_lifecycle", payload: { id: "FindDelivery", status: "completed", result: { output: `Delivered [R&amp;D report](${targetUrl})` } } });
+				const selectors = [snapshot, child, delivery, peer];
+				const originalRows = selectors.map(selector => element(selector));
+				for (let index = 0; index < 60; index++) {
+					window.dispatchEvent(new MessageEvent("message", { data: { type: "event", ev: {
+						type: "message_end", messageId: `find-tail-${index}`, message: { role: "user", content: `Later prompt ${index}` },
+					} } }));
+				}
+				const tail = '[data-row-key="root:find-tail-59"]';
+				const jumpLatest = element('.header [aria-label="Jump to latest"]');
+				jumpLatest.click();
+				await paint();
+				check(originalRows.every(row => !row.isConnected) && document.querySelector(tail), "Find fixture must evict mounted child evidence before searching");
+
+				const search = element<VscodeTextfield>(".find-input");
+				const status = element(".find-status");
+				const find = async (query: string) => {
+					window.getSelection()?.removeAllRanges();
+					search.value = query;
+					document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+					for (let frame = 0; frame < 10; frame++) {
+						await paint();
+						if (status.textContent && !/^(Searching|Showing)/.test(status.textContent)) return;
+					}
+					throw new Error(`Find did not settle for ${query}`);
+				};
+				for (const query of [targetUrl, "R&amp;D", "**the settings**", "now. Guide", "Peer literal <report>"]) {
+					await find(query);
+					check(status.textContent === "No matches" && !document.querySelector(selectors.join(", ")),
+						`Source syntax and text across paragraphs must not reveal a row: ${query}`);
+				}
+				for (const [selector, query, bold] of [
+					[snapshot, "the settings now", "the settings"],
+					[child, "Child R&D report", ""],
+					[delivery, "Delivered R&D report", ""],
+					[peer, literalPeerText, ""],
+				] as const) {
+					check(!document.querySelector(selector), `Row must be offscreen before searching for ${query}`);
+					await find(query);
+					const restored = element(selector);
+					const marks = [...restored.querySelectorAll("mark.current")];
+					check(String(status.textContent) === "1/1" && marks.every(mark => mark.checkVisibility()) && marks.map(mark => mark.textContent).join("") === query,
+						`Find must reveal and highlight the entire decoded phrase once: ${query}`);
+					if (bold) check(restored.querySelector("strong mark.current")?.textContent === bold, "Find must preserve the matched bold formatting");
+					else if (selector === peer) check(restored.querySelector(".irc-body mark.current")?.textContent === literalPeerText, "Find must retain literal peer markup and entities");
+					else check(restored.querySelector("a mark.current")?.textContent === "R&D report", "Find must highlight the visible label in its link");
+					element('.find-bar [aria-label="Close find"]').click();
+					jumpLatest.click();
+					await paint();
+				}
+			} finally {
+				transcript.removeAttribute("style");
+			}
+		}
 		const errors = Reflect.get(window, "testErrors") as string[];
 		check(errors.length === 0, `Production renderer raised errors: ${errors.join("; ")}`);
 		result.textContent = "PASS";

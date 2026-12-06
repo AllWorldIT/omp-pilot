@@ -136,6 +136,8 @@ export type ToWebview =
 			subagents: OmpFrame[];
 			runtimeEvents?: OmpFrame[];
 			transcriptPage?: ChatTranscriptPage;
+			/** The retained rows are an excerpt; there is no source for further history. */
+			transcriptExcerpt?: true;
 			conversationId?: string;
 			state: SlimState | null;
 			commands: SlashCommand[];

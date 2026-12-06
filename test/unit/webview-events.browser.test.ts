@@ -12,7 +12,7 @@ import { pathToFileURL } from "node:url";
 import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 import type * as Esbuild from "esbuild";
 import type { VscodeButton, VscodeRadio, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
-import type { UiRequest } from "../../src/shared/protocol";
+import type { ChatTranscriptPage, UiRequest } from "../../src/shared/protocol";
 import type { ToolEvidenceSettings } from "../../src/shared/webview";
 import type { createSpinner as createSpinnerType, Spinner } from "../../src/webview/spinner";
 
@@ -237,6 +237,11 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			bounds.left + bounds.width / 2, bounds.top + bounds.height / 2,
 		));
 	}
+	function boxDetails(node: HTMLElement): string {
+		const { left, top, width, height } = node.getBoundingClientRect();
+		const hit = node.ownerDocument.elementFromPoint(left + width / 2, top + height / 2);
+		return `${node.localName}.${node.className} rect=[${left}, ${top}, ${width}, ${height}] center=${hit?.localName ?? "none"}.${hit?.getAttribute("class") ?? ""}`;
+	}
 	function readEnding(scrollport: HTMLElement, content: HTMLElement, ending: string): void {
 		const walker = content.ownerDocument.createTreeWalker(content, NodeFilter.SHOW_TEXT);
 		let node = walker.nextNode();
@@ -262,6 +267,39 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(transcript.scrollTop > 0, "The short panel fixture did not have scrollable history");
 		return transcript;
 	}
+	run("Find Next and Previous reveal unobscured hits in a short narrow editor split", () => shortChat(async (doc, sendToChat) => {
+		const chatWindow = doc.defaultView!;
+		const chatFrames = Reflect.get(chatWindow, "testFrames") as typeof frames;
+		const renderFrame = Reflect.get(chatWindow, "testNativeRequestAnimationFrame") as typeof requestAnimationFrame;
+		const history = Array.from({ length: 28 }, (_, i) => i === 6 || i === 14 || i === 22 ? `Milestone ${i}` : `Retained paragraph ${i}`).join("\n\n");
+		sendToChat({ type: "event", ev: { type: "message_end", messageId: "short-find-history", message: { role: "assistant", content: history } } });
+		const transcript = element(".transcript", doc);
+		const field = element<VscodeTextfield>(".find-input", doc);
+		field.value = "Milestone";
+		doc.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }));
+		for (let i = 0; i < 10 && !doc.querySelector("mark.current"); i++) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			renderFrame(() => resolve());
+			await promise;
+			flush(chatFrames);
+		}
+		check(transcript.scrollHeight > transcript.clientHeight, "The short split must retain vertical transcript scrolling");
+		const initial = element<HTMLElement>("mark.current", doc).parentElement?.textContent;
+		for (const action of ["Next match", "Previous match"]) {
+			const button = element<VscodeButton>(`[aria-label="${action}"]`, doc);
+			await button.updateComplete;
+			button.click();
+			const { promise, resolve } = Promise.withResolvers<void>();
+			renderFrame(() => resolve());
+			await promise;
+			flush(chatFrames);
+			const hit = element("mark.current", doc);
+			const mark = hit.getBoundingClientRect();
+			const scrollport = transcript.getBoundingClientRect();
+			check(mark.top >= scrollport.top && mark.bottom <= scrollport.bottom && isHit(hit, mark), `${action} left the current hit clipped or covered by Find`);
+			check((hit.parentElement?.textContent === initial) === (action === "Previous match"), `${action} did not navigate to the intended hit`);
+		}
+	}, 300), false);
 
 
 	// This case initializes its own iframe, leaving the main webview cold for the next case.
@@ -1190,7 +1228,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		}
 	});
 	const findEarlierButton = '.find-bar vscode-button[title="Render earlier messages so their matches can be shown"]';
-	async function settleFind(): Promise<void> {
+	async function settleFind(awaitQuery = false): Promise<void> {
 		for (let i = 0; i < 100; i++) {
 			// A browser timer turn lets Find's own timer slices run; completion is checked below.
 			const { promise, resolve } = Promise.withResolvers<void>();
@@ -1198,9 +1236,10 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			await promise;
 			flush();
 			const button = element<VscodeButton>(findEarlierButton);
-			if (!/^(Searching|Showing)/.test(text('.find-status')) && (!button.disabled || button.classList.contains('hidden'))) return;
+			const status = text('.find-status');
+			if ((!awaitQuery || status) && !/^(Searching|Showing)/.test(status) && (!button.disabled || button.classList.contains('hidden'))) return;
 		}
-		throw new Error('Find did not settle');
+		throw new Error(`Find did not settle: query=${JSON.stringify(element<VscodeTextfield>(".find-input").value)}, status=${JSON.stringify(text(".find-status"))}`);
 	}
 	async function searchTranscript(query: string): Promise<void> {
 		window.getSelection()?.removeAllRanges();
@@ -1209,6 +1248,585 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		flush();
 		await settleFind();
 	}
+	run("stopped Find restores the Conversation or the Session actions trigger without scrolling", async () => {
+		const history = ["[Retained source](https://example.test/source)", ...Array.from({ length: 32 }, (_, i) => `Retained paragraph ${i}`)].join("\n\n");
+		const messages = [{ role: "assistant", messageId: "stopped-find-history", content: history }];
+		init([], { meta: { ...meta, id: currentId, status: "stopped" }, connected: false, messages });
+		await updated();
+		const transcript = element(".transcript");
+		transcript.style.cssText = "height: 200px; flex: 0 0 200px;";
+		const follow = element<HTMLButtonElement>('.header button[aria-label="Follow output"]');
+		follow.click();
+		transcript.scrollTop = 90;
+		transcript.dispatchEvent(new Event("scroll"));
+		flush();
+		const op = (key: string, ctrlKey = false) => new KeyboardEvent("keydown", { key, ctrlKey, bubbles: true, composed: true, cancelable: true });
+		const focused = () => document.activeElement;
+		const menu = element<HTMLDetailsElement>(".session-menu");
+		const trigger = element("summary", menu);
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		field.value = "";
+		try {
+			if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+			check(focused() === document.body, "The keyboard opener must have no focusable control to restore");
+			const top = transcript.scrollTop;
+			check(top > 0, "The stopped fixture must be paused away from the top");
+			document.dispatchEvent(op("f", true));
+			await updated();
+			check(focused() === field, "Ctrl+F did not focus Find in the stopped session");
+			field.dispatchEvent(op("Escape"));
+			flush();
+			check(focused() === transcript && !element(".find-bar").checkVisibility() && Math.abs(transcript.scrollTop - top) <= 1, "Escape did not restore stopped Conversation focus without scrolling");
+			const home = op("Home");
+			transcript.dispatchEvent(home);
+			flush();
+			check(home.defaultPrevented && transcript.scrollTop < top, "Restored stopped Conversation focus did not permit Home navigation");
+			transcript.scrollTop = top;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			trigger.focus({ preventScroll: true });
+			menu.open = true;
+			menu.dispatchEvent(new Event("toggle"));
+			await updated();
+			const find = [...menu.querySelectorAll<VscodeButton>("vscode-button")].find(button => button.querySelector(":scope > span")?.textContent === "Find in conversation");
+			check(find, "Session actions did not expose Find in the stopped session");
+			find.focus({ preventScroll: true });
+			find.click();
+			await updated();
+			check(focused() === field, "Session actions did not focus Find in the stopped session");
+			element<VscodeButton>('.find-bar [aria-label="Close find"]').click();
+			flush();
+			check(focused() === trigger && !element(".find-bar").checkVisibility() && Math.abs(transcript.scrollTop - top) <= 1, "Close did not restore the persistent Session actions trigger without scrolling");
+			const source = element<HTMLAnchorElement>('.transcript a[data-url="https://example.test/source"]');
+			transcript.scrollTop = 0;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			source.focus({ preventScroll: true });
+			check(focused() === source, "The transcript link must be the actual Find opener");
+			document.dispatchEvent(op("f", true));
+			await updated();
+			transcript.scrollTop = 200;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			const offscreenTop = transcript.scrollTop;
+			check(source.isConnected && source.getBoundingClientRect().bottom <= transcript.getBoundingClientRect().top, "Find opener must remain connected but clipped by the transcript scrollport");
+			field.dispatchEvent(op("Escape"));
+			flush();
+			check(focused() === transcript && Math.abs(transcript.scrollTop - offscreenTop) <= 1,
+				"Dismissal tried to restore an offscreen opener instead of focusing Conversation in place");
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+		}
+	}, false);
+	run("stopped Find does not restore focus to a line clipped by its inline diff", async () => {
+		const toolCallId = "stopped-find-diff";
+		const path = "/project/find.ts";
+		const transcript = element(".transcript");
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		const key = (name: string, ctrlKey = false) => new KeyboardEvent("keydown", { key: name, ctrlKey, bubbles: true, composed: true, cancelable: true });
+		const result = { content: [], details: { diff: Array.from({ length: 40 }, (_, i) => `+${i + 1}|Added line ${i + 1}`).join("\n") } };
+		transcript.style.cssText = "height: 280px; flex: 0 0 280px;";
+		try {
+			event({ type: "tool_execution_start", toolCallId, toolName: "edit", args: { path } });
+			event({ type: "tool_execution_end", toolCallId, toolName: "edit", result });
+			send({ type: "meta", meta: { ...meta, id: currentId, status: "stopped" } });
+			const card = element<HTMLDetailsElement>(`[data-tool-call-id="${toolCallId}"]`);
+			if (!card.open) element(":scope > summary", card).click();
+			await updated();
+			flush();
+			const pane = element(".diff", card);
+			pane.style.maxHeight = "80px";
+			const opener = element<HTMLButtonElement>('.diff-open-line[aria-label="Open at line 3"]', pane);
+			const follow = element<HTMLButtonElement>('.header button[aria-label="Follow output"]');
+			if (follow.ariaPressed === "true") follow.click();
+			await updated();
+			// Use the browser's normal focus scrolling to reveal the actual opener first.
+			opener.focus();
+			flush();
+			const focused = () => document.activeElement;
+			check(focused() === opener && isHit(opener), `The initial diff opener is not visible: card open=${card.open}; ${boxDetails(opener)}; ${boxDetails(pane)}; ${boxDetails(transcript)}; offsets=${pane.scrollTop}/${transcript.scrollTop}`);
+			field.value = "";
+			document.dispatchEvent(key("f", true));
+			await updated();
+			pane.scrollTop += opener.getBoundingClientRect().bottom - pane.getBoundingClientRect().top + 2;
+			const innerTop = pane.scrollTop;
+			const outerTop = transcript.scrollTop;
+			const bounds = opener.getBoundingClientRect();
+			check(bounds.bottom <= pane.getBoundingClientRect().top && bounds.top >= transcript.getBoundingClientRect().top && bounds.bottom <= transcript.getBoundingClientRect().bottom && !isHit(opener, bounds),
+				`The diff opener must be clipped by the diff but still geometrically within Conversation: ${boxDetails(opener)}; ${boxDetails(pane)}; ${boxDetails(transcript)}; offsets=${innerTop}/${outerTop}`);
+			field.dispatchEvent(key("Escape"));
+			flush();
+			check(focused() === transcript && isHit(transcript) && Math.abs(transcript.scrollTop - outerTop) <= 1 && pane.scrollTop === innerTop,
+				`Find dismissal restored an invisible diff line or moved a scrollport: active=${focused()?.outerHTML.slice(0, 100)}; offsets=${pane.scrollTop}/${transcript.scrollTop}, expected ${innerTop}/${outerTop}; ${boxDetails(transcript)}`);
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+		}
+	});
+	run("open transcript dates and Find update at midnight and on wake in place", async () => {
+		const realNow = Date.now;
+		const chatWindow: Window = window;
+		const realTimeout = chatWindow.setTimeout;
+		let now = new Date(2026, 10, 30, 23, 58).getTime();
+		const before = now;
+		const dateText = new Date(before).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+		const transcript = element(".transcript");
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		let midnight: (() => void) | undefined;
+		async function typeQuery(value: string): Promise<void> {
+			await field.updateComplete;
+			field.wrappedElement.value = value;
+			field.wrappedElement.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true }));
+			await settleFind(true);
+		}
+		Date.now = () => now;
+		chatWindow.setTimeout = (handler, delay, ...args) => {
+			const id = realTimeout.call(chatWindow, handler, delay, ...args);
+			if (delay === 120_000 && typeof handler === "function") midnight = () => { chatWindow.clearTimeout(id); handler(...args); };
+			return id;
+		};
+		transcript.style.cssText = "height: 200px; flex: 0 0 200px;";
+		try {
+			window.dispatchEvent(new Event("focus"));
+			const follow = element<HTMLButtonElement>('.header button[aria-label="Follow output"]');
+			if (follow.ariaPressed === "true") follow.click();
+			event({ type: "message_end", messageId: "before-midnight", message: { role: "user", timestamp: before, content: "Before midnight" } });
+			event({ type: "message_end", messageId: "rollover-reply", message: { role: "assistant", content: Array.from({ length: 20 }, (_, i) => `Retained answer paragraph ${i}`).join("\n\n") } });
+			await searchTranscript("Today");
+			const heading = element(".day-sep");
+			const message = element('[data-row-key="root:before-midnight"]');
+			check(text(".find-status") === "1/1" && heading.getAttribute("aria-label") === `Today · ${dateText}`, `Expected a visible, named and searchable Today divider: date=${heading.getAttribute("aria-label")}, Find=${text(".find-status")}`);
+			transcript.scrollTop = 25;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			const scroll = transcript.scrollTop;
+			const top = message.getBoundingClientRect().top;
+			now = new Date(2026, 11, 1, 0, 0, 1).getTime();
+			check(midnight, "No calendar rollover was scheduled at local midnight");
+			midnight();
+			flush();
+			await settleFind();
+			check(heading === element(".day-sep") && heading.textContent === `Yesterday · ${dateText}` && heading.getAttribute("aria-label") === heading.textContent, "Midnight did not relabel the existing divider before the next prompt");
+			check(text(".find-status") === "No matches" && message === element('[data-row-key="root:before-midnight"]') && transcript.scrollTop === scroll && Math.abs(message.getBoundingClientRect().top - top) <= 1, "Midnight left a stale Find hit, replaced the message or moved the paused anchor");
+			event({ type: "message_end", messageId: "after-midnight", message: { role: "user", timestamp: now, content: "After midnight" } });
+			await typeQuery("Today");
+			const currentDate = () => transcript.querySelector(".day-sep mark.current");
+			check(text(".find-status") === "1/1" && currentDate()?.closest(".day-sep")?.getAttribute("data-day") === "2026-12-01",
+				`Find did not distinguish the new day from yesterday: query=${field.value}, status=${text(".find-status")}, hit=${currentDate()?.parentElement?.textContent}`);
+			await typeQuery(dateText);
+			const hit = currentDate();
+			const revisitedHeading = hit?.closest(".day-sep");
+			// Find may virtualize the first divider while revealing the second day.
+			check(revisitedHeading && revisitedHeading.getAttribute("data-row-key") === "day:root:before-midnight" && revisitedHeading.getAttribute("data-day") === "2026-11-30" &&
+				revisitedHeading.getAttribute("aria-label") === `Yesterday · ${dateText}` && hit?.textContent === dateText && text(".find-status") === "1/1",
+				`The original calendar date stopped being searchable after midnight: query=${field.value}, expected=${dateText}, status=${text(".find-status")}, hit=${hit?.textContent}, row=${revisitedHeading?.getAttribute("data-row-key")}, date=${revisitedHeading?.getAttribute("aria-label")}, scroll=${transcript.scrollTop}`);
+			const wakeScroll = transcript.scrollTop;
+			now = new Date(2026, 11, 2, 8).getTime();
+			window.dispatchEvent(new Event("focus"));
+			flush();
+			await settleFind();
+			const wakeHit = currentDate();
+			check(wakeHit?.closest(".day-sep") === revisitedHeading && wakeHit.textContent === dateText && revisitedHeading.textContent === dateText &&
+				revisitedHeading.getAttribute("aria-label") === dateText && text(".find-status") === "1/1" && Math.abs(transcript.scrollTop - wakeScroll) <= 1,
+				`Wake did not update the mounted date and preserve its Find hit and position: date=${revisitedHeading.textContent}, status=${text(".find-status")}, scroll=${transcript.scrollTop}, expected ${wakeScroll}`);
+		} finally {
+			Date.now = realNow;
+			chatWindow.setTimeout = realTimeout;
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+			window.dispatchEvent(new Event("focus"));
+		}
+	});
+	run("Jump to Start merges only touching same-day transcript pages without moving a paused prompt", async () => {
+		const generation = 91;
+		const token = (index: number) => `date-pages/${generation}/${index}/0/${index + 1}`;
+		const page = (first: number, last: number): ChatTranscriptPage => ({
+			generation, watermark: 0, offset: first, rootCount: 10, anchor: token(first), supportsOldest: true,
+			before: first > 0 ? token(first) : null, after: last < 9 ? token(last) : null,
+			messages: Array.from({ length: last - first + 1 }, (_, step) => {
+				const index = first + step;
+				const date = index < 5 ? new Date(2026, 10, 30, 12, index) : new Date(2026, 11, 1, 12, index);
+				return { role: "user", messageId: `date-page-${index}`, timestamp: date.getTime(), content: `Dated retained prompt ${index}` };
+			}),
+			subagents: [], runtimeEvents: [],
+		});
+		const transcript = element(".transcript");
+		const start = element<VscodeButton>('[aria-label="Jump to start"]');
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		const november = new Date(2026, 10, 30, 12).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+		const prompt = (index: number) => element(`[data-row-key="root:date-page-${index}"]`);
+		const headings = () => [...transcript.querySelectorAll<HTMLElement>(".day-sep")].map(row => row.getAttribute("data-day")).join(", ");
+		async function request(before: string | null, direction: "older" | "newer" | "oldest", since = 0) {
+			for (let i = 0; i < 10; i++) {
+				await updated();
+				flush();
+				const found = posts.slice(since).find(post => post.type === "requestTranscriptPage" && post.generation === generation && post.before === before && (post.direction ?? "older") === direction);
+				if (found) return found;
+			}
+			throw new Error(`Missing ${direction} transcript request for ${before}`);
+		}
+		const reply = (pending: Record<string, unknown>, loaded: ChatTranscriptPage | null) => send({ type: "transcriptPage", generation, requestId: pending.requestId, page: loaded });
+		transcript.style.cssText = "height: 160px; flex: 0 0 160px;";
+		try {
+			init([], { transcriptPage: page(8, 9) });
+			// An unavailable background request should not prevent loading the opposite side of the gap.
+			reply(await request(token(8), "older"), null);
+			const since = posts.length;
+			const discovery = searchTranscript(november);
+			reply(await request(token(8), "older", since), page(4, 7));
+			await discovery;
+			check(text(".find-status") === "Matches in earlier messages" && !transcript.querySelector('.day-sep[data-day="2026-11-30"]'),
+				"Find did not discover the stable calendar date in an unloaded page without mounting it");
+			element('.find-bar [aria-label="Close find"]').click();
+			start.click();
+			flush();
+			reply(await request(null, "oldest"), page(0, 1));
+			const firstNewer = await request(token(1), "newer");
+			const anchor = prompt(0);
+			const top = anchor.getBoundingClientRect().top;
+			reply(firstNewer, page(2, 3));
+			reply(await request(token(3), "newer"), page(4, 5));
+			const bridge = await request(token(5), "newer");
+			check(headings() === "2026-11-30, 2026-12-01, 2026-12-01", "Contiguous pages duplicated a same-day heading, or merged headings across midnight or an unloaded gap");
+			check(anchor === prompt(0) && Math.abs(anchor.getBoundingClientRect().top - top) <= 1, "Appending same-day pages moved or replaced the paused prompt");
+			reply(bridge, page(6, 8));
+			await updated();
+			flush();
+			check(!transcript.querySelector('[data-row-key="transcript:earlier-gap"]') && headings() === "2026-11-30, 2026-12-01", "Closing the gap did not merge its same-day headings");
+			check(anchor === prompt(0) && Math.abs(anchor.getBoundingClientRect().top - top) <= 1, "Closing the gap moved or replaced the paused prompt");
+			await searchTranscript(november);
+			check(text(".find-status") === "1/1" && text('.day-sep[data-day="2026-11-30"] mark.current') === november,
+				"The joined, loaded range did not highlight the same stable date exactly once");
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+		}
+	}, false);
+	run("Find and the transcript gap announce paging failures only for their own actions", async () => {
+		const generation = 99;
+		const token = (index: number) => `find-feedback/${generation}/${index}/0/${index + 1}`;
+		const needle = "Unloaded archive match";
+		const page = (first: number, last: number): ChatTranscriptPage => ({
+			generation, watermark: 0, rootCount: 10, offset: first, anchor: token(first), supportsOldest: true,
+			before: first ? token(first) : null, after: last < 9 ? token(last) : null,
+			messages: Array.from({ length: last - first + 1 }, (_, step) => ({ role: "user", messageId: `find-feedback-${first + step}`, content: first + step === 4 ? needle : `Retained prompt ${first + step}` })),
+			subagents: [], runtimeEvents: [],
+		});
+		const transcript = element(".transcript");
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		const announcement = '[role="status"][aria-live="polite"].sr-only';
+		async function reply(before: string | null, direction: "older" | "newer" | "oldest", loaded: ChatTranscriptPage | null, since = 0) {
+			for (let i = 0; i < 10; i++) {
+				await updated();
+				flush();
+				const request = posts.slice(since).find(post => post.type === "requestTranscriptPage" && post.generation === generation && post.before === before && (post.direction ?? "older") === direction);
+				if (!request) continue;
+				send({ type: "transcriptPage", generation, requestId: request.requestId, page: loaded });
+				await updated();
+				flush();
+				return;
+			}
+			throw new Error(`Missing ${direction} transcript request for ${before}`);
+		}
+		transcript.style.cssText = "height: 120px; flex: 0 0 120px;";
+		try {
+			init([], { transcriptPage: page(8, 9) });
+			await reply(token(8), "older", null);
+			element('[aria-label="Jump to start"]').click();
+			await reply(null, "oldest", page(0, 1));
+			await reply(token(1), "newer", null);
+			const gap = element<HTMLButtonElement>('[data-row-key="transcript:earlier-gap"]');
+			const gapLabel = gap.textContent;
+			const globalLabel = text(announcement);
+			let since = posts.length;
+			const discovery = searchTranscript(needle);
+			await reply(token(8), "older", page(6, 7), since);
+			await reply(token(6), "older", page(4, 5), since);
+			await discovery;
+			const show = element<VscodeButton>(findEarlierButton);
+			check(show.checkVisibility() && !show.disabled && show.textContent === "Show earlier page", "Find did not offer to show the page before the archive match");
+			since = posts.length;
+			show.click();
+			await reply(token(8), "older", null, since);
+			await settleFind();
+			check(text('.find-status[aria-live="polite"]') === "Unable to show earlier messages. Try again." && !show.disabled && gap.textContent === gapLabel && text(announcement) === globalLabel,
+				"A failed Find page did not leave retry feedback solely in Find");
+			element('.find-bar [aria-label="Close find"]').click();
+			transcript.scrollTop = transcript.scrollHeight;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			since = posts.length;
+			gap.click();
+			await reply(token(8), "older", null, since);
+			check(gap.textContent === "Transcript history unavailable. Try again." && text(announcement) === "Transcript history is unavailable. Try again.",
+				"A failed gap activation did not report retry feedback on the gap and announce it");
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+		}
+	}, false);
+	run("replacement paging joins retained date ranges only after a page proves overlap", async () => {
+		const original = 97;
+		const replacement = 98;
+		const token = (generation: number, index: number) => `date-replacement/${generation}/${index}/0/${index + 1}`;
+		const date = new Date(2026, 11, 1, 12);
+		const label = date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+		const page = (generation: number, first: number, last: number): ChatTranscriptPage => ({
+			generation, watermark: 0, rootCount: 9, offset: first, anchor: token(generation, first), supportsOldest: true,
+			before: first ? token(generation, first) : null, after: last < 8 ? token(generation, last) : null,
+			messages: Array.from({ length: last - first + 1 }, (_, step) => ({ role: "user", messageId: `replacement-date-${first + step}`, timestamp: date.getTime() + first + step, content: `Replacement date prompt ${first + step}` })),
+			subagents: [], runtimeEvents: [],
+		});
+		const transcript = element(".transcript");
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		const gap = '[data-row-key="transcript:earlier-gap"]';
+		const prompt = (index: number) => element(`[data-row-key="root:replacement-date-${index}"]`);
+		const headings = () => transcript.querySelectorAll('.day-sep[data-day="2026-12-01"]').length;
+		const requested = (generation: number, before: string | null, direction: "older" | "oldest") => posts.find(post => post.type === "requestTranscriptPage" && post.generation === generation && post.before === before && (post.direction ?? "older") === direction);
+		async function request(generation: number, before: string | null, direction: "older" | "oldest", click?: string) {
+			await updated();
+			flush();
+			if (click && !requested(generation, before, direction)) element(click).click();
+			for (let i = 0; i < 10; i++) {
+				const pending = requested(generation, before, direction);
+				if (pending) return pending;
+				await updated();
+				flush();
+			}
+			throw new Error(`Missing ${direction} date request for ${before}`);
+		}
+		const reply = (pending: Record<string, unknown>, loaded: ChatTranscriptPage | null) => send({ type: "transcriptPage", generation: pending.generation, requestId: pending.requestId, page: loaded });
+		transcript.style.cssText = "height: 260px; flex: 0 0 260px;";
+		try {
+			init([], { transcriptPage: page(original, 5, 8) });
+			reply(await request(original, token(original, 5), "older"), null);
+			element('[aria-label="Jump to start"]').click();
+			reply(await request(original, null, "oldest"), page(original, 0, 3));
+			await updated();
+			flush();
+			const anchor = prompt(0);
+			const originalLater = prompt(5);
+			const top = anchor.getBoundingClientRect().top;
+			check(headings() === 2, "Same-day ranges were joined across the original unloaded prompt");
+			init([], { transcriptPage: page(replacement, 5, 8) });
+			const overlapping = await request(replacement, token(replacement, 5), "older", gap);
+			check(headings() === 2, "Changing index generation joined two unproven date ranges");
+			reply(overlapping, page(replacement, 1, 4));
+			reply(await request(replacement, token(replacement, 1), "older", ".transcript > button.earlier-btn"), page(replacement, 0, 0));
+			await updated();
+			flush();
+			check(headings() === 1 && !transcript.querySelector(gap) && prompt(4).isConnected, "Replacement paging reached the retained head but kept a duplicate date boundary");
+			check(prompt(0) === anchor && Math.abs(anchor.getBoundingClientRect().top - top) <= 1 && prompt(5) === originalLater,
+				"Joining replacement history moved the paused anchor or replaced retained prompts");
+			await searchTranscript(label);
+			check(text(".find-status") === "1/1" && text(".day-sep mark.current") === label, "Find counted the joined date boundary more than once");
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+		}
+	}, false);
+	run("manual earlier paging announces failure, retries at the paused anchor and ignores a superseded reply", async () => {
+		const original = 92;
+		const replacement = 93;
+		const cursor = (generation: number, index: number) => `manual-earlier/${generation}/${index}/0/${index + 1}`;
+		const page = (generation: number, first: number, last: number): ChatTranscriptPage => ({
+			generation, watermark: 0, rootCount: 10, offset: first, anchor: cursor(generation, first),
+			before: first ? cursor(generation, first) : null, after: last < 9 ? cursor(generation, last) : null,
+			messages: Array.from({ length: last - first + 1 }, (_, step) => {
+				const index = first + step;
+				return { role: "user", messageId: `manual-earlier-${generation}-${index}`, timestamp: new Date(2026, 11, 1, generation - 90, index).getTime(), content: `Retained prompt ${generation}:${index}` };
+			}),
+			subagents: [], runtimeEvents: [],
+		});
+		const transcript = element(".transcript");
+		const button = () => element<VscodeButton>(".transcript > .earlier-btn:not([data-row-key])");
+		const status = () => element('.transcript > .earlier-status[role="status"][aria-live="polite"]');
+		const promptSelector = (generation: number, index: number) => `[data-row-key="root:manual-earlier-${generation}-${index}"]`;
+		async function request(generation: number, index: number, since = 0) {
+			for (let i = 0; i < 10; i++) {
+				await updated();
+				flush();
+				const pending = posts.slice(since).find(post => post.type === "requestTranscriptPage" && post.generation === generation && post.before === cursor(generation, index) && !post.direction);
+				if (pending) return pending;
+			}
+			throw new Error(`Missing older request for ${generation}:${index}`);
+		}
+		async function reply(pending: Record<string, unknown>, loaded: ChatTranscriptPage | null): Promise<void> {
+			send({ type: "transcriptPage", generation: pending.generation, requestId: pending.requestId, page: loaded });
+			await updated();
+			flush();
+		}
+		transcript.style.cssText = "height: 160px; flex: 0 0 160px;";
+		try {
+			init([], { transcriptPage: page(original, 6, 9) });
+			await reply(await request(original, 6), null);
+			check(!status().textContent && !button().disabled, "Background failure must not announce a manual error or disable the fallback");
+			element<HTMLButtonElement>(".follow-output").click();
+			const anchor = element(promptSelector(original, 6));
+			transcript.scrollTop += anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top + 1;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			const top = anchor.getBoundingClientRect().top;
+			let since = posts.length;
+			button().click();
+			const failed = await request(original, 6, since);
+			check(button().disabled, "The user-initiated earlier request did not enter its pending state");
+			await reply(failed, null);
+			const failure = "Earlier messages are unavailable. Try again.";
+			const announcements = [...document.querySelectorAll('[role="status"]')].filter(region => region.textContent?.includes(failure));
+			check(status().previousElementSibling === button() && status().checkVisibility() && status().textContent === failure && announcements.length === 1 && announcements[0] === status() && !button().disabled,
+				"Only the initiating earlier control must announce the unavailable page and stay retryable");
+			since = posts.length;
+			button().click();
+			await reply(await request(original, 6, since), page(original, 3, 5));
+			check(element(promptSelector(original, 6)) === anchor && Math.abs(anchor.getBoundingClientRect().top - top) <= 1,
+				"Retrying earlier paging moved or replaced the paused prompt");
+			check(element(promptSelector(original, 3)).isConnected && !status().textContent && transcript.querySelectorAll(".day-sep").length === 1,
+				"A successful retry did not clear the local failure and join the same-day seam between initially loaded and newly loaded rows");
+
+			await reply(await request(original, 3), null);
+			since = posts.length;
+			button().click();
+			const superseded = await request(original, 3, since);
+			send({ type: "reset", conversationId: currentId, state: baseState, messages: [], inflight: null, runningTools: [], changes: [], diffGeneration: 0,
+				inlineDiffSources: [], presentation: { statuses: {}, widgets: {} }, subagents: [], transcriptPage: page(replacement, 6, 9) });
+			await reply(await request(replacement, 6), null);
+			const restored = element(promptSelector(replacement, 6));
+			check(!button().disabled && !status().textContent, "A superseded manual request kept the replacement control disabled or left a failure notice");
+			since = posts.length;
+			button().click();
+			const fresh = await request(replacement, 6, since);
+			await reply(superseded, page(original, 0, 2));
+			check(element(promptSelector(replacement, 6)) === restored && !document.querySelector(promptSelector(original, 0)) && button().disabled && !status().textContent,
+				"A late page from the old generation changed replacement history or its active earlier request");
+			await reply(fresh, page(replacement, 3, 5));
+			check(element(promptSelector(replacement, 3)).isConnected && !button().disabled && !status().textContent,
+				"The replacement generation could not complete its own earlier request");
+		} finally { transcript.removeAttribute("style"); }
+	}, false);
+	run("reconnect orders missed tail prompts before the retained date boundary without duplicating it", async () => {
+		const generation = 94;
+		const cursor = (index: number) => `reconnect-days/${generation}/${index}/0/${index + 1}`;
+		const sunday = { role: "user", messageId: "reconnect-middle", timestamp: new Date(2026, 10, 29, 12).getTime(), content: "Paused middle prompt" };
+		const monday = { role: "user", messageId: "reconnect-monday", timestamp: new Date(2026, 10, 30, 12).getTime(), content: "Missed Monday prompt" };
+		const tuesday = { role: "user", messageId: "reconnect-tuesday", timestamp: new Date(2026, 11, 1, 12).getTime(), content: "Retained Tuesday prompt" };
+		const transcript = element(".transcript");
+		transcript.style.cssText = "height: 160px; flex: 0 0 160px;";
+		try {
+			init([], { transcriptPage: { generation, watermark: 0, rootCount: 100, offset: 40, anchor: cursor(40), before: cursor(40), after: cursor(40), messages: [sunday], subagents: [], runtimeEvents: [] } });
+			const follow = element<HTMLButtonElement>(".follow-output");
+			if (follow.ariaPressed === "true") follow.click();
+			event({ type: "message_end", messageId: tuesday.messageId, message: tuesday });
+			transcript.scrollTop = 0;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			const anchor = element('[data-row-key="root:reconnect-middle"]');
+			const retained = element('[data-row-key="root:reconnect-tuesday"]');
+			const top = anchor.getBoundingClientRect().top;
+			init([], { transcriptPage: { generation, watermark: 0, rootCount: 100, offset: 98, anchor: cursor(98), before: cursor(98), after: null, messages: [monday, tuesday], subagents: [], runtimeEvents: [] } });
+			await updated();
+			flush();
+			const next = { ...tuesday, messageId: "reconnect-tuesday-next", timestamp: tuesday.timestamp + 60_000, content: "Next Tuesday prompt" };
+			event({ type: "message_end", messageId: next.messageId, message: next });
+			const order = [...transcript.querySelectorAll<HTMLElement>('.day-sep, [data-row-key^="root:reconnect-"]')].map(row => row.dataset.day ?? row.dataset.rowKey?.replace("root:reconnect-", ""));
+			check(order.join(", ") === "2026-11-29, middle, 2026-11-30, monday, 2026-12-01, tuesday, tuesday-next", `Reconnect did not preserve ordered, unique day boundaries: ${order.join(", ")}`);
+			check(element('[data-row-key="root:reconnect-middle"]') === anchor && Math.abs(anchor.getBoundingClientRect().top - top) <= 1 && element('[data-row-key="root:reconnect-tuesday"]') === retained,
+				"Reconnecting the tail moved the paused anchor or replaced the retained live prompt");
+		} finally { transcript.removeAttribute("style"); }
+	}, false);
+	run("Find supersedes a pending page discovery on reset and can reveal a replacement match", async () => {
+		const original = 95;
+		const replacement = 96;
+		const cursor = (generation: number, index: number) => `find-reset/${generation}/${index}/0/${index + 1}`;
+		const staleNeedle = "Superseded archive phrase";
+		const freshNeedle = "Replacement archive phrase";
+		const page = (generation: number, index: number, content: string): ChatTranscriptPage => ({
+			generation, watermark: 0, rootCount: 2, offset: index, anchor: cursor(generation, index),
+			before: index ? cursor(generation, index) : null, after: index ? null : cursor(generation, index),
+			messages: [{ role: "assistant", messageId: `find-reset-${generation}-${index}`, content }], subagents: [], runtimeEvents: [],
+		});
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		const open = (query: string) => {
+			window.getSelection()?.removeAllRanges();
+			field.value = query;
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }));
+			flush();
+		};
+		const pendingFrom = (generation: number, since: number) => posts.slice(since).find(post => post.type === "requestTranscriptPage" && post.generation === generation && post.before === cursor(generation, 1));
+		async function request(generation: number, since = 0) {
+			for (let i = 0; i < 10; i++) {
+				const pending = pendingFrom(generation, since);
+				if (pending) return pending;
+				await updated();
+				flush();
+			}
+			throw new Error(`Find did not request an earlier page in generation ${generation}`);
+		}
+		const reply = (pending: Record<string, unknown>, loaded: ChatTranscriptPage | null) => send({ type: "transcriptPage", generation: pending.generation, requestId: pending.requestId, page: loaded });
+		try {
+			init([], { transcriptPage: page(original, 1, "Original latest evidence") });
+			reply(await request(original), null);
+			let since = posts.length;
+			open(staleNeedle);
+			const old = await request(original, since);
+			check(text(".find-status").startsWith("Searching"), "The old Find request must still be pending before reset");
+			since = posts.length;
+			send({ type: "reset", conversationId: currentId, state: baseState, messages: [], inflight: null, runningTools: [], changes: [], diffGeneration: 0,
+				inlineDiffSources: [], presentation: { statuses: {}, widgets: {} }, subagents: [], transcriptPage: page(replacement, 1, "Replacement latest evidence") });
+			const warm = pendingFrom(replacement, since);
+			if (warm) reply(warm, null);
+			since = posts.length;
+			open(freshNeedle);
+			const fresh = await request(replacement, since);
+			reply(old, page(original, 0, staleNeedle));
+			await updated();
+			check(element(".find-bar").checkVisibility() && text(".find-status").startsWith("Searching") && !document.querySelector('[data-row-key="root:find-reset-95-0"]'),
+				"A late discovery from the old generation changed replacement Find status or mounted old evidence");
+			const archived = page(replacement, 0, freshNeedle);
+			reply(fresh, archived);
+			await settleFind();
+			const findPage = element<VscodeButton>(findEarlierButton);
+			check(text(".find-status") === "Matches in earlier messages" && findPage.checkVisibility() && !findPage.disabled, "Replacement Find did not expose a usable history action");
+			since = posts.length;
+			findPage.click();
+			reply(await request(replacement, since), archived);
+			await settleFind();
+			check(text(".find-status") === "1/1" && text('[data-row-key="root:find-reset-96-0"] mark.current') === freshNeedle && !findPage.checkVisibility(),
+				"Replacement Find did not select the new archive match or clear its busy action");
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+		}
+	}, false);
+	run("tree selection identifies an already-retained row even without a stamped journal entry", () => {
+		const at = new Date(2026, 11, 1, 12).getTime();
+		const reply = { role: "assistant", content: "Identical wording on two response rows" };
+		event({ type: "message_end", messageId: "selected-live-reply", message: { ...reply, timestamp: at } });
+		event({ type: "message_end", messageId: "later-live-reply", message: { ...reply, timestamp: at + 1 } });
+		const selected = element('[data-row-key="root:selected-live-reply"]');
+		const later = element('[data-row-key="root:later-live-reply"]');
+		const entryId = "recorded-tree-leaf";
+		send({ type: "meta", meta: { ...meta, id: currentId, activeTreeEntry: { entryId } } });
+		check(!document.querySelector(".tree-context-marker") && element(".tree-context-status").checkVisibility(), "An unresolved tree selection was attached to an arbitrary row");
+		send({ type: "meta", meta: { ...meta, id: currentId, activeTreeEntry: { entryId, messageId: `assistant:${at}` } } });
+		const marker = element(".tree-context-marker");
+		check(marker.parentElement === selected && marker.textContent === "Active context selected here" && !later.querySelector(".tree-context-marker") && later.isConnected,
+			"A verified tree selection did not identify the cached live row while preserving later retained evidence");
+	});
 	run("Find pages to deferred tool evidence without mounting the rest of history", async () => {
 		const read = { toolCallId: "earlier-find-read", toolName: "read" };
 		const sample = { toolCallId: "earlier-find-sample", toolName: "sample" };
@@ -2251,7 +2869,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		}
 		element(".todos summary").click();
 	});
-	run("a long active Todo leaves the collapsed count and chevron visible in a short panel", () => shortChat((doc, sendToChat) => {
+	run("a long active Todo leaves the collapsed count and chevron visible in a short panel, including with Find open", () => shortChat(async (doc, sendToChat) => {
 		const active = `Prepare ${"translation".repeat(80)}TranslationEnd`;
 		sendToChat({ type: "state", state: { ...baseState, todoPhases: [{ name: "Rollout", tasks: [
 			{ content: "Finalize wording", status: "completed" }, { content: active, status: "in_progress" },
@@ -2261,10 +2879,47 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const summary = element("summary", details);
 		const count = element(".todo-summary", summary);
 		const preview = element(".todo-current", summary);
-		check(!details.open && todos.scrollTop === 0 && count.textContent === "Todos 1/2" && isHit(count) && isHit(element(".todo-chevron", summary)), "The long collapsed Todo pushed the count or chevron outside the visible panel");
+		const chevron = element(".todo-chevron", summary);
+		check(!details.open && todos.scrollTop === 0 && count.textContent === "Todos 1/2" && isHit(count) && isHit(chevron),
+			`The long collapsed Todo pushed the count or chevron outside the visible panel: open=${details.open}; scroll=${todos.scrollTop}; count=${count.textContent}; viewport=${doc.defaultView?.innerWidth}×${doc.defaultView?.innerHeight}; ${boxDetails(todos)}; ${boxDetails(count)}; ${boxDetails(chevron)}`);
 		check(preview.scrollWidth > preview.clientWidth && getComputedStyle(preview).textOverflow === "ellipsis", "The active Todo preview was not ellipsized");
+		const chatWindow = doc.defaultView!;
+		const frame = chatWindow.frameElement;
+		check(frame instanceof HTMLIFrameElement, "The short Todo fixture must run inside a resizable panel");
+		const originalHeight = frame.height;
+		frame.height = "250";
+		const chatFrames = Reflect.get(chatWindow, "testFrames") as typeof frames;
+		const renderFrame = Reflect.get(chatWindow, "testNativeRequestAnimationFrame") as typeof requestAnimationFrame;
+		const history = ["Findable reading marker", ...Array.from({ length: 28 }, (_, i) => `Retained context paragraph ${i}`)].join("\n\n");
+		sendToChat({ type: "event", ev: { type: "message_end", messageId: "short-todo-find-history", message: { role: "assistant", content: history } } });
+		const transcript = element(".transcript", doc);
+		const field = element<VscodeTextfield>(".find-input", doc);
+		field.value = "Findable reading marker";
+		doc.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }));
+		for (let i = 0; i < 10 && !doc.querySelector(".transcript mark.current"); i++) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			renderFrame(() => resolve());
+			await promise;
+			flush(chatFrames);
+		}
+		await field.updateComplete;
+		const focused = () => doc.activeElement;
+		check(element(".find-bar", doc).checkVisibility() && focused() === field && doc.querySelector(".transcript mark.current")?.textContent === "Findable reading marker",
+			"Find in the short Todo panel did not focus the field and select the transcript match");
+		const scrollTop = transcript.scrollTop;
+		const maxScroll = transcript.scrollHeight - transcript.clientHeight;
+		transcript.scrollTop = scrollTop < maxScroll ? Math.min(scrollTop + 40, maxScroll) : Math.max(0, scrollTop - 40);
+		transcript.dispatchEvent(new Event("scroll"));
+		flush(chatFrames);
+		check(transcript.clientHeight > 0 && transcript.scrollTop !== scrollTop, `Find left Conversation without usable scrolling: height=${transcript.clientHeight}, scroll=${transcript.scrollTop}, previous=${scrollTop}, max=${maxScroll}`);
+		if (!isHit(count) || !isHit(chevron)) summary.scrollIntoView({ block: "nearest" });
+		check(!details.open && count.textContent === "Todos 1/2" && isHit(count) && isHit(chevron) && transcript.getBoundingClientRect().bottom <= todos.getBoundingClientRect().top + 1,
+			`Find clipped or covered the collapsed Todo controls: ${boxDetails(transcript)}; ${boxDetails(todos)}; ${boxDetails(count)}; ${boxDetails(chevron)}`);
+		element('.find-bar [aria-label="Close find"]', doc).click();
+		frame.height = originalHeight;
+		flush(chatFrames);
 		summary.focus();
-		check(doc.activeElement === summary, "The Todo disclosure could not take keyboard focus");
+		check(focused() === summary, "The Todo disclosure could not take keyboard focus");
 		summary.click();
 		const row = element(".todo.in_progress", details);
 		check(details.open && row.textContent?.includes(active), "The expanded Todo omitted part of the task");

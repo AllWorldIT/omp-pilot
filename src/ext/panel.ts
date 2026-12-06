@@ -151,20 +151,41 @@ function rec(v: unknown): Record<string, unknown> | undefined {
 }
 
 /** Disk is only a source for an explicitly stopped, read-only session. */
-async function readTranscript(file: string | undefined): Promise<unknown[]> {
-	if (!file) return [];
-	const messages: unknown[] = [];
-	const read = (candidate: string) => scanLines(candidate, 0, line => {
-		const entry = parseTranscriptLine(line);
-		if (entry?.type === "message" && entry.message) messages.push(entry.message);
-	});
+async function readTranscript(file: string | undefined): Promise<unknown[] | undefined> {
+	if (!file) return;
+	const read = async (candidate: string): Promise<unknown[]> => {
+		const messages: unknown[] = [];
+		await scanLines(candidate, 0, line => {
+			const entry = parseTranscriptLine(line);
+			if (!entry) return;
+			let message: Record<string, unknown> | undefined;
+			if (entry.type === "message") {
+				message = rec(entry.message);
+				if (message?.role === "custom" && message.display === false) return;
+			} else {
+				const timestamp = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : undefined;
+				if (entry.type === "compaction" && typeof entry.summary === "string") {
+					message = { role: "compactionSummary", summary: entry.summary, tokensBefore: entry.tokensBefore, timestamp };
+				} else if (entry.type === "branch_summary" && typeof entry.summary === "string") {
+					message = { role: "branchSummary", summary: entry.summary, fromId: entry.fromId, timestamp };
+				} else if (entry.type === "custom_message" && entry.customType === "skill-prompt" && entry.display === true &&
+					(typeof entry.content === "string" || Array.isArray(entry.content))) {
+					message = { role: "custom", customType: entry.customType, content: entry.content, display: true, details: entry.details, attribution: entry.attribution, timestamp };
+				}
+			}
+			if (message) {
+				if (typeof entry.id === "string") message.pilotTreeEntryId = entry.id;
+				messages.push(message);
+			}
+		});
+		return messages;
+	};
 	try {
-		await read(file);
+		return await read(file);
 	} catch {
 		const archived = archivedTranscriptPath(file);
-		if (!messages.length && archived) await read(archived).catch(() => {});
+		if (archived) return read(archived).catch(() => undefined);
 	}
-	return messages;
 }
 
 const INLINE_FILES = 12;
@@ -1078,15 +1099,21 @@ export class ChatPanel implements vscode.Disposable {
 				queueError = `Task queue unavailable; automatic dispatch is blocked: ${error instanceof Error ? error.message : String(error)}`;
 			}
 			const startedAt = this.connection.scale?.startTiming();
-			const index = new TranscriptPageIndex(`recorded:${encodeURIComponent(current.ompSessionId ?? this.sessionId)}`);
-			index.rebuildRoot(messages);
-			for (const frame of frames) index.replaceSubagent({ ...frame, payload: { ...rec(frame.payload), registryInactive: true } });
-			const retained = !messages.length && !frames.length ? this.snapshot?.transcriptPage : undefined;
-			this.stoppedTranscript = retained ? undefined : index;
-			const page = retained ? { ...retained, activeSubagents: undefined, supportsOldest: undefined } : index.page(0, null, this.transcriptAnchor) ?? undefined;
+			const retained = messages === undefined ? this.snapshot?.transcriptPage : undefined;
+			let page: ChatTranscriptPage;
+			if (retained) {
+				this.stoppedTranscript = undefined;
+				page = { ...retained, before: null, after: null, anchor: null, activeSubagents: undefined, supportsOldest: undefined };
+			} else {
+				const index = new TranscriptPageIndex(`recorded:${encodeURIComponent(current.ompSessionId ?? this.sessionId)}`);
+				index.rebuildRoot(messages ?? []);
+				for (const frame of frames) index.replaceSubagent({ ...frame, payload: { ...rec(frame.payload), registryInactive: true } });
+				this.stoppedTranscript = index;
+				page = index.page(0, null, this.transcriptAnchor);
+			}
 			this.connection.scale?.finishTiming("stoppedIndex", startedAt);
 			this.transcriptAnchor = undefined;
-			this.sendInit(current, [], this.sessions.changes(this.sessionId), queue, [], undefined, page);
+			this.sendInit(current, [], this.sessions.changes(this.sessionId), queue, [], undefined, page, retained ? true : undefined);
 			this.stoppedRestore = undefined;
 			if (queueError && queueError !== current.queueError) this.post({ type: "error", message: queueError });
 		}).catch(error => {
@@ -1096,7 +1123,7 @@ export class ChatPanel implements vscode.Disposable {
 		});
 	}
 
-	private sendInit(meta: SessionMeta, messages: unknown[], changes: readonly FileChange[], queue: TaskQueue | null, subagents: OmpFrame[], snap?: NonNullable<ChatPanel["snapshot"]>, transcriptPage?: ChatTranscriptPage): void {
+	private sendInit(meta: SessionMeta, messages: unknown[], changes: readonly FileChange[], queue: TaskQueue | null, subagents: OmpFrame[], snap?: NonNullable<ChatPanel["snapshot"]>, transcriptPage?: ChatTranscriptPage, transcriptExcerpt?: true): void {
 		const start = performance.now();
 		this.state = (snap?.state as SlimState) ?? null;
 		this.serverCommands = (snap?.commands as SlashCommand[]) ?? [];
@@ -1117,6 +1144,7 @@ export class ChatPanel implements vscode.Disposable {
 			subagents: page ? [] : subagents,
 			runtimeEvents: page ? undefined : snap?.runtimeEvents ?? [],
 			transcriptPage: page,
+			transcriptExcerpt,
 			conversationId,
 			state: this.state,
 			commands: mergeCommands(this.serverCommands, this.snippets),

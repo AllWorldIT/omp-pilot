@@ -8,7 +8,9 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { formatCost, formatTokens, summarize } from "../../../src/ext/transcripts";
 import { sessionTranscripts, TranscriptUsage } from "../../../src/shared/cost";
-import { sendToHost } from "../../../src/shared/launch";
+import { findOmp, sendToHost } from "../../../src/shared/launch";
+import { POLICY_SYNC_COMMAND } from "../../../src/shared/native-policy";
+import { ompPaths } from "../../../src/shared/omp-paths";
 import { OrganizeStore } from "../../../src/shared/organize";
 import { type SessionMeta, sessionDir } from "../../../src/shared/protocol";
 import { HostClient, env, hostPids, joinEditorGroups, readMeta, sessionIds, waitFor } from "./util";
@@ -103,6 +105,292 @@ describe("OMP Pilot — Webview workflows", () => {
 		}
 	}
 
+	it("tracks only confirmed real /tree navigation and retains later output after reopening", async function () {
+		this.timeout(90_000);
+		const omp = findOmp();
+		if (!omp) this.skip();
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const originalPath = config.inspect<string>("path")?.globalValue;
+		const originalArgs = config.inspect<string[]>("extraArgs")?.globalValue;
+		const settingsTarget = vscode.ConfigurationTarget.Workspace;
+		const originalLocation = config.inspect<string>("chatLocation")?.workspaceValue;
+		const cwd = fs.mkdtempSync(path.join(workspace, "webview-real-tree-"));
+		const directory = path.join(cwd, "omp-sessions");
+		fs.mkdirSync(directory);
+		const transcriptId = randomUUID();
+		const title = `Local tree fixture ${transcriptId.slice(0, 8)}`;
+		const transcript = path.join(directory, `tree-${transcriptId}.jsonl`);
+		const profile = `pilot-tree-${transcriptId}`;
+		const { agentDir, configRoot } = ompPaths({ profile });
+		const provider = "pilot-tree";
+		const model = "local-tree-fixture";
+		const now = Date.now();
+		const earlierReply = "Earlier assistant branch context";
+		const laterReply = "Later assistant output remains inspectable";
+		const entryId = (index: number) => index.toString(16).padStart(8, "0");
+		const earlierEntry = entryId(2);
+		// Put the selected reply outside the newest 100 rows even before any live history refresh.
+		const rowCount = 106;
+		const journalTip = entryId(rowCount);
+		const messages = Array.from({ length: rowCount }, (_, offset) => {
+			const index = offset + 1;
+			const assistant = index % 2 === 0;
+			const text = index === 2 ? earlierReply : index === rowCount ? laterReply : `Tree fixture ${assistant ? "reply" : "request"} ${index}`;
+			const timestamp = now + offset;
+			return {
+				type: "message", id: entryId(index), parentId: offset ? entryId(offset) : null, timestamp: new Date(timestamp).toISOString(),
+				message: {
+					role: assistant ? "assistant" : "user", content: [{ type: "text", text }], timestamp,
+					...(assistant ? {
+						api: "openai-completions", provider, model,
+						usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { total: 0 } }, stopReason: "stop",
+					} : {}),
+				},
+			};
+		});
+		fs.writeFileSync(transcript, [
+			{ type: "session", version: 3, id: transcriptId, timestamp: new Date(now).toISOString(), cwd, title, titleSource: "user" },
+			...messages,
+		].map(line => JSON.stringify(line)).join("\n") + "\n");
+		const previousSessions = new Set(sessionIds());
+		let id: string | undefined;
+		let observer: HostClient | undefined;
+		const opened = () => sessionIds().filter(value => !previousSessions.has(value)).map(readMeta).find(meta => meta?.ompSessionFile === transcript);
+		const jump = (edge: "start" | "latest") => clickControl(workbench, `Jump to ${edge}`, `.header [aria-label="Jump to ${edge}"]`, true);
+		const waitForReply = (text: string, marked = false) => waitForChatView(`${text} is inspectable ${marked ? "with" : "without"} the active-context marker`, `
+			const transcript = doc.querySelector('.transcript');
+			const row = [...doc.querySelectorAll('.transcript > .msg.assistant:not(.transcript-pinned)')]
+				.find(el => el.textContent.includes(${JSON.stringify(text)}));
+			const view = transcript?.getBoundingClientRect();
+			const box = row?.getBoundingClientRect();
+			const marker = row?.querySelector(':scope > .tree-context-marker');
+			return row?.checkVisibility() && box.bottom > view.top && box.top < view.bottom
+				&& (${marked} ? marker?.checkVisibility() && marker.textContent === 'Active context selected here' : !marker);
+		`);
+		async function observeOmp(meta: SessionMeta): Promise<HostClient> {
+			const { client } = await HostClient.connect(meta.socket, "e2e-real-tree");
+			client.send({ t: "trace", enabled: true });
+			return client;
+		}
+		async function ompLeaf(client: HostClient): Promise<{ leafId: string; messageEntryId?: string }> {
+			client.send({ t: "rpc", cmd: { type: "get_tree", id: "read-leaf" } });
+			const response = await client.next("real OMP get_tree response", frame => frame.t === "response" && frame.res.id === "read-leaf");
+			assert.ok(response.t === "response" && response.res.success === true, "real OMP must answer get_tree");
+			const data = response.res.data;
+			assert.ok(data && typeof data === "object" && "leafId" in data && typeof data.leafId === "string" && "tree" in data && Array.isArray(data.tree));
+			type Node = { entry: { id: string; type: string }; children: Node[] };
+			const stack: { node: Node; messageEntryId?: string }[] = (data.tree as Node[]).map(node => ({ node }));
+			while (stack.length) {
+				const { node, messageEntryId } = stack.pop()!;
+				const message = node.entry.type === "message" ? node.entry.id : messageEntryId;
+				if (node.entry.id === data.leafId) return { leafId: data.leafId, messageEntryId: message };
+				for (const child of node.children) stack.push({ node: child, messageEntryId: message });
+			}
+			assert.fail("OMP's reported leaf must exist in its real conversation tree");
+		}
+		function assertNoModelSubmission(client: HostClient): void {
+			const submissions = client.received.flatMap(message => {
+				if (message.t !== "trace" || message.direction !== "send") return [];
+				const { type, message: text, summarize } = message.frame;
+				// The host's own policy command is local, not a model turn.
+				if (type === "prompt" && text === `/${POLICY_SYNC_COMMAND}`) return [];
+				return type === "prompt" || type === "abort_and_prompt" || (type === "navigate_tree" && summarize !== false) ? [type] : [];
+			});
+			assert.deepEqual(submissions, [], "the tree workflow must not submit a model request");
+		}
+		async function navigateTo(target: string, confirm = false): Promise<void> {
+			const mode = "Preserve context from the branch being left?";
+			await workbench.sendComposerMessage("/tree");
+			await workbench.pickByPlaceholder("Navigate to which conversation entry?", target);
+			if (confirm) await workbench.pickByPlaceholder(mode, "Navigate without a summary");
+			else {
+				const modeInput = `.quick-input-widget input[placeholder$=${JSON.stringify(mode)}]`;
+				await workbench.waitForNativeControl(modeInput, "");
+				await workbench.dismissNativeOverlay();
+				await workbench.waitForNativeControl(modeInput, "", false);
+			}
+			// The composer clears the local command only after the picker handler returns.
+			await workbench.waitForDraft("");
+		}
+		try {
+			// OMP restores the saved model before emitting ready. This isolated profile has no real
+			// service or credential, and no prompt or summary is sent to it.
+			fs.mkdirSync(agentDir, { recursive: true });
+			fs.writeFileSync(path.join(agentDir, "models.yml"), [
+				"providers:",
+				`  ${provider}:`,
+				"    baseUrl: http://127.0.0.1:1/v1",
+				"    apiKey: fixture-only-not-a-credential",
+				"    api: openai-completions",
+				"    models:",
+				`      - id: ${model}`,
+				"",
+			].join("\n"));
+			await config.update("path", omp, global);
+			await config.update("extraArgs", ["--profile", profile, "--session-dir", directory, "--offline"], global);
+			await config.update("chatLocation", "editor", settingsTarget);
+			const resume = vscode.commands.executeCommand("ompPilot.resumeFromHistory", cwd);
+			await Promise.all([workbench.pickByPlaceholder("Resume an omp transcript in the background", title), resume]);
+			const meta = await waitFor("real local OMP opens the prepopulated transcript without a model request", () => {
+				const current = opened();
+				if (current?.status === "stopped") throw new Error(`Local tree OMP failed to open: ${current.exitReason ?? "no reason reported"}`);
+				return current?.status === "idle" && current.permissionState?.status === "ready" && current.ompPid ? current : undefined;
+			});
+			id = meta.id;
+			const tab = await waitFor("editor tab created for the tree fixture", () => webviewTabs(title)[0]);
+			workbench.close();
+			workbench = await Workbench.connect({ cwd });
+			await workbench.waitForRootActivity("ready");
+			observer = await observeOmp(meta);
+			// Real OMP can append activation metadata after the last message at startup.
+			const initial = await ompLeaf(observer);
+			assert.equal(initial.messageEntryId, journalTip);
+			await waitForReply(laterReply);
+			await jump("start");
+			await waitForReply(earlierReply);
+
+			await navigateTo(earlierReply);
+			assert.equal((await ompLeaf(observer)).leafId, initial.leafId, "cancelling the mode picker must not move OMP's leaf");
+			assert.equal(readMeta(meta.id)?.activeTreeEntry, undefined, "cancelling must not mark the earlier branch");
+			await waitForReply(earlierReply);
+			await navigateTo(earlierReply, true);
+			const selected = await waitFor("Pilot records the verified active entry", () => readMeta(meta.id)?.activeTreeEntry);
+			assert.equal(selected.entryId, earlierEntry);
+			assert.equal((await ompLeaf(observer)).leafId, earlierEntry);
+			// Do not request the old page again to observe the marker on this already loaded row.
+			await waitForReply(earlierReply, true);
+			await navigateTo(laterReply);
+			assert.equal((await ompLeaf(observer)).leafId, earlierEntry, "cancelling a later selection must not move OMP's leaf");
+			assert.equal(readMeta(meta.id)?.activeTreeEntry?.entryId, earlierEntry);
+			await waitForReply(earlierReply, true);
+			await jump("latest");
+			await waitForReply(laterReply);
+
+			assert.ok(await vscode.window.tabGroups.close(tab), "the live fixture editor closed");
+			await waitFor("the live fixture editor is gone", () => webviewTabs(title).length === 0);
+			await vscode.commands.executeCommand("ompPilot.openInEditor", meta.id);
+			await waitFor("a new editor tab for the same live fixture", () => webviewTabs(title)[0]);
+			await workbench.waitForRootActivity("ready");
+			const running = readMeta(meta.id);
+			assert.ok(running);
+			assert.equal(running.pid, meta.pid);
+			assert.equal(running.ompPid, meta.ompPid);
+			assert.equal((await ompLeaf(observer)).leafId, earlierEntry);
+			await jump("start");
+			await waitForReply(earlierReply, true);
+			await jump("latest");
+			await waitForReply(laterReply);
+			assertNoModelSubmission(observer);
+			observer.close();
+			observer = undefined;
+
+			assert.equal(await sendToHost(running, { t: "stop" }), true);
+			await waitFor("the old OMP host has stopped", () => readMeta(meta.id)?.status === "stopped" && hostPids(meta.id).length === 0, 15_000);
+			await vscode.commands.executeCommand("ompPilot.resumeSession", meta.id, true);
+			const restarted = await waitFor("a new real OMP process has replayed the same journal", () => {
+				const current = readMeta(meta.id);
+				if (!current || current.pid === running.pid) return;
+				if (current.status === "stopped") throw new Error(`Local tree OMP failed to restart: ${current.exitReason ?? "no reason reported"}`);
+				return current.status === "idle" && current.permissionState?.status === "ready" && current.ompPid ? current : undefined;
+			});
+			assert.notEqual(restarted.ompPid, running.ompPid);
+			assert.equal(restarted.ompSessionFile, transcript);
+			observer = await observeOmp(restarted);
+			const restored = await ompLeaf(observer);
+			const resumedSelectionIsCurrent = restored.leafId === earlierEntry;
+			assert.equal(restarted.activeTreeEntry?.entryId, resumedSelectionIsCurrent ? earlierEntry : undefined,
+				`Pilot selection must agree with the real restarted OMP leaf ${restored.leafId}`);
+			await workbench.waitForRootActivity("ready");
+			await jump("start");
+			await waitForReply(earlierReply, resumedSelectionIsCurrent);
+			await waitForChatView("restart selection marker agrees with OMP's actual leaf", `
+				const marker = !!doc.querySelector('.tree-context-marker');
+				const status = doc.querySelector('.tree-context-status');
+				return ${resumedSelectionIsCurrent}
+					? marker && status?.checkVisibility()
+					: !marker && !status?.checkVisibility();
+			`);
+			await jump("latest");
+			await waitForReply(laterReply);
+			assertNoModelSubmission(observer);
+		} finally {
+			observer?.close();
+			id ??= opened()?.id;
+			try {
+				if (id) {
+					const current = readMeta(id);
+					if (current && current.status !== "stopped") await sendToHost(current, { t: "stop" });
+					await waitFor("local tree OMP host exits", () => hostPids(id!).length === 0, 15_000);
+					fs.rmSync(sessionDir(id), { recursive: true, force: true });
+				}
+				fs.rmSync(configRoot, { recursive: true, force: true });
+				fs.rmSync(cwd, { recursive: true, force: true });
+			} finally {
+				await config.update("path", originalPath, global);
+				await config.update("extraArgs", originalArgs, global);
+				await config.update("chatLocation", originalLocation, settingsTarget);
+				const tabs = webviewTabs(title);
+				if (tabs.length) await vscode.window.tabGroups.close(tabs);
+				await vscode.commands.executeCommand("ompPilot.refresh");
+			}
+		}
+	});
+	it("keeps Find Next and Previous highlights unobstructed in a short narrow editor split", () => withChat(async () => {
+		const token = `FIND-LAYOUT-${randomUUID()}`;
+		for (const suffix of ["first", "middle", "last"]) {
+			await workbench.sendComposerMessage(`echo ${token}-${suffix}`);
+			await workbench.waitForRestoredAssistant(`${token}-${suffix}`);
+			await workbench.waitForRootActivity("ready");
+		}
+		const windowConfig = vscode.workspace.getConfiguration("window");
+		const originalZoom = windowConfig.inspect<number>("zoomLevel")?.globalValue;
+		let terminalOpen = false;
+		try {
+			await windowConfig.update("zoomLevel", 3, global);
+			await vscode.commands.executeCommand("workbench.action.splitEditor");
+			await vscode.commands.executeCommand("workbench.action.splitEditor");
+			await vscode.commands.executeCommand("workbench.action.terminal.toggleTerminal");
+			terminalOpen = true;
+			await waitForChatView("the editor split is both narrow and short", `
+				const viewport = doc.querySelector('.transcript');
+				const box = viewport?.getBoundingClientRect();
+				return !!box && box.width < 600 && box.height < 420;
+			`);
+			await workbench.chooseChatSessionAction("Find in conversation");
+			await waitForChatView("search the retained transcript", `
+				const input = doc.querySelector('.find-input');
+				if (!input?.checkVisibility()) return false;
+				input.value = ${JSON.stringify(token)};
+				input.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
+				return true;
+			`);
+			await waitForChatView("Find indexes every matching prompt and reply", `
+				return /\\d+\\/\\d+/.test(doc.querySelector('.find-status')?.textContent ?? '');
+			`);
+			async function assertVisibleHit(direction: "Next" | "Previous"): Promise<void> {
+				await clickControl(workbench, `Find ${direction}`, `[aria-label="${direction} match"]`, true);
+				await waitForChatView(`${direction} match stays visible inside the scrollport without covering it`, `
+					const bar = doc.querySelector('.find-bar');
+					const viewport = doc.querySelector('.transcript');
+					const mark = doc.querySelector('.find-hit.current');
+					if (!bar?.checkVisibility() || !viewport?.checkVisibility() || !mark?.checkVisibility()) return false;
+					const barBox = bar.getBoundingClientRect();
+					const viewBox = viewport.getBoundingClientRect();
+					const hitBoxes = [...mark.getClientRects()];
+					const top = viewBox.top + viewport.clientTop;
+					const bottom = top + viewport.clientHeight;
+					return viewport.scrollHeight > viewport.clientHeight && getComputedStyle(viewport).overflowY === 'auto'
+						&& barBox.bottom <= viewBox.top && hitBoxes.length > 0 && hitBoxes.every(box => box.top >= top - 1 && box.bottom <= bottom + 1);
+				`);
+			}
+			await assertVisibleHit("Next");
+			await assertVisibleHit("Previous");
+		} finally {
+			if (terminalOpen) await vscode.commands.executeCommand("workbench.action.terminal.toggleTerminal");
+			await vscode.commands.executeCommand("workbench.action.joinAllGroups");
+			await windowConfig.update("zoomLevel", originalZoom, global);
+		}
+	}));
 	it("applies model and thinking choices in fake OMP and uses the chosen model on the next turn", () => withChat(async id => {
 		const ompSessionFile = await waitFor("chat settings transcript is allocated", () => readMeta(id)?.ompSessionFile);
 		await waitForChatView("initial chat model is Fake Model", `

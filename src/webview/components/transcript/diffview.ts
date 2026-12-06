@@ -8,6 +8,51 @@ import { highlight } from "../../highlight";
 
 const INITIAL_LINES = 80;
 
+interface PendingDiff {
+	control: HTMLElement;
+	text(): string;
+	expand(reveal?: boolean): boolean;
+}
+
+const diffExpansion = new WeakMap<HTMLElement, PendingDiff | true>();
+
+export function isDiffExpanded(pane: HTMLElement): boolean {
+	return diffExpansion.get(pane) === true;
+}
+
+export function restoreDiffExpansion(pane: HTMLElement): void {
+	const pending = diffExpansion.get(pane);
+	if (pending && pending !== true) pending.expand();
+}
+
+/** Expose only the code and omission labels still behind the Show more control. */
+export function pendingDiffSearch(control: HTMLElement): { text: string; expand(): void } | undefined {
+	if (!control.matches(".show-more") || !control.parentElement?.matches(".diff")) return;
+	const pending = diffExpansion.get(control.parentElement);
+	if (pending && pending !== true && pending.control === control) return { text: pending.text(), expand: pending.expand };
+}
+
+
+function gapLabel(count: number | null): string {
+	return count === null ? "⋯ Lines omitted" : `⋯ ${count} unchanged line${count === 1 ? "" : "s"}`;
+}
+
+export function diffSearchText(diff: FileDiff, limit = 0): string {
+	const lines: string[] = [];
+	const append = (text: string) => {
+		if (limit > 0) limit--;
+		else lines.push(text);
+	};
+	for (const hunk of diff.hunks) {
+		if (hunk.skipped !== 0) append(gapLabel(hunk.skipped));
+		for (const line of hunk.lines) append(line.s || " ");
+	}
+	if (diff.trailing !== 0) append(gapLabel(diff.trailing));
+	if (!diff.hunks.length) append("No textual changes");
+	return lines.join("\n");
+}
+
+
 /** Character range [start, end) that differs between a and b, or null when the whole line changed. */
 function changedSpan(a: string, b: string): [number, number, number, number] | null {
 	let p = 0;
@@ -90,7 +135,7 @@ export function renderFileDiff(diff: FileDiff, opts: DiffViewOptions = {}): HTML
 			textCell(l.s, span, opts.language),
 		);
 	};
-	const gapRow = (count: number | null) => h("div", { class: "gap" }, count === null ? "⋯ Lines omitted" : `⋯ ${count} unchanged line${count === 1 ? "" : "s"}`);
+	const gapRow = (count: number | null) => h("div", { class: "gap" }, gapLabel(count));
 	function* rows(): Generator<HTMLElement> {
 		for (const hunk of diff.hunks) {
 			if (hunk.skipped !== 0) yield gapRow(hunk.skipped);
@@ -108,27 +153,32 @@ export function renderFileDiff(diff: FileDiff, opts: DiffViewOptions = {}): HTML
 	}
 	if (total > limit) {
 		const more = h("button", { class: "show-more", type: "button" }, `Show ${total - limit} more lines`);
-		const expand = (reveal: boolean) => {
+		const expand = (reveal = false): boolean => {
+			if (isDiffExpanded(box)) return false;
 			const rest = document.createDocumentFragment();
 			for (const row of pending) rest.append(row);
 			const first = reveal ? rest.querySelector(".dl") ?? rest.firstElementChild : null;
 			more.replaceWith(rest);
+			diffExpansion.set(box, true);
 			if (reveal) {
 				box.tabIndex = -1;
 				box.focus({ preventScroll: true });
 				first?.scrollIntoView({ block: "nearest", inline: "nearest" });
 			}
-			opts.onExpand?.();
+			return true;
 		};
+		diffExpansion.set(box, { control: more, text: () => diffSearchText(diff, limit), expand });
 		// Elements emulates keyboard clicks. Handle the trusted key before that emulation
 		// so a replay .click() expands without treating it as the user's reading position.
 		more.addEventListener("keydown", e => {
 			if (!e.isTrusted || (e.key !== "Enter" && e.key !== " ") || box.ownerDocument.activeElement !== more) return;
 			e.preventDefault();
 			e.stopImmediatePropagation();
-			expand(true);
+			if (expand(true)) opts.onExpand?.();
 		}, { capture: true });
-		more.addEventListener("click", e => expand(e.isTrusted && box.ownerDocument.activeElement === more));
+		more.addEventListener("click", e => {
+			if (expand(e.isTrusted && box.ownerDocument.activeElement === more)) opts.onExpand?.();
+		});
 		box.append(more);
 	}
 	if (!diff.hunks.length) box.append(h("div", { class: "gap" }, "No textual changes"));

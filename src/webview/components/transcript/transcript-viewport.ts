@@ -66,7 +66,8 @@ export function createTranscriptViewport(bannerUrl: string, version: string | un
 	const start = h("div", { class: "transcript-marker", "aria-hidden": "true" });
 	const end = h("div", { class: "transcript-marker", "aria-hidden": "true" });
 	let onPromotion: (() => void) | undefined;
-	const rows = createTranscriptRows(transcript, start, end, queueScroll, () => stickToBottom, () => setFollowing(false), () => onPromotion?.());
+	let onMount: ((row: HTMLElement) => void) | undefined;
+	const rows = createTranscriptRows(transcript, start, end, queueScroll, () => stickToBottom, () => setFollowing(false), () => onPromotion?.(), row => onMount?.(row));
 
 	function setFollowing(following: boolean): void {
 		if (stickToBottom === following) return;
@@ -218,6 +219,7 @@ export function createTranscriptViewport(bannerUrl: string, version: string | un
 		jumpStart, jumpLatest,
 		setNavigationReady(ready: boolean) { navigationReady = ready; updateJumpButtons(); },
 		onRowPromotion: (callback: () => void) => { onPromotion = callback; },
+		onRowMount: (callback: (row: HTMLElement) => void) => { onMount = callback; },
 		bindScrolling, followNewConversation, noteNavigation, queueScroll, updateEmpty, resetRows, renderActivity,
 		finishCompaction, reconcileCompaction, renderReady,
 		mount: () => transcript.prepend(transcriptHeading, emptyState, start, end) };

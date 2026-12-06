@@ -10,7 +10,7 @@ import { cardIcon, h, rec, setCardIconState, str } from "../../dom";
 import { linkify } from "../../links";
 import { retainedResultEntries, taskEnvelopeDependencies, SubagentIngestion } from "../../subagent-ingestion";
 import { subagentStatus, terminalSubagent } from "../../subagent-lifecycle";
-import { markdownSearchText, renderMarkdownInto, renderText, updateEvidence, updatePriorDiagnostics, renderContentInto } from "./content-blocks";
+import { appendContentSearchText, markdownSearchText, renderMarkdownInto, renderText, updateEvidence, updatePriorDiagnostics, renderContentInto } from "./content-blocks";
 import { messageSearchText, type FindSearchEntry } from "./find";
 import { contentText, receivedDataText, updateOwnedText } from "./received-text";
 import { renderIrcMessage, renderUser, ownedTranscriptType, createOwnedTranscript, updateOwnedTranscript } from "./message-content";
@@ -68,8 +68,9 @@ function isElapsedMs(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-function taskOutputCollection(text: string): object | undefined {
-	if (!/^\s*[\[{]/.test(text)) return;
+function taskOutputCollection(text: string, complete: boolean, data?: unknown): object | undefined {
+	if (data && typeof data === "object") return data;
+	if (!complete || !/^\s*[\[{]/.test(text)) return;
 	try {
 		const value: unknown = JSON.parse(text);
 		if (value && typeof value === "object") return value;
@@ -140,8 +141,9 @@ function* assistantParts(entry: SubagentEntry, message: Record<string, unknown>)
 }
 
 function messageRowText(key: string, entry: SubagentEntry, message: Record<string, unknown>, history = true): string {
-	return [`Task: ${key}`, messageSearchText(message), history && entry.priorOutputs?.length
-		? messageSearchText({ role: "assistant", content: historyBlocks(entry) }) : ""].filter(Boolean).join("\n");
+	const parts = [`Task: ${key}`, messageSearchText(message)];
+	if (history && entry.priorOutputs?.length) appendContentSearchText(parts, historyBlocks(entry), "task-history");
+	return parts.filter(Boolean).join("\n");
 }
 
 function messageVisible(entry: SubagentEntry, message: Record<string, unknown>): boolean {
@@ -164,8 +166,9 @@ function deliverySearchText(key: string, entry: SubagentEntry): string {
 	}
 	const structured = entry.kind === "structured-delivery";
 	const data = structured ? rec(entry.structuredOutput)?.data : undefined;
-	const collection = data && typeof data === "object" ? data : entry.completeOutput ? taskOutputCollection(entry.text ?? "") : undefined;
-	const text = collection ? taskOutputSearchText(collection) : structured ? JSON.stringify(data) : entry.text;
+	const raw = structured ? JSON.stringify(data, null, 2) : entry.text;
+	const collection = taskOutputCollection(raw ?? "", entry.completeOutput === true, data);
+	const text = collection ? taskOutputSearchText(collection) : markdownSearchText(raw ?? "");
 	const title = entry.deliveryRole === "preview" ? PREVIEW_TITLE : entry.deliveryRole === "diagnostic" ? DIAGNOSTIC_TITLE : structured || entry.completeOutput ? FINAL_OUTPUT_TITLE : "Output";
 	return [`Task: ${key}`, title, entry.fullOutput ? `Full output: ${entry.fullOutput}` : undefined, text].filter(Boolean).join("\n");
 }
@@ -236,8 +239,8 @@ function fallbackEvidence(agent: Record<string, unknown>, progress = rec(agent.p
 }
 
 function fallbackSearchText(key: string, output: string, error: string): string {
-	const collection = taskOutputCollection(output);
-	return [`Task: ${key}`, "Task result", collection ? taskOutputSearchText(collection) : output, error].join("\n");
+	const collection = taskOutputCollection(output, true);
+	return [`Task: ${key}`, "Task result", collection ? taskOutputSearchText(collection) : markdownSearchText(output), error].join("\n");
 }
 
 export function createSubagentView({ getCard, mountCardView, scheduleCard, unmountWithin, visibleSearchText, retractToolPreview, refreshTaskLaunch, refreshFind, refreshWaitAgentLinks, renderAssistantInto, renderOther, getSink, updateEmpty, queueScroll }: {
@@ -359,7 +362,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		return true;
 	}
 
-	function subagentText(section: HTMLElement, text: string, mode: "text" | "markdown" | "final" = "text", collection?: object): void {
+	function subagentText(section: HTMLElement, text: string, mode: "text" | "markdown" | "final" = "text", data?: unknown): void {
 		section.classList.toggle("hidden", !text);
 		const previous = section.dataset.src;
 		if (previous === text && section.dataset.outputMode === mode) return;
@@ -367,7 +370,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		section.dataset.outputMode = mode;
 		const scrollTop = previous ? section.scrollTop : 0;
 		const scrollLeft = previous ? section.scrollLeft : 0;
-		const structured = collection ?? (mode === "final" ? taskOutputCollection(text) : undefined);
+		const structured = taskOutputCollection(text, mode === "final", data);
 		if (structured) section.replaceChildren(taskOutputValue(structured));
 		else if (mode !== "text") renderMarkdownInto(section, text);
 		else renderText(section, text);
@@ -789,7 +792,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 			if (header && current) for (const child of header.childNodes) if (child.nodeType === Node.TEXT_NODE) { child.textContent = label; break; }
 			const body = row.querySelector<HTMLElement>(".sa-entry-content")!;
 			const text = structured ? JSON.stringify(data, null, 2) : entry.text;
-			subagentText(body, text ?? "", entry.completeOutput ? "final" : "markdown", data && typeof data === "object" ? data : undefined);
+			subagentText(body, text ?? "", entry.completeOutput ? "final" : "markdown", data);
 			let reference = body.querySelector<HTMLElement>(":scope > .sa-full-output-reference");
 			if (entry.fullOutput) {
 				if (!reference) { reference = h("div", { class: "sa-full-output-reference dim small" }); body.append(reference); }

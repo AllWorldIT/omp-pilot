@@ -37,7 +37,7 @@ const FOCUSABLE = 'a[href], button:not([disabled]), summary, input:not([disabled
 const FOLLOW_OVERSCAN = 160;
 
 /** Owns row order and presentation lifetimes; only the mounted range has DOM references. */
-export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement, end: HTMLElement, queue: () => void, following: () => boolean, pause: () => void, onPromotion: () => void) {
+export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement, end: HTMLElement, queue: () => void, following: () => boolean, pause: () => void, onPromotion: () => void, onMount: (row: HTMLElement) => void) {
 	const index = new TranscriptWindowIndex();
 	const rows: Row[] = [];
 	const keys = new Map<string, Row>();
@@ -53,6 +53,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 	let pointerId: number | undefined;
 	let scrollIntentUntil = 0;
 	let dirty = false;
+	let selectionPinned = false;
 	let anchor: { row: Row; offset: number } | undefined;
 	const observer = new ResizeObserver(entries => {
 		let changed = false;
@@ -87,7 +88,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 	window.addEventListener("blur", () => { pointerId = undefined; });
 	const resumePromotion = () => { if (tail.size) queue(); };
 	host.addEventListener("focusout", resumePromotion);
-	document.addEventListener("selectionchange", resumePromotion);
+	document.addEventListener("selectionchange", () => { if (selectionPinned || tail.size) queue(); });
 
 	function origin(): number {
 		return startMarker.getBoundingClientRect().top - host.getBoundingClientRect().top - host.clientTop + host.scrollTop;
@@ -135,10 +136,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 				const element = old.element;
 				const next = element.nextSibling;
 				const replacement = draw(old);
-				if (replacement && replacement !== element) {
-					host.insertBefore(replacement, next);
-					restoreRowUiState(replacement, old.ui);
-				}
+				if (replacement && replacement !== element) insertRow(old, replacement, next, true);
 			}
 			if (!!hidden !== !!options.hidden) {
 				visibleRows += options.hidden ? -1 : 1;
@@ -208,6 +206,13 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		return el;
 	}
 
+	function insertRow(row: Row, el: HTMLElement, before: Node | null, newlyMounted: boolean): void {
+		if (!newlyMounted) row.ui = captureRowUiState(el, row.ui);
+		host.insertBefore(el, before);
+		restoreRowUiState(el, row.ui);
+		if (newlyMounted) onMount(el);
+	}
+
 	function remove(key: string): void {
 		const row = keys.get(key);
 		if (!row) return;
@@ -246,10 +251,8 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		queue();
 	}
 
-	function applyPromotions(): boolean {
+	function applyPromotions(range: Range | undefined): boolean {
 		if (!tail.size) return false;
-		const selection = getSelection();
-		const range = selection && !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : undefined;
 		let ready: Map<Row, "promote" | "append"> | undefined;
 		let first = rows.length;
 		for (const [row, kind] of tail) {
@@ -321,7 +324,9 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 	}
 
 	function refresh(target?: Row): void {
-		const promoted = applyPromotions();
+		const selection = getSelection();
+		const selected = selection && !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : undefined;
+		const promoted = applyPromotions(selected);
 		rebuild();
 		const followTail = !target && visibleRows > 0 && following();
 		const height = host.clientHeight;
@@ -334,13 +339,19 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		const { start, end: last } = index.range(geometry.logicalTop, height, followTail ? FOLLOW_OVERSCAN : undefined);
 		const wanted = new Set<Row>(rows.slice(start, last));
 		if (target) wanted.add(target);
-		const selection = getSelection();
 		const focused = document.activeElement;
-		const selected = selection && !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : undefined;
-		for (const pinned of [rowFor(focused), rowFor(selection?.anchorNode), rowFor(selection?.focusNode)]) {
-			if (pinned) wanted.add(pinned);
+		const focusedRow = rowFor(focused);
+		for (const pinned of [focusedRow, rowFor(selection?.anchorNode), rowFor(selection?.focusNode)]) if (pinned) wanted.add(pinned);
+		selectionPinned = false;
+		// A native range can span virtual gaps. Retain the mounted rows it covers,
+		// but never build DOM for intervening history only because it is selected.
+		for (const row of mountedRows) {
+			if (wanted.has(row) && (!row.options.hidden || row === focusedRow)) continue;
+			if (row.element && selected?.intersectsNode(row.element)) {
+				selectionPinned = true;
+				wanted.add(row);
+			} else unmount(row);
 		}
-		for (const row of mountedRows) if (!wanted.has(row) || row.options.hidden && !row.element?.contains(document.activeElement)) unmount(row);
 		const nodes: HTMLElement[] = [];
 		const live = new Set<string>();
 		const physicalEnd = base + geometry.height;
@@ -373,11 +384,8 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 				if (!newlyMounted && row && typeof host.moveBefore === "function" &&
 					(node.contains(focused) || selected?.intersectsNode(node))) {
 					host.moveBefore(node, next);
-				} else {
-					if (row && !newlyMounted) row.ui = captureRowUiState(node, row.ui);
-					host.insertBefore(node, next);
-					if (row) restoreRowUiState(node, row.ui);
-				}
+				} else if (row) insertRow(row, node, next, newlyMounted);
+				else host.insertBefore(node, next);
 			}
 			next = node;
 		}
@@ -514,6 +522,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		base = appliedTop = appliedLimit = visibleRows = 0;
 		extentChanged = false;
 		scrollIntentUntil = 0;
+		selectionPinned = false;
 		anchor = undefined;
 	}
 

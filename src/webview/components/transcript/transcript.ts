@@ -3,8 +3,9 @@
 
 import { matchesAssistantRetry, retryStatus } from "../../../shared/assistant-retry";
 import { assistantStreamAttempt } from "../../../shared/assistant-stream";
+import { treeMessageId } from "../../../shared/host-events";
 import { ircCustomType, ircEventMessage, ircMessageKey, parentIrcRecord } from "../../../shared/irc";
-import type { ChatTranscriptPage, FileChange, OmpFrame, UiRequest } from "../../../shared/protocol";
+import type { ChatTranscriptPage, FileChange, OmpFrame, SessionMeta, UiRequest } from "../../../shared/protocol";
 import { finishScaleTiming, getScaleWork, startScaleTiming } from "../../../shared/scale-stats";
 import { sameReceived as sameValue } from "../../../shared/tool-result";
 import { subagentTranscript, type SubagentPlacement } from "../../../shared/subagent-transcript";
@@ -13,7 +14,7 @@ import { replayInlineSubagentSteps, retainedPlacement, type ScheduleRetainedSuba
 import { h, rec, str } from "../../dom";
 import { FindBar, messageSearchText, type FindSearchEntry } from "./find";
 import { linkify } from "../../links";
-import { dayKey, dayLabel, messageTime } from "../../time";
+import { dayKey, dayLabel, messageTime, nextMidnight } from "../../time";
 import type { SessionState } from "../../session-state";
 import type { DiffsByPath, InlineDiffSource } from "../../../shared/webview";
 import { supportedLinkKind } from "../../../shared/link-kind";
@@ -50,14 +51,20 @@ function forEachRootTool(value: unknown, visit: (id: string, evidence: Record<st
 }
 
 type InflightMessage = { messageId: string; message: unknown };
-type PagePosition = Pick<ChatTranscriptPage, "offset" | "messageIndices" | "runtimePlacements" | "activeSubagents"> & { anchor?: string | null };
+type PagePosition = Pick<ChatTranscriptPage, "offset" | "messageIndices" | "runtimePlacements" | "activeSubagents"> & { anchor?: string | null; after?: string | null };
 type ReplayAnchor = { key: string; index: number; receipt: number; boundaryAnchor?: string };
 type ToolAnchor = { key: string; placement: SubagentPlacement };
 type RowPosition = Pick<TranscriptRowOptions, "placement" | "index" | "atBoundaryStart" | "pageAnchor">;
 type PositionedSearch = FindSearchEntry & RowPosition;
 type PendingRow = { render: RowRender; options: TranscriptRowOptions };
 type SearchOlder = (signal: AbortSignal, query: string) => AsyncIterable<FindSearchEntry>;
-type RevealOlder = (key: string, signal: AbortSignal) => Promise<void>;
+type HistoryDirection = "earlier" | "later";
+type RevealOlder = (key: string, signal: AbortSignal, direction?: HistoryDirection) => Promise<void>;
+type LoadOlder = () => Promise<"loaded" | "unavailable" | "cancelled">;
+type PageInsertion = "start" | "startNewer" | "older" | "newer" | "tail" | "tailOlder";
+type DayBoundary = { key: string; day: string };
+type DayRange = { first?: DayBoundary; last?: DayBoundary };
+type DatedPrompt = DayBoundary & Pick<TranscriptRowOptions, "index" | "pageAnchor"> & { timestamp: number };
 
 function receiptOrder(placement?: SubagentPlacement, atBoundaryStart?: boolean): number {
 	return placement?.receipt ?? (atBoundaryStart ? -Infinity : Infinity);
@@ -88,7 +95,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 	session: SessionState;
 	rememberPrompt: (text: string) => void;
 	renderFooter: () => void;
-	focusComposer: () => void;
+	focusComposer: (opener?: HTMLElement | null) => void;
 	shortPath: (path: string) => string;
 	absPath: (path: string) => string;
 	replayToolFrame: (event: OmpFrame, retainedSnapshot?: boolean) => void;
@@ -120,6 +127,49 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 
 	const messageVersions = new Map<string, { message: Record<string, unknown>; done: boolean; attempt: number; text: string; content: unknown }>();
 	const messageAliases = new Map<string, string>();
+	let activeTreeEntry: SessionMeta["activeTreeEntry"];
+	let treeStopped = false;
+	const treeMarker = h("div", { class: "tree-context-marker", role: "note" });
+	const treeStatus = h("div", { class: "tree-context-status", role: "status", hidden: true });
+	function markTreeRow(row: HTMLElement): void {
+		const entry = activeTreeEntry;
+		const key = row.dataset.rowKey;
+		if (!entry?.entryId || !key?.startsWith("root:") || treeMarker.parentElement === row) return;
+		const rootKey = key.slice(5);
+		const message = messageVersions.get(rootKey)?.message;
+		const verifiedKey = entry.messageId && (messageAliases.get(entry.messageId) ?? entry.messageId);
+		if (message?.pilotTreeEntryId === entry.entryId || verifiedKey === rootKey) {
+			row.prepend(treeMarker);
+			return;
+		}
+		// Earlier pages retain their own explicit IDs without rewriting live aliases.
+		if (!verifiedKey || messageVersions.has(verifiedKey) || message?.historyRevision || treeMessageId(message) !== entry.messageId) return;
+		for (const [otherKey, version] of messageVersions) {
+			if (otherKey !== rootKey && !version.message.historyRevision && treeMessageId(version.message) === entry.messageId) return;
+		}
+		row.prepend(treeMarker);
+	}
+	function setActiveTreeEntry(active: SessionMeta["activeTreeEntry"], stopped: boolean): void {
+		if (active?.entryId === activeTreeEntry?.entryId && active?.messageId === activeTreeEntry?.messageId && stopped === treeStopped) return;
+		activeTreeEntry = active;
+		treeStopped = stopped;
+		treeMarker.remove();
+		queueScroll();
+		treeStatus.hidden = !active;
+		if (!active) return;
+		treeStatus.textContent = active.entryId === null
+			? `${stopped ? "Context was reset" : "Context reset"} to the beginning. Retained history remains visible.`
+			: `${stopped ? "Context was selected" : "Context selected"} in the conversation tree. Retained history remains visible.`;
+		if (!treeStatus.isConnected) transcript.before(treeStatus);
+		if (active.entryId === null) return;
+		const label = stopped ? "Last active context selected here" : "Active context selected here";
+		treeMarker.setAttribute("aria-label", label);
+		treeMarker.textContent = label;
+		for (const row of transcript.children) {
+			if (row instanceof HTMLElement) markTreeRow(row);
+			if (treeMarker.isConnected) break;
+		}
+	}
 
 	function stableMessageKey(message: Record<string, unknown>, supplied?: string, index?: number, rememberAlias = true): string {
 		const ircKey = ircMessageKey(message);
@@ -210,10 +260,11 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 	const deferredToolFrames = new Map<string, DeferredToolFrame[]>();
 	let deferredRuntimeSlots = 0;
 	let toolFrameOrder = 0;
-	let pageNavigation: { loadOlder: () => Promise<boolean>; hasEarlier: boolean; showButton: boolean; searchOlder?: SearchOlder; revealOlder?: RevealOlder } | undefined;
+	let pageNavigation: { loadOlder: LoadOlder; hasEarlier: boolean; showButton: boolean; searchOlder?: SearchOlder; revealOlder?: RevealOlder } | undefined;
 	let earlierDisabled = false;
 	let loadingEarlier = false;
 	const earlierBtn = h("button", { type: "button", class: "earlier-btn", onclick: () => { void loadEarlier(); } });
+	const earlierStatus = h("div", { class: "earlier-status small dim", role: "status", "aria-live": "polite" });
 
 	/** Index of the human prompt starting the turn containing `from`. */
 	function turnStart(list: unknown[], from: number): number {
@@ -377,7 +428,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			yield;
 		}
 		yield* prepareInlineTools(events);
-		if (page) yield* replayPageRows(list, subagents, events, page, inflight);
+		if (page) {
+			tailDays = page.after ? {} : undefined;
+			yield* replayPageRows(list, subagents, events, page, inflight, undefined, centerDays);
+		}
 		else yield* replayInlineSubagentSteps(list.slice(start), subagents, start, function* (message, index) {
 			yield* addMessageSteps(message, undefined, false, undefined, index);
 		}, replaySubagentSnapshot, inflightReplay(inflight), inlineToolRows());
@@ -385,17 +439,26 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		updateEarlier();
 	}
 
+	function updateEarlierStatus(message: string): void {
+		if (earlierStatus.textContent === message) return;
+		earlierStatus.textContent = message;
+		queueScroll();
+	}
+
 	function updateEarlier(): void {
 		if (!(pageNavigation ? pageNavigation.hasEarlier && pageNavigation.showButton : hiddenMessages.length)) {
 			earlierBtn.remove();
+			earlierStatus.remove();
+			earlierStatus.textContent = "";
 			return;
 		}
 		earlierBtn.textContent = loadingEarlier ? "Loading earlier messages…" : pageNavigation ? "Show earlier messages" : `Show ${hiddenMessages.length} earlier messages`;
-		if (!earlierBtn.isConnected) transcript.prepend(earlierBtn);
+		if (!earlierBtn.isConnected) transcript.prepend(earlierBtn, earlierStatus);
 	}
 
 	function setEarlierDisabled(disabled: boolean): void {
 		earlierDisabled = disabled;
+		if (disabled) updateEarlierStatus("");
 		earlierBtn.disabled = disabled || loadingEarlier;
 	}
 
@@ -403,24 +466,30 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		return turnStart(hiddenMessages, hiddenMessages.length - TAIL_MESSAGES);
 	}
 
-	function setPageNavigation(loadOlder: () => Promise<boolean>, hasEarlier: boolean, searchOlder?: SearchOlder, revealOlder?: RevealOlder, showButton = true): void {
+	function setPageNavigation(loadOlder: LoadOlder, hasEarlier: boolean, searchOlder?: SearchOlder, revealOlder?: RevealOlder, showButton = true): void {
 		pageNavigation = { loadOlder, hasEarlier, showButton, searchOlder, revealOlder };
 		updateEarlier();
 	}
 
-	async function loadEarlier(refresh = true): Promise<void> {
-		if (session.restoringTranscript || earlierDisabled || loadingEarlier) return;
+	async function loadEarlier(manual = true, signal?: AbortSignal): Promise<boolean> {
+		if (session.restoringTranscript || earlierDisabled || loadingEarlier || signal?.aborted) return false;
 		const navigation = pageNavigation;
 		if (!navigation) {
-			if (showEarlier() && refresh) tools.afterCardRenders(() => findBar.refresh({ reveal: false }));
-			return;
+			const loaded = showEarlier();
+			if (loaded && manual) tools.afterCardRenders(() => findBar.refresh({ reveal: false }));
+			return loaded;
 		}
-		if (!navigation.hasEarlier) return;
+		if (!navigation.hasEarlier) return false;
+		if (manual) updateEarlierStatus("");
 		loadingEarlier = true;
 		setEarlierDisabled(earlierDisabled);
 		updateEarlier();
 		try {
-			await navigation.loadOlder();
+			const result = await navigation.loadOlder();
+			if (manual && result === "unavailable" && !session.restoringTranscript && earlierStatus.isConnected) {
+				updateEarlierStatus("Earlier messages are unavailable. Try again.");
+			}
+			return result === "loaded";
 		} finally {
 			loadingEarlier = false;
 			setEarlierDisabled(earlierDisabled);
@@ -429,16 +498,9 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 	}
 
 	function beginPrepend(before?: string): () => void {
-		const laterDay = lastDay;
-		const laterFirst = firstDay;
 		prependBefore = before ?? rows.entries().next().value?.key;
 		accounting = false;
-		lastDay = "";
-		firstDay = undefined;
 		return () => {
-			if (!before && firstDay && laterFirst?.day === lastDay) sink.remove(laterFirst.key);
-			firstDay = before ? laterFirst ?? firstDay : firstDay ?? laterFirst;
-			lastDay = before ? laterDay : laterDay || lastDay;
 			prependBefore = undefined;
 			accounting = true;
 			updateEarlier();
@@ -453,10 +515,11 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		const start = all ? 0 : nextEarlierPageStart();
 		const chunk = hiddenMessages.slice(start);
 		for (const _ of setHiddenMessages(hiddenMessages.slice(0, start), false)) { /* Drain synchronously. */ }
+		const days: DayRange = {};
 		const finish = beginPrepend();
 		try {
 			for (let i = 0; i < chunk.length; i++) {
-				for (const _ of addMessageSteps(chunk[i], undefined, false, undefined, start + i)) { /* Drain one retained row. */ }
+				for (const _ of addMessageSteps(chunk[i], undefined, false, undefined, start + i, undefined, days)) { /* Drain one retained row. */ }
 			}
 			const revealed: DeferredToolFrame[] = [];
 			for (const m of chunk) forEachRootTool(m, id => {
@@ -464,23 +527,147 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 				takeToolFrames(id, revealed);
 			});
 			replayToolFrames(revealed);
-		} finally { finish(); }
+		} finally {
+			centerDays = joinDays(days, centerDays);
+			finish();
+		}
 		finishScaleTiming("transcriptEarlierReplay", startedAt);
 		return true;
 	}
 
-	let lastDay = "";
-	let firstDay: { key: string; day: string } | undefined;
-	function addDaySeparator(message: Record<string, unknown>, messageKey: string, index?: number): void {
+	let centerDays: DayRange = {};
+	let headDays: DayRange | undefined;
+	let retainedHeadKeys: Set<string> | undefined;
+	let tailDays: DayRange | undefined;
+	const joinedDayKeys = new Map<string, string>();
+	const mountedDayTimes = new WeakMap<HTMLElement, number>();
+	let calendarDay = "";
+	let calendarTimer: number | undefined;
+	function syncCalendar(wake = false): void {
+		const now = Date.now();
+		const day = dayKey(now);
+		const changed = day !== calendarDay;
+		if (!changed && !wake && calendarTimer !== undefined) return;
+		calendarDay = day;
+		window.clearTimeout(calendarTimer);
+		calendarTimer = window.setTimeout(() => { calendarTimer = undefined; syncCalendar(); }, nextMidnight(now) - now);
+		if (!changed) return;
+		for (const row of transcript.querySelectorAll<HTMLElement>(".day-sep")) {
+			const timestamp = mountedDayTimes.get(row);
+			if (timestamp === undefined) continue;
+			const label = dayLabel(timestamp, now);
+			if (row.getAttribute("aria-label") === label) continue;
+			row.setAttribute("aria-label", label);
+			row.textContent = label;
+		}
+		scheduleFindRefresh();
+	}
+
+	/** The caller already proved these parts of history touch. Retain the earlier divider. */
+	function joinDays(earlier: DayRange, later: DayRange): DayRange {
+		if (!earlier.last) return later;
+		if (!later.first) return earlier;
+		const sameDay = earlier.last.day === later.first.day;
+		if (sameDay) {
+			joinedDayKeys.set(later.first.key, earlier.last.key);
+			sink.remove(later.first.key);
+		}
+		return { first: earlier.first, last: sameDay && later.last === later.first ? earlier.last : later.last };
+	}
+
+	/** A paged Find target can have merged with a real divider during reveal. */
+	function searchRowKey(key: string): string {
+		for (let retained = joinedDayKeys.get(key); retained !== undefined; retained = joinedDayKeys.get(key)) key = retained;
+		return key;
+	}
+
+	function joinDayRanges(gap: "head" | "tail"): void {
+		if (gap === "head" && headDays) {
+			centerDays = joinDays(headDays, centerDays);
+			headDays = undefined;
+		} else if (gap === "tail" && tailDays) {
+			centerDays = joinDays(centerDays, tailDays);
+			tailDays = undefined;
+		}
+	}
+
+	/** Replacement cursors cannot be compared to the old head; retain its actual row identities instead. */
+	function* retainHeadPageSeam(gap: string): Generator<void, void> {
+		if (retainedHeadKeys) return;
+		const stable = new Set<string>();
+		const synthetic = /^root:(?:snapshot:\d+|anon-\d+)$/;
+		for (const { key } of rows.entries()) {
+			if (key === gap) break;
+			if (key.startsWith("root:") && !synthetic.test(key)) stable.add(key);
+			yield;
+		}
+		retainedHeadKeys = stable;
+	}
+
+	function addDaySeparator(message: Record<string, unknown>, messageKey: string, index: number | undefined, days: DayRange): void {
 		const ts = messageTime(message.timestamp);
 		if (ts === undefined) return;
+		syncCalendar();
 		const day = dayKey(ts);
-		if (day === lastDay) return;
-		lastDay = day;
+		if (day === days.last?.day) return;
 		const key = `day:${messageKey}`;
-		firstDay ??= { key, day };
-		const label = dayLabel(ts);
-		sink.set(key, current => current ?? h("div", { class: "divider day-sep", "data-day": day, role: "separator", "aria-label": label }, label), { index, text: () => label });
+		days.last = { key, day };
+		days.first ??= days.last;
+		const { render, options } = dayRow(ts, day, index);
+		sink.set(key, render, options);
+	}
+
+	function dayRow(timestamp: number, day: string, index?: number, pageAnchor?: string): PendingRow {
+		return {
+			render(current) {
+				if (current) return current;
+				const label = dayLabel(timestamp);
+				const row = h("div", { class: "divider day-sep", "data-day": day, role: "separator", "aria-label": label }, label);
+				mountedDayTimes.set(row, timestamp);
+				return row;
+			},
+			options: { index, pageAnchor, text: () => dayLabel(timestamp) },
+		};
+	}
+
+	/** Reconnect can fill earlier tail rows before previously retained live prompts. */
+	function* reconcileTailDays(gap: string): Generator<void, DayRange> {
+		syncCalendar();
+		const boundaries: DatedPrompt[] = [];
+		const previous = new Set<string>();
+		let current: DatedPrompt | undefined;
+		for (const { key, index, pageAnchor } of rows.entries(true)) {
+			if (key === gap) break;
+			if (key.startsWith("day:")) previous.add(key);
+			else if (key.startsWith("root:")) {
+				const message = messageVersions.get(key.slice(5))?.message;
+				const timestamp = message?.role === "user" ? messageTime(message.timestamp) : undefined;
+				if (timestamp !== undefined) {
+					const day = dayKey(timestamp);
+					if (current?.day !== day) {
+						if (current) boundaries.push(current);
+						current = { key: `day:${key}`, day, timestamp, index, pageAnchor };
+					} else {
+						current.key = `day:${key}`;
+						current.timestamp = timestamp;
+						current.index = index;
+						current.pageAnchor = pageAnchor;
+					}
+				}
+			}
+			yield;
+		}
+		if (current) boundaries.push(current);
+		for (const { key, day, timestamp, index, pageAnchor } of boundaries) {
+			if (!previous.delete(key)) {
+				joinedDayKeys.delete(key);
+				const { render, options } = dayRow(timestamp, day, index, pageAnchor);
+				rows.set(key, render, options, key.slice(4));
+			}
+			yield;
+		}
+		for (const key of previous) { sink.remove(key); yield; }
+		return { first: boundaries.at(-1), last: boundaries[0] };
 	}
 
 	function addMessage(message: unknown, messageId?: string, live = false, source?: MessageSource): MessageProjection {
@@ -490,7 +677,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		return step.value;
 	}
 
-	function* addMessageSteps(message: unknown, messageId?: string, live = false, source?: MessageSource, index?: number, newerTools?: ReadonlySet<string>): Generator<void, MessageProjection> {
+	function* addMessageSteps(message: unknown, messageId?: string, live = false, source?: MessageSource, index?: number, newerTools?: ReadonlySet<string>, days: DayRange | null = tailDays ?? centerDays): Generator<void, MessageProjection> {
 		let m = rec(message);
 		if (!m) return "ignored";
 		const role = str(m.role);
@@ -552,7 +739,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 					const prompt = authoredPrompt(retained);
 					if (prompt) rememberPrompt(prompt);
 				}
-				addDaySeparator(retained, rowKey, index);
+				if (days) addDaySeparator(retained, rowKey, index, days);
 				sink.set(rowKey, current => current ?? renderIrcMessage(retained) ?? renderUser(retained), options);
 			}
 		} else if (role === "assistant") {
@@ -582,6 +769,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 				return el;
 			}, options);
 			if (role === "compactionSummary" && accounting) viewport.reconcileCompaction(retained.summary, retained.tokensBefore);
+		}
+		if (activeTreeEntry?.entryId) {
+			const row = rows.mounted(rowKey);
+			if (row) markTreeRow(row);
 		}
 		updateEmpty();
 		queueScroll();
@@ -666,8 +857,9 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			if (key && !sink.has(key) && (value.role === "assistant" || value.role === "user" || value.role === "sideQuestion" || ownedTranscriptType(value) || rendersOther(value))) {
 				if (value.role === "user") {
 					const ts = messageTime(value.timestamp);
-					if (ts !== undefined && dayKey(ts) !== searchDay) {
-						searchDay = dayKey(ts);
+					const dayKeyAtMessage = ts === undefined ? undefined : dayKey(ts);
+					if (ts !== undefined && dayKeyAtMessage !== undefined && dayKeyAtMessage !== searchDay) {
+						searchDay = dayKeyAtMessage;
 						const day = `day:${key}`;
 						if (!sink.has(day)) result.push({ key: day, index, text: () => dayLabel(ts) });
 					}
@@ -739,7 +931,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		earlier.sort((left, right) => comparePosition(right, left));
 		for (const entry of earlier) {
 			if (signal.aborted) return;
-			yield { ...entry, earlier: (entry.placement?.transcriptIndex ?? entry.index ?? 0) >= start ? "next-page" : "older-page" };
+			yield { ...entry, unloaded: { direction: "earlier", kind: (entry.placement?.transcriptIndex ?? entry.index ?? 0) >= start ? "target" : "page" } };
 		}
 	}
 
@@ -754,14 +946,14 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 
 	const findBar = new FindBar(transcript, {
 		source: searchSource,
-		async reveal(key, signal) {
+		async reveal(key, signal, direction) {
 			if (signal.aborted) return;
-			if (!sink.has(key)) {
-				if (pageNavigation) await pageNavigation.revealOlder?.(key, signal);
+			if (!sink.has(searchRowKey(key))) {
+				if (pageNavigation) await pageNavigation.revealOlder?.(key, signal, direction);
 				else showEarlier();
 			}
 			if (signal.aborted) return;
-			const row = rows.reveal(key);
+			const row = rows.reveal(searchRowKey(key));
 			if (row) {
 				const { promise, resolve } = Promise.withResolvers<void>();
 				const abort = () => resolve();
@@ -772,11 +964,23 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			}
 			if (!signal.aborted) return row;
 		},
-		showEarlier: () => loadEarlier(false),
+		showEarlier: signal => loadEarlier(false, signal),
 		prepareSearch: (query, row, filter) => prepareEvidenceSearch(row ?? transcript, query, filter),
 		onClose: focusComposer,
 		onNavigate: viewport.noteNavigation,
 	});
+	viewport.onRowMount(row => {
+		markTreeRow(row);
+		if (!findBar.isOpen) return;
+		// A virtualized tool card may mount its shell before the scheduled body.
+		if (row.matches(".tool") || row.querySelector(".tool")) {
+			tools.afterCardRenders(() => findBar.decorateMountedRow(row, { recheck: true }));
+		} else findBar.decorateMountedRow(row);
+	});
+	syncCalendar();
+	window.addEventListener("focus", () => syncCalendar(true));
+	window.addEventListener("pageshow", () => syncCalendar(true));
+	document.addEventListener("visibilitychange", () => { if (!document.hidden) syncCalendar(true); });
 
 	function appendBashResult(command: string, output: string, exitCode?: number, cancelled?: boolean): void {
 		sink.set(`root:bash:${++anonSeq}`, () => bashCard(command, output, exitCode, cancelled), { text: () => `${command}\n${output}` });
@@ -843,7 +1047,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 	}
 
 	/** A bounded page can be sparse in canonical root indices. Order only its actual rows. */
-	function* replayPageRows(messages: unknown[], frames: OmpFrame[], events: readonly OmpFrame[], page: PagePosition, inflight?: InflightMessage | null, newerTools?: ReadonlySet<string>): Generator<void, boolean> {
+	function* replayPageRows(messages: unknown[], frames: OmpFrame[], events: readonly OmpFrame[], page: PagePosition, inflight: InflightMessage | null | undefined, newerTools: ReadonlySet<string> | undefined, days: DayRange | null): Generator<void, boolean> {
 		const pending = new Map<string, PendingRow>();
 		stagedRows = pending;
 		stageAnchor = page.anchor ?? undefined;
@@ -877,7 +1081,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			}
 			for (let i = 0; i < messages.length; i++) {
 				stageIndex = page.messageIndices?.[i] ?? page.offset + i;
-				if ((yield* addMessageSteps(messages[i], undefined, false, undefined, stageIndex, newerTools)) === "restarted") restarted = true;
+				if ((yield* addMessageSteps(messages[i], undefined, false, undefined, stageIndex, newerTools, days)) === "restarted") restarted = true;
 				yield;
 			}
 			stageIndex = page.offset;
@@ -893,7 +1097,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 					const message = runtimePageMessage(event);
 					if (message) {
 						pageRuntimeRows.add(event);
-						yield* addMessageSteps(message, undefined, false, "irc", undefined, newerTools);
+						yield* addMessageSteps(message, undefined, false, "irc", undefined, newerTools, days);
 					}
 				}
 				yield;
@@ -902,7 +1106,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			stagePlacement = undefined;
 			if (inflight) {
 				stageIndex = messages.length ? (page.messageIndices?.at(-1) ?? page.offset + messages.length - 1) + 1 : page.offset;
-				if ((yield* addMessageSteps(inflight.message, inflight.messageId, true)) === "restarted") restarted = true;
+				if ((yield* addMessageSteps(inflight.message, inflight.messageId, true, undefined, undefined, undefined, days)) === "restarted") restarted = true;
 			}
 		} finally {
 			stagedRows = undefined;
@@ -919,9 +1123,17 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		return restarted;
 	}
 
-	function* prependPage(page: ChatTranscriptPage, before?: string): Generator<void, void> {
+	function* prependPage(page: ChatTranscriptPage, before: string | undefined, insertion: PageInsertion): Generator<void, boolean> {
 		const newerTools = new Set<string>();
-		for (const message of page.messages) {
+		const seam = insertion === "older" ? retainedHeadKeys : undefined;
+		let overlap = false;
+		for (let i = 0; i < page.messages.length; i++) {
+			const message = page.messages[i];
+			if (seam && !overlap) {
+				const value = rec(message);
+				const key = value && messageRowKey(value, page.messageIndices?.[i] ?? page.offset + i);
+				overlap = !!key && seam.has(key) && rows.has(key);
+			}
 			forEachRootTool(message, id => { if (tools.hasCard(id)) newerTools.add(id); });
 			yield;
 		}
@@ -932,14 +1144,31 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			if (id && tools.hasCard(id)) newerTools.add(id);
 			yield;
 		}
+		const days: DayRange = {};
 		const finish = beginPrepend(before);
 		try {
 			yield* prepareInlineTools(page.runtimeEvents, newerTools);
-			yield* replayPageRows(page.messages, page.subagents, page.runtimeEvents, page, undefined, newerTools);
-		} finally { finish(); }
+			yield* replayPageRows(page.messages, page.subagents, page.runtimeEvents, page, undefined, newerTools, days);
+			if (insertion === "older") updateEarlierStatus("");
+		} finally {
+			switch (insertion) {
+				case "start": headDays = days; break;
+				case "startNewer": headDays = headDays ? joinDays(headDays, days) : days; break;
+				case "older": centerDays = joinDays(days, centerDays); break;
+				case "newer": centerDays = joinDays(centerDays, days); break;
+				case "tail":
+				case "tailOlder": tailDays = tailDays ? joinDays(days, tailDays) : days; break;
+			}
+			finish();
+		}
+		if (overlap) {
+			joinDayRanges("head");
+			retainedHeadKeys = undefined;
+		}
+		return overlap;
 	}
 
-	function* refreshMessages(messages: unknown[], frames: OmpFrame[], inflight: InflightMessage | null, events: readonly OmpFrame[], page?: PagePosition): Generator<void, boolean> {
+	function* refreshMessages(messages: unknown[], frames: OmpFrame[], inflight: InflightMessage | null, events: readonly OmpFrame[], page?: PagePosition, tailAfter?: string): Generator<void, boolean> {
 		const visible = page ? 0 : hiddenMessages.length;
 		yield* setHiddenMessages(messages.slice(0, visible));
 		yield* prepareInlineTools(events);
@@ -1001,7 +1230,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		}
 		const anchors: ReplayAnchor[] = [];
 		for (const { key, placement, index: retainedIndex, atBoundaryStart, pageAnchor, promoted } of rows.entries()) {
-			const index = placement ? placements.get(placement.receipt) ?? placement.transcriptIndex : canonical.get(key) ?? retainedIndex;
+			const index = placement ? placements.get(placement.receipt) ?? placement.transcriptIndex : canonical.get(key.startsWith("day:") ? key.slice(4) : key) ?? retainedIndex;
 			if (!promoted && index !== undefined) anchors.push({ key, index: Math.max(visible, index), receipt: receiptOrder(placement, atBoundaryStart),
 				boundaryAnchor: atBoundaryStart ? headerAnchors?.get(key) ?? pageAnchor : undefined });
 			yield;
@@ -1009,7 +1238,11 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		anchors.sort((left, right) => left.index - right.index || left.receipt - right.receipt || compareBoundaryAnchors(left.boundaryAnchor, right.boundaryAnchor));
 		replayAnchors = { offset: visible, rows: anchors };
 		try {
-			if (page) restarted = yield* replayPageRows(messages, frames, events, page, inflight);
+			if (page) {
+				const gap = tailAfter && rows.has(tailAfter) ? tailAfter : undefined;
+				restarted = yield* replayPageRows(messages, frames, events, page, inflight, undefined, gap ? null : centerDays);
+				if (gap) tailDays = yield* reconcileTailDays(gap);
+			}
 			else yield* replayInlineSubagentSteps(messages.slice(visible), frames, visible, function* (message, index) {
 				if ((yield* addMessageSteps(message, undefined, false, undefined, index)) === "restarted") restarted = true;
 			}, replaySubagentSnapshot, inflightReplay(inflight, () => { restarted = true; }), inlineToolRows());
@@ -1072,6 +1305,8 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 	function reset(): void {
 		clearLiveFormQuestions();
 		pageNavigation = undefined;
+		earlierStatus.textContent = "";
+		setActiveTreeEntry(undefined, false);
 		viewport.resetRows();
 		tools.clear();
 		finishToolReplay();
@@ -1087,8 +1322,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		messageVersions.clear();
 		messageAliases.clear();
 		sideQuestions.clear();
-		lastDay = "";
-		firstDay = undefined;
+		centerDays = {};
+		headDays = tailDays = undefined;
+		retainedHeadKeys = undefined;
+		joinedDayKeys.clear();
 		anonSeq = 0;
 	}
 	function replaceLiveFormQuestions(requests: readonly UiRequest[]): void {
@@ -1139,5 +1376,6 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		isPageRuntimeRow: (event: OmpFrame) => pageRuntimeRows.has(event) || event.type === "auto_retry_start" && !!str(event.pilotRetryMessageId),
 		replayBeforeLiveToolFrame, replayForVisibleMessage, finishToolReplay,
 		showAllEarlier: () => showEarlier(true),
-		loadMessages, refreshMessages, prependPage, searchPage, setPageNavigation, setEarlierDisabled, removeMessage, finalizeMessage, refreshSnapshotRows, reset };
+		loadMessages, refreshMessages, prependPage, joinDayRanges, retainHeadPageSeam, searchPage, hasSearchRow: (key: string) => sink.has(searchRowKey(key)),
+		setPageNavigation, setEarlierDisabled, setActiveTreeEntry, removeMessage, finalizeMessage, refreshSnapshotRows, reset };
 }

@@ -172,9 +172,12 @@ without changing it.
 - `/new` starts a fresh conversation in the same session; **New Session** starts
   a separate background session. `/resume` switches a running session to an
   earlier transcript for its folder; **Resume Session** restarts a stopped host.
-- `/tree` navigates within a transcript. `/branch` branches from an earlier user
-  message into a new transcript and puts the selected prompt back in the composer.
-  `/fork` continues in a new copy. None of these reverses external side effects.
+- `/tree` selects the point in the conversation that OMP uses for the next turn.
+  After navigation, the chat marks that point. Later turns remain available to
+  read; their presence does not mean they are part of the selected context.
+  `/branch` starts a new transcript from an earlier user message and puts the
+  selected prompt back in the composer. `/fork` continues in a new copy. None
+  of these commands reverses external side effects.
   For file checkpoints and recorded reviews, see [Tasks and reviews](tasks-and-reviews.md).
 - `/goal` manages a goal, `/btw` asks a side question without interrupting the
   current turn, and `/agents` opens subagent controls. Use `/p:<name>` for
@@ -345,11 +348,16 @@ pages in both directions. It keeps a rolling set of pages ready as you scroll,
 without moving your reading position. Only the visible rows and some nearby
 rows are rendered, even in very long chats. Where there is still a gap, use
 **Show earlier messages**, **Show later page** or **Show more history** to load
-a page on demand.
+a page on demand. If the transcript for a stopped chat cannot be read, OMP
+Pilot labels the cached messages as an excerpt. There is no earlier page to
+load from that excerpt.
 
 **Find in conversation**, under **Session actions**, checks retained evidence
 beyond the loaded pages, including history on either side of your reading
-position. Use **OMP Pilot: Search Session History…** to search across sessions.
+position. It searches the text you read, including a phrase split by bold or
+italic text, rather than Markdown punctuation or a link’s hidden destination.
+Selecting a match in a long inline diff reveals the matching line. Use
+**OMP Pilot: Search Session History…** to search across sessions.
 For provider thinking summaries, Find matches the provider’s text, not the
 **Thinking ·** label or details such as duration. Task labels remain searchable.
 

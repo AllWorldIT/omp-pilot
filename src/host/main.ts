@@ -52,7 +52,7 @@ import { privateSocketDir, randomPipeName } from "../shared/server-protocol";
 import { spawnTarget } from "../shared/win-spawn";
 import { MAX_RPC_FRAME_BYTES, RpcFrameDecoder } from "../shared/rpc-frame";
 import { canonicalWorktreePath, takeWorktreeLaunchTicket, withWorktreeLaunch } from "../shared/worktree-lock";
-import { mergeBtwHistory, mergeRetainedHistory, rebasePilotPlacement, retainHostRow, retainIrcHistoryMessage, RuntimeEventStore, unsupportedHostResponse } from "../shared/host-events";
+import { markTreeLeaf, mergeBtwHistory, mergeRetainedHistory, rebasePilotPlacement, recordedTreeLeaf, retainHostRow, retainIrcHistoryMessage, revalidateTreeLeafAfterAppend, RuntimeEventStore, unsupportedHostResponse } from "../shared/host-events";
 import { ircEventMessage } from "../shared/irc";
 import { isAssistantStreamRestart, toolPreviewStream } from "../shared/assistant-stream";
 import { assistantBlockHasOutput, effectiveTool, rebasePlacement, type SubagentPlacement, SubagentTranscriptStore } from "../shared/subagent-transcript";
@@ -333,6 +333,7 @@ let settledChildStreamEntries = 0;
 let runtimeEvents = new RuntimeEventStore();
 const completedMessages = new Set<string>();
 let retryAssistantIndex: number | undefined;
+let activeTreeMessageId: string | undefined;
 const indexRoot = (index: number, value: unknown) => transcriptPages.updateRoot(index, value);
 const indexRuntime = (frame: OmpFrame, before?: OmpFrame) => transcriptPages.updateRuntime(frame, messages.length, ++subagentReceipt, before);
 let transcriptOutput = new TranscriptOutput(messageNamespace);
@@ -395,11 +396,14 @@ function stampRootTool(frame: OmpFrame): OmpFrame {
 /** History merges are the only time the retained root boundary coordinates change. */
 function mergeHostHistory(history: unknown[]): boolean {
 	const previousLength = messages.length;
+	const previousTreeMessageId = meta.activeTreeEntry?.messageId;
 	const historyStarted = startScaleTiming();
 	let rebaseRoot: ((index: number) => number) | undefined;
 	try {
 		const merged = mergeRetainedHistory(history, messages, indexRootToolOwners);
 		messages = merged.messages;
+		placeActiveTreeMarker();
+		if (initialized && previousTreeMessageId !== meta.activeTreeEntry?.messageId) publishMeta();
 		transcriptPages.rebuildRoot(messages);
 		rebaseRoot = merged.rebase;
 	} finally {
@@ -554,6 +558,31 @@ let userTitle = !!args.title || !!(previous?.ompSessionId && typeof userTitles[p
 let runtimeTitle = false;
 /** Events after a session command's response belong to the new conversation, even before get_state resolves its ID. */
 let transitionFrames: OmpFrame[] | undefined;
+function clearActiveTreeEntry(): boolean {
+	activeTreeMessageId = undefined;
+	if (!meta.activeTreeEntry) return false;
+	delete meta.activeTreeEntry;
+	return true;
+}
+
+function placeActiveTreeMarker(): number | undefined {
+	const activeTreeEntry = meta.activeTreeEntry;
+	if (!activeTreeEntry || activeTreeEntry.entryId === null || !activeTreeMessageId) return;
+	const placement = markTreeLeaf(messages, activeTreeEntry, activeTreeMessageId);
+	meta.activeTreeEntry = placement.activeTreeEntry;
+	return placement.index;
+}
+async function verifyActiveTreeEntry(current: () => boolean, expected?: string | null): Promise<void> {
+	const response = await request({ type: "get_entries" });
+	if (!current() || finished || stopping || !response.success) return;
+	const leaf = recordedTreeLeaf(response.data);
+	if (!leaf || (expected !== undefined && leaf.entryId !== expected)) return;
+	meta.activeTreeEntry = { entryId: leaf.entryId };
+	activeTreeMessageId = leaf.messageId;
+	const index = placeActiveTreeMarker();
+	if (index !== undefined) indexRoot(index, messages[index]);
+	if (initialized) publishMeta();
+}
 
 /** A history refresh is not a conversation replacement, including failed session commands. */
 function bindConversation(id: unknown, nextState: typeof state = null): void {
@@ -561,6 +590,7 @@ function bindConversation(id: unknown, nextState: typeof state = null): void {
 	if (id === conversationId) return;
 	childSnapshots.clear();
 	const phaseChanged = conversationId !== undefined && setAwaitingAsyncWork(false);
+	const treeChanged = clearActiveTreeEntry();
 	if (conversationId !== undefined && args.reviewRestore && reviewSupported) recordedReview.invalidate(true);
 	bindingGeneration++;
 	resetScaleWork();
@@ -618,7 +648,7 @@ function bindConversation(id: unknown, nextState: typeof state = null): void {
 		meta.title = args.title;
 		if (userTitles[id] !== args.title) persistUserTitle(args.title);
 	}
-	if (phaseChanged) publishMeta();
+	if (phaseChanged || treeChanged) publishMeta();
 	if (initialized) publishHistoryReset("binding", nextState);
 }
 
@@ -684,6 +714,7 @@ function scheduleCost(): void {
 /** omp now writes `file` (new/switched/forked session, or a sibling file): the previous one still counts for the cost. */
 function setSessionFile(file: string | undefined): void {
 	if (!file || file === meta.ompSessionFile) return;
+	if (clearActiveTreeEntry() && initialized) publishMeta();
 	if (meta.ompSessionFile) meta.ompSessionFiles = [...new Set([...(meta.ompSessionFiles ?? []), meta.ompSessionFile])].filter(f => f !== file);
 	meta.ompSessionFile = file;
 }
@@ -1501,7 +1532,7 @@ function restoreSubagentHistory(): Promise<void> | undefined {
 	return restoringSubagents.promise;
 }
 
-async function resync(): Promise<void> {
+async function resync(confirmTreeSelection = false): Promise<void> {
 	const generation = ++historyGeneration;
 	try {
 		if (initialized && meta.permissionState?.status === "initializing") {
@@ -1513,6 +1544,12 @@ async function resync(): Promise<void> {
 			bindConversation(next.sessionId, state);
 			setSessionFile(str(next.sessionFile));
 			meta.ompSessionId = next.sessionId;
+			if (confirmTreeSelection) {
+				const binding = bindingGeneration;
+				const current = () => generation === historyGeneration && binding === bindingGeneration;
+				await verifyActiveTreeEntry(current);
+				if (!current() || finished || stopping) return;
+			}
 			const frames = transitionFrames;
 			transitionFrames = undefined;
 			if (frames) {
@@ -1580,6 +1617,11 @@ async function onReady(): Promise<void> {
 	}
 	const generation = bindingGeneration;
 	const history = historyGeneration;
+	// A detached panel can reopen on the same host without a query. A restarted OMP may
+	// reconstruct a different leaf from disk, so verify before carrying the selection over.
+	if (previous?.activeTreeEntry && previous.ompSessionId === state.sessionId && previous.ompSessionFile === state.sessionFile) {
+		await verifyActiveTreeEntry(() => generation === bindingGeneration && history === historyGeneration, previous.activeTreeEntry.entryId);
+	}
 	const historyStarted = performance.now();
 	await loadMessages(values => { if (generation === bindingGeneration && history === historyGeneration) mergeHostHistory(values); }, true);
 	const historyElapsed = performance.now() - historyStarted;
@@ -1973,7 +2015,11 @@ function applyFrame(frame: OmpFrame): void {
 					transitionFrames ??= [];
 					// A rejected/cancelled transition also invalidated the old ack before dispatch.
 					// Rebind to get_state's actual session; the gate still rejects busy Plan acks.
-					void resync().then(() => refreshState());
+					const tree = frame.command === "navigate_tree" && frame.success === true;
+					const navigation = tree ? rec(frame.data) : undefined;
+					const changed = tree && navigation?.cancelled !== true && navigation?.aborted !== true;
+					if (changed && clearActiveTreeEntry()) publishMeta();
+					void resync(changed && navigation?.cancelled === false).then(() => refreshState());
 				}
 				else if (frame.success && !frame.command.startsWith("get_")) refreshState();
 			}
@@ -2048,13 +2094,21 @@ function applyFrame(frame: OmpFrame): void {
 				const pilotPlacement = known ?? (retainedId && message.role === "assistant" && message.display !== false ? { transcriptIndex: messages.length, receipt: ++subagentReceipt } : undefined);
 				frame = { ...frame, message: { ...message, ...(retainedId ? { messageId: retainedId } : {}), ...(pilotPlacement ? { pilotPlacement } : {}), ...(stream && message.role === "assistant" ? { pilotStreamAttempt: stream.attempt, ...(stream.abandoned ? { pilotAbandonedToolPreviews: stream.abandoned } : {}) } : {}) } };
 			}
+			const msg = rec(frame.message);
 			const index = retainIrcHistoryMessage(messages, frame.message);
-			if (index === undefined) appendRoot(frame.message);
-			else indexRoot(index, messages[index]);
+			if (index === undefined) {
+				appendRoot(frame.message);
+				const placement = revalidateTreeLeafAfterAppend(messages, meta.activeTreeEntry, activeTreeMessageId, msg);
+				if (placement) {
+					const previousMessageId = meta.activeTreeEntry?.messageId;
+					meta.activeTreeEntry = placement.activeTreeEntry;
+					if (placement.index !== undefined) indexRoot(placement.index, messages[placement.index]);
+					if (initialized && previousMessageId !== meta.activeTreeEntry?.messageId) publishMeta();
+				}
+			} else indexRoot(index, messages[index]);
 			retryAssistantIndex = failedAssistant ? index ?? messages.length - 1 : undefined;
 			if (id) completedMessages.add(id);
 			if (!inflight || id === undefined || inflight.messageId === id) inflight = null;
-			const msg = rec(frame.message);
 			if (msg?.role === "custom" && msg.customType === "async-result") {
 				const jobs = rec(msg.details)?.jobs;
 				if (Array.isArray(jobs) && jobs.some(value => {

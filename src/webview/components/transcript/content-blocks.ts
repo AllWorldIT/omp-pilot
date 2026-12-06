@@ -1,16 +1,17 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
-import { Marked, type Tokens } from "marked";
+import { Marked, type MarkedExtension, type Tokens } from "marked";
 import { supportedLinkKind } from "../../../shared/link-kind";
 import { OrderedDiagnostics, sameReceived as sameValue, type DiagnosticHistory } from "../../../shared/tool-result";
 import { projectServerTool, readableFields } from "../../../shared/transcript-presentation";
 import { hasAnsi, renderAnsi } from "../../ansi";
 import { cardIcon, copyButton, escapeHtml, h, icon, rec, str } from "../../dom";
 import { highlight, languageFor } from "../../highlight";
-import { linkify, matchUncCitation, wrapTextLinks } from "../../links";
+import { linkify, matchUncCitation } from "../../links";
 import { showImagePreview, zoomImage } from "../image-preview";
-import { receivedDataText, updateOwnedText } from "./received-text";
+import { findTextRuns } from "./find-text";
+import { receivedDataText, retainedThinkingSummaryLines, updateOwnedText } from "./received-text";
 import { renderThinkingSummary } from "./thinking-summary";
 
 function remoteImageConsent(src: string, alt: string, label?: HTMLElement): HTMLButtonElement {
@@ -24,8 +25,15 @@ function remoteImageConsent(src: string, alt: string, label?: HTMLElement): HTML
 	return load;
 }
 
-const md = new Marked({ gfm: true, breaks: false });
-md.use({
+function markdownCode(token: Tokens.Code, color: boolean): string {
+	const lang = (token.lang ?? "").split(/\s/)[0];
+	const highlighted = color ? highlight(token.text, lang ? languageFor(lang) : undefined) : undefined;
+	return `<div class="codeblock" data-lang="${escapeHtml(lang)}"><div class="code-head"><span>${escapeHtml(lang || "text")}</span><span class="code-actions"></span></div><pre><code class="hljs">${highlighted ?? escapeHtml(token.text)}</code></pre></div>`;
+}
+
+const markdownPresentation: MarkedExtension = {
+	gfm: true,
+	breaks: false,
 	extensions: [{
 		name: "uncCitation",
 		level: "inline",
@@ -63,31 +71,41 @@ md.use({
 			return `<a class="ext-link" role="link" tabindex="0" data-url="${escapeHtml(href)}">${escapeHtml(token.text || href)}</a>`;
 		},
 		code(token: Tokens.Code) {
-			const lang = (token.lang ?? "").split(/\s/)[0];
-			const html = highlight(token.text, lang ? languageFor(lang) : undefined) ?? escapeHtml(token.text);
-			return `<div class="codeblock" data-lang="${escapeHtml(lang)}"><div class="code-head"><span>${escapeHtml(lang || "text")}</span><span class="code-actions"></span></div><pre><code class="hljs">${html}</code></pre></div>`;
+			return markdownCode(token, true);
 		},
 	},
-});
+};
 
-function setMarkdown(el: HTMLElement, text: string): void {
+const md = new Marked(markdownPresentation);
+const searchMarkdown = new Marked(markdownPresentation, { renderer: { code: token => markdownCode(token, false) } });
+
+function setMarkdown(el: HTMLElement, text: string, parser = md): void {
 	try {
-		el.innerHTML = md.parse(text, { async: false });
+		el.innerHTML = parser.parse(text, { async: false });
 	} catch {
 		el.replaceChildren(h("pre", {}, text));
 	}
 }
 
+/** Keep the independent image control before its surrounding link in both text and DOM order. */
+function moveLinkedImage(root: HTMLElement, source: HTMLElement): HTMLAnchorElement | null {
+	const link = source.closest<HTMLAnchorElement>("a.ext-link");
+	if (!link || !root.contains(link)) return null;
+	link.before(source);
+	return link;
+}
+
 let searchDocument: Document | undefined;
 
-/** Project the text nodes Find can highlight, without mounting controls or resolving paths. */
+/** Use the rendered text boundaries without mounting controls, highlighting code or resolving links. */
 export function markdownSearchText(text: string): string {
+	if (!text) return "";
 	const root = (searchDocument ??= document.implementation.createHTMLDocument()).createElement("div");
-	setMarkdown(root, text);
-	wrapTextLinks(root);
-	const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+	setMarkdown(root, text, searchMarkdown);
+	for (const source of root.querySelectorAll<HTMLElement>(".md-image-source")) moveLinkedImage(root, source);
 	const parts: string[] = [];
-	for (let node = walker.nextNode(); node; node = walker.nextNode()) parts.push((node as Text).data);
+	// Marked emits separator newlines outside its blocks; they aren't separate searchable runs.
+	for (const { text: run } of findTextRuns(root)) if (/[^\r\n]/.test(run)) parts.push(run);
 	return parts.join("\n");
 }
 
@@ -103,17 +121,13 @@ export function renderMarkdownInto(el: HTMLElement, text: string): void {
 	for (const source of el.querySelectorAll<HTMLElement>(".md-image-source")) {
 		const src = source.dataset.src!;
 		const alt = source.dataset.alt ?? "";
+		const link = moveLinkedImage(el, source);
 		const control = source.hasAttribute("data-remote") ? remoteImageConsent(src, alt, source) : zoomImage(src, alt, "md-img");
-		const link = source.closest("a.ext-link");
-		if (link && el.contains(link)) {
-			// Preserve linked-image navigation without nesting two interactive controls.
-			link.before(control);
-			source.remove();
-			if (!link.textContent?.trim() && !link.querySelector(".md-image-source")) {
-				link.setAttribute("aria-label", alt.trim() ? `Open link for ${alt}` : "Open image link");
-				link.append(icon("link"));
-			}
-		} else source.replaceWith(control);
+		source.replaceWith(control);
+		if (link && !link.textContent?.trim() && !link.querySelector(".md-image-source")) {
+			link.setAttribute("aria-label", alt.trim() ? `Open link for ${alt}` : "Open image link");
+			link.append(icon("link"));
+		}
 	}
 	for (const [index, block] of el.querySelectorAll<HTMLElement>(".codeblock").entries()) {
 		const code = block.querySelector("code");
@@ -259,6 +273,24 @@ export function updateBlockEvidence(host: HTMLElement, block: Record<string, unk
 }
 type ContentMode = "text" | "markdown" | "task-history" | "sent";
 
+/** Project only the useful text displayed by renderContentInto, not its raw evidence. */
+export function appendContentSearchText(parts: string[], content: unknown, mode: ContentMode = "text"): void {
+	const project = mode === "markdown" ? markdownSearchText : undefined;
+	if (typeof content === "string") {
+		parts.push(project ? project(content) : content);
+		return;
+	}
+	for (const raw of Array.isArray(content) ? content : [content]) {
+		const block = rec(raw);
+		if (block?.type === "text") {
+			const text = str(block.text);
+			parts.push(project ? project(text) : text);
+		} else if (mode === "task-history" && block?.type === "thinking" && block.summary === true) {
+			parts.push(...retainedThinkingSummaryLines(str(block.thinking)));
+		}
+	}
+}
+
 const contentValues = new WeakMap<HTMLElement, { raw: unknown; mode: ContentMode; error: boolean }>();
 
 /** Received blocks are data, never executable renderer code. Remote media requires consent. */
@@ -344,13 +376,15 @@ export function renderContentInto(host: HTMLElement, content: unknown, mode: Con
 	while (host.children.length > blocks.length) host.lastElementChild?.remove();
 }
 
+function prepareMatchingEvidence(details: HTMLDetailsElement, query: string, filter?: (details: HTMLDetailsElement) => boolean): void {
+	if (filter?.(details) === false || details.closest(".hidden, [hidden]")) return;
+	const evidence = evidenceValues.get(details);
+	if (evidence && evidenceMatches(evidence.value, query)) evidence.render();
+}
+
 export function prepareEvidenceSearch(transcript: HTMLElement, query: string, filter?: (details: HTMLDetailsElement) => boolean): void {
-	for (const details of transcript.querySelectorAll<HTMLDetailsElement>("details")) {
-		if (filter?.(details) === false || details.closest(".hidden, [hidden]")) continue;
-		const evidence = evidenceValues.get(details);
-		if (!evidence) continue;
-		if (evidenceMatches(evidence.value, query)) evidence.render();
-	}
+	if (transcript instanceof HTMLDetailsElement) prepareMatchingEvidence(transcript, query, filter);
+	for (const details of transcript.querySelectorAll<HTMLDetailsElement>("details")) prepareMatchingEvidence(details, query, filter);
 }
 
 export function bindImageInteractions(): void {

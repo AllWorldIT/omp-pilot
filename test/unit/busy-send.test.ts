@@ -214,28 +214,85 @@ test("the stopped panel serves explicit oldest history in the webview generation
 	assert.deepEqual(reply.page.messages, messages.slice(0, TRANSCRIPT_PAGE_SIZE));
 });
 
-test("a cached stopped page does not advertise explicit oldest without a recording", { timeout: 3000 }, async () => {
+test("a cached stopped page is excerpt-only and clears stale reader cursors", { timeout: 3000 }, async () => {
 	const h = await harness();
 	const stopped: SessionMeta = { ...h.meta, status: "stopped", ompSessionFile: undefined };
 	const host = new TranscriptPageIndex("host");
 	host.rebuildRoot(Array.from({ length: TRANSCRIPT_PAGE_SIZE + 1 }, (_, i) => `root ${i}`));
 	const cached = host.page(0, null);
-	const init = Promise.withResolvers<ChatTranscriptPage | undefined>();
+	const init = Promise.withResolvers<{ page?: ChatTranscriptPage; excerpt?: true }>();
 	Object.assign(h.panel, {
 		webviewReady: true,
 		connection: { mirror: { current: { transcriptPage: cached } } },
 		sessions: { get: () => stopped, queue: () => null, changes: () => [] },
-		sendInit(...args: unknown[]) { init.resolve(args.at(-1) as ChatTranscriptPage | undefined); },
+		sendInit(...args: unknown[]) { init.resolve({ page: args.at(-2) as ChatTranscriptPage | undefined, excerpt: args.at(-1) as true | undefined }); },
 		post(message: ToWebview) { if (message.type === "error") init.reject(new Error(message.message)); },
 	});
 	const restore: unknown = Reflect.get(h.panel, "restoreStopped");
 	assert.ok(typeof restore === "function");
 	Reflect.apply(restore, h.panel, [stopped]);
 
-	const page = await init.promise;
-	assert.ok(page);
-	assert.deepEqual(page.messages, cached.messages);
-	assert.equal(page.supportsOldest, undefined);
+	const result = await init.promise;
+	assert.ok(result.page);
+	assert.deepEqual(result.page.messages, cached.messages);
+	assert.equal(result.excerpt, true);
+	assert.equal(result.page.before, null);
+	assert.equal(result.page.after, null);
+	assert.equal(result.page.anchor, null);
+	assert.equal(result.page.supportsOldest, undefined);
+});
+
+test("a stopped JSONL transcript restores visible summaries and skill prompts in journal order", { timeout: 3000 }, async t => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-pilot-stopped-transcript-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "native.jsonl");
+	const timestamp = "2026-01-02T03:04:05.000Z";
+	const entries = [
+		{ type: "session", id: "native", cwd: dir, timestamp },
+		{ type: "message", id: "tree-user", parentId: null, timestamp, message: { role: "user", timestamp: Date.parse(timestamp), content: "Old request" } },
+		{ type: "compaction", id: "compact", parentId: "tree-user", timestamp, summary: "Saved compaction summary", tokensBefore: 12 },
+		{ type: "branch_summary", id: "branch", parentId: "compact", fromId: "tree-user", timestamp, summary: "Saved branch summary" },
+		{ type: "custom_message", id: "hidden", parentId: "branch", timestamp, customType: "private-note", content: "Hidden custom message", display: false },
+		{ type: "custom_message", id: "skill", parentId: "branch", timestamp, customType: "skill-prompt", content: "Visible skill prompt", display: true },
+		...Array.from({ length: TRANSCRIPT_PAGE_SIZE }, (_, index) => ({
+			type: "message", id: `tail-${index}`, parentId: "branch", timestamp,
+			message: { role: "user", timestamp: Date.parse(timestamp) + index + 1, content: `Tail message ${index}` },
+		})),
+	];
+	fs.writeFileSync(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const h = await harness();
+	const stopped: SessionMeta = { ...h.meta, status: "stopped", ompSessionFile: file, ompSessionId: "native" };
+	const initialized = Promise.withResolvers<{ page?: ChatTranscriptPage; excerpt?: true }>();
+	const bindTranscript: unknown = Reflect.get(h.panel, "bindTranscript");
+	assert.ok(typeof bindTranscript === "function");
+	Object.assign(h.panel, {
+		webviewReady: true, transcriptGeneration: 0,
+		connection: { mirror: { current: undefined } },
+		sessions: { get: () => stopped, queue: () => null, changes: () => [] },
+		sendInit(...args: unknown[]) {
+			const page = Reflect.apply(bindTranscript, h.panel, [args.at(-2), false, stopped.ompSessionId]) as ChatTranscriptPage | undefined;
+			initialized.resolve({ page, excerpt: args.at(-1) as true | undefined });
+		},
+		post(message: ToWebview) {
+			h.posts.push(message);
+			if (message.type === "error") initialized.reject(new Error(message.message));
+		},
+	});
+	const restore: unknown = Reflect.get(h.panel, "restoreStopped");
+	assert.ok(typeof restore === "function");
+	Reflect.apply(restore, h.panel, [stopped]);
+	const initial = await initialized.promise;
+	assert.ok(initial.page);
+	assert.equal(initial.excerpt, undefined);
+	assert.ok(initial.page.before);
+	await h.send({ type: "requestTranscriptPage", generation: initial.page.generation, requestId: 71, before: initial.page.before });
+	const reply = h.posts.at(-1);
+	assert.ok(reply?.type === "transcriptPage" && reply.page);
+	assert.deepEqual(reply.page.messages.map(message => (message as Record<string, unknown>).role), ["user", "compactionSummary", "branchSummary", "custom"]);
+	assert.deepEqual(reply.page.messages.slice(1).map(message => (message as Record<string, unknown>).pilotTreeEntryId), ["compact", "branch", "skill"]);
+	assert.equal(JSON.stringify(reply.page.messages).includes("Hidden custom message"), false);
+	assert.equal(reply.page.messages.filter(message => (message as Record<string, unknown>).summary === "Saved compaction summary").length, 1);
+	assert.equal(reply.page.messages.filter(message => (message as Record<string, unknown>).summary === "Saved branch summary").length, 1);
 });
 
 test("panel discovers only the default role suffix when task and slow share its model", async () => {

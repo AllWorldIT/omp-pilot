@@ -6,7 +6,7 @@ import { finishScaleTiming, getScaleWork, startScaleTiming } from "../../../shar
 import { editPreviewBatch, effectiveTool, mergeEditPreview, type EffectiveTool, type SubagentPlacement } from "../../../shared/subagent-transcript";
 import { mergeToolResult, sameReceived as sameValue, type DiagnosticHistory } from "../../../shared/tool-result";
 import { equivalentEvalOutput, outputAvailability, projectEvalOutput, projectWaitOutput, waitPollIdentity, type OutputAvailability, type WaitOutputPart } from "../../../shared/transcript-presentation";
-import { renderFileDiff } from "./diffview";
+import { diffSearchText, renderFileDiff } from "./diffview";
 import { numberedEditDiff, proposedFiles, rawEditDiff, renderProposedFiles } from "./edit-preview";
 import { cardIcon, copyButton, h, icon, post, rec, setCardIconState, str, type CardIconTone } from "../../dom";
 import { languageFor } from "../../highlight";
@@ -21,7 +21,7 @@ import type { FileChange, OmpFrame, RunningTool } from "../../../shared/protocol
 import type { SubagentIngestion } from "../../subagent-ingestion";
 import { retainedPlacement } from "../../subagent-placement";
 import { contentText, receivedDataText, setStatusPill, updateOwnedText } from "./received-text";
-import { renderMarkdownInto, updateEvidence, updatePriorDiagnostics, renderContentInto, outputBlock } from "./content-blocks";
+import { appendContentSearchText, markdownSearchText, renderMarkdownInto, updateEvidence, updatePriorDiagnostics, renderContentInto, outputBlock } from "./content-blocks";
 import type { TranscriptRowSink } from "./transcript-rows";
 
 const TOOL_ICONS: Readonly<Record<string, string>> = {
@@ -56,13 +56,10 @@ function genericPreviewContent(preview: unknown): unknown {
 	return rec(preview)?.content ?? [{ type: "text", text: receivedDataText(preview) }];
 }
 
-function appendContentSearchText(text: string[], content: unknown): void {
-	if (typeof content === "string") { text.push(content); return; }
-	if (!Array.isArray(content)) return;
-	for (const raw of content) {
-		const block = rec(raw);
-		if (block?.type === "text") text.push(str(block.text));
-	}
+function appendDiffSearchText(parts: string[], diff: FileDiff | undefined, patch: string | undefined): void {
+	const numbered = diff ?? (patch ? numberedEditDiff(patch) : undefined);
+	if (numbered) parts.push(diffSearchText(numbered));
+	else if (patch) parts.push(patch);
 }
 
 function resultDiagnostics(details: Record<string, unknown> | undefined): string[] {
@@ -729,13 +726,18 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		return name === "read" ? read : tools?.[name];
 	}
 
-	function projectCard(original: ToolCard): ToolCard {
+	function projectCard(original: ToolCard): ToolCard & { resultContentMode: "markdown" | "text" } {
 		const result = original.result ?? original.partial;
 		const write = projectedWrite(original);
 		const name = effectiveCardName(original, write);
 		const dispatch = original.normalized ? original.dispatch : write?.dispatch;
 		const deviceDispatch = !!dispatch || original.normalized && original.transportName !== original.name || /^xd:\/\//.test(str(rec(original.transportArgs)?.path ?? original.args.path));
-		return { ...original, name, dispatch, deviceDispatch, args: rec(write ? write.args : original.args) ?? original.args, result: result ? { ...result, details: rec(write ? write.details : result.details) } : undefined };
+		return {
+			...original, name, dispatch, deviceDispatch,
+			args: rec(write ? write.args : original.args) ?? original.args,
+			result: result ? { ...result, details: rec(write ? write.details : result.details) } : undefined,
+			resultContentMode: name === "task" ? "markdown" : "text",
+		};
 	}
 
 	function projectDirectPayload(card: ToolCard, target: DirectWriteTarget | undefined, terminal: boolean) {
@@ -838,7 +840,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		let inputs = card.body.querySelector<HTMLDetailsElement>(":scope > .tool-input");
 		if (!inputs) {
 			inputs = h("details", { class: "tool-input" }, h("summary"), h("pre", { class: "args" }));
-			card.body.append(h("div", { class: "tool-diffs" }), h("details", { class: "tool-preview" }, h("summary", {}, "Preview (not committed)"), h("div", { class: "preview-content" })), h("div", { class: "tool-output" }), inputs, h("details", { class: "tool-structured" }, h("summary", {}, "Raw result evidence"), h("pre", { class: "out" })));
+			card.body.append(h("div", { class: "tool-diffs" }), h("details", { class: "tool-preview hidden" }, h("summary", {}, "Preview (not committed)"), h("div", { class: "preview-content" })), h("div", { class: "tool-output" }), inputs, h("details", { class: "tool-structured" }, h("summary", {}, "Raw result evidence"), h("pre", { class: "out" })));
 		}
 		const argsLabel = card.name === "task" ? "Complete task arguments" : "Complete arguments";
 		const argsSummary = inputs.querySelector("summary")!;
@@ -902,7 +904,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			: card.name === "wait" ? withoutEmptyWaitText(content) : content;
 		const contentProjected = displayedContent !== content;
 		output.classList.toggle("hidden", equivalent || canonicalWait);
-		renderContentInto(output, !showOriginal || equivalent || canonicalWait ? undefined : displayedContent, card.name === "task" ? "markdown" : "text", card.status === "error");
+		renderContentInto(output, !showOriginal || equivalent || canonicalWait ? undefined : displayedContent, card.resultContentMode, card.status === "error");
 		if (!originalOutput && content === undefined && (card.status === "done" || card.status === "error") && !output.childElementCount) output.append(h("div", { class: "dim small" }, "(no output received)"));
 		if (originalOutput) originalOutput.classList.toggle("hidden", !showOriginal || content === undefined);
 		const structured = card.body.querySelector<HTMLDetailsElement>(":scope > .tool-structured")!;
@@ -1262,7 +1264,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			for (const part of parts) {
 				if (part.kind === "text") { text.push(str(part.source.output).slice(part.start, part.end)); continue; }
 				const view = rec(part.entry.view)!;
-				if (view.kind === "markdown") text.push(str(view.text));
+				if (view.kind === "markdown") text.push(markdownSearchText(str(view.text)));
 				else if (view.kind === "table") {
 					for (const col of Array.isArray(view.columns) ? view.columns : []) text.push(str(rec(col)?.head));
 					for (const row of Array.isArray(view.rows) ? view.rows : []) if (Array.isArray(row)) for (const value of row) text.push(str(value));
@@ -1274,7 +1276,9 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			const owned = wait.deliveries.get(part);
 			text.push(owned ? `Delivered output → ${owned.id}` : str(part.source.text).slice(part.start, part.end));
 		}
-		if (!read?.useOriginalDisclosure && !wait && !(cells && equivalentEvalOutput(content, details))) appendContentSearchText(text, displayedContent);
+		if (!read?.useOriginalDisclosure && !wait && !(cells && equivalentEvalOutput(content, details))) {
+			appendContentSearchText(text, displayedContent, card.resultContentMode);
+		}
 		const diagnostics = resultDiagnostics(details);
 		if (diagnostics.length) {
 			const displayed = contentText(displayedContent);
@@ -1288,12 +1292,16 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		}
 		for (const row of rows) {
 			if (row.path) text.push(shortPath(row.path));
-			if (row.omp) text.push(row.omp);
-			else if (row.diff) for (const hunk of row.diff.hunks) for (const line of hunk.lines) text.push(line.s);
+			appendDiffSearchText(text, row.diff, row.omp);
 		}
 		const { files: proposed, generic } = previewContentFor(card, rows, successful, replaced, false);
-		if (proposed) for (const file of proposed) text.push(file.path, file.rename, file.diff, file.error);
-		else if (generic !== undefined) appendContentSearchText(text, generic);
+		if (proposed) {
+			for (const file of proposed) {
+				text.push(file.path, file.rename);
+				appendDiffSearchText(text, undefined, file.diff);
+				text.push(file.error);
+			}
+		} else if (generic !== undefined) appendContentSearchText(text, generic);
 		return text;
 	}
 	function applyToolResult(m: Record<string, unknown>, live: boolean, older = false): void {

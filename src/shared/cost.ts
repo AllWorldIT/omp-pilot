@@ -41,9 +41,15 @@ function num(v: unknown): number {
 
 /** Usage of one transcript line, or undefined for anything that is not a billed model call. */
 export function parseUsageLine(line: string): UsageRecord | undefined {
-	if (!line.includes('"usage"')) return undefined;
-	const o = parseTranscriptLine(line);
-	if (!o) return undefined;
+	const entry = usageEntry(line);
+	return entry && usageOf(entry);
+}
+
+function usageEntry(line: string): Record<string, unknown> | undefined {
+	return line.includes('"usage"') ? parseTranscriptLine(line) : undefined;
+}
+
+function usageOf(o: Record<string, unknown>): UsageRecord | undefined {
 	let src: Record<string, unknown> | undefined;
 	if (o.type === "message" && isRecord(o.message) && o.message.role === "assistant") src = o.message;
 	else if (o.type === "model_usage") src = o;
@@ -60,6 +66,14 @@ export function parseUsageLine(line: string): UsageRecord | undefined {
 	return { ts, model: !model ? "unknown" : provider && !model.includes("/") ? `${provider}/${model}` : model, cost, tokens };
 }
 
+function usageKey(entry: Record<string, unknown>, record: UsageRecord): string {
+	// IDs are short and unique only within a native session. Qualify them by the entry's
+	// own context, which survives a fork even when the file and session ID change.
+	return typeof entry.id === "string" && entry.id
+		? JSON.stringify([entry.type, entry.id, entry.parentId, entry.timestamp, record.ts, record.model])
+		: `${record.ts}|${record.model}|${record.cost}|${record.tokens}`;
+}
+
 export function totalCost(records: readonly UsageRecord[]): number {
 	let sum = 0;
 	for (const r of records) sum += r.cost;
@@ -68,18 +82,22 @@ export function totalCost(records: readonly UsageRecord[]): number {
 
 /** Usage records per transcript file, parsed incrementally (see TranscriptCache). */
 export class TranscriptUsage {
-	private readonly cache = new TranscriptCache<UsageRecord[]>(
-		() => [],
+	private readonly cache = new TranscriptCache<Map<string, UsageRecord>>(
+		() => new Map(),
 		(acc, line) => {
-			const r = parseUsageLine(line);
-			if (r) acc.push(r);
+			const entry = usageEntry(line);
+			if (!entry) return;
+			const record = usageOf(entry);
+			if (!record) return;
+			const key = usageKey(entry, record);
+			if (!acc.has(key)) acc.set(key, record);
 		},
 	);
 
 	get cacheSize(): number { return this.cache.size; }
 
-	/** Last parsed state of `file` (head included) without touching the disk. */
-	peek(file: string): CachedTranscript<UsageRecord[]> | undefined {
+	/** Last parsed transcript header without touching the disk. */
+	peek(file: string): Pick<CachedTranscript<unknown>, "head"> | undefined {
 		return this.cache.peek(file);
 	}
 
@@ -89,41 +107,51 @@ export class TranscriptUsage {
 	 * files (forks, moved sessions) count once.
 	 */
 	async records(files: readonly string[]): Promise<UsageRecord[]> {
-		return (await this.collect(files)).records;
+		return (await this.collect(files, true)).records;
 	}
 
 	/** Best-effort session cost. Report zero only when every known transcript was readable. */
 	async estimate(files: readonly string[]): Promise<number | undefined> {
-		const { records, complete } = await this.collect(files);
+		const { records, unavailableFiles } = await this.collect(files, true);
 		const cost = totalCost(records);
-		return cost !== 0 || complete ? cost : undefined;
+		return cost !== 0 || (files.length > 0 && unavailableFiles === 0) ? cost : undefined;
 	}
 
-	private async collect(files: readonly string[]): Promise<{ records: UsageRecord[]; complete: boolean }> {
-		const out: UsageRecord[] = [];
+	/** Best-effort calls with read coverage. No known files (0/0) is not a read failure. */
+	async read(files: readonly string[]): Promise<{ records: UsageRecord[]; readableFiles: number; unavailableFiles: number }> {
+		return this.collect(files, false);
+	}
+
+	private async collect(files: readonly string[], includeFailedCache: boolean): Promise<{ records: UsageRecord[]; readableFiles: number; unavailableFiles: number }> {
+		const records: UsageRecord[] = [];
 		const seen = new Set<string>();
 		const done = new Set<string>();
-		let complete = files.length > 0;
+		let readableFiles = 0;
+		let unavailableFiles = 0;
 		for (const listed of files) {
 			const main = locateTranscript(listed);
+			const key = main ?? listed;
+			if (done.has(key)) continue;
+			done.add(key);
 			if (!main) {
-				complete = false;
+				unavailableFiles++;
 				continue;
 			}
-			if (done.has(main)) continue;
-			done.add(main);
 			for (const f of [main, ...(await listSubagentTranscripts(main))]) {
 				const e = await this.cache.get(f);
-				if (!e || e.readFailed) complete = false;
-				for (const r of e?.data ?? []) {
-					const key = `${r.ts}|${r.model}|${r.cost}|${r.tokens}`;
-					if (seen.has(key)) continue;
-					seen.add(key);
-					out.push(r);
+				const failed = !e || e.readFailed === true;
+				if (failed) unavailableFiles++;
+				else readableFiles++;
+				if (e && (!failed || includeFailedCache)) {
+					for (const [identity, record] of e.data) {
+						if (seen.has(identity)) continue;
+						seen.add(identity);
+						records.push(record);
+					}
 				}
 				await yieldToLoop();
 			}
 		}
-		return { records: out, complete };
+		return { records, readableFiles, unavailableFiles };
 	}
 }

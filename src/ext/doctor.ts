@@ -343,6 +343,7 @@ export function registerDoctor(api: OmpApi, server: ServerControl): void {
 		void vscode.window.showInformationMessage(parts.join(" "));
 		await runDoctor(false);
 	}
+	reg("ompPilot.doctor.upgradeIdleSessions", () => upgradeAll(false));
 	reg("ompPilot.upgradeAllSessions", () => upgradeAll(true));
 
 	// One-time offer after the extension was updated while sessions kept running on the old host.
@@ -409,7 +410,7 @@ export function registerDoctor(api: OmpApi, server: ServerControl): void {
 		if (!reveal && doctorPanel !== previous) return;
 		if (!doctorPanel) {
 			doctorPanel = vscode.window.createWebviewPanel("ompPilot.doctor", "OMP Pilot Doctor", vscode.ViewColumn.Active, { enableCommandUris: reportCommands(report), enableFindWidget: true });
-			doctorPanel.iconPath = vscode.Uri.joinPath(context.extensionUri, "media", "pilot.svg");
+			doctorPanel.iconPath = vscode.Uri.joinPath(context.extensionUri, "media", "pilot-color.svg");
 			doctorPanel.onDidDispose(() => {
 				doctorPanel = undefined;
 			});

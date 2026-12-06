@@ -57,6 +57,12 @@ async function presenter() {
 	return { show: loaded.presentNativeDialog, pickers, inputs, inputValues, panels };
 }
 const request = (method: string, fields: Record<string, unknown> = {}): UiRequest => ({ type: "extension_ui_request", id: "question", method, ...fields });
+function runPanel(panel: { html: string; messages: Events<unknown> }, document: object): void {
+	const script = panel.html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)?.[1];
+	assert.ok(script);
+	runInNewContext(script, { document, acquireVsCodeApi: () => ({ postMessage: (message: unknown) => panel.messages.fire(message) }) });
+}
+
 const settle = () => setImmediate();
 test("native select exposes initial focus and authoritative checked markers but responds with exact labels", async () => {
 	const fixture = await presenter();
@@ -82,20 +88,39 @@ test("native input forwards placeholder and secret result without retaining a pr
 	assert.equal(Object.hasOwn(fixture.inputs[0], "value"), false);
 });
 
-test("native confirm distinguishes denial, cancellation and host withdrawal", async () => {
+test("native confirm exposes the prompt and distinguishes denial, dismissal, closure and host withdrawal", async () => {
 	const fixture = await presenter();
-	const denied = fixture.show(request("confirm", { title: "Permission", message: "Allow write?" }), new AbortController().signal);
-	assert.equal(fixture.pickers[0].title, "Permission — Allow write?");
-	fixture.pickers[0].selectedItems = [fixture.pickers[0].items[1]];
-	fixture.pickers[0].accept.fire();
-	assert.deepEqual(await denied, { confirmed: false });
-	const cancel = fixture.show(request("confirm"), new AbortController().signal);
-	fixture.pickers[1].hide.fire();
-	assert.deepEqual(await cancel, { cancelled: true });
+	const message = [`Allow write to /${"x".repeat(500)}/<final-path>?`, "Confirm the destination."].join("\n");
+	const prompt = request("confirm", { title: "Permission", message });
+	const show = (signal = new AbortController().signal) => {
+		const result = fixture.show(prompt, signal);
+		const panel = fixture.panels.at(-1)!;
+		const controls = new Map(["yes", "no", "dismiss"].map(id => [id, { onclick() {} }]));
+		const document = { getElementById: (id: string) => id === "message" ? { focus() {} } : controls.get(id), onkeydown: (_event: { key: string; preventDefault(): void }) => {} };
+		runPanel(panel, document);
+		return { result, panel, controls, document };
+	};
+	const denied = show();
+	assert.ok(denied.panel.html.includes(`${"x".repeat(500)}/&lt;final-path&gt;?\nConfirm the destination.`));
+	denied.document.onkeydown({ key: "Enter", preventDefault() {} });
+	assert.equal(denied.panel.disposed, false, "Enter without a focused answer leaves the confirmation open");
+	denied.controls.get("no")!.onclick();
+	assert.deepEqual(await denied.result, { confirmed: false });
+	const dismissed = show();
+	dismissed.controls.get("dismiss")!.onclick();
+	assert.deepEqual(await dismissed.result, { cancelled: true });
+	const escaped = show();
+	escaped.document.onkeydown({ key: "Escape", preventDefault() {} });
+	assert.deepEqual(await escaped.result, { cancelled: true });
+	const closed = show();
+	closed.panel.closed.fire();
+	assert.deepEqual(await closed.result, { cancelled: true });
 	const abort = new AbortController();
-	const withdrawn = fixture.show(request("confirm"), abort.signal);
+	const withdrawn = show(abort.signal);
 	abort.abort();
-	assert.equal(await withdrawn, undefined);
+	withdrawn.controls.get("yes")!.onclick();
+	assert.equal(await withdrawn.result, undefined);
+	assert.equal(withdrawn.panel.disposed, true);
 });
 
 test("native ask preserves question and option order and Other excludes selected single choices", async () => {
@@ -111,6 +136,36 @@ test("native ask preserves question and option order and Other excludes selected
 	fixture.pickers[1].selectedItems = [fixture.pickers[1].items[1], fixture.pickers[1].items[2], fixture.pickers[1].items[0]];
 	fixture.pickers[1].accept.fire();
 	assert.deepEqual(await result, { answers: [{ id: "first", selectedOptions: [], customInput: "custom" }, { id: "second", selectedOptions: ["x", "y"], customInput: "multi custom" }] });
+});
+
+test("native single-select ignores acceptance with no matches and still accepts a choice or cancels", async () => {
+	const fixture = await presenter();
+	const cases = [
+		{ prompt: request("select", { options: ["one"] }), answer: { value: "one" } },
+		{ prompt: request("ask", { questions: [{ id: "choice", options: [{ label: "one" }] }] }), answer: { answers: [{ id: "choice", selectedOptions: ["one"] }] } },
+	];
+	for (const { prompt, answer } of cases) {
+		const pending = fixture.show(prompt, new AbortController().signal);
+		const picker = fixture.pickers.at(-1)!;
+		picker.accept.fire();
+		assert.equal(picker.disposed, false);
+		picker.selectedItems = [picker.items[0]];
+		picker.accept.fire();
+		assert.deepEqual(await pending, answer);
+		const cancelled = fixture.show(prompt, new AbortController().signal);
+		const emptyPicker = fixture.pickers.at(-1)!;
+		emptyPicker.accept.fire();
+		assert.equal(emptyPicker.disposed, false);
+		emptyPicker.hide.fire();
+		assert.deepEqual(await cancelled, { cancelled: true });
+	}
+});
+
+test("native multi-choice ask can submit an empty selection", async () => {
+	const fixture = await presenter();
+	const pending = fixture.show(request("ask", { questions: [{ id: "choice", multi: true, options: [{ label: "one" }] }] }), new AbortController().signal);
+	fixture.pickers[0].accept.fire();
+	assert.deepEqual(await pending, { answers: [{ id: "choice", selectedOptions: [] }] });
 });
 
 test("native editor is isolated and explicit Submit returns newlines without retaining content", async () => {
@@ -156,8 +211,10 @@ test("native cancel withdraws only its active prompt and late accept cannot answ
 	assert.equal(await pending, undefined);
 	assert.equal(stale.disposed, true);
 	const remaining = fixture.show(request("confirm"), new AbortController().signal);
-	fixture.pickers[1].selectedItems = [fixture.pickers[1].items[0]];
-	fixture.pickers[1].accept.fire();
+	const panel = fixture.panels[0];
+	const yes = { onclick() {} };
+	runPanel(panel, { getElementById: (id: string) => id === "yes" ? yes : { onclick() {}, focus() {} } });
+	yes.onclick();
 	assert.deepEqual(await remaining, { confirmed: true });
 });
 
@@ -167,22 +224,26 @@ test("native editor preserves full prefill and promptStyle Enter/Shift+Enter/Esc
 	for (const promptStyle of [false, true]) {
 		const pending = fixture.show(request("editor", { prefill, promptStyle }), new AbortController().signal);
 		const panel = fixture.panels.at(-1)!;
-		const script = panel.html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)?.[1];
-		assert.ok(script);
 		const field = { value: "", onkeydown: (_event: { key: string; shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; isComposing?: boolean; preventDefault(): void }) => {}, focus() {} };
 		const submit = { onclick() {} }, cancel = { onclick() {} };
-		const document = { getElementById: (id: string) => id === "content" ? field : id === "submit" ? submit : cancel, onkeydown: (_event: { key: string; preventDefault(): void }) => {} };
-		runInNewContext(script, { document, acquireVsCodeApi: () => ({ postMessage: (message: unknown) => panel.messages.fire(message) }) });
+		const document = { getElementById: (id: string) => id === "content" ? field : id === "submit" ? submit : cancel, onkeydown: (_event: { key: string; isComposing?: boolean; preventDefault(): void }) => {} };
+		runPanel(panel, document);
 		assert.equal(field.value, prefill);
+		const draft = `${prefill}composed input`;
+		field.value = draft;
 		let prevented = false;
 		field.onkeydown({ key: "Enter", shiftKey: true, preventDefault() { prevented = true; } });
 		assert.equal(prevented, false, "Shift+Enter inserts a newline");
 		field.onkeydown({ key: "Enter", isComposing: true, preventDefault() { prevented = true; } });
 		assert.equal(prevented, false, "IME composition cannot submit");
+		document.onkeydown({ key: "Escape", isComposing: true, preventDefault() { prevented = true; } });
+		assert.equal(prevented, false, "IME composition retains Escape");
+		assert.equal(field.value, draft);
+		assert.equal(panel.disposed, false);
 		if (promptStyle) {
 			field.onkeydown({ key: "Enter", preventDefault() { prevented = true; } });
 			assert.equal(prevented, true);
-			assert.deepEqual(await pending, { value: prefill });
+			assert.deepEqual(await pending, { value: draft });
 		} else {
 			field.onkeydown({ key: "Enter", preventDefault() { prevented = true; } });
 			assert.equal(prevented, false, "plain Enter inserts a newline in the multiline editor");

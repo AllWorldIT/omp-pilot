@@ -54,6 +54,8 @@ explicitly after checking its effects. For stopped sessions, **Resume Session**
 starts the current host version. For a scheduler mismatch use **Restart
 omp-pilot Server** instead. Do not delete state or weaken compatibility checks.
 An open Doctor report refreshes in the background without taking focus from chat.
+**Upgrade idle sessions** upgrades the hosts Doctor finds idle. It does not
+schedule busy hosts to restart when their turns finish.
 
 If a live session does not reappear, confirm that you are in the intended
 local/remote window and using the same `OMP_PILOT_HOME`. Check whether the list

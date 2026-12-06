@@ -28,6 +28,14 @@ menu; those commands may need a target and are not all listed in the palette.
 |Publish with OMP's sharing configuration|**Share Session…**|`ompPilot.share`|
 |Move a session to OMP's native terminal UI|**Continue Session in omp's Terminal UI** (chat: `/tui`)|`ompPilot.continueInTerminal`|
 
+The **Usage Dashboard** shows daily cost, tokens and model calls. Expand the
+daily breakdown to read those values without hovering over the chart. If some
+transcripts are unreadable, the dashboard marks the totals as partial. If it
+finds known transcripts but cannot read any, it reports usage as unavailable
+rather than zero. A session that has never recorded a call still shows no usage.
+**Include terminal sessions** changes the workspace setting when one is set;
+otherwise it changes the user setting.
+
 See [sessions and chat](sessions-and-chat.md) for the chat controls and
 [how OMP Pilot works](how-it-works.md) for process ownership and permissions.
 

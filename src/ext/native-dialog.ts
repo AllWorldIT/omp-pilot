@@ -8,12 +8,14 @@ import type { NativeDialog } from "./dialogs";
 
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const text = (value: unknown): string => typeof value === "string" ? value : "";
+const htmlEntities: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, char => htmlEntities[char]);
 
 interface Choice extends vscode.QuickPickItem { value: string; other?: boolean; radioLabel?: string; radioDescription?: string }
 
-async function pick(items: Choice[], title: string, signal: AbortSignal, multi = false, initial?: number): Promise<Choice[] | undefined> {
+async function pick(items: Choice[], title: string, signal: AbortSignal, multi = false, initial?: number): Promise<readonly Choice[] | undefined> {
 	if (signal.aborted) return undefined;
-	const { promise, resolve } = Promise.withResolvers<Choice[] | undefined>();
+	const { promise, resolve } = Promise.withResolvers<readonly Choice[] | undefined>();
 	const picker = vscode.window.createQuickPick<Choice>();
 	picker.title = title;
 	picker.ignoreFocusOut = true;
@@ -22,7 +24,7 @@ async function pick(items: Choice[], title: string, signal: AbortSignal, multi =
 	picker.selectedItems = multi ? items.filter(item => item.picked) : [];
 	if (initial !== undefined && items[initial]) picker.activeItems = [items[initial]];
 	let settled = false;
-	const finish = (value: Choice[] | undefined) => {
+	const finish = (value: readonly Choice[] | undefined) => {
 		if (settled) return;
 		settled = true;
 		signal.removeEventListener("abort", withdraw);
@@ -31,7 +33,10 @@ async function pick(items: Choice[], title: string, signal: AbortSignal, multi =
 		resolve(value);
 	};
 	const withdraw = () => finish(undefined);
-	const subs = [picker.onDidAccept(() => finish([...picker.selectedItems])), picker.onDidHide(() => finish(undefined))];
+	const subs = [picker.onDidAccept(() => {
+		const selected = picker.selectedItems;
+		if (multi || selected.length > 0) finish(selected);
+	}), picker.onDidHide(() => finish(undefined))];
 	if (items.some(item => item.radioLabel !== undefined)) {
 		let activeIndex = initial ?? 0;
 		subs.push(picker.onDidChangeActive(active => {
@@ -61,25 +66,12 @@ async function input(title: string, signal: AbortSignal, options: { value?: stri
 	finally { signal.removeEventListener("abort", abort); cancellation.dispose(); }
 }
 
-/** Isolated editor: content never becomes a workspace document or enters VS Code backups. */
-async function editor(request: UiRequest, signal: AbortSignal): Promise<string | undefined> {
-	if (signal.aborted) return undefined;
-	const { promise, resolve } = Promise.withResolvers<string | undefined>();
-	const panel = vscode.window.createWebviewPanel("ompPilot.nativeEditor", text(request.title) || "OMP editor", vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true });
-	const nonce = crypto.randomBytes(18).toString("base64");
-	const escape = (value: string) => value.replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
-	const script = [
-		"const api=acquireVsCodeApi(),field=document.getElementById('content');",
-		`field.value=${JSON.stringify(text(request.prefill)).replace(/</g, "\\u003c")};`,
-		"const submit=()=>{const value=field.value;field.value='';api.postMessage({type:'submit',value});};",
-		"const cancel=()=>{field.value='';api.postMessage({type:'cancel'});};",
-		"document.getElementById('submit').onclick=submit;document.getElementById('cancel').onclick=cancel;",
-		`field.onkeydown=event=>{if(event.key==='Enter'&&!event.isComposing&&(event.ctrlKey||event.metaKey||(${request.promptStyle === true}&&!event.shiftKey))){event.preventDefault();submit();}};`,
-		"document.onkeydown=event=>{if(event.key==='Escape'){event.preventDefault();cancel();}};field.focus();",
-	].join("");
-	panel.webview.html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OMP editor</title><style>body{color:var(--vscode-foreground);background:var(--vscode-editor-background);font-family:var(--vscode-font-family)}textarea{display:block;width:95%;height:70vh;color:inherit;background:var(--vscode-input-background)}button{margin:12px 8px 0 0}</style></head><body><label for="content">${escape(text(request.title) || "OMP editor")}</label><textarea id="content">${escape(text(request.prefill))}</textarea><button id="submit">Submit</button><button id="cancel">Cancel</button><script nonce="${nonce}">${script}</script></body></html>`;
+function dialogPanel<T>(viewType: string, title: string, signal: AbortSignal, render: (nonce: string) => string, answer: (message: Record<string, unknown>) => T | undefined): Promise<T | undefined> {
+	if (signal.aborted) return Promise.resolve(undefined);
+	const { promise, resolve } = Promise.withResolvers<T | undefined>();
+	const panel = vscode.window.createWebviewPanel(viewType, title, vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true });
 	let settled = false;
-	const finish = (value: string | undefined, close = true) => {
+	const finish = (value: T | undefined, close = true) => {
 		if (settled) return;
 		settled = true;
 		signal.removeEventListener("abort", withdraw);
@@ -90,11 +82,62 @@ async function editor(request: UiRequest, signal: AbortSignal): Promise<string |
 	const withdraw = () => finish(undefined);
 	const subs = [panel.onDidDispose(() => finish(undefined, false)), panel.webview.onDidReceiveMessage((raw: unknown) => {
 		const message = record(raw);
-		if (message.type === "submit" && typeof message.value === "string") finish(message.value);
-		else if (message.type === "cancel") finish(undefined);
+		if (message.type === "cancel") finish(undefined);
+		else {
+			const value = answer(message);
+			if (value !== undefined) finish(value);
+		}
 	})];
 	signal.addEventListener("abort", withdraw, { once: true });
+	panel.webview.html = render(crypto.randomBytes(18).toString("base64"));
 	return promise;
+}
+
+function dialogPage(title: string, nonce: string, styles: string, body: string, script: string): string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>body{color:var(--vscode-foreground);background:var(--vscode-editor-background);font-family:var(--vscode-font-family)}${styles}</style></head><body>${body}<script nonce="${nonce}">${script}</script></body></html>`;
+}
+
+/** Isolated editor: content never becomes a workspace document or enters VS Code backups. */
+function editor(request: UiRequest, signal: AbortSignal): Promise<string | undefined> {
+	const title = text(request.title) || "OMP editor";
+	return dialogPanel("ompPilot.nativeEditor", title, signal, nonce => {
+		const prefill = text(request.prefill);
+		const script = [
+			"const api=acquireVsCodeApi(),field=document.getElementById('content');",
+			`field.value=${JSON.stringify(prefill).replace(/</g, "\\u003c")};`,
+			"const submit=()=>{const value=field.value;field.value='';api.postMessage({type:'submit',value});};",
+			"const cancel=()=>{field.value='';api.postMessage({type:'cancel'});};",
+			"document.getElementById('submit').onclick=submit;document.getElementById('cancel').onclick=cancel;",
+			`field.onkeydown=event=>{if(event.key==='Enter'&&!event.isComposing&&(event.ctrlKey||event.metaKey||(${request.promptStyle === true}&&!event.shiftKey))){event.preventDefault();submit();}};`,
+			"document.onkeydown=event=>{if(event.key==='Escape'&&!event.isComposing){event.preventDefault();cancel();}};field.focus();",
+		].join("");
+		return dialogPage("OMP editor", nonce,
+			"textarea{display:block;width:95%;height:70vh;color:inherit;background:var(--vscode-input-background)}button{margin:12px 8px 0 0}",
+			`<label for="content">${escapeHtml(title)}</label><textarea id="content">${escapeHtml(prefill)}</textarea><button id="submit">Submit</button><button id="cancel">Cancel</button>`, script);
+	}, message => message.type === "submit" && typeof message.value === "string" ? message.value : undefined);
+}
+
+function confirm(request: UiRequest, signal: AbortSignal): Promise<boolean | undefined> {
+	const title = text(request.title) || "Confirm";
+	return dialogPanel("ompPilot.nativeConfirm", title, signal, nonce => {
+		const script = [
+			"const api=acquireVsCodeApi(),get=id=>document.getElementById(id);",
+			"get('yes').onclick=()=>api.postMessage({type:'confirm',confirmed:true});",
+			"get('no').onclick=()=>api.postMessage({type:'confirm',confirmed:false});",
+			"const dismiss=()=>api.postMessage({type:'cancel'});get('dismiss').onclick=dismiss;",
+			"document.onkeydown=event=>{if(event.key==='Escape'&&!event.isComposing){event.preventDefault();dismiss();}};get('message').focus();",
+		].join("");
+		const styles = [
+			"body{margin:0;padding:0}main{box-sizing:border-box;height:100vh;padding:12px;display:flex;flex-direction:column;gap:12px}",
+			"#message{min-height:0;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}h1,p{margin:0}h1{font-size:1.25em}p{margin-top:8px}",
+			".actions{display:flex;flex:none;flex-wrap:wrap;gap:8px}",
+			"button{font:inherit;padding:4px 12px;border:1px solid var(--vscode-button-secondaryBorder,var(--vscode-button-border,transparent));border-radius:2px;color:var(--vscode-button-secondaryForeground);background:var(--vscode-button-secondaryBackground,transparent)}",
+			"button:hover{background:var(--vscode-button-secondaryHoverBackground,var(--vscode-button-secondaryBackground,transparent))}:focus-visible{outline:1px solid var(--vscode-focusBorder);outline-offset:2px}",
+		].join("");
+		const message = text(request.message);
+		const body = `<main><section id="message" aria-labelledby="prompt-title" tabindex="0"><h1 id="prompt-title">${escapeHtml(title)}</h1>${message ? `<p>${escapeHtml(message)}</p>` : ""}</section><div class="actions"><button id="yes">Yes</button><button id="no">No</button><button id="dismiss">Dismiss</button></div></main>`;
+		return dialogPage("Confirm", nonce, styles, body, script);
+	}, message => message.type === "confirm" && typeof message.confirmed === "boolean" ? message.confirmed : undefined);
 }
 
 export const presentNativeDialog: NativeDialog = async (request, signal) => {
@@ -116,8 +159,8 @@ export const presentNativeDialog: NativeDialog = async (request, signal) => {
 			break;
 		}
 		case "confirm": {
-			const chosen = await pick([{ label: "Yes", value: "yes" }, { label: "No", value: "no" }], [text(request.title), text(request.message)].filter(Boolean).join(" — "), signal);
-			if (chosen?.[0]) response = { confirmed: chosen[0].value === "yes" };
+			const confirmed = await confirm(request, signal);
+			if (confirmed !== undefined) response = { confirmed };
 			break;
 		}
 		case "input": {

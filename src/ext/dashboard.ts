@@ -7,8 +7,9 @@
 // while VS Code was closed, subagents, side calls and earlier transcripts of a session.
 
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import * as vscode from "vscode";
-import { TranscriptUsage, type UsageRecord, sessionTranscripts } from "../shared/cost";
+import { TranscriptUsage, sessionTranscripts } from "../shared/cost";
 import { locateTranscript } from "../shared/omp-paths";
 import type { SessionMeta } from "../shared/protocol";
 import { listTranscripts } from "../shared/transcript-files";
@@ -16,24 +17,25 @@ import type { OmpApi } from "./api";
 import { searchHistory } from "./history-search";
 import { configuredOmpPaths, projectRoot } from "./sessions";
 import { type Summary, type Totals, type UsageSource, formatCost, formatTokens, summarize } from "./transcripts";
-import { dashboardHtml, messageHtml } from "./views/dashboard-page";
+import { dashboardHtml, dashboardUpdate, messageHtml, type DashboardRow, type DashboardSnapshot, type DashboardUpdate } from "./views/dashboard-page";
 
-/** One dashboard row: a VS Code session (`meta`) or, with terminal sessions included, a bare omp transcript. */
-interface UsageRow extends UsageSource {
-	key: string;
-	title: string;
-	cwd: string;
-	/** Main transcript; empty for sessions omp has not started yet. */
-	file: string;
-	meta?: SessionMeta;
-	records: UsageRecord[];
+type UsageRow = DashboardRow & { meta?: Pick<SessionMeta, "id" | "status"> };
+interface UsageSnapshot extends DashboardSnapshot {
+	summary: Summary<UsageRow>;
 }
 
-interface UsageSnapshot {
-	at: number;
-	includeAll: boolean;
-	rows: UsageRow[];
-	summary: Summary<UsageRow>;
+interface DashboardFrame {
+	snapshot: UsageSnapshot;
+	initial?: true;
+	update?: DashboardUpdate;
+}
+
+interface DashboardTab {
+	panel: vscode.WebviewPanel;
+	generation: number;
+	ready: boolean;
+	latest?: DashboardFrame;
+	sent?: DashboardFrame;
 }
 
 const INCLUDE_ALL = "dashboard.includeTerminalSessions";
@@ -49,26 +51,41 @@ class UsageService {
 
 	constructor(private readonly api: OmpApi) {}
 
+	invalidatePending(): void {
+		this.running = undefined;
+	}
+
 	get(maxAgeMs: number): Promise<UsageSnapshot> {
 		const includeAll = includeAllSetting();
-		if (this.last && this.last.includeAll === includeAll && Date.now() - this.last.at < maxAgeMs) return Promise.resolve(this.last);
 		if (this.running?.includeAll === includeAll) return this.running.promise;
-		const promise = this.collect(includeAll).then(rows => {
-			const snap: UsageSnapshot = { at: Date.now(), includeAll, rows, summary: summarize(rows) };
-			if (includeAll === includeAllSetting()) this.last = snap;
-			return snap;
-		});
+		this.invalidatePending();
+		if (this.last && this.last.includeAll === includeAll && Date.now() - this.last.at < maxAgeMs) return Promise.resolve(this.last);
+		const promise = this.collect(includeAll);
 		const running = { includeAll, promise };
 		this.running = running;
-		void promise.finally(() => {
-			if (this.running === running) this.running = undefined;
+		void promise.then(snap => {
+			if (this.running !== running) return;
+			if (includeAll === includeAllSetting()) this.last = snap.completeness === "complete" ? snap : undefined;
+			this.invalidatePending();
+		}, () => {
+			if (this.running !== running) return;
+			if (includeAll === includeAllSetting()) this.last = undefined;
+			this.invalidatePending();
 		});
 		return promise;
 	}
 
-	private async collect(includeAll: boolean): Promise<UsageRow[]> {
-		const rows: UsageRow[] = [];
+	private async collect(includeAll: boolean): Promise<UsageSnapshot> {
+		const sources: Array<UsageSource & { row: UsageRow }> = [];
 		const claimed = new Set<string>();
+		let hasReadable = false;
+		let hasUnavailable = false;
+		const read = async (files: readonly string[]) => {
+			const { records, readableFiles, unavailableFiles } = await this.usage.read(files);
+			hasReadable ||= readableFiles > 0;
+			hasUnavailable ||= unavailableFiles > 0;
+			return records;
+		};
 		for (const meta of this.api.sessions.all()) {
 			const files = sessionTranscripts(meta);
 			for (const f of files) {
@@ -76,20 +93,32 @@ class UsageService {
 				const found = locateTranscript(f);
 				if (found) claimed.add(path.resolve(found));
 			}
-			const file = meta.ompSessionFile ?? "";
-			rows.push({ key: `s:${meta.id}`, title: meta.title, cwd: meta.cwd, project: projectRoot(meta.cwd).root, file, meta, records: files.length ? await this.usage.records(files) : [] });
+			const project = projectRoot(meta.cwd).root;
+			const row = { key: `s:${meta.id}`, title: meta.title, cwd: meta.cwd, project, file: meta.ompSessionFile ?? "", meta: { id: meta.id, status: meta.status } };
+			sources.push({ project, row, records: files.length ? await read(files) : [] });
 		}
-		if (!includeAll) return rows;
-		for (const { file } of await listTranscripts(configuredOmpPaths())) {
-			if (claimed.has(path.resolve(file))) continue;
-			const records = await this.usage.records([file]);
-			if (records.length === 0) continue;
-			const head = this.usage.peek(file)?.head;
-			const cwd = head?.cwd ?? "";
-			rows.push({ key: `f:${file}`, title: head?.title || path.basename(file).replace(/\.jsonl(\.gz)?$/, ""), cwd, project: cwd ? projectRoot(cwd).root : "(unknown folder)", file, records });
+		if (includeAll) {
+			for (const { file } of await listTranscripts(configuredOmpPaths())) {
+				if (claimed.has(path.resolve(file))) continue;
+				const records = await read([file]);
+				if (records.length === 0) continue;
+				const head = this.usage.peek(file)?.head;
+				const cwd = head?.cwd ?? "";
+				const project = cwd ? projectRoot(cwd).root : "(unknown folder)";
+				const row = { key: `f:${file}`, title: head?.title || path.basename(file).replace(/\.jsonl(\.gz)?$/, ""), cwd, project, file };
+				sources.push({ project, row, records });
+			}
 		}
-		return rows;
+		const at = Date.now();
+		const { sessions, ...totals } = summarize(sources, at);
+		const completeness = hasUnavailable ? (hasReadable ? "partial" : "unavailable") : "complete";
+		return { at, includeAll, completeness, summary: { ...totals, sessions: sessions.map(({ source, ...stats }) => ({ ...stats, source: source.row })) } };
 	}
+}
+
+function sameDashboard(a: UsageSnapshot, b: UsageSnapshot): boolean {
+	return a === b || (a.includeAll === b.includeAll && a.completeness === b.completeness && a.error === b.error
+		&& ((a.summary.periods.all.turns === 0 && b.summary.periods.all.turns === 0) || isDeepStrictEqual(a.summary, b.summary)));
 }
 
 /** Runs `fn` at most once per `ms`; calls in between coalesce into one trailing run. */
@@ -117,56 +146,121 @@ export function registerDashboard(api: OmpApi): void {
 	const reg = (name: string, fn: (...args: unknown[]) => unknown) => context.subscriptions.push(vscode.commands.registerCommand(name, fn));
 
 	// ---------- dashboard ----------
-	let panel: vscode.WebviewPanel | undefined;
-	let shown: UsageSnapshot | undefined;
+	let tab: DashboardTab | undefined;
+	let scopeWrite: Promise<void> | undefined;
 
-	const render = async (maxAgeMs: number) => {
-		const target = panel;
-		if (!target) return;
-		try {
-			const snap = await usage.get(maxAgeMs);
-			if (panel !== target) return;
-			shown = snap;
-			target.webview.html = dashboardHtml(target.webview, snap);
-		} catch (err) {
-			if (panel === target) target.webview.html = messageHtml(target.webview, `Could not read omp transcripts: ${err instanceof Error ? err.message : String(err)}`);
+	const sendUpdate = (target: DashboardTab) => {
+		const { latest, panel } = target;
+		if (tab !== target || !target.ready || !panel.visible || !latest || target.sent === latest) return;
+		target.sent = latest;
+		const undelivered = () => {
+			if (target.sent === latest) target.sent = undefined;
+		};
+		void panel.webview.postMessage(latest.update ??= dashboardUpdate(latest.snapshot)).then(sent => {
+			if (!sent) undelivered();
+		}, undelivered);
+	};
+	const present = (target: DashboardTab, snap: UsageSnapshot, explicit: boolean) => {
+		const previous = target.latest;
+		if (!previous) {
+			target.latest = { snapshot: snap, initial: true };
+			target.panel.webview.html = dashboardHtml(target.panel.webview, snap);
+			return;
 		}
+		if (!sameDashboard(previous.snapshot, snap)) target.latest = { snapshot: snap };
+		else if (explicit) target.latest = { snapshot: snap, update: previous.update && { ...previous.update, at: snap.at } };
+		sendUpdate(target);
+	};
+	const render = async (maxAgeMs: number, explicit = false) => {
+		const target = tab;
+		if (!target || scopeWrite) return;
+		const generation = ++target.generation;
+		const includeAll = includeAllSetting();
+		const current = () => tab === target && target.generation === generation && includeAll === includeAllSetting();
+		let snap: UsageSnapshot;
+		try {
+			snap = await usage.get(maxAgeMs);
+		} catch (err) {
+			if (!current()) return;
+			const at = Date.now();
+			const error = err instanceof Error ? err.message : String(err);
+			snap = { at, includeAll, completeness: "unavailable", error, summary: summarize<never>([], at) };
+		}
+		if (current()) present(target, snap, explicit);
 	};
 	const autoRefresh = throttle(THROTTLE_MS, () => {
-		if (panel?.visible) void render(THROTTLE_MS);
+		if (tab?.panel.visible) void render(THROTTLE_MS);
 	});
 
 	reg("ompPilot.dashboard", () => {
-		if (panel) {
-			panel.reveal();
+		if (tab) {
+			tab.panel.reveal();
 			void render(0);
 			return;
 		}
 		const created = vscode.window.createWebviewPanel("ompPilot.dashboard", "omp Usage", vscode.ViewColumn.Active, { enableScripts: true, enableFindWidget: true });
-		panel = created;
-		created.iconPath = vscode.Uri.joinPath(context.extensionUri, "media", "omp-color.svg");
+		const target: DashboardTab = { panel: created, generation: 0, ready: false };
+		tab = target;
+		created.iconPath = vscode.Uri.joinPath(context.extensionUri, "media", "pilot-color.svg");
 		created.webview.html = messageHtml(created.webview, "Reading omp transcripts…");
 		created.onDidDispose(() => {
-			if (panel === created) panel = undefined;
-			shown = undefined;
+			if (tab !== target) return;
+			tab = undefined;
+			usage.invalidatePending();
 		});
 		created.onDidChangeViewState(e => {
-			if (e.webviewPanel.visible) autoRefresh();
+			if (e.webviewPanel.visible) {
+				sendUpdate(target);
+				autoRefresh();
+			} else {
+				target.ready = false;
+				target.sent = undefined;
+			}
 		});
-		created.webview.onDidReceiveMessage((msg: unknown) => void onMessage(msg));
+		created.webview.onDidReceiveMessage((msg: unknown) => onMessage(target, msg));
 		void render(0);
 	});
 
-	const onMessage = async (msg: unknown) => {
-		if (typeof msg !== "object" || msg === null || !("type" in msg)) return;
-		if (msg.type === "refresh") return render(0);
+	const changeScope = async (value: boolean) => {
+		if (tab) tab.generation++;
+		usage.invalidatePending();
+		const write = async () => {
+			const config = vscode.workspace.getConfiguration("ompPilot");
+			const target = config.inspect<boolean>(INCLUDE_ALL)?.workspaceValue === undefined ? vscode.ConfigurationTarget.Global : vscode.ConfigurationTarget.Workspace;
+			await config.update(INCLUDE_ALL, value, target);
+		};
+		const pending = (scopeWrite ?? Promise.resolve()).then(write, write);
+		scopeWrite = pending;
+		try {
+			await pending;
+		} catch (err) {
+			if (scopeWrite === pending) void vscode.window.showErrorMessage(`Could not update terminal session inclusion: ${err instanceof Error ? err.message : String(err)}`);
+		}
+		if (scopeWrite !== pending) return;
+		scopeWrite = undefined;
+		return render(0, true);
+	};
+
+	const onMessage = async (target: DashboardTab, msg: unknown) => {
+		if (tab !== target || typeof msg !== "object" || msg === null || !("type" in msg)) return;
+		if (msg.type === "dashboardReady" && target.latest) {
+			target.ready = true;
+			// A webview recreated after hiding starts with the original HTML.
+			target.sent = target.latest.initial ? target.latest : undefined;
+			sendUpdate(target);
+			return;
+		}
+		if (!target.ready || !target.panel.visible) return;
+		if (msg.type === "refresh") return render(0, true);
 		if (msg.type === "search") return vscode.commands.executeCommand("ompPilot.searchHistory");
 		if (msg.type === "includeAll" && "value" in msg && typeof msg.value === "boolean") {
-			await vscode.workspace.getConfiguration("ompPilot").update(INCLUDE_ALL, msg.value, vscode.ConfigurationTarget.Global);
-			return render(0);
+			return changeScope(msg.value);
 		}
 		// Rows are looked up by key, so the webview can only act on what it was shown.
-		const row = "key" in msg && typeof msg.key === "string" ? shown?.rows.find(r => r.key === msg.key) : undefined;
+		if (target.sent !== target.latest) return;
+		const summary = target.latest?.snapshot.summary;
+		if (!summary?.periods.all.turns) return;
+		const row = "key" in msg && typeof msg.key === "string" ? summary.sessions.find(r => r.source.key === msg.key)?.source : undefined;
 		if (!row) return;
 		const meta = row.meta ? sessions.get(row.meta.id) : undefined;
 		if (msg.type === "open" && meta) return vscode.commands.executeCommand("ompPilot.openSession", meta.id);
@@ -217,7 +311,9 @@ export function registerDashboard(api: OmpApi): void {
 			autoRefresh();
 		}),
 		vscode.workspace.onDidChangeConfiguration(e => {
-			if (e.affectsConfiguration("ompPilot.showTodayCost") || e.affectsConfiguration(`ompPilot.${INCLUDE_ALL}`)) void updateItem();
+			const scopeChanged = e.affectsConfiguration(`ompPilot.${INCLUDE_ALL}`);
+			if (scopeChanged) void render(0);
+			if (scopeChanged || e.affectsConfiguration("ompPilot.showTodayCost")) void updateItem();
 		}),
 		{
 			dispose: () => {

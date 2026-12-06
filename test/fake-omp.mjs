@@ -443,7 +443,7 @@ function waitUi(id, signal) {
 
 // FAKE_OMP_REPLIES=<file.json>: { "<prompt>": [step…] } with steps {text}, {write: [rel, content]},
 // {edit: [rel, old, new]}, {bash: [command, output]}, {ask: [question, [option…]]},
-// {askForms: [{question, options: [{label, value?}], html}, …]}, {sleep: ms}, for realistic demos.
+// {askForms: [{question, options: [{label, value?}], html}, …]}, {uiRequest: {method, …}}, {sleep: ms}.
 const REPLIES = process.env.FAKE_OMP_REPLIES ? JSON.parse(fs.readFileSync(process.env.FAKE_OMP_REPLIES, "utf8")) : {};
 
 async function runReply(steps, signal) {
@@ -457,7 +457,11 @@ async function runReply(steps, signal) {
 		} else if (Array.isArray(step.ask)) await askTool(step.ask[0], step.ask[1], signal);
 		else if (Array.isArray(step.askQuestions)) await askQuestionsTool(step.askQuestions, signal);
 		else if (Array.isArray(step.askForms)) await askFormsInOrder(step.askForms, signal);
-		else if (typeof step.sleep === "number") await sleep(step.sleep, signal);
+		else if (step.uiRequest) {
+			const id = `fixture-ui-${newId()}`;
+			out({ ...step.uiRequest, id, type: "extension_ui_request" });
+			await waitUi(id, signal);
+		} else if (typeof step.sleep === "number") await sleep(step.sleep, signal);
 	}
 }
 

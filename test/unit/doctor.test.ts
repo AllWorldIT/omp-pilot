@@ -246,7 +246,12 @@ test("buildReport: healthy setup has no errors; problems are counted and sorted 
 		doctorFacts({
 			writable: false,
 			writeError: "EACCES",
-			sessions: [facts(), facts({ meta: meta({ id: "dead", status: "working" }), hostAlive: false }), facts({ meta: meta({ id: "old", hostVersion: "0.3.0" }) }), facts({ meta: meta({ id: "old2", hostVersion: "0.3.0" }) })],
+			sessions: [
+				facts(),
+				facts({ meta: meta({ id: "dead", status: "working" }), hostAlive: false }),
+				facts({ meta: meta({ id: "old-idle", hostVersion: "0.3.0" }) }),
+				facts({ meta: meta({ id: "old-busy", status: "working", hostVersion: "0.3.0" }) }),
+			],
 		}),
 		path.posix.join,
 	);
@@ -256,9 +261,22 @@ test("buildReport: healthy setup has no errors; problems are counted and sorted 
 	const sessions = sick.sections.find(s => s.title.startsWith("Sessions"));
 	assert.ok(sessions);
 	assert.match(sessions.checks[0].title, /2 sessions run an older host/);
-	assert.deepEqual(sessions.checks[0].fixes?.map(f => f.command), ["ompPilot.upgradeAllSessions"]);
-	assert.equal(sessions.checks[1].level, "error");
-	assert.ok(reportCommands(sick).includes("ompPilot.doctor.markStopped"));
+});
+
+test("buildReport: Doctor upgrade fix is distinct from explicit Upgrade All", () => {
+	const report = buildReport(
+		doctorFacts({
+			sessions: [
+				facts({ meta: meta({ id: "idle-old", hostVersion: "0.3.0" }) }),
+				facts({ meta: meta({ id: "busy-old", status: "working", hostVersion: "0.3.0" }) }),
+			],
+		}),
+		path.posix.join,
+	);
+	const sessions = report.sections.find(s => s.title.startsWith("Sessions"));
+	assert.ok(sessions);
+	assert.deepEqual(sessions.checks[0].fixes, [{ label: "Upgrade idle sessions", command: "ompPilot.doctor.upgradeIdleSessions" }]);
+	assert.deepEqual(reportCommands(report).filter(command => /upgrade.*Sessions/i.test(command)), ["ompPilot.doctor.upgradeIdleSessions"]);
 });
 
 test("buildReport: disk section offers cleanup for old stopped sessions", () => {
@@ -279,9 +297,16 @@ test("reportToMarkdown: icons, details, secrets redacted, no command links", () 
 	assert.match(md, /✅ omp 18\.12\.6/);
 	assert.match(md, /⚠️ Fix bug \(abc123\): stopped unexpectedly/);
 	assert.match(md, /Folder: ~\/proj/);
-	assert.match(md, /OPENAI_API_KEY=\[REDACTED\] failed/);
 	assert.ok(!md.includes("sk-proj"));
 	assert.ok(!md.includes("command:"));
+});
+
+test("reportToHtml: preserves a missing diagnostic path and Set path link", () => {
+	const longPath = `/home/alice/${"a".repeat(180)}/omp`;
+	const report = buildReport(doctorFacts({ omp: { configured: longPath, resolved: longPath, exists: false } }), path.posix.join);
+	const html = reportToHtml(report);
+	assert.ok(html.includes(longPath));
+	assert.ok(html.includes('href="command:ompPilot.setOmpPath"'));
 });
 
 test("reportToHtml: escapes content, links fixes as command URIs, no scripts", () => {

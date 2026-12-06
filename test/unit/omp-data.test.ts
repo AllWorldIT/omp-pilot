@@ -18,7 +18,7 @@ function tmp(): string {
 }
 
 const header = (id: string, cwd: string) => `${JSON.stringify({ type: "title", v: 1, title: `T ${id}`, pad: "    " })}\n${JSON.stringify({ type: "session", version: 3, id, cwd })}\n`;
-const call = (ts: number, cost: number, model = "m") => JSON.stringify({ type: "message", id: `e${ts}`, message: { role: "assistant", content: [], provider: "p", model, usage: { totalTokens: 10, cost: { total: cost } }, timestamp: ts } });
+const call = (ts: number, cost: number, model = "m", id = `e${ts}`) => JSON.stringify({ type: "message", id, message: { role: "assistant", content: [], provider: "p", model, usage: { totalTokens: 10, cost: { total: cost } }, timestamp: ts } });
 const side = (ts: number, cost: number) => JSON.stringify({ type: "model_usage", provider: "p", model: "small", usage: { totalTokens: 5, cost: { total: cost } }, timestamp: ts });
 
 test("ompPaths: omp's precedence for profiles, PI_CODING_AGENT_DIR, XDG and --session-dir", () => {
@@ -134,10 +134,79 @@ test("session cost: every transcript of the session, subagents and side calls, c
 		assert.equal(totalCost(records), 7.25);
 		// Only the current transcript (what meta.cost used to count, minus subagents) is less.
 		assert.equal(totalCost(await usage.records([second])), 7);
-		// Appended calls are picked up on the next read.
-		fs.appendFileSync(second, `${call(3000, 0.5)}\n`);
-		assert.equal(totalCost(await usage.records(files)), 7.75);
+		// Appended calls are picked up, but a copied legacy side call without an ID still counts once.
+		fs.appendFileSync(second, [call(3000, 0.5), side(1100, 0.25), ""].join("\n"));
+		const appended = await usage.records(files);
+		assert.equal(appended.length, 5);
+		assert.equal(totalCost(appended), 7.75);
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("forked cost counts distinct calls sharing a timestamp and does not bill the copy again", async t => {
+	const dir = tmp();
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const root = path.join(dir, "root.jsonl");
+	const fork = path.join(dir, "fork.jsonl");
+	const paid = call(42, 1.8625, "m", "original-answer");
+	const free = call(43, 0);
+	fs.writeFileSync(root, [JSON.stringify({ type: "session", id: "root", cwd: dir }), paid, free, ""].join("\n"));
+	fs.writeFileSync(fork, [JSON.stringify({ type: "session", id: "fork", cwd: dir, parentSession: root }), paid, free, call(42, 1.8625, "m", "fork-answer"), ""].join("\n"));
+
+	const records = await new TranscriptUsage().records([root, fork]);
+	assert.equal(records.length, 3);
+	assert.equal(totalCost(records), 3.725);
+});
+
+test("cost read coverage distinguishes missing transcripts from empty sessions and retains readable totals", async t => {
+	const dir = tmp();
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const empty = path.join(dir, "empty.jsonl");
+	const missing = path.join(dir, "missing.jsonl");
+	const paid = path.join(dir, "paid.jsonl");
+	const artifacts = path.join(dir, "paid");
+	const corrupt = path.join(artifacts, "Worker.jsonl.gz");
+	fs.writeFileSync(empty, header("empty", dir));
+	fs.writeFileSync(paid, [call(42, 2), ""].join("\n"));
+	fs.mkdirSync(artifacts);
+	fs.writeFileSync(corrupt, ["not a gzip archive", ""].join("\n"));
+
+	const usage = new TranscriptUsage();
+	assert.deepEqual(await usage.read([]), { records: [], readableFiles: 0, unavailableFiles: 0 });
+	assert.deepEqual(await usage.read([empty]), { records: [], readableFiles: 1, unavailableFiles: 0 });
+	assert.deepEqual(await usage.read([missing]), { records: [], readableFiles: 0, unavailableFiles: 1 });
+	assert.deepEqual(await usage.read([corrupt]), { records: [], readableFiles: 0, unavailableFiles: 1 });
+	const partial = await usage.read([paid, missing]);
+	assert.equal(partial.readableFiles, 1);
+	assert.equal(partial.unavailableFiles, 2, "the corrupt subagent and missing root are both unavailable");
+	assert.equal(totalCost(partial.records), 2);
+	assert.equal(await usage.estimate([]), undefined);
+	assert.equal(await usage.estimate([empty]), 0);
+	assert.equal(await usage.estimate([empty, missing]), undefined);
+	assert.equal(await usage.estimate([paid, missing]), 2);
+});
+
+test("dashboard usage omits stale cached records after an archive becomes unreadable", async t => {
+	const dir = tmp();
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const archived = path.join(dir, "paid.jsonl.gz");
+	const other = path.join(dir, "other.jsonl");
+	fs.writeFileSync(archived, zlib.gzipSync([call(42, 1.8625), ""].join("\n")));
+	fs.writeFileSync(other, [call(43, 0.25), ""].join("\n"));
+	const usage = new TranscriptUsage();
+	assert.equal(totalCost((await usage.read([archived])).records), 1.8625);
+
+	fs.writeFileSync(archived, ["corrupt gzip", ""].join("\n"));
+	const unavailable = await usage.read([archived]);
+	assert.equal(unavailable.readableFiles, 0);
+	assert.equal(unavailable.unavailableFiles, 1);
+	assert.deepEqual(unavailable.records, []);
+	assert.equal(await usage.estimate([archived]), 1.8625, "cost keeps its best-effort cached value");
+
+	const partial = await usage.read([archived, other]);
+	assert.equal(partial.readableFiles, 1);
+	assert.equal(partial.unavailableFiles, 1);
+	assert.equal(totalCost(partial.records), 0.25);
+	assert.equal(totalCost(await usage.records([archived, other])), 2.1125, "records keeps best-effort cached values");
 });

@@ -8,11 +8,11 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { formatCost, formatTokens, summarize } from "../../../src/ext/transcripts";
 import { sessionTranscripts, TranscriptUsage } from "../../../src/shared/cost";
-import { findOmp, sendToHost } from "../../../src/shared/launch";
+import { findOmp, launchHost, readHostVersion, sendToHost } from "../../../src/shared/launch";
 import { POLICY_SYNC_COMMAND } from "../../../src/shared/native-policy";
 import { ompPaths } from "../../../src/shared/omp-paths";
 import { OrganizeStore } from "../../../src/shared/organize";
-import { type SessionMeta, sessionDir } from "../../../src/shared/protocol";
+import { type SessionMeta, type UiRequest, sessionDir } from "../../../src/shared/protocol";
 import { readScheduler, schedulerPath, writeScheduler } from "../../../src/shared/scheduler";
 import { MAX_CONCURRENT } from "../../../src/shared/scheduler-limit";
 import { DevTools } from "./history-probe";
@@ -22,6 +22,7 @@ import { Workbench } from "./workbench";
 const workspace = env("OMP_E2E_WORKSPACE");
 const board = 'main[aria-label="Sessions board"]';
 const global = vscode.ConfigurationTarget.Global;
+const workspaceTarget = vscode.ConfigurationTarget.Workspace;
 const sessionHeader = '.pane-header:has([aria-label="Sessions actions"])';
 const sessionOverflow = `${sessionHeader} .action-item:has(.codicon-toolbar-more)`;
 
@@ -109,6 +110,363 @@ describe("OMP Pilot — Webview workflows", () => {
 			await vscode.commands.executeCommand("ompPilot.refresh");
 		}
 	}
+
+	function fixtureLauncher() {
+		const extension = vscode.extensions.getExtension("allworldit.omp-pilot");
+		const omp = vscode.workspace.getConfiguration("ompPilot").get<string>("path");
+		assert.ok(extension && omp, "the desktop suite must be using the configured fixture executable");
+		const hostScript = path.join(extension.extensionPath, "out", "host.js");
+		return { hostScript, omp, hostVersion: readHostVersion(hostScript), extraArgs: [] };
+	}
+
+	function waitForFixtureHost(id: string): Promise<SessionMeta> {
+		return waitFor(`fixture host ${id} is idle with policy ready`, () => {
+			const meta = readMeta(id);
+			return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
+		});
+	}
+
+	async function stopFixtureHost(id: string): Promise<void> {
+		const meta = readMeta(id);
+		if (meta && meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
+		await waitFor(`fixture host ${id} exited`, () => hostPids(id).length === 0, 15_000);
+		fs.rmSync(sessionDir(id), { recursive: true, force: true });
+	}
+
+	async function withNarrowEditor(run: (desktop: DevTools) => Promise<void>): Promise<void> {
+		const desktop = await DevTools.connect();
+		try {
+			const reply = await desktop.request<{ result: { value: number } }>("Runtime.evaluate", {
+				expression: "document.querySelector('.part.editor').clientWidth", returnByValue: true,
+			});
+			const width = reply.result.value;
+			assert.ok(width > 560, `desktop editor area too small to split: ${width}px`);
+			const size = 320 / width;
+			await vscode.commands.executeCommand("vscode.setEditorLayout", { orientation: 0, groups: [{ size }, { size: 1 - size }] });
+			await vscode.commands.executeCommand("workbench.action.focusFirstEditorGroup");
+			await run(desktop);
+		} finally {
+			desktop.close();
+			await joinEditorGroups();
+		}
+	}
+
+	it("wraps the missing executable path in Doctor and opens Set path with Enter", async () => {
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const original = config.inspect<string>("path")?.globalValue;
+		const missing = path.join(workspace, `${"missing".repeat(30)}-omp-executable`);
+		const picker = ".quick-input-widget .quick-input-title";
+		try {
+			await config.update("path", missing, global);
+			await withNarrowEditor(async () => {
+				await vscode.commands.executeCommand("ompPilot.doctor");
+				await workbench.waitForWebview("the complete missing path wraps inside the narrow Doctor editor", `
+					const detail = [...doc.querySelectorAll('.detail')].find(el => el.textContent === ${JSON.stringify(missing)});
+					const viewport = doc.documentElement;
+					if (!detail?.checkVisibility() || viewport.clientWidth > 322 || viewport.scrollWidth > viewport.clientWidth) return false;
+					const range = doc.createRange();
+					range.selectNodeContents(detail);
+					const lines = [...range.getClientRects()];
+					return lines.length > 1 && lines.every(line => line.left >= 0 && line.right <= viewport.clientWidth);
+				`);
+				await workbench.activateWebviewLink('a[href="command:ompPilot.setOmpPath"]', "Set path…");
+				await workbench.waitForNativeControl(picker, "Select the omp executable");
+				await workbench.dismissNativeOverlay();
+				await workbench.waitForNativeControl(picker, "Select the omp executable", false);
+				assert.equal(config.inspect<string>("path")?.globalValue, missing, "dismissing the picker must leave the configured path unchanged");
+			});
+		} finally {
+			await vscode.window.tabGroups.close(webviewTabs("OMP Pilot Doctor"));
+			await config.update("path", original, global);
+		}
+	});
+
+	it("upgrades only the idle outdated host from Doctor and leaves the busy host on its build", async () => {
+		const launcher = fixtureLauncher();
+		const outdated = { ...launcher, hostVersion: "0.0.0" };
+		assert.notEqual(outdated.hostVersion, launcher.hostVersion);
+		const cwd = fs.mkdtempSync(path.join(workspace, "webview-doctor-"));
+		const ids: string[] = [];
+		let client: HostClient | undefined;
+		try {
+			const idleId = launchHost(outdated, { cwd, title: "Doctor idle host" });
+			ids.push(idleId);
+			const busyId = launchHost(outdated, { cwd, title: "Doctor busy host" });
+			ids.push(busyId);
+			const [idle, busy] = await Promise.all(ids.map(waitForFixtureHost));
+			assert.equal(idle.hostVersion, outdated.hostVersion);
+			assert.equal(busy.hostVersion, outdated.hostVersion);
+			({ client } = await HostClient.connect(busy.socket, "e2e-doctor-idle-upgrade"));
+			const promptId = randomUUID();
+			const gate = path.join(cwd, "busy-turn-gate");
+			client.send({ t: "rpc", cmd: { type: "prompt", id: promptId, message: `benchmark-composer 1 24 ${gate}` } });
+			await client.next("old host produced output and is gated mid-turn", frame => frame.t === "event" && frame.ev.type === "subagent_event");
+			await waitFor("only the second old host is working", () => readMeta(busyId)?.status === "working" && readMeta(idleId)?.status === "idle");
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			await vscode.commands.executeCommand("ompPilot.doctor");
+			await workbench.activateWebviewLink('a[href="command:ompPilot.doctor.upgradeIdleSessions"]', "Upgrade idle sessions");
+			await workbench.waitForNotification(`Upgraded 1 of 1 idle session(s) to host ${launcher.hostVersion}. 1 busy session(s) left as they are.`);
+			const replacement = await waitForFixtureHost(idleId);
+			assert.equal(replacement.hostVersion, launcher.hostVersion);
+			assert.notEqual(replacement.pid, idle.pid);
+			assert.equal(replacement.ompSessionFile, idle.ompSessionFile);
+			assert.equal(readMeta(busyId)?.pid, busy.pid);
+			assert.equal(readMeta(busyId)?.status, "working");
+			fs.writeFileSync(gate, ["24", ""].join("\n"));
+			await client.next("the original busy host completed the gated prompt normally", frame => frame.t === "event" && frame.ev.type === "prompt_result"
+				&& typeof frame.ev.id === "string" && (frame.ev.id === promptId || frame.ev.id.endsWith(`:${promptId}`))
+				&& frame.ev.status === "completed");
+			await client.next("the original busy host reported session settlement", frame => frame.t === "event" && frame.ev.type === "session_settled");
+			await waitForFixtureHost(busyId);
+			// Run the extension's status transition before checking that it hasn't queued a restart.
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			await vscode.commands.executeCommand("ompPilot.doctor");
+			await workbench.waitForWebview("Doctor sees the settled host still idle on the outdated build", `
+				const row = [...doc.querySelectorAll('li .check')].find(item =>
+					item.querySelector('.title')?.textContent === ${JSON.stringify(`${busy.title} (${busyId}): update available`)});
+				return row?.checkVisibility() && row.querySelector('.detail')?.textContent.includes(
+					${JSON.stringify(`Running (idle), host pid ${busy.pid}, host version ${outdated.hostVersion}.`)});
+			`);
+			const probeId = randomUUID();
+			client.send({ t: "rpc", cmd: { type: "get_state", id: probeId } });
+			const probe = await client.next("the original host is still answering requests", frame => frame.t === "response" && frame.res.id === probeId);
+			assert.ok(probe.t === "response" && probe.res.success === true);
+			const settled = readMeta(busyId);
+			assert.equal(settled?.pid, busy.pid);
+			assert.equal(settled?.hostVersion, outdated.hostVersion);
+			assert.deepEqual(hostPids(busyId), [busy.pid]);
+		} finally {
+			client?.close();
+			await vscode.window.tabGroups.close(webviewTabs("OMP Pilot Doctor"));
+			await Promise.all(ids.map(stopFixtureHost));
+			fs.rmSync(cwd, { recursive: true, force: true });
+			await vscode.commands.executeCommand("ompPilot.refresh");
+		}
+	});
+
+	type NativeFixtureRequest = Pick<UiRequest, "method"> & Record<string, unknown>;
+
+	async function withNativeDialogs(requests: Record<string, NativeFixtureRequest>, run: (client: HostClient, session: string) => Promise<void>): Promise<void> {
+		const cwd = fs.mkdtempSync(path.join(workspace, "webview-native-dialog-"));
+		const script = path.join(cwd, "requests.json");
+		const original = process.env.FAKE_OMP_REPLIES;
+		const launch = () => {
+			const plans = Object.fromEntries(Object.entries(requests).map(([prompt, uiRequest]) => [prompt, [{ uiRequest }]]));
+			fs.writeFileSync(script, [JSON.stringify(plans), ""].join("\n"));
+			process.env.FAKE_OMP_REPLIES = script;
+			try {
+				return launchHost(fixtureLauncher(), { cwd, title: "Native dialog fixture" });
+			} finally {
+				if (original === undefined) delete process.env.FAKE_OMP_REPLIES;
+				else process.env.FAKE_OMP_REPLIES = original;
+			}
+		};
+		let session: string | undefined;
+		let client: HostClient | undefined;
+		try {
+			session = launch();
+			const meta = await waitForFixtureHost(session);
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			({ client } = await HostClient.connect(meta.socket, "e2e-native-dialog"));
+			await run(client, session);
+		} finally {
+			client?.close();
+			if (session !== undefined) await stopFixtureHost(session);
+			await vscode.window.tabGroups.close(webviewTabs(...Object.values(requests).flatMap(request => typeof request.title === "string" ? [request.title] : [])));
+			fs.rmSync(cwd, { recursive: true, force: true });
+			await vscode.commands.executeCommand("ompPilot.refresh");
+		}
+	}
+
+	async function requestNativeDialog(client: HostClient, prompt: string, method: string): Promise<string> {
+		client.send({ t: "rpc", cmd: { type: "prompt", id: randomUUID(), message: prompt } });
+		const event = await client.next(`OMP requested native ${method}`, frame => frame.t === "event" && frame.ev.type === "extension_ui_request" && frame.ev.method === method);
+		assert.ok(event.t === "event" && typeof event.ev.id === "string");
+		return event.ev.id;
+	}
+
+	function nativeDialogAnswers(id: string): unknown[] {
+		return fs.readFileSync(env("FAKE_OMP_LOG"), "utf8").split("\n").filter(Boolean).flatMap(line => {
+			const { cmd } = JSON.parse(line) as { cmd?: { type: string; id: string } };
+			return cmd?.type === "extension_ui_response" && cmd.id === id ? [cmd] : [];
+		});
+	}
+
+	async function expectNativeRequestPending(session: string, id: string, method: string): Promise<void> {
+		const socket = readMeta(session)?.socket;
+		assert.ok(socket);
+		const { client, snapshot } = await HostClient.connect(socket, "e2e-inspect-native-request");
+		try {
+			assert.ok(snapshot.pendingUi.some(request => request.id === id && request.method === method), `original ${method} request must still be pending`);
+			assert.deepEqual(nativeDialogAnswers(id), []);
+		} finally {
+			client.close();
+		}
+	}
+
+	async function expectNativeAnswer(session: string, id: string, answer: Record<string, unknown>): Promise<void> {
+		const answers = await waitFor(`OMP received the native answer for ${id}`, () => {
+			const found = nativeDialogAnswers(id);
+			return found.length > 0 ? found : undefined;
+		});
+		assert.deepEqual(answers, [{ type: "extension_ui_response", id, ...answer }]);
+		await waitForFixtureHost(session);
+	}
+
+	async function desktopKey(desktop: DevTools, key: "Backspace" | "End" | "Tab"): Promise<void> {
+		const windowsVirtualKeyCode = { Backspace: 8, End: 35, Tab: 9 }[key];
+		for (const type of ["rawKeyDown", "keyUp"]) {
+			await desktop.request("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode });
+		}
+	}
+
+	it("keeps an ownerless native editor draft through composing Escape and cancels on ordinary Escape", () => {
+		const title = "Edit the standalone note";
+		const draft = "Draft being composed";
+		return withNativeDialogs({ editor: { method: "editor", title, prefill: "" } }, async (client, session) => {
+			const id = await requestNativeDialog(client, "editor", "editor");
+			await workbench.waitForWebview("the native textarea owns keyboard focus", `
+				return doc.querySelector('label[for="content"]')?.textContent === ${JSON.stringify(title)}
+					&& doc.activeElement === doc.querySelector('textarea#content') && doc.hasFocus();
+			`);
+			await workbench.insertText(draft);
+			await workbench.waitForWebview("deliver the Escape some IMEs send during composition", `
+				const field = doc.querySelector('textarea#content');
+				if (field?.value !== ${JSON.stringify(draft)} || !doc.hasFocus() || doc.activeElement !== field) return false;
+				field.dispatchEvent(new doc.defaultView.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing: true }));
+				return true;
+			`);
+			await workbench.waitForWebview("the native textarea retained the draft and focus", `
+				return doc.hasFocus() && doc.activeElement?.id === 'content' && doc.activeElement.value === ${JSON.stringify(draft)};
+			`);
+			await expectNativeRequestPending(session, id, "editor");
+			await workbench.dismissNativeOverlay();
+			await expectNativeAnswer(session, id, { cancelled: true });
+			await waitFor("native editor closed after cancellation", () => webviewTabs(title).length === 0);
+		});
+	});
+
+	it("ignores zero-result Enter in ownerless single-choice pickers but accepts an empty multi-select", () => {
+		const selectTitle = "Choose a fixture color";
+		const askTitle = "Which fixture color?";
+		const multiTitle = "Which fixture colors?";
+		const options = ["Amber", "Indigo"];
+		const question = { id: "color", options: options.map(label => ({ label })) };
+		const filter = "not-a-fixture-color";
+		return withNativeDialogs({
+			select: { method: "select", title: selectTitle, options },
+			ask: { method: "ask", questions: [{ ...question, question: askTitle }] },
+			multi: { method: "ask", questions: [{ ...question, question: multiTitle, multi: true }] },
+		}, async (client, session) => {
+			const desktop = await DevTools.connect();
+			try {
+				async function expectPicker(title: string, value: string, count: string, selectFilter = false): Promise<void> {
+					await waitFor(`native picker “${title}” with ${count} and filter ${JSON.stringify(value)}`, async () => {
+						const observation = await desktop.request<{ result: { value: boolean } }>("Runtime.evaluate", {
+							expression: `(() => {
+								const widget = [...document.querySelectorAll('.quick-input-widget')].find(el =>
+									el.checkVisibility() && el.querySelector('.quick-input-title')?.textContent.trim() === ${JSON.stringify(title)});
+								const input = widget?.querySelector('input');
+								const badge = widget?.querySelector(${JSON.stringify((count.endsWith("Selected") ? ".quick-input-count" : ".quick-input-visible-count") + " .monaco-count-badge")});
+								if (document.activeElement !== input || input?.value !== ${JSON.stringify(value)} || badge?.textContent !== ${JSON.stringify(count)}) return false;
+								if (${selectFilter}) input.setSelectionRange(0, input.value.length);
+								return true;
+							})()`, returnByValue: true,
+						});
+						return observation.result.value === true;
+					});
+				}
+				for (const [method, title, answer] of [
+					["select", selectTitle, { value: "Indigo" }],
+					["ask", askTitle, { answers: [{ id: "color", selectedOptions: ["Indigo"] }] }],
+				] as const) {
+					const id = await requestNativeDialog(client, method, method);
+					await workbench.quickInput(title, { text: filter, accept: false });
+					await expectPicker(title, filter, "0 Results");
+					await workbench.quickInput(title, { key: "Enter" });
+					await expectPicker(title, filter, "0 Results", true);
+					await expectNativeRequestPending(session, id, method);
+					await desktopKey(desktop, "Backspace");
+					await expectPicker(title, "", method === "select" ? "2 Results" : "3 Results");
+					await workbench.quickInput(title, { text: "Indigo", accept: false });
+					await workbench.quickInput(title, { key: "Enter", focusedItem: "Indigo" });
+					await expectNativeAnswer(session, id, answer);
+				}
+				const cancelled = await requestNativeDialog(client, "select", "select");
+				await workbench.quickInput(selectTitle, { text: filter, accept: false });
+				await expectPicker(selectTitle, filter, "0 Results");
+				await workbench.quickInput(selectTitle, { key: "Escape" });
+				await expectNativeAnswer(session, cancelled, { cancelled: true });
+
+				const multi = await requestNativeDialog(client, "multi", "ask");
+				await workbench.quickInput(multiTitle, { text: filter, accept: false });
+				await expectPicker(multiTitle, filter, "0 Selected");
+				await workbench.quickInput(multiTitle, { key: "Enter" });
+				await expectNativeAnswer(session, multi, { answers: [{ id: "color", selectedOptions: [] }] });
+			} finally {
+				desktop.close();
+			}
+		});
+	});
+
+	it("shows the long native confirmation suffix before distinguishing No, Dismiss and OMP withdrawal", () => {
+		const title = "Confirm the exact target";
+		const suffix = "-do-not-delete.txt";
+		const message = path.join(workspace, `${"longpath".repeat(350)}${suffix}`);
+		return withNativeDialogs({ confirm: { method: "confirm", title, message } }, (client, session) => withNarrowEditor(async desktop => {
+			async function openConfirmation(): Promise<string> {
+				await vscode.commands.executeCommand("workbench.action.focusFirstEditorGroup");
+				const id = await requestNativeDialog(client, "confirm", "confirm");
+				await workbench.waitForWebview("confirmation opens on the prompt body rather than on a decision", `
+					const prompt = doc.querySelector('#message');
+					return doc.hasFocus() && prompt === doc.activeElement && prompt.querySelector('h1')?.textContent === ${JSON.stringify(title)};
+				`);
+				return id;
+			}
+			const deny = await openConfirmation();
+			await workbench.pressActivationKey("Enter");
+			await workbench.waitForWebview("Enter before choosing leaves the narrow prompt open and scrollable", `
+				const viewport = doc.documentElement;
+				const prompt = doc.querySelector('#message');
+				return doc.hasFocus() && prompt === doc.activeElement && viewport.clientWidth <= 322 && viewport.scrollWidth <= viewport.clientWidth
+					&& prompt.scrollHeight > prompt.clientHeight && prompt.scrollWidth <= prompt.clientWidth;
+			`);
+			await expectNativeRequestPending(session, deny, "confirm");
+			await desktopKey(desktop, "End");
+			await workbench.waitForWebview("the target suffix is fully visible inside the prompt scrollport", `
+				const prompt = doc.querySelector('#message');
+				const text = prompt?.querySelector('p')?.firstChild;
+				if (!text?.textContent.endsWith(${JSON.stringify(suffix)}) || prompt.scrollTop <= 0) return false;
+				const range = doc.createRange();
+				range.setStart(text, text.length - ${suffix.length});
+				range.setEnd(text, text.length);
+				const bounds = prompt.getBoundingClientRect();
+				const lines = [...range.getClientRects()];
+				return lines.length > 0 && lines.every(line => line.left >= bounds.left && line.right <= bounds.right
+					&& line.top >= bounds.top && line.bottom <= bounds.bottom);
+			`);
+			await desktopKey(desktop, "Tab");
+			await workbench.waitForWebview("Tab reaches Yes", "return doc.hasFocus() && doc.activeElement?.id === 'yes';");
+			await desktopKey(desktop, "Tab");
+			await workbench.waitForWebview("Tab reaches No", "return doc.hasFocus() && doc.activeElement?.id === 'no';");
+			await workbench.pressActivationKey("Enter");
+			await expectNativeAnswer(session, deny, { confirmed: false });
+
+			const dismiss = await openConfirmation();
+			for (let index = 0; index < 3; index++) await desktopKey(desktop, "Tab");
+			await workbench.waitForWebview("Tab reaches Dismiss", "return doc.hasFocus() && doc.activeElement?.id === 'dismiss';");
+			await workbench.pressActivationKey("Enter");
+			await expectNativeAnswer(session, dismiss, { cancelled: true });
+
+			const withdrawn = await openConfirmation();
+			client.send({ t: "rpc", cmd: { type: "abort", id: randomUUID() } });
+			await client.next("OMP withdrew the confirm request", frame => frame.t === "event" && frame.ev.type === "extension_ui_request"
+				&& frame.ev.method === "cancel" && frame.ev.targetId === withdrawn);
+			await waitForFixtureHost(session);
+			await waitFor("withdrawn confirmation closed without answering it", () => webviewTabs(title).length === 0);
+			assert.deepEqual(nativeDialogAnswers(withdrawn), []);
+		}));
+	});
 
 	it("tracks only confirmed real /tree navigation and retains later output after reopening", async function () {
 		this.timeout(90_000);
@@ -1460,6 +1818,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			const config = vscode.workspace.getConfiguration("ompPilot");
 			const includeTerminal = "dashboard.includeTerminalSessions";
 			const originalInclude = config.inspect<boolean>(includeTerminal)?.globalValue;
+			const originalWorkspaceInclude = config.inspect<boolean>(includeTerminal)?.workspaceValue;
 			const originalArgs = config.inspect<string[]>("extraArgs")?.globalValue;
 			const directory = fs.mkdtempSync(path.join(env("HOME"), "dashboard-transcripts-"));
 			const file = path.join(directory, `${transcriptId}.jsonl`);
@@ -1467,6 +1826,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			const findTerminalRow = `const row = [...doc.querySelectorAll('#sessions tbody tr')].find(row =>
 				row.querySelector('.title')?.textContent === ${JSON.stringify(title)});`;
 			const findResumed = () => sessionIds().map(readMeta).find(meta => meta?.ompSessionFile === file);
+			let comparisonId: string | undefined;
 			try {
 				const transcript = [
 					{ type: "session", version: 3, id: transcriptId, timestamp, cwd: workspace, title },
@@ -1485,7 +1845,7 @@ describe("OMP Pilot — Webview workflows", () => {
 				];
 				fs.writeFileSync(file, [...transcript.map(line => JSON.stringify(line)), ""].join("\n"));
 				await config.update("extraArgs", ["--session-dir", directory], global);
-				await config.update(includeTerminal, false, global);
+				await config.update(includeTerminal, source === "Usage Dashboard", global);
 				if (source !== "Usage Dashboard") {
 					const label = "Resume omp Transcript in Background…";
 					if (source === "Sessions toolbar") {
@@ -1495,8 +1855,24 @@ describe("OMP Pilot — Webview workflows", () => {
 					else await openFromCommandCenter(label);
 					await workbench.pickByPlaceholder("Resume an omp transcript in the background", title);
 				} else {
+					await config.update(includeTerminal, false, workspaceTarget);
+					comparisonId = launchHost(fixtureLauncher(), { cwd: workspace, title: "Dashboard comparison host" });
+					const comparison = await waitForFixtureHost(comparisonId);
+					async function refreshComparison(status: "working" | "stopped", shadowedGlobal: boolean): Promise<void> {
+						await waitFor(`comparison host really is ${status}`, () => readMeta(comparison.id)?.status === status);
+						await vscode.commands.executeCommand("ompPilot.refresh");
+						// A real config event can trigger an immediate collection without touching keyboard focus.
+						// Workspace=true still overrides Global, so the existing terminal Resume stays visible.
+						await config.update(includeTerminal, shadowedGlobal, global);
+						const setting = vscode.workspace.getConfiguration("ompPilot").inspect<boolean>(includeTerminal);
+						assert.equal(setting?.workspaceValue, true);
+						assert.equal(setting?.globalValue, shadowedGlobal);
+					}
+					const comparisonButton = JSON.stringify(`button[data-act="open"][data-key="s:${comparison.id}"]`);
+					const comparisonRow = `const other = doc.querySelector(${comparisonButton})?.closest('tr');`;
+					await vscode.commands.executeCommand("ompPilot.refresh");
 					await openFromSessions("Usage Dashboard");
-					// Exercise both settings values, then leave terminal rows visible for Resume.
+					// The initial Workspace value overrides Global. Only that Workspace value may change.
 					for (const include of [true, false, true]) {
 						await workbench.waitForWebview(`${include ? "enable" : "disable"} Include terminal sessions`, `
 							${findTerminalRow}
@@ -1505,9 +1881,16 @@ describe("OMP Pilot — Webview workflows", () => {
 							checkbox.click();
 							return true;
 						`);
-						await waitFor(`Include terminal sessions saved as ${include} in user settings`, () =>
-							vscode.workspace.getConfiguration("ompPilot").inspect<boolean>(includeTerminal)?.globalValue === include,
+						await waitFor(`Include terminal sessions saved as ${include} in Workspace settings`, () =>
+							vscode.workspace.getConfiguration("ompPilot").inspect<boolean>(includeTerminal)?.workspaceValue === include,
 						);
+						await workbench.waitForWebview(`dashboard checkbox and terminal row reflect ${include}`, `
+							${findTerminalRow}
+							const checkbox = doc.querySelector('input#all[type="checkbox"]');
+							return checkbox?.checkVisibility() && checkbox.checked === ${include}
+								&& Boolean(row?.checkVisibility()) === ${include};
+						`);
+						assert.equal(config.inspect<boolean>(includeTerminal)?.globalValue, true, "Global preference stays unchanged");
 					}
 					await workbench.waitForWebview("dashboard reads seven tokens from the terminal transcript", `
 						${findTerminalRow}
@@ -1524,24 +1907,55 @@ describe("OMP Pilot — Webview workflows", () => {
 						${findTerminalRow}
 						return row?.cells[4]?.dataset.v === '2' && row.cells[5]?.dataset.v === '14';
 					`);
-					await clickControl(workbench, "Dashboard Search history", "#search");
-					await workbench.useNativeControl('.quick-input-widget input[placeholder^="Search omp transcripts"]');
-					await workbench.dismissNativeOverlay();
-					await workbench.waitForWebview("Resume in the rendered terminal fixture row", `
-						${findTerminalRow}
-						const resume = row?.querySelector(${resumeButton});
-						if (!doc.querySelector('input#all')?.checked || !resume?.checkVisibility() || resume.textContent !== 'Resume'
-							|| row.querySelector('.badge')?.textContent !== 'terminal') return false;
-						resume.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-						resume.click();
-						return true;
+					await workbench.waitForWebview("the comparison row starts idle before opening Search history", `
+						${comparisonRow}
+						return other?.checkVisibility() && other.querySelector('.badge')?.textContent === 'idle';
 					`);
+					await clickControl(workbench, "Dashboard Search history", "#search");
+					const searchInput = '.quick-input-widget input[placeholder^="Search omp transcripts"]';
+					await workbench.useNativeControl(searchInput);
+					await workbench.waitForNativeControl(`${searchInput}:focus`, "");
+					const { client: comparisonClient } = await HostClient.connect(comparison.socket, "e2e-dashboard-comparison");
+					try {
+						// Hold the comparison turn at its first chunk until we stop that host below.
+						const gate = path.join(directory, "comparison-gate");
+						comparisonClient.send({ t: "rpc", cmd: { type: "prompt", id: randomUUID(), message: `benchmark-composer 1 24 ${gate}` } });
+						await refreshComparison("working", false);
+						await workbench.waitForWebview("the comparison row refreshes while Search history owns focus", `
+							${comparisonRow}
+							return other?.querySelector('.badge')?.textContent === 'working' && !doc.hasFocus();
+						`);
+						await workbench.waitForNativeControl(`${searchInput}:focus`, "");
+					} finally {
+						comparisonClient.close();
+					}
+					await workbench.dismissNativeOverlay();
+					await workbench.waitForWebview("focus the original Resume while the comparison host is working", `
+						${findTerminalRow}
+						${comparisonRow}
+						const resume = row?.querySelector(${resumeButton});
+						if (!resume?.checkVisibility() || resume.textContent !== 'Resume' || resume.ariaLabel !== ${JSON.stringify(`Resume ${title}`)}
+							|| row.querySelector('.badge')?.textContent !== 'terminal' || other?.querySelector('.badge')?.textContent !== 'working') return false;
+						resume.focus();
+						return doc.hasFocus() && doc.activeElement === resume;
+					`);
+					assert.equal(await sendToHost(comparison, { t: "stop" }), true);
+					await refreshComparison("stopped", true);
+					await workbench.waitForWebview("the comparison row refreshes without losing focus from the original Resume", `
+						${findTerminalRow}
+						${comparisonRow}
+						const resume = row?.querySelector(${resumeButton});
+						return other?.querySelector('.badge')?.textContent === 'stopped' && resume?.checkVisibility()
+							&& doc.hasFocus() && doc.activeElement === resume;
+					`);
+					await workbench.pressActivationKey("Enter");
 				}
 				const resumed = await waitFor("resumed fixture host is ready", () => {
 					const meta = findResumed();
 					return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
 				});
 				assert.equal(resumed.ompSessionId, transcriptId);
+				if (comparisonId !== undefined) assert.equal(readMeta(comparisonId)?.status, "stopped");
 				await waitFor("resumed fixture chat is active", () => webviewTabs(title).some(tab => tab.isActive));
 				await workbench.waitForWebview("the resumed terminal answer in chat", `
 					return doc.querySelector('.header > .title')?.textContent === ${JSON.stringify(title)}
@@ -1559,14 +1973,12 @@ describe("OMP Pilot — Webview workflows", () => {
 			} finally {
 				try {
 					const meta = findResumed();
-					if (meta) {
-						if (meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
-						await waitFor("dashboard fixture host exited", () => hostPids(meta.id).length === 0, 15_000);
-						fs.rmSync(sessionDir(meta.id), { recursive: true, force: true });
-					}
+					if (meta) await stopFixtureHost(meta.id);
+					if (comparisonId !== undefined) await stopFixtureHost(comparisonId);
 					await vscode.window.tabGroups.close(webviewTabs("omp Usage", title));
 				} finally {
 					fs.rmSync(directory, { recursive: true, force: true });
+					if (source === "Usage Dashboard") await config.update(includeTerminal, originalWorkspaceInclude, workspaceTarget);
 					await config.update(includeTerminal, originalInclude, global);
 					await config.update("extraArgs", originalArgs, global);
 					await vscode.commands.executeCommand("ompPilot.refresh");

@@ -2668,6 +2668,7 @@ function sendCurrentSnapshot(c: Client): void {
 			changes,
 			queue: queueRunner.snapshotQueue,
 			queueMoves: true,
+			queueReplayGuards: true,
 			review: refreshRecordedReview(),
 		});
 	} finally {

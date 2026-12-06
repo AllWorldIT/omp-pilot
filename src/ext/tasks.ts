@@ -423,8 +423,18 @@ export function registerTasks(api: OmpApi): TasksProvider {
 
 	reg("ompPilot.tasks.runNow", async (arg?: unknown) => {
 		if (!isNode(arg) || arg.kind !== "task") return;
-		await sessions.editQueue(arg.sessionId, [{ op: "run", id: arg.task.id }]);
-		await ensureRunning(arg.sessionId);
+		const { sessionId, task } = arg;
+		const expectedInterruption = task.interrupted ?? null;
+		if (expectedInterruption !== null) {
+			const approved = await vscode.window.showWarningMessage(
+				`Run Now will retry “${task.title}” and enable later eligible tasks in this queue.`,
+				{ modal: true, detail: "Review the selected task's earlier effects before continuing. Other interrupted tasks stay blocked." },
+				"Run Now",
+			);
+			if (approved !== "Run Now") return;
+		}
+		await sessions.editQueue(sessionId, [{ op: "run", id: task.id, expectedInterruption }]);
+		await ensureRunning(sessionId);
 	});
 
 	reg("ompPilot.tasks.start", async (arg?: unknown) => {

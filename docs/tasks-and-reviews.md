@@ -52,11 +52,16 @@ anything already done. Use retries only when another attempt is safe.
   session must be ready and idle with its approval policy applied, and the
   scheduler must allow a start. Neither queue admission nor **Run Now**
   bypasses approvals or frees a slot.
-- **Pause Queue** in the Tasks toolbar stops future automatic dispatch and clears
-  the session’s scheduled start; it does not interrupt the current task. Right-click the
-  session row in **Tasks** for **Schedule Queue Start…**. Enter `+30m` or a date
-  and time to set when the queue becomes eligible, not when it is guaranteed to
-  start.
+- **Pause Queue** in the Tasks toolbar stops future automatic dispatch in that
+  session and clears its scheduled start. It does not interrupt the current
+  task. Right-click the session row for **Schedule Queue Start…**. Enter
+  `+30m` or a date and time to set when work becomes eligible, not a guaranteed
+  start time. With an existing schedule:
+  - **Change scheduled time…** replaces the time; auto-run stays off until due.
+  - Dismiss the picker or time input to keep the current time and auto-run state.
+  - **Cancel scheduled start** clears the time and leaves auto-run off.
+  - **Start Queue** clears the time and enables auto-run now. It does not
+    authorize replay of an interrupted entry.
 - **OMP Pilot: Pause / Resume Queued Tasks** applies to the shared scheduler on
   the workspace host. It prevents new queued tasks from starting while letting
   running tasks finish. **OMP Pilot: Set Max Concurrent Queued Tasks…** limits
@@ -100,12 +105,27 @@ failed and stops automatic dispatch for that queue. Inspect chat and any side
 effects before choosing **Run Now** on the task or **Retry Failed Tasks** from
 the session row's context menu. The latter returns failed entries to pending;
 it does not start a paused queue. If a crash, reboot or storage failure leaves
-an outcome uncertain, **Start Queue** alone does not authorize replay. An
-interrupted task at the head of the pending work blocks dispatch past it. Review
-its effects, then explicitly choose **Run Now** on that task or schedule a new
-start for the queue. There is no exactly-once guarantee for external side
-effects. Preserve any reported recovery markers and repair storage before
-restarting dispatch; see [Troubleshooting](troubleshooting.md).
+an outcome uncertain, **Start Queue** does not authorize replay. An interrupted
+task at the head of the pending work blocks later entries. Inspect its effects
+before choosing how much work to retry:
+
+- **Run Now** retries the selected entry and enables auto-run for the queue;
+  it does not stop after that entry. With interrupted A, pending B, and
+  interrupted C, running A lets B follow when eligible. C stays blocked.
+- Setting or changing a scheduled start can clear **all ordinary interrupted
+  entries in that session’s queue**. Review the count in the confirmation. If
+  you accept, A and C both become eligible for replay when the schedule is
+  due; a copy held after an uncertain move remains held. Dismissing the prompt
+  leaves the markers and time unchanged.
+
+If an older running host cannot verify replay approval, **Run Now** and setting
+a start time refuse the edit, even when no task looks interrupted. Use
+**Upgrade Session Host**, or pause the queue and stop/resume the session when
+idle. Review the current entries before retrying.
+
+External effects are not guaranteed to happen only once. Preserve reported
+recovery markers and repair storage before restarting dispatch; see
+[Troubleshooting](troubleshooting.md#recover-a-queue).
 
 Closing VS Code does not stop a detached session. A reboot does stop its
 processes. The private scheduler can launch stopped sessions with runnable work

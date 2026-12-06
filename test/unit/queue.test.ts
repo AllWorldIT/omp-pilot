@@ -164,6 +164,33 @@ describe("applyQueueOps", () => {
 		assert.equal(r.autoRun, true);
 	});
 
+	test("Run Now refuses to retry a task that became interrupted or was interrupted again after review", () => {
+		const interrupted = task("a", "pending", { interrupted: NOW + 1 });
+		const pending = task("b");
+		const queue = queueOf(interrupted, pending);
+		for (const expectedInterruption of [null, NOW]) {
+			assert.throws(
+				() => applyQueueOps(queue, [{ op: "run", id: interrupted.id, expectedInterruption }]),
+				/review it again/i,
+			);
+		}
+		assert.deepEqual(queue, queueOf(task("a", "pending", { interrupted: NOW + 1 }), task("b")));
+	});
+
+	test("scheduling refuses replay when the interruptions no longer match the reviewed queue", () => {
+		const queue = queueOf(task("a", "pending", { interrupted: NOW }), task("b"), task("c", "pending", { interrupted: NOW + 1 }));
+		const at = NOW + 60_000;
+		const previouslyReviewed = [
+			[], // An interruption appeared after the time was entered without a consent prompt.
+			[{ id: "a", interrupted: NOW }, { id: "b", interrupted: NOW + 1 }], // Same count, different task.
+			[{ id: "a", interrupted: NOW }, { id: "c", interrupted: NOW }], // Same task interrupted again.
+		];
+		for (const expectedInterruptions of previouslyReviewed) {
+			assert.throws(() => applyQueueOps(queue, [{ op: "schedule", at, expectedInterruptions }]), /review them again/i);
+		}
+		assert.deepEqual(queue, queueOf(task("a", "pending", { interrupted: NOW }), task("b"), task("c", "pending", { interrupted: NOW + 1 })));
+	});
+
 	test("autoRun and clearDone", () => {
 		let q = applyQueueOps(queueOf(task("a", "done"), task("b", "skipped"), task("c", "failed"), task("d")), [{ op: "autoRun", value: true }, { op: "clearDone" }]);
 		assert.deepEqual(ids(q), ["c", "d"]);

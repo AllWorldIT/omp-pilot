@@ -85,13 +85,16 @@ to a new process.
    scheduler pause and concurrency slots using **Show omp-pilot Status in
    Output**. A stopped session with a runnable queue needs the scheduler to start
    it automatically; use **Start omp-pilot Server** if the scheduler is offline.
-2. If a task is **interrupted**, inspect changes and external effects before
-   re-running it. On the interrupted task choose **Run Now** to authorize a new
-   attempt. To restart at a later time, use **Schedule Queue Start…** on the
-   session row; this requeues interrupted work for that queue. If the work is
-   already accounted for, resolve it with the appropriate completion or skip
-   action. **Start Queue** alone does not clear an interruption, and **Retry
-   Failed Tasks** applies to failed tasks, not interrupted ones.
+2. If a task is **interrupted**, inspect its changes and external effects
+   first. **Run Now** retries the selected entry and enables later eligible
+   work in the same queue; it is not a one-task run. **Start Queue** enables
+   dispatch but does not clear an interruption. **Schedule Queue Start…** can
+   clear every ordinary interrupted entry in that queue, not just the first.
+   Review the count before confirming. Dismiss to keep the entries and time as
+   they were. To remove just the time, choose **Cancel scheduled start**; this
+   does not start the queue. If an effect is already accounted for, complete or
+   skip the task instead of replaying it. **Retry Failed Tasks** applies to
+   failed tasks, not interrupted ones.
 3. If Output reports a storage, scheduler configuration or recovery marker
    error, leave dispatch paused. Preserve the state directory and the reported
    file, including `queue.json.running` if present. Resolve the specific disk

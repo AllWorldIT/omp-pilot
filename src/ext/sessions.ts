@@ -236,6 +236,17 @@ export class SessionManager implements vscode.Disposable {
 		const meta = readMeta(id);
 		if (!meta) throw new Error("The queue no longer exists.");
 		if (meta.status !== "stopped") {
+			const guarded = ops.some(op => (op.op === "run" && op.expectedInterruption !== undefined)
+				|| (op.op === "schedule" && op.expectedInterruptions !== undefined));
+			if (guarded) {
+				const { conn, snapshot } = await HostConnection.open(meta.socket, "omp-pilot-tasks");
+				try {
+					if (snapshot.queueReplayGuards !== true) throw new Error("This host cannot check which tasks you approved. The queue was not changed. Use Upgrade Session Host, or stop and resume the session when idle, then retry.");
+					const result = await conn.editQueue(ops);
+					if (result.success !== true) throw new Error(String(result.error ?? "The session host did not acknowledge the queue edit."));
+				} finally { conn.close(); }
+				return;
+			}
 			if (!(await sendToHost(meta, { t: "queue", ops }))) throw new Error("Could not send the queue edit to its running host; no disk edit was made.");
 			return;
 		}

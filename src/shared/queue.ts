@@ -170,6 +170,19 @@ export function isInterruptedRun(task: QueueTask): boolean {
 	return task.status === "pending" && task.interrupted !== undefined && !heldForMove(task);
 }
 
+function matchesInterruptions(tasks: QueueTask[], snapshot: unknown): boolean {
+	if (!Array.isArray(snapshot)) return false;
+	const current = new Map<string, number | undefined>();
+	for (const task of tasks) if (isInterruptedRun(task)) current.set(task.id, task.interrupted);
+	if (current.size !== snapshot.length) return false;
+	for (const raw of snapshot) {
+		const entry = rec(raw);
+		if (typeof entry?.id !== "string" || typeof entry.interrupted !== "number" || current.get(entry.id) !== entry.interrupted) return false;
+		current.delete(entry.id);
+	}
+	return true;
+}
+
 /** Compute one owner operation without changing the current queue. Publish the result after saving next. */
 
 export interface QueueMovePlan {
@@ -248,7 +261,7 @@ export function planQueueMove(queue: TaskQueue, move: QueueMove): QueueMovePlan 
 	}
 }
 
-/** Applies edits; invalid ops (unknown ids, empty titles) are ignored rather than throwing. */
+/** Applies edits; invalid ops are ignored, but a stale replay guard rejects the edit. */
 export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()): TaskQueue {
 	const q: TaskQueue = { ...queue, tasks: queue.tasks.map(t => ({ ...t, subtasks: t.subtasks.map(s => ({ ...s })) })) };
 	const find = (id: unknown) => q.tasks.findIndex(t => t.id === id);
@@ -341,7 +354,11 @@ export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()
 				// Promote the task to the front of the pending work and arm the runner.
 				const explicit = typeof o.id === "string";
 				const i = explicit ? find(o.id) : q.tasks.findIndex(t => t.status === "pending");
-				if (i >= 0 && q.tasks[i].status !== "running" && (explicit || !heldForMove(q.tasks[i]))) {
+				const task = q.tasks[i];
+				if (o.expectedInterruption !== undefined && (!explicit || !task || task.status === "running" || (task.interrupted ?? null) !== o.expectedInterruption)) {
+					throw new Error("This task changed. Review it again before using Run Now. The queue was not changed.");
+				}
+				if (task && task.status !== "running" && (explicit || !heldForMove(task))) {
 					const [t] = q.tasks.splice(i, 1);
 					t.status = "pending";
 					resetRun(t);
@@ -381,6 +398,9 @@ export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()
 				// restarting the queue, but not choosing which copy to keep after an uncertain move.
 				const at = finite(o.at);
 				if (at !== undefined && at > 0) {
+					if (o.expectedInterruptions !== undefined && !matchesInterruptions(q.tasks, o.expectedInterruptions)) {
+						throw new Error("The interrupted tasks changed. Review them again before scheduling the queue. The queue was not changed.");
+					}
 					q.startAt = at;
 					q.autoRun = false;
 					for (const t of q.tasks) if (isInterruptedRun(t)) resetRun(t);

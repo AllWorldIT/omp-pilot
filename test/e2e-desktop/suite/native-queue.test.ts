@@ -33,6 +33,15 @@ function pendingTask(title: string): QueueTask {
 	return { id: randomUUID(), title, status: "pending", createdAt: Date.now(), subtasks: [] };
 }
 
+function recoveryTasks(): [QueueTask, QueueTask, QueueTask] {
+	const interrupted = Date.now();
+	return [
+		{ ...pendingTask("echo native-queue-recovery-a"), interrupted },
+		pendingTask("echo native-queue-recovery-b"),
+		{ ...pendingTask("echo native-queue-recovery-c"), interrupted },
+	];
+}
+
 function subtask(title: string, done = false): QueueSubtask {
 	return { id: randomUUID(), title, done };
 }
@@ -41,14 +50,14 @@ describe("OMP Pilot — Native queue", () => {
 	let workbench: Workbench;
 	const fixtures = new Map<string, string>();
 
-	async function showQueue(tasks: QueueTask[], { title = sessionTitle, autoRun = false, reply }: {
-		title?: string; autoRun?: boolean; reply?: string;
+	async function showQueue(tasks: QueueTask[], { title = sessionTitle, autoRun = false, startAt, reply }: {
+		title?: string; autoRun?: boolean; startAt?: number; reply?: string;
 	} = {}): Promise<string> {
 		const id = randomUUID();
 		fixtures.set(id, title);
 		const dir = sessionDir(id);
 		const now = Date.now();
-		const queue: TaskQueue = { tasks, autoRun };
+		const queue: TaskQueue = { tasks, autoRun, startAt };
 		const meta: SessionMeta = {
 			id, title, cwd: workspace, status: "stopped", pid: 0, socket: path.join(dir, "s.sock"),
 			createdAt: now, updatedAt: now, changedFiles: 0, queue: queueSummary(queue),
@@ -739,17 +748,109 @@ describe("OMP Pilot — Native queue", () => {
 		}
 	});
 
-	it("saves and changes a delayed queue start, then starts it from the Tasks row", async () => {
+	it("Run Now retries A before B and leaves C interrupted", async () => {
+		const [a, b, c] = recoveryTasks();
+		const tasks = [a, b, c];
+		const id = await showQueue(tasks);
+
+		await useInlineAction(a.title, "Run Now");
+		await workbench.confirm("Cancel", a.title, "enable later eligible tasks");
+		await workbench.waitForNativeControl(dialogButtons, "Run Now", false);
+		assert.deepEqual(readQueue(id), { tasks, autoRun: false });
+		assert.equal(readMeta(id)?.status, "stopped");
+
+		await useInlineAction(a.title, "Run Now");
+		await workbench.waitForNativeControl(dialogButtons, "Run Now");
+		assert.deepEqual(readQueue(id), { tasks, autoRun: false });
+		await workbench.confirm("Run Now", a.title, "enable later eligible tasks");
+
+		const queue = await waitFor("the selected retry and subsequent pending task to finish", () => {
+			const queue = readQueue(id);
+			return queue?.tasks[0]?.status === "done" && queue.tasks[1]?.status === "done" ? queue : undefined;
+		});
+		assert.deepEqual(queue.tasks.map(task => task.id), [a.id, b.id, c.id]);
+		assert.equal(queue.tasks[0].interrupted, undefined);
+		assert.deepEqual(queue.tasks[2], c);
+		assert.equal(queue.autoRun, true);
+
+		const ompPid = readMeta(id)?.ompPid;
+		assert.ok(ompPid);
+		const dispatched = fs.readFileSync(env("FAKE_OMP_LOG"), "utf8").split("\n").filter(Boolean).flatMap(line => {
+			const { pid, cmd } = JSON.parse(line) as { pid: number; cmd?: { type: string; message?: string } };
+			if (pid !== ompPid || cmd?.type !== "prompt") return [];
+			const title = /^\[Task \d+\/\d+ from the queue\] ([^\n]+)/.exec(cmd.message ?? "")?.[1];
+			return title ? [title] : [];
+		});
+		assert.deepEqual(dispatched, [a.title, b.title]);
+	});
+
+	it("scheduling clears interruption markers only after consent", async () => {
+		const tasks = recoveryTasks();
+		const initial = Date.now() + 60 * 60_000;
+		const id = await showQueue(tasks, { startAt: initial });
+		const original = { tasks, autoRun: false, startAt: initial };
+		const picker = `Start the queue for “${sessionTitle}” at`;
+		const message = "2 interrupted tasks";
+		const schedule = "Schedule Queue Start";
+		await resumeSelectionFixtures(id);
+
+		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
+		await workbench.pick("Change scheduled time…");
+		await workbench.quickInput(picker, { text: "+30m" });
+		await workbench.confirm("Cancel", message);
+		await workbench.waitForNativeControl(dialogButtons, schedule, false);
+		assert.deepEqual(readQueue(id), original);
+		assert.equal(readMeta(id)?.status, "idle");
+
+		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
+		await workbench.pick("Change scheduled time…");
+		const entered = Date.now();
+		await workbench.quickInput(picker, { text: "+30m" });
+		await workbench.waitForNativeControl(dialogButtons, schedule);
+		assert.deepEqual(readQueue(id), original);
+		await workbench.confirm(schedule, message);
+		const startAt = await waitFor("changed queue start time saved after consent", () => {
+			const time = readQueue(id)?.startAt;
+			return time !== initial ? time : undefined;
+		});
+		assert.ok(startAt >= entered + 30 * 60_000 && startAt <= Date.now() + 30 * 60_000);
+		assert.deepEqual(readQueue(id), {
+			autoRun: false,
+			startAt,
+			tasks: tasks.map(task => ({ id: task.id, title: task.title, status: "pending", createdAt: task.createdAt, subtasks: [] })),
+		});
+		assert.equal(readMeta(id)?.status, "idle");
+	});
+
+	it("scheduled start actions preserve, replace, cancel, or start the queue", async () => {
 		const task = pendingTask("echo native-queue-scheduled");
 		const id = await showQueue([task]);
 		const picker = `Start the queue for “${sessionTitle}” at`;
+		const quickInputTitle = ".quick-input-widget .quick-input-title";
+
+		function expectPaused(startAt?: number): void {
+			assert.deepEqual(readQueue(id), { tasks: [task], autoRun: false, ...(startAt === undefined ? {} : { startAt }) });
+			assert.equal(readMeta(id)?.status, "stopped");
+		}
+
 		const first = Date.now();
 		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
 		await workbench.quickInput(picker, { text: "+30m" });
 		const initial = await waitFor("queue start time saved", () => readQueue(id)?.startAt);
 		assert.ok(initial >= first + 30 * 60_000 && initial <= Date.now() + 30 * 60_000);
-		assert.equal(readMeta(id)?.status, "stopped");
-		assert.equal(readQueue(id)?.autoRun, false);
+		expectPaused(initial);
+
+		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
+		await workbench.quickInput(sessionTitle, { key: "Escape" });
+		await workbench.waitForNativeControl(quickInputTitle, sessionTitle, false);
+		expectPaused(initial);
+
+		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
+		await workbench.pick("Change scheduled time…");
+		await workbench.quickInput(picker, { text: "+4h", accept: false });
+		await workbench.quickInput(picker, { key: "Escape" });
+		await workbench.waitForNativeControl(quickInputTitle, picker, false);
+		expectPaused(initial);
 
 		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
 		await workbench.pick("Change scheduled time…");
@@ -760,7 +861,20 @@ describe("OMP Pilot — Native queue", () => {
 			return time && time !== initial ? time : undefined;
 		});
 		assert.ok(revised >= changed + 2 * 60 * 60_000 && revised <= Date.now() + 2 * 60 * 60_000);
-		assert.equal(readMeta(id)?.status, "stopped");
+		expectPaused(revised);
+
+		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
+		await workbench.pick("Cancel scheduled start");
+		await waitFor("canceling removes the saved start timestamp", () => {
+			const queue = readQueue(id);
+			return queue && queue.startAt === undefined;
+		});
+		expectPaused();
+
+		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
+		await workbench.quickInput(picker, { text: "+30m" });
+		const restored = await waitFor("a new schedule saved before manual dispatch", () => readQueue(id)?.startAt);
+		expectPaused(restored);
 
 		await useInlineAction(sessionTitle, "Start Queue");
 		const done = await waitFor("manual start completes the scheduled task", () => {
@@ -768,7 +882,8 @@ describe("OMP Pilot — Native queue", () => {
 			return current?.status === "done" ? current : undefined;
 		});
 		assert.equal(done.summary, "native-queue-scheduled");
-		assert.equal(readQueue(id)?.startAt, undefined);
+		assert.ok(done.startedAt && done.startedAt < restored, "Start Queue should dispatch before the scheduled time");
+		assert.deepEqual(readQueue(id), { tasks: [done], autoRun: true });
 		await workbench.waitForNativeControl(doneTaskLabels, task.title);
 	});
 

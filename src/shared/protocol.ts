@@ -155,7 +155,8 @@ export type QueueOp =
 	| { op: "updateSubtask"; id: string; subtaskId: string; title?: string; done?: boolean }
 	| { op: "removeSubtask"; id: string; subtaskId: string }
 	| { op: "moveSubtask"; id: string; subtaskId: string; index: number }
-	| { op: "run"; id?: string }
+	/** A replay guard matches the selected task's reviewed marker; null means no marker. */
+	| { op: "run"; id?: string; expectedInterruption?: number | null }
 	| { op: "autoRun"; value: boolean }
 	| { op: "clearDone" }
 	/** Replaces the task's options (normalized; empty clears them). */
@@ -164,8 +165,8 @@ export type QueueOp =
 	| { op: "duplicate"; id: string }
 	/** Every failed task back to pending. */
 	| { op: "retryFailed" }
-	/** Start the queue at this time (epoch ms); null cancels. */
-	| { op: "schedule"; at: number | null };
+	/** Start at this time (epoch ms); null cancels. A replay guard matches the full reviewed set. */
+	| { op: "schedule"; at: number | null; expectedInterruptions?: Array<{ id: string; interrupted: number }> };
 
 /** Private owner operations for a whole-task cross-session drag. */
 export type QueueMove =
@@ -244,6 +245,7 @@ export type HostToClient =
 			changes: FileChange[];
 			queue?: TaskQueue | null;
 			queueMoves?: true;
+			queueReplayGuards?: true;
 			review?: ReviewSnapshot;
 	  }
 	| { t: "event"; ev: OmpFrame; transcriptReceipt?: TranscriptReceipt }

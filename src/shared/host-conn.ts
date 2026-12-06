@@ -5,7 +5,7 @@
 // Node-only; no VS Code import.
 import * as net from "node:net";
 import * as readline from "node:readline";
-import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type OmpFrame, type QueueMove, type QueueMoveResult, type SessionMeta } from "./protocol";
+import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type OmpFrame, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta } from "./protocol";
 
 export type Snapshot = Extract<HostToClient, { t: "snapshot" }>;
 
@@ -125,6 +125,10 @@ export class HostConnection {
 	/** Sends an omp RPC command; resolves with its response frame (failure frame on timeout/close). */
 	rpc(cmd: { type: string; [k: string]: unknown }, timeoutMs = 30000): Promise<OmpFrame> {
 		return this.request(id => ({ t: "rpc", cmd: { ...cmd, id } }), cmd.type, timeoutMs);
+	}
+
+	editQueue(ops: QueueOp[]): Promise<OmpFrame> {
+		return this.request(id => ({ t: "queue", requestId: id, ops }), "queue", 5000);
 	}
 
 	/** Uses the queue receipt, never an inferred success from transport delivery alone. */

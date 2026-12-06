@@ -214,3 +214,98 @@ test("CLI does not write to disk when a live host cannot receive a queue edit", 
 	await assert.rejects(control.queue({ id, ops: [{ op: "add", title: "unconfirmed edit" }] }), /running host/);
 	assert.deepEqual(readQueueFile(file).tasks.map(task => task.title), ["pending"]);
 });
+
+for (const referenceKind of ["direct path", "external symlink"] as const) {
+	const useSymlink = referenceKind === "external symlink";
+	test(`CLI removal preserves another record's historical transcript referenced by ${referenceKind}`, { skip: useSymlink && process.platform === "win32" }, async t => {
+		const { id, file, session, control } = stoppedQueue(t, [task("pending")]);
+		const historical = path.join(sessionDir(id), "historical.session");
+		const reference = useSymlink ? path.join(session.cwd, "history-link") : historical;
+		const owner = meta("another-record", { cwd: session.cwd, ompSessionFile: reference });
+		const saved = [JSON.stringify({ type: "session", version: 3, id: owner.id, cwd: owner.cwd, timestamp: "2026-01-01T00:00:00.000Z" }), ""].join("\n");
+		fs.mkdirSync(sessionDir(owner.id));
+		writeMetaFile(owner.id, owner);
+		fs.writeFileSync(historical, saved);
+		if (useSymlink) fs.symlinkSync(historical, reference, "file");
+		const record = path.join(sessionDir(id), "meta.json");
+		const before = [fs.readFileSync(record), fs.readFileSync(file)];
+
+		await assert.rejects(control.remove({ id }), (error: unknown) => {
+			assert.ok(error instanceof Error);
+			assert.ok(error.message.includes(reference) || error.message.includes(historical), error.message);
+			assert.match(error.message, /\b(?:move|back up)\b/i);
+			return true;
+		});
+
+		assert.deepEqual([fs.readFileSync(record), fs.readFileSync(file)], before);
+		assert.equal(fs.readFileSync(reference, "utf8"), saved);
+	});
+}
+
+test("CLI removal does not follow a symlink from Pilot state to an external transcript directory", { skip: process.platform === "win32" }, async t => {
+	const { id, session, control } = stoppedQueue(t, []);
+	const external = path.join(session.cwd, "native-history");
+	const transcript = path.join(external, "kept.jsonl");
+	const saved = [JSON.stringify({ type: "session", version: 3, id, cwd: session.cwd, timestamp: "2026-01-01T00:00:00.000Z" }), ""].join("\n");
+	fs.mkdirSync(external);
+	fs.writeFileSync(transcript, saved);
+	fs.symlinkSync(external, path.join(sessionDir(id), "linked-history"), "dir");
+	writeMetaFile(id, { ...session, ompSessionFile: transcript });
+
+	await control.remove({ id });
+
+	assert.equal(fs.existsSync(sessionDir(id)), false);
+	assert.equal(fs.readFileSync(transcript, "utf8"), saved);
+});
+
+test("CLI removal refuses a configured transcript root linked into Pilot state", { skip: process.platform === "win32" }, async t => {
+	const { id, file, session, control } = stoppedQueue(t, [task("pending")]);
+	const nativeRoot = path.join(sessionDir(id), "configured-history");
+	const alias = path.join(session.cwd, "native-alias");
+	fs.mkdirSync(nativeRoot);
+	fs.symlinkSync(nativeRoot, alias, "dir");
+	const key = "PI_CODING_AGENT_SESSION_DIR";
+	const previous = process.env[key];
+	process.env[key] = alias;
+	t.after(() => {
+		if (previous === undefined) delete process.env[key];
+		else process.env[key] = previous;
+	});
+	const before = fs.readFileSync(file);
+
+	await assert.rejects(control.remove({ id }), (error: unknown) => error instanceof Error &&
+		(error.message.includes(alias) || error.message.includes(nativeRoot)));
+
+	assert.deepEqual(fs.readFileSync(file), before);
+	assert.ok(fs.statSync(alias).isDirectory());
+});
+
+test("CLI removal keeps an unreferenced native transcript with a custom filename", async t => {
+	const { id, file, session, control } = stoppedQueue(t, []);
+	const history = path.join(sessionDir(id), "old.session");
+	const lines = [JSON.stringify({ type: "session", version: 3, id, cwd: session.cwd, timestamp: "2026-03-01T10:00:00Z" }), ""];
+	fs.writeFileSync(history, lines.join("\n"));
+	await assert.rejects(control.remove({ id }), /transcript/i);
+	assert.equal(fs.readFileSync(history, "utf8"), lines.join("\n"));
+	assert.ok(fs.existsSync(file));
+});
+
+test("CLI removal refuses a redirected managed sessions directory", { skip: process.platform === "win32" }, async t => {
+	const { id, file, session, control } = stoppedQueue(t, []);
+	const managed = path.dirname(sessionDir(id)), external = path.join(session.cwd, "relocated-records");
+	fs.renameSync(managed, external);
+	fs.symlinkSync(external, managed, "dir");
+	await assert.rejects(control.remove({ id }), /link|redirect/i);
+	assert.ok(fs.existsSync(path.join(external, id, path.basename(file))));
+});
+
+test("CLI removal preserves the record when resume begins during the history scan", async t => {
+	const { id, file, control } = stoppedQueue(t, []);
+	const launchFile = path.join(sessionDir(id), "launch.json");
+	const removing = control.remove({ id });
+	// Resume records launch arguments synchronously, before its child publishes live metadata.
+	fs.writeFileSync(launchFile, JSON.stringify({ ompArgs: [], reviewRestore: false }));
+	await assert.rejects(removing, /launch changed/i);
+	assert.ok(fs.existsSync(file));
+	assert.ok(fs.existsSync(launchFile));
+});

@@ -477,17 +477,28 @@ async function mergeIntoMain(api: OmpApi, arg: unknown): Promise<void> {
 	} else if (after && removeAll) {
 		const ok = await confirm(
 			`Remove ${siblings.length + 1} Pilot-created worktree sessions?`,
-			`Stops all sessions sharing these worktrees and deletes only the verified Pilot-created worktrees:\n${[meta, ...siblings].map(m => `• ${m.title}`).join("\n")}\n\nUncommitted work is lost only after separate force confirmation. Branches are kept unless you choose the branch-deletion action. omp transcripts are kept.`,
+			`Stops all sessions sharing these worktrees and removes the verified Pilot-created worktrees and selected Pilot session records:\n${[meta, ...siblings].map(m => `• ${m.title}`).join("\n")}\n\nCleanup is blocked if it would affect native OMP history. Uncommitted work is lost only after separate force confirmation. Branches are kept unless you choose the branch-deletion action.`,
 			"Remove All Worktrees",
 			"Remove All Worktrees and Branches",
 		);
 		if (ok !== "Remove All Worktrees" && ok !== "Remove All Worktrees and Branches") return;
 		const deleteBranches = ok === "Remove All Worktrees and Branches";
 		if (deleteBranches && (await confirm("Also delete these runs' branches?", "Unmerged commits on the other runs are lost. Branch deletion is separate from removing worktrees.", "Delete Branches")) !== "Delete Branches") return;
-		if (!(await removeSession(api, meta, wt, { deleteBranch: deleteBranches, forceBranch: false, ownedOnly: true }))) return;
-		for (const m of siblings) {
-			const other = worktreeOf(m);
-			if (other && !(await removeSession(api, m, other, { deleteBranch: deleteBranches, forceBranch: deleteBranches, ownedOnly: true }))) return;
+		const removals = [{ meta, wt }];
+		for (const sibling of siblings) {
+			const other = worktreeOf(sibling);
+			if (other) removals.push({ meta: sibling, wt: other });
+		}
+		// A record in the batch may be the only reference to history in another checkout.
+		// Preflight them all before any such reference can be removed.
+		try {
+			for (const removal of removals) await api.sessions.assertRemovalSafe(removal.meta.id, removal.wt.worktree);
+		} catch (error) {
+			void vscode.window.showErrorMessage(plain(`No worktrees removed: ${errorText(error)}`));
+			return;
+		}
+		for (const removal of removals) {
+			if (!(await removeSession(api, removal.meta, removal.wt, { deleteBranch: deleteBranches, forceBranch: deleteBranches && removal.meta.id !== meta.id, ownedOnly: true }))) return;
 		}
 	}
 }
@@ -516,19 +527,24 @@ async function removeReservedSession(api: OmpApi, meta: SessionMeta, wt: Session
 		const problem = checkoutIdentityProblem(wt, current.cwd, wt.selectedIdentity) ?? (opts.ownedOnly ? worktreeOwnershipProblem(wt, current.cwd) : undefined);
 		if (problem) throw new Error(problem);
 	};
+	const preflight = async () => {
+		await api.sessions.assertRemovalSafe(meta.id, wt.worktree);
+		validate();
+	};
 	let branchCommit: string;
 	try {
-		validate();
 		branchCommit = opts.deleteBranch && (await branchExists(wt.mainRoot, wt.branch)) ? await gitOk(wt.mainRoot, ["rev-parse", "--verify", `refs/heads/${wt.branch}`]) : "";
+		await preflight();
 		await stopAndWait(api, wt);
-		validate();
+		await preflight();
 		let res = fs.existsSync(wt.worktree) ? await git(wt.mainRoot, ["worktree", "remove", wt.worktree]) : { code: 0, stdout: "", stderr: "" };
 		if (res.code !== 0) {
 			const force = await confirm(`Could not remove the worktree of "${meta.title}".`, `${res.stderr.trim()}\n\nForce removal deletes its uncommitted and untracked changes.`, "Force Remove");
 			if (force !== "Force Remove") return false;
 			branchCommit = opts.deleteBranch && (await branchExists(wt.mainRoot, wt.branch)) ? await gitOk(wt.mainRoot, ["rev-parse", "--verify", `refs/heads/${wt.branch}`]) : "";
+			await preflight();
 			await stopAndWait(api, wt);
-			validate();
+			await preflight();
 			res = await git(wt.mainRoot, ["worktree", "remove", "--force", wt.worktree]);
 			if (res.code !== 0) throw new Error(`git worktree remove failed: ${res.stderr.trim()}`);
 		}
@@ -557,7 +573,12 @@ async function removeReservedSession(api: OmpApi, meta: SessionMeta, wt: Session
 			}
 		}
 	}
-	api.sessions.remove(meta.id);
+	try {
+		await api.sessions.remove(meta.id);
+	} catch (error) {
+		void vscode.window.showErrorMessage(plain(`Worktree removed, but the Pilot session record was not removed: ${errorText(error)}`));
+		return false;
+	}
 	api.refreshTree();
 	return true;
 }
@@ -568,7 +589,7 @@ async function removeWorktree(api: OmpApi, arg: unknown): Promise<void> {
 	const { meta, wt } = picked;
 	const choice = await confirm(
 		`Remove "${meta.title}" and its worktree?`,
-		`Stops every session sharing this checkout, deletes the worktree folder\n${wt.worktree}\nand this session record. Other session records and omp transcripts are kept. Branches are kept unless you explicitly choose Delete Branch.${wt.branch ? `\n\nBranch: ${wt.branch}` : ""}`,
+		`Stops every session sharing this checkout, deletes the worktree folder\n${wt.worktree}\nand removes this Pilot session record. Cleanup is blocked if it would affect native OMP history. Branches are kept unless you explicitly choose Delete Branch.${wt.branch ? `\n\nBranch: ${wt.branch}` : ""}`,
 		"Remove",
 		"Remove and Delete Branch",
 	);

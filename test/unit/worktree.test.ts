@@ -16,6 +16,7 @@ import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type * as Esbuild from "esbuild";
 import { after, before, test } from "node:test";
+import { assertSessionRemovalSafe } from "../../src/shared/session-removal";
 import {
 	type ProjectInfo,
 	aheadCount,
@@ -724,6 +725,8 @@ test("starting a worktree task does not wait for or depend on the sidebar select
 	assert.deepEqual(prompts, [{ type: "prompt", message: task }]);
 });
 
+const assertRemovalSafe = (id: string, checkout: string) => assertSessionRemovalSafe(id, [], checkout);
+
 test("Remove Worktree command refuses terminal-owned nested sessions and keeps the branch", async () => {
 	const main = repo();
 	const wt = await createWorktree({ from: main, slug: "command-terminal" });
@@ -737,7 +740,7 @@ test("Remove Worktree command refuses terminal-owned nested sessions and keeps t
 	assert.ok(token);
 	const ui: WorktreeCommandUi = { commands: new Map(), errors: [], warning: async () => "Remove" };
 	const controller = await commandController(ui);
-	controller.registerWorktrees({ context: { subscriptions: [] }, idFrom: () => meta.id, sessions: { get: () => meta, all: () => [sharing, meta], refresh() {}, remove() { assert.fail("must preserve session"); } }, closePanel() {}, refreshTree() {} });
+	controller.registerWorktrees({ context: { subscriptions: [] }, idFrom: () => meta.id, sessions: { assertRemovalSafe, get: () => meta, all: () => [sharing, meta], refresh() {}, remove() { assert.fail("must preserve session"); } }, closePanel() {}, refreshTree() {} });
 	try {
 		const remove = ui.commands.get("ompPilot.worktree.remove");
 		assert.ok(remove);
@@ -768,7 +771,7 @@ test("Remove Worktree command keeps a replacement checkout created during force 
 		return "Force Remove";
 	} };
 	const controller = await commandController(ui);
-	controller.registerWorktrees({ context: { subscriptions: [] }, idFrom: () => meta.id, sessions: { get: () => meta, all: () => [meta], refresh() {}, remove() { assert.fail("must preserve session"); } }, closePanel() {}, refreshTree() {} });
+	controller.registerWorktrees({ context: { subscriptions: [] }, idFrom: () => meta.id, sessions: { assertRemovalSafe, get: () => meta, all: () => [meta], refresh() {}, remove() { assert.fail("must preserve session"); } }, closePanel() {}, refreshTree() {} });
 	const remove = ui.commands.get("ompPilot.worktree.remove");
 	assert.ok(remove);
 	await remove(meta.id);

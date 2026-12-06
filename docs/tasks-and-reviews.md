@@ -181,8 +181,9 @@ yourself if you do not want that. Commit or stash local changes in the main
 checkout before merging.
 
 **Remove Worktree and Session…** is a separate confirmed cleanup action. Preserve
-wanted files first. OMP Pilot waits for known sessions sharing the checkout and their
-processes to exit before removal. The branch is kept unless you separately
+wanted files first. Pilot checks for [native history](how-it-works.md#where-data-lives)
+at risk before removing the checkout or its session record. It waits for known
+sessions sharing the checkout and their processes to exit. The branch is kept unless you separately
 confirm deletion. OMP Pilot does not automatically clean up adopted user resources;
 on Windows, unverifiable launcher descendants prevent automatic removal. Check
 for remaining processes before any manual cleanup. OMP Pilot cannot account for

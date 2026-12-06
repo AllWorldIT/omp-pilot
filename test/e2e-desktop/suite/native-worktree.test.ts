@@ -150,8 +150,8 @@ describe("OMP Pilot — Native worktree menus", () => {
 		if (commitFromSourceControl) await commitInSourceControl(checkout, baseCommit);
 		else await gitOk(checkout, ["commit", "--quiet", "-am", "Change the worktree fixture"]);
 		const branchCommit = await gitOk(checkout, ["rev-parse", "HEAD"]);
-		await addStoppedSession(title, checkout);
-		return { checkout, baseCommit, branchCommit };
+		const id = await addStoppedSession(title, checkout);
+		return { id, checkout, baseCommit, branchCommit };
 	}
 
 	async function registeredWorktrees(root: string) {
@@ -427,6 +427,33 @@ describe("OMP Pilot — Native worktree menus", () => {
 		it(`merges the selected worktree branch from the ${placement}`, () => checkMerge(activate));
 		it(`removes the running worktree session from the ${placement} but keeps its branch and transcript`, () => checkRemoveKeepingBranch(activate));
 	}
+
+	for (const location of ["Pilot record", "checkout", "checkout dependency"] as const) it(`Remove Worktree and Session keeps the checkout and branch when a transcript is in the ${location}`, async () => {
+		const { id, checkout, branchCommit: initialCommit } = await addChangedWorktree();
+		const dir = location === "Pilot record" ? sessionDir(id) : location === "checkout" ? checkout : path.join(checkout, "node_modules", "local-tool");
+		fs.mkdirSync(dir, { recursive: true });
+		const transcript = path.join(dir, "worktree-history.jsonl");
+		const saved = [JSON.stringify({ type: "session", version: 3, id: randomUUID(), cwd: checkout, timestamp: new Date().toISOString() }), ""].join("\n");
+		fs.writeFileSync(transcript, saved);
+		if (location !== "Pilot record") {
+			// A clean checkout must still be protected; Git's dirty-worktree check cannot mask the bug.
+			await gitOk(checkout, ["add", "--force", "--", path.relative(checkout, transcript)]);
+			await gitOk(checkout, ["commit", "--quiet", "-m", "Add the checked-in transcript fixture"]);
+		}
+		const branchCommit = location === "Pilot record" ? initialCommit : await gitOk(checkout, ["rev-parse", "HEAD"]);
+		await gitOk(repo, ["merge", "--ff-only", linkedBranch]);
+
+		await rowMenu(title, "Remove Worktree and Session…");
+		await workbench.confirm("Remove and Delete Branch", removeTitle);
+		await workbench.confirm("Delete Branch", `Also delete branch ${linkedBranch}?`);
+		await workbench.waitForNotification(transcript, "contains");
+
+		assert.equal(readMeta(id)?.cwd, checkout);
+		assert.equal(fs.readFileSync(transcript, "utf8"), saved);
+		assert.equal(fs.readFileSync(path.join(checkout, trackedFile), "utf8"), changedText);
+		assert.equal(await registeredWorktree(linkedBranch), true);
+		assert.equal(await gitOk(repo, ["rev-parse", `refs/heads/${linkedBranch}`]), branchCommit);
+	});
 
 	it("preserves uncommitted work unless force removal is confirmed", async () => {
 		const { meta } = await createFromProjectMenu("main");

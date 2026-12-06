@@ -276,9 +276,7 @@ describe("OMP Pilot — Native menus", () => {
 		});
 	}
 
-	async function addTranscript(token: string, cwd = workspace): Promise<{ id: string; transcript: string }> {
-		const id = await addSession(subject, cwd);
-		const transcript = path.join(fixture, "history.jsonl");
+	function writeTranscript(transcript: string, token: string, cwd: string): string {
 		const ompSessionId = randomUUID();
 		const timestamp = new Date().toISOString();
 		fs.writeFileSync(transcript, [
@@ -289,12 +287,99 @@ describe("OMP Pilot — Native menus", () => {
 			} }),
 			"",
 		].join("\n"));
+		return ompSessionId;
+	}
+
+	async function addTranscript(token: string, cwd = workspace): Promise<{ id: string; transcript: string }> {
+		const id = await addSession(subject, cwd);
+		const transcript = path.join(fixture, "history.jsonl");
+		const ompSessionId = writeTranscript(transcript, token, cwd);
 		const meta = readMeta(id);
 		assert.ok(meta);
 		fs.writeFileSync(path.join(sessionDir(id), "meta.json"), JSON.stringify({ ...meta, ompSessionFile: transcript, ompSessionId, updatedAt: meta.updatedAt + 1 }));
 		await vscode.commands.executeCommand("ompPilot.refresh");
 		return { id, transcript };
 	}
+
+	function addRemovalSnapshot(id: string): string {
+		const snapshot = path.join(sessionDir(id), "blobs", "removal-snapshot");
+		fs.mkdirSync(path.dirname(snapshot));
+		fs.writeFileSync(snapshot, ["Pilot snapshot fixture", ""].join("\n"));
+		return snapshot;
+	}
+
+	it("canceling Remove Session keeps Pilot snapshots and the external transcript", async () => {
+		const { id, transcript } = await addTranscript("Transcript retained on cancel");
+		const snapshot = addRemovalSnapshot(id);
+		const saved = fs.readFileSync(transcript);
+
+		await showSessions();
+		await sessionMenu("Remove Session");
+		await workbench.confirm("Cancel", subject);
+		await workbench.waitForNativeControl(".monaco-dialog-box .monaco-button", "Remove", false);
+
+		assert.equal(readMeta(id)?.id, id);
+		assert.equal(fs.readFileSync(snapshot, "utf8"), ["Pilot snapshot fixture", ""].join("\n"));
+		assert.deepEqual(fs.readFileSync(transcript), saved);
+	});
+
+	it("Remove Session refuses an unselected nested transcript before deleting Pilot state", async () => {
+		const { id, transcript } = await addTranscript("External transcript selected by the record");
+		const snapshot = addRemovalSnapshot(id);
+		const nested = path.join(sessionDir(id), "previous-history", "nested.jsonl");
+		fs.mkdirSync(path.dirname(nested));
+		const saved = fs.readFileSync(transcript);
+		writeTranscript(nested, "Different session with no Pilot record", workspace);
+		const savedNested = fs.readFileSync(nested);
+
+		await showSessions();
+		await sessionMenu("Remove Session");
+		await workbench.confirm("Remove", subject);
+		await workbench.waitForNotification(nested, "contains");
+
+		assert.equal(readMeta(id)?.ompSessionFile, transcript);
+		assert.equal(fs.readFileSync(snapshot, "utf8"), ["Pilot snapshot fixture", ""].join("\n"));
+		assert.deepEqual(fs.readFileSync(nested), savedNested);
+		assert.deepEqual(fs.readFileSync(transcript), saved);
+	});
+
+	it("Remove Session deletes Pilot snapshots and keeps the external transcript", async () => {
+		const { id, transcript } = await addTranscript("Transcript retained after removal");
+		addRemovalSnapshot(id);
+		const saved = fs.readFileSync(transcript);
+
+		await showSessions();
+		await sessionMenu("Remove Session");
+		await workbench.confirm("Remove", subject);
+		await waitFor("Pilot session directory and snapshots removed", () => !fs.existsSync(sessionDir(id)));
+
+		assert.deepEqual(fs.readFileSync(transcript), saved);
+	});
+
+	it("Remove Selected Stopped Sessions protects a selected record with a nested transcript", async () => {
+		const id = await addSession(subject);
+		await addSession(comparison, workspace, Date.now() - 3_000);
+		const nested = path.join(sessionDir(id), "bulk-nested.jsonl");
+		writeTranscript(nested, "Unrecorded transcript in a selected Pilot directory", workspace);
+		const saved = fs.readFileSync(nested);
+		const configuration = vscode.workspace.getConfiguration("workbench.list");
+		const initialOpenMode = configuration.inspect<string>("openMode")?.globalValue;
+		try {
+			await configuration.update("openMode", "doubleClick", global);
+			await showSessions();
+			await workbench.waitForNativeOrder(sessionLabels, [subject, comparison]);
+			await workbench.useNativeControl(sessionLabels, subject);
+			await workbench.useNativeControl(sessionLabels, comparison, "left", 8); // CDP Shift selects the range.
+			await sessionMenu("Remove Selected Stopped Sessions…");
+			await workbench.confirm("Remove", "2 stopped sessions");
+			await workbench.waitForNotification(nested, "contains");
+
+			assert.equal(readMeta(id)?.id, id);
+			assert.deepEqual(fs.readFileSync(nested), saved);
+		} finally {
+			await configuration.update("openMode", initialOpenMode, global);
+		}
+	});
 
 	async function checkHistorySearch(open: () => Promise<void>): Promise<void> {
 		const token = `transcript-only-${randomUUID()}`;

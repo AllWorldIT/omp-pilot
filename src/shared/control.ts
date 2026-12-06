@@ -15,6 +15,7 @@ import { type SlotWaiter, listLeases, listWaiting, readScheduler, writeScheduler
 import type { Column, CreateArgs, OrganizeAction, SchedulerStatus, ServerOps, SessionInfo } from "./server-protocol";
 import { newSessionLaunch, writeSessionToggles } from "./session-config";
 import { agentState } from "./session-report";
+import { assertSessionRemovalSafe } from "./session-removal";
 import { STOPPED_QUEUE_BUSY, queueFilePath, withStoppedQueue, writeStoppedQueueSummary } from "./stopped-queue";
 
 // ---------- pure planning ----------
@@ -406,7 +407,14 @@ export class Control {
 
 	async remove(args: { id: string }): Promise<Result<"remove">> {
 		const meta = this.meta(args.id);
-		if (meta.status !== "stopped") await this.stop(args);
+		await assertSessionRemovalSafe(meta.id);
+		if (meta.status !== "stopped") {
+			await this.stop(args);
+			await assertSessionRemovalSafe(meta.id);
+		}
+		// Stop may have timed out, or another client may have resumed the session during preflight.
+		const current = readMeta(meta.id);
+		if (current && current.status !== "stopped") throw new Error("The session is still running. Stop it before removing its Pilot record.");
 		fs.rmSync(sessionDir(meta.id), { recursive: true, force: true });
 		const org = new OrganizeStore();
 		if (org.data.sessions[meta.id]) org.cleanup(id => id !== meta.id);

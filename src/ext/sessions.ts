@@ -10,6 +10,7 @@ import { type LaunchOptions, canConnect, findOmp, hostAlive, launchHost, readHos
 import { type OmpPaths, ompPathsForArgs } from "../shared/omp-paths";
 import { type FileChange, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta, type TaskQueue, sessionDir, sessionsRoot } from "../shared/protocol";
 import { applyQueueOps, readQueueFile, writeQueueFile } from "../shared/queue";
+import { assertSessionRemovalSafe } from "../shared/session-removal";
 import { STOPPED_QUEUE_BUSY, moveStoppedQueue, queueFilePath, withStoppedQueue, writeStoppedQueueSummary } from "../shared/stopped-queue";
 import { HostConnection, type OpenHostConnection } from "../shared/host-conn";
 import { isRecord, listTranscripts, parseHead, parseTranscriptLine, readTranscriptStart } from "../shared/transcript-files";
@@ -267,7 +268,13 @@ export class SessionManager implements vscode.Disposable {
 		return result;
 	}
 
-	remove(id: string): void {
+	assertRemovalSafe(id: string, checkout?: string): Promise<void> {
+		return assertSessionRemovalSafe(id, vscode.workspace.getConfiguration("ompPilot").get<string[]>("extraArgs") ?? [], checkout);
+	}
+
+	async remove(id: string): Promise<void> {
+		await this.assertRemovalSafe(id);
+		if (readMeta(id)?.status !== "stopped") throw new Error("The session is no longer stopped. Its Pilot record was not removed.");
 		fs.rmSync(sessionDir(id), { recursive: true, force: true });
 		this.removeEmitter.fire(id);
 		this.refresh();

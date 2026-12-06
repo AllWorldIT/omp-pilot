@@ -143,8 +143,9 @@ that already has access to them.
 - **OMP** owns transcripts, native model settings, provider credentials, skills,
   plugins and MCP settings. The default agent directory is `~/.omp/agent`;
   native environment overrides, profiles and arguments such as `--session-dir`
-  can change actual locations. Use OMP's native configuration and history
-  commands rather than assuming a fixed transcript path.
+  can change actual locations. Keep custom transcript storage outside Pilot's
+  session records and worktrees you intend to remove. Use OMP's native history
+  commands to locate transcripts rather than assuming a fixed path.
 - **VS Code and the service manager** own diagnostic log persistence. OMP Pilot
   sends host and scheduler diagnostics to **OMP Pilot** Output and does not
   create separate host or scheduler diagnostic files. systemd or launchd may
@@ -158,8 +159,12 @@ existing hosts. Treat both OMP Pilot and OMP state as sensitive source and
 conversation data; OMP Pilot's state is not a credential store.
 
 **Stop Session** keeps the OMP Pilot record and OMP transcript. **Remove Session**
-removes the stopped session's OMP Pilot state, including its queue and snapshots,
-not the native OMP transcript. **Clean Up File Snapshots…** only offers eligible
+deletes the stopped session's Pilot state, including its queue and snapshots.
+Pilot refuses removal if it would endanger native history, including transcripts
+belonging to other sessions. Inspect the reported location, back up the history,
+and move it outside the removal target. Update storage settings and any session
+references to the old location before retrying. Pilot does not move transcripts
+for you. **Clean Up File Snapshots…** only offers eligible
 stopped sessions after the configured days of disuse (14 by default) and asks for
 confirmation. Removing those blobs removes the material behind affected diffs
 and reverts; it is not just cache eviction. It does not delete the transcript or

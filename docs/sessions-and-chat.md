@@ -61,7 +61,7 @@ whether the turn finished or an interruption succeeded.
 |Exit OMP but keep the conversation|Use **Stop Session**. The chat's **Resume** button restarts the session in the same editor tab or side bar, regardless of the default chat location. It does not send the draft or replay the interrupted turn.|
 |Find a session outside the current filter|Use **Show All Sessions** or clear the view filter. **Archive** only hides the OMP Pilot entry by default; use **Show Archived Sessions** and **Unarchive** to bring it back. Archiving does not stop OMP or archive its native transcript.|
 |Bring a native OMP conversation into OMP Pilot|Use **Resume omp Transcript in Background…**, choose the folder, then pick a transcript recorded for that directory. This launches a new OMP Pilot record for the chosen conversation, including transcripts created in OMP's terminal UI. Native transcripts archived by `omp gc` are restored before resume. Exit any other writer to the transcript first.|
-|Remove OMP Pilot's record|Stop the session, then confirm **Remove Session**. This removes OMP Pilot metadata and file snapshots, and closes the chats showing that session in the current window. It leaves the native OMP transcript intact.|
+|Remove OMP Pilot's record|Stop the session, then confirm **Remove Session**. This removes Pilot metadata and snapshots and closes its chats in this window. External transcripts stay in place. If native history overlaps the removal target, Pilot refuses; [protect the transcripts](how-it-works.md#where-data-lives) before retrying.|
 
 To continue the *same* OMP Pilot session in OMP's terminal UI, use **Continue
 Session in omp's Terminal UI** from the Sessions row, or `/tui` from a live

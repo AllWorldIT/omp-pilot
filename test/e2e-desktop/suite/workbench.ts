@@ -697,8 +697,10 @@ export class Workbench {
 		`);
 	}
 
-	async waitForNotification(text: string): Promise<void> {
-		const expression = `[...document.querySelectorAll('.notification-toast-container .notification-list-item-message')].some(item => item.checkVisibility() && item.textContent === ${JSON.stringify(text)})`;
+	async waitForNotification(text: string, match: "exact" | "contains" = "exact"): Promise<void> {
+		const expected = JSON.stringify(text);
+		const matches = match === "exact" ? `item.textContent === ${expected}` : `item.textContent.includes(${expected})`;
+		const expression = `[...document.querySelectorAll('.notification-toast-container .notification-list-item-message')].some(item => item.checkVisibility() && ${matches})`;
 		await waitFor(`notification: ${text}`, async () => {
 			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
 			return result?.result?.value === true;

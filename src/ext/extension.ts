@@ -562,7 +562,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		}
 		const ok = await vscode.window.showWarningMessage(
 			`Remove "${meta.title}" from the list?`,
-			{ modal: true, detail: "Deletes the session's OMP Pilot record and file snapshots. The omp transcript stays in ~/.omp/agent/sessions." },
+			{ modal: true, detail: "Deletes the OMP Pilot record and file snapshots, not native OMP history. Removal is blocked if it would affect native transcripts or their storage." },
 			"Remove",
 		);
 		if (ok !== "Remove") return;
@@ -574,9 +574,9 @@ export function activate(context: vscode.ExtensionContext): void {
 			return;
 		}
 		try {
-			sessions.remove(meta.id);
+			await sessions.remove(meta.id);
 		} catch (error) {
-			void vscode.window.showErrorMessage(`Could not remove session: ${error instanceof Error ? error.message : String(error)}`);
+			void vscode.window.showErrorMessage(plain(`Could not remove session: ${error instanceof Error ? error.message : String(error)}`));
 			return;
 		}
 	});

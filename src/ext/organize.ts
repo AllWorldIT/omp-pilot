@@ -704,12 +704,21 @@ export function registerOrganize(api: OmpApi): void {
 			`Remove ${metas.length === 1 ? `“${metas[0].title}”` : `${metas.length} stopped sessions`} from the list?`,
 			{
 				modal: true,
-				detail: `Deletes the sessions' OMP Pilot records and file snapshots. omp transcripts stay in ~/.omp/agent/sessions.${running ? ` ${running} running session${running === 1 ? " is" : "s are"} skipped.` : ""}`,
+				detail: `Deletes the OMP Pilot records and file snapshots, not native OMP history. Removal is blocked if it would affect native transcripts or their storage.${running ? ` ${running} running session${running === 1 ? " is" : "s are"} skipped.` : ""}`,
 			},
 			"Remove",
 		);
 		if (ok !== "Remove") return;
 		sessions.refresh();
+		for (const m of metas) {
+			if (sessions.get(m.id)?.status !== "stopped") continue;
+			try {
+				await sessions.assertRemovalSafe(m.id);
+			} catch (error) {
+				void vscode.window.showErrorMessage(plain(`No sessions removed. Could not remove “${m.title}”: ${error instanceof Error ? error.message : String(error)}`));
+				return;
+			}
+		}
 		for (const m of metas) {
 			const current = sessions.get(m.id);
 			if (!current) continue;
@@ -718,7 +727,7 @@ export function registerOrganize(api: OmpApi): void {
 				continue;
 			}
 			try {
-				sessions.remove(m.id);
+				await sessions.remove(m.id);
 			} catch (error) {
 				void vscode.window.showErrorMessage(plain(`Could not remove “${current.title}”: ${error instanceof Error ? error.message : String(error)}`));
 			}

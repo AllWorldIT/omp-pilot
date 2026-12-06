@@ -958,7 +958,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .menu vscode-button:
 .delivery-settings { display: block; width: 100%; }
 .delivery-settings::part(base) { width: 100%; justify-content: flex-start; text-align: left; white-space: normal; }
 .busy-send-option:has([data-delivery="interrupt"]) { padding-top: 8px; border-top: 1px solid var(--border-soft); }
-.delivery-status { min-width: 0; margin-block: 6px; padding-inline-start: 7px; border-inline-start: 2px solid var(--vscode-contrastBorder, var(--warning)); color: var(--editor-text); font-size: 12px; overflow-wrap: anywhere; }
+.delivery-status, .prompt-status:not(.sr-only) { min-width: 0; margin-block: 6px; padding-inline-start: 7px; border-inline-start: 2px solid var(--vscode-contrastBorder, var(--warning)); color: var(--editor-text); font-size: 12px; overflow-wrap: anywhere; }
 .composer-shortcuts { flex-shrink: 0; width: min(980px, calc(100% - 32px)); max-height: 40dvh; overflow: auto; margin: 0 auto 8px; padding: 8px 10px; border: 1px solid var(--border-soft); border-radius: 7px; background: var(--surface-raised); font-size: 12px; scroll-margin-block: 12px; }
 .composer-shortcuts > summary { padding: 0; font-weight: 600; cursor: pointer; }
 .composer-shortcuts-body { min-width: 0; margin-top: 8px; overflow-wrap: anywhere; }

@@ -106,6 +106,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		if (event.target === attachBtn || event.target === deliveryChooser.toggle) consumeButtonActivation(event);
 	} }, h("div", { class: "draft-context-pills" }, tray.el, mentionChips), input, h("div", { class: "input-actions" }, attachBtn, voiceBtn, h("span", { class: "spacer" }), deliveryChooser.hint, stopBtn, sendBtn, deliveryChooser.toggle));
 	const attachmentReadStatus = h("div", { class: "attachment-read-status hidden", role: "status", "aria-live": "polite" }, "Reading attachments… Send or queue again when they are ready.");
+	const promptStatus = h("div", { class: "prompt-status sr-only", role: "status", "aria-live": "polite" });
 
 	let composerContext: ComposerContext | undefined;
 	let initialBusySendAction: "steer" | "followUp" = "steer";
@@ -238,7 +239,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	}
 
 	function queueComposer(): void {
-		if (tray.readingFiles) return;
+		if (tray.readingFiles || pendingPrompt) return;
 		if (tray.count) { showDeliveryStatus("Background tasks are text-only. Your draft and attachments are retained; remove attachments before queuing."); return; }
 		send(true);
 	}
@@ -257,10 +258,15 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		renderMentionChips();
 	}
 
+	function setPromptStatus(text: string, announceOnly = false): void {
+		promptStatus.classList.toggle("sr-only", !text || announceOnly);
+		promptStatus.textContent = text;
+	}
+
 	function send(taskShortcut = false): void {
 		const text = input.value.trim();
-		if (tray.readingFiles) return;
-		if ((!text && tray.count === 0) || session.meta?.status === "stopped" || !session.connected || !composerContext || composerContext.sessionId !== draftSessionId || pendingPrompt || interruption || session.meta?.permissionState?.status !== "ready") { showDeliveryStatus("Message not sent: session, policy or admission state is unavailable. Your draft and attachments are retained."); return; }
+		if (tray.readingFiles || pendingPrompt) return;
+		if ((!text && tray.count === 0) || session.meta?.status === "stopped" || !session.connected || !composerContext || composerContext.sessionId !== draftSessionId || interruption || session.meta?.permissionState?.status !== "ready") { showDeliveryStatus("Message not sent: session, policy or admission state is unavailable. Your draft and attachments are retained."); return; }
 		const delivery = !taskShortcut && isWorking() && !isBusyCommand(text) ? busySendAction() : undefined;
 		if (delivery && (!deliveryAvailable() || delivery === "task" && tray.count)) {
 			showDeliveryStatus(delivery === "task" && tray.count ? "Background tasks are text-only. Your draft and attachments are retained; remove attachments or select another delivery." : "Selected delivery is unavailable. Your draft and attachments are retained; nothing was sent.");
@@ -272,7 +278,8 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		post({ type: "prompt", requestId, context: composerContext, text: taskShortcut ? `/queue ${text}` : text, images: attachments.images, files: attachments.files, ...(delivery ? { delivery } : {}) });
 		onPromptSent();
 		pendingReplacement = undefined;
-		showDeliveryStatus("Awaiting message admission. Your draft and attachments are retained until acknowledged.");
+		showDeliveryStatus("");
+		setPromptStatus("Sending…");
 		updateSendState();
 		deliveryChooser.close(); completion.hide();
 		if (delivery) input.focus();
@@ -354,7 +361,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	const el = h("div", { class: "composer" });
 
 	function mount(queueBox: HTMLElement, voiceBar: HTMLElement, widgetBox: HTMLElement, belowWidgetBox: HTMLElement, footer: HTMLElement): void {
-		el.append(help.description, completion.el, starterDialog, queueBox, voiceBar, widgetBox, deliveryChooser.el, deliveryChooser.status, attachmentReadStatus, inputBox, belowWidgetBox, footer);
+		el.append(help.description, completion.el, starterDialog, queueBox, voiceBar, widgetBox, deliveryChooser.el, deliveryChooser.status, promptStatus, attachmentReadStatus, inputBox, belowWidgetBox, footer);
 	}
 
 	function connectInput(): void {
@@ -516,6 +523,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			if (composerContext?.sessionId !== sessionId) composerContext = undefined;
 			pendingReplacement = undefined;
 			pendingPrompt = undefined; interruption = undefined; providerFailed = false; deliveryChooser.invalidate();
+			setPromptStatus("");
 			pendingStarter = undefined; starterDialog.close();
 			tray.clear();
 		}
@@ -554,7 +562,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 
 	function onContext(msg: Extract<ToWebview, { type: "composerContext" }>): void {
 		if (!sameValue(composerContext, msg.context)) {
-			if (pendingPrompt) showDeliveryStatus("Session context changed before admission was reconciled. Your draft and attachments are retained; inspect the transcript before resending.");
+			if (pendingPrompt) setPromptStatus("Session context changed before admission was reconciled. Your draft and attachments are retained; inspect the transcript before resending.");
 			pendingReplacement = undefined;
 			pendingPrompt = undefined; interruption = undefined; deliveryChooser.invalidate();
 			pendingStarter = undefined; starterDialog.close();
@@ -573,8 +581,8 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			}
 			promptHistory.push(pending.text.trim()); historyIndex = -1;
 			const acknowledged = pending.taskShortcut || pending.delivery === "task" ? "Background task queued." : pending.delivery === "steer" ? "Steering sent to the current turn." : pending.delivery === "followUp" ? "Follow-up queued." : "Message sent.";
-			showDeliveryStatus(`${acknowledged} Admission is not completion.`); queueScroll();
-		} else showDeliveryStatus(msg.message || "Message was not admitted. Your draft and attachments are retained; no alternate delivery was attempted.");
+			setPromptStatus(acknowledged, true); queueScroll();
+		} else setPromptStatus(msg.message || "Message was not admitted. Your draft and attachments are retained; no alternate delivery was attempted.");
 		updateSendState();
 	}
 

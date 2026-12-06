@@ -61,8 +61,9 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	function assertStatus(activity: string, label: string, announcement: string): void {
 		const status = element(`.footer [data-activity="${activity}"]`);
 		check(status.checkVisibility() && status.textContent === label, `Expected visible status ${label}`);
-		check(text('[role="status"][aria-live="polite"].sr-only') === announcement, `Expected announcement ${announcement}`);
+		check(text(globalAnnouncementSelector) === announcement, `Expected announcement ${announcement}`);
 	}
+	const globalAnnouncementSelector = '#app > [role="status"][aria-live="polite"].sr-only';
 	function assertDivider(rule: HTMLElement, label: string, width: string, lineStyle: string, color: string): void {
 		check(rule.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && rule.innerText === label &&
 			rule.getAttribute("role") === "separator" && rule.getAttribute("aria-label") === label, `Expected a visible separator labelled ${label}`);
@@ -78,7 +79,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		}
 	}
 	const coldStatus = text(".footer [data-activity]");
-	const coldAnnouncement = text('[role="status"][aria-live="polite"].sr-only');
+	const coldAnnouncement = text(globalAnnouncementSelector);
 	async function updated(): Promise<void> {
 		await Promise.all([...document.querySelectorAll<VscodeButton | VscodeTextarea | VscodeTextfield>("vscode-button, vscode-textarea, vscode-textfield")].map(control => control.updateComplete));
 		await Promise.resolve();
@@ -1526,7 +1527,6 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const transcript = element(".transcript");
 		const field = element<VscodeTextfield>(".find-input");
 		const previous = field.value;
-		const announcement = '[role="status"][aria-live="polite"].sr-only';
 		async function reply(before: string | null, direction: "older" | "newer" | "oldest", loaded: ChatTranscriptPage | null, since = 0) {
 			for (let i = 0; i < 10; i++) {
 				await updated();
@@ -1549,7 +1549,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			await reply(token(1), "newer", null);
 			const gap = element<HTMLButtonElement>('[data-row-key="transcript:earlier-gap"]');
 			const gapLabel = gap.textContent;
-			const globalLabel = text(announcement);
+			const globalLabel = text(globalAnnouncementSelector);
 			let since = posts.length;
 			const discovery = searchTranscript(needle);
 			await reply(token(8), "older", page(6, 7), since);
@@ -1561,7 +1561,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			show.click();
 			await reply(token(8), "older", null, since);
 			await settleFind();
-			check(text('.find-status[aria-live="polite"]') === "Unable to show earlier messages. Try again." && !show.disabled && gap.textContent === gapLabel && text(announcement) === globalLabel,
+			check(text('.find-status[aria-live="polite"]') === "Unable to show earlier messages. Try again." && !show.disabled && gap.textContent === gapLabel && text(globalAnnouncementSelector) === globalLabel,
 				"A failed Find page did not leave retry feedback solely in Find");
 			element('.find-bar [aria-label="Close find"]').click();
 			transcript.scrollTop = transcript.scrollHeight;
@@ -1570,7 +1570,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			since = posts.length;
 			gap.click();
 			await reply(token(8), "older", null, since);
-			check(gap.textContent === "Transcript history unavailable. Try again." && text(announcement) === "Transcript history is unavailable. Try again.",
+			check(gap.textContent === "Transcript history unavailable. Try again." && text(globalAnnouncementSelector) === "Transcript history is unavailable. Try again.",
 				"A failed gap activation did not report retry feedback on the gap and announce it");
 		} finally {
 			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
@@ -3980,6 +3980,63 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		send({ type: "chatConfig", toolCardsCollapsed: false, sendWhileBusy: defaultDelivery, settingDefaults: {} });
 		send({ type: "state", state: { ...baseState, isStreaming: true } });
 	}
+	const screenReaderOnly = ".sr-only, .visually-hidden";
+	const politeRegions = () => [...document.querySelectorAll('[aria-live="polite"], [role="status"]:not([aria-live])')];
+	function visibleDeliveryText(message: string): boolean {
+		const walker = document.createTreeWalker(element("#app"), NodeFilter.SHOW_TEXT);
+		for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+			const parent = node.parentElement;
+			if (node.textContent?.includes(message) && parent?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && !parent.closest(screenReaderOnly)) return true;
+		}
+		return false;
+	}
+	function assertDeliveryReceipt(mounted: Element[], message: string): void {
+		const matches = politeRegions().filter(region => region.textContent?.includes(message));
+		const region = matches[0];
+		check(matches.length === 1 && mounted.includes(region) && region.textContent?.trim() === message,
+			`Expected exactly one acknowledgement in a pre-existing polite live region: ${message}`);
+		const hidden = region.closest(screenReaderOnly) ?? [...region.querySelectorAll(screenReaderOnly)].find(node => node.textContent?.includes(message));
+		check(hidden?.checkVisibility({ visibilityProperty: true }) && !hidden.closest('[aria-hidden="true"], [inert]'),
+			`Acknowledgement is not available as screen-reader-only text: ${message}`);
+		check(!visibleDeliveryText("Sending…") && !visibleDeliveryText(message), `Accepted delivery left visible feedback: ${message}`);
+	}
+	run("successive identical messages stay pending through runtime activity and announce only matching acknowledgements", async () => {
+		send({ type: "meta", meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
+		const mounted = politeRegions();
+		const message = "Repeat this message";
+		const receipt = "Message sent.";
+		const input = element<VscodeTextarea>(".input");
+		const button = element<VscodeButton>(".send");
+		let previousId: number | undefined;
+		for (const attempt of [1, 2]) {
+			draft(message);
+			await updated();
+			button.click();
+			const prompts = posts.filter(post => post.type === "prompt");
+			const prompt = prompts.at(-1);
+			check(prompts.length === attempt && prompt?.text === message && prompt.delivery === undefined && typeof prompt.requestId === "number" && prompt.requestId !== previousId,
+				"Each ordinary send must have its own admission request");
+			check(visibleDeliveryText("Sending…"), "Send did not show visible progress");
+			event({ type: "agent_start" });
+			check(document.querySelector(activityRow), "The browser did not process agent_start");
+			check(visibleDeliveryText("Sending…"), "Runtime activity cleared pending progress before the acknowledgement");
+			if (previousId !== undefined) {
+				send({ type: "promptResult", requestId: previousId, accepted: true });
+				send({ type: "promptResult", requestId: previousId, accepted: false, message: "Obsolete rejection" });
+				check(!visibleDeliveryText("Obsolete rejection"), "A stale rejection appeared during the current send");
+			}
+			input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
+			await updated();
+			check(button.disabled && posts.filter(post => post.type === "prompt").length === attempt, "Pending admission allowed a duplicate send");
+			check(input.value === message && visibleDeliveryText("Sending…"), "Runtime activity or a stale result replaced pending progress or lost the draft");
+			check(!politeRegions().some(region => region.textContent?.includes(receipt)), "An unacknowledged send announced success");
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+			check(element<VscodeTextarea>(".input").value === "", "Matching acknowledgement did not clear the unchanged draft");
+			assertDeliveryReceipt(mounted, receipt);
+			previousId = prompt.requestId;
+			event({ type: "agent_end", isTerminal: true });
+		}
+	});
 	run("busy delivery chooser and settings never submit or clear the draft; Escape only closes chooser", async () => {
 		busy("followUp");
 		draft("Unsent question");
@@ -4028,7 +4085,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(!posts.some(post => post.type === "abort"), "Invalidation interrupted current work");
 		});
 	}
-	for (const delivery of ["steer", "followUp", "task", "interrupt"] as const) {
+	for (const [delivery, receipt] of [["steer", "Steering sent to the current turn."], ["followUp", "Follow-up queued."], ["task", "Background task queued."], ["interrupt", "Message sent."]] as const) {
 		run(`busy ${delivery} radio selects without sending; Send and Enter retain its session choice`, async () => {
 			busy("followUp");
 			draft(`Selected ${delivery}`);
@@ -4043,13 +4100,29 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			noSubmission();
 			check(input.value === `Selected ${delivery}` && input.wrappedElement.selectionStart === 2 && input.wrappedElement.selectionEnd === 8, "Selecting delivery changed draft or caret selection");
 			check(element<HTMLInputElement>(`[data-delivery="${delivery}"]`).checked && document.querySelectorAll(".busy-send-options input:checked").length === 1, "Selected delivery is not exclusively checked");
+			const mounted = politeRegions();
 			element<VscodeButton>(".send").click();
 			const prompts = posts.filter(post => post.type === "prompt");
 			check(prompts.length === 1 && prompts[0].delivery === delivery && prompts[0].text === `Selected ${delivery}`, "Send did not post exactly the selected action and complete draft");
 			check(input.value === `Selected ${delivery}`, "Unacknowledged delivery discarded draft");
+			check(visibleDeliveryText("Sending…"), `Pending ${delivery} did not show visible progress`);
+			const queued = delivery === "steer" || delivery === "followUp";
+			if (queued) {
+				const message = `Selected ${delivery}`;
+				event({ type: "queue_update", steering: delivery === "steer" ? [message] : [], followUp: delivery === "followUp" ? [message] : [], liveSteered: 0 });
+				const chip = element(".queue .qchip");
+				check(chip.checkVisibility() && chip.textContent?.includes(message), `The reported ${delivery} chip was not visible while admission was pending`);
+				check(visibleDeliveryText("Sending…"), "A queue update prematurely settled prompt admission");
+				check(!politeRegions().some(region => region.textContent?.includes(receipt)), "A queue update announced success before acknowledgement");
+			}
 			send({ type: "promptResult", requestId: prompts[0].requestId, accepted: true });
 			await updated();
 			check(element<VscodeTextarea>(".input").value === "", "Accepted unchanged delivery did not clear draft");
+			assertDeliveryReceipt(mounted, receipt);
+			if (queued) {
+				const chip = element(".queue .qchip");
+				check(chip.checkVisibility() && chip.textContent?.includes(`Selected ${delivery}`), `${delivery} acknowledgement removed the visible queue chip`);
+			}
 			send({ type: "chatConfig", toolCardsCollapsed: false, sendWhileBusy: "steer", settingDefaults: {} });
 			draft("Sticky Enter delivery");
 			input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
@@ -4184,10 +4257,12 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		busy(); draft("Shortcut task");
 		element<VscodeButton>(".busy-send-toggle").click();
 		element<HTMLInputElement>('[data-delivery="interrupt"]').click();
+		const mounted = politeRegions();
 		element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, composed: true, cancelable: true }));
 		const prompt = posts.find(post => post.type === "prompt");
 		check(prompt?.text === "/queue Shortcut task" && prompt.delivery === undefined, "Task shortcut did not preserve queue parser");
 		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		assertDeliveryReceipt(mounted, "Background task queued.");
 		includes(".busy-send-hint", "Interrupt and send");
 	});
 	run("Help exposes live composer shortcuts without sending or interrupting", async () => {
@@ -4226,8 +4301,34 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		send({ type: "promptResult", requestId: second.requestId, accepted: false, message: "Delivery rejected" });
 		await updated();
 		check(element<VscodeTextarea>(".input").value === "Newer unsent edits" && !element<VscodeButton>(".send").disabled, "Rejected admission discarded draft or prevented retry");
-		includes(".delivery-status", "Delivery rejected");
+		check(visibleDeliveryText("Delivery rejected") && !visibleDeliveryText("Sending…"), "Rejection did not replace pending progress with a visible error");
+		check(!politeRegions().some(region => region.textContent?.includes("Steering sent to the current turn.")), "Rejected delivery announced success");
+		event({ type: "agent_start" });
+		check(visibleDeliveryText("Delivery rejected"), "Agent activity hid the rejection");
 	});
+	for (const outcome of ["timeout", "context change"] as const) {
+		run(`${outcome} leaves visible admission uncertainty and ignores late success`, async () => {
+			busy(); draft("Keep this request");
+			const file = { name: "context.txt", path: "/project/context.txt", mimeType: "text/plain" };
+			send({ type: "attachFiles", images: [], files: [file] });
+			await updated();
+			element<VscodeButton>(".send").click();
+			const prompt = posts.find(post => post.type === "prompt");
+			check(prompt && visibleDeliveryText("Sending…"), "The request never entered visible pending admission");
+			const timeout = "Timed out waiting for omp; the command may have been accepted. It has not been replayed.";
+			const notice = outcome === "timeout" ? timeout : "Session context changed before admission was reconciled";
+			if (outcome === "timeout") send({ type: "promptResult", requestId: prompt.requestId, accepted: false, message: timeout });
+			else send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber + 1 } });
+			check(visibleDeliveryText(notice) && !visibleDeliveryText("Sending…"), "The uncertain outcome did not replace pending progress");
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+			event({ type: "agent_start" });
+			await updated();
+			check(visibleDeliveryText(notice) && !visibleDeliveryText("Sending…"), "The uncertain outcome was not retained visibly after late messages");
+			check(!politeRegions().some(region => region.textContent?.includes("Steering sent to the current turn.")), "A late success was announced after admission was no longer pending");
+			check(element<VscodeTextarea>(".input").value === "Keep this request" && text(".attachments").includes(file.name), "The uncertain outcome lost the draft or its attachment");
+			check(posts.filter(post => post.type === "prompt").length === 1, "The uncertain request was replayed");
+		});
+	}
 	for (const accepted of [true, false]) {
 		run(`${accepted ? "accepted" : "rejected"} attachment admission ${accepted ? "removes only the submitted attachment" : "retains both attachments and the newer draft"}`, async () => {
 			busy(); draft("First draft");

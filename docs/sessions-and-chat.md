@@ -208,6 +208,12 @@ without sending anything; `/help` posts command help in the chat.
 an **On**, **Off**, and **Status** menu. **Status** checks the current setting
 without changing it. Plan denies these menu commands, even when they are visible.
 
+The composer shows **Sending…** while it waits for OMP Pilot to confirm your
+submission. On success, the label disappears without a visible success banner
+in the composer. Screen readers announce the delivery once, for example
+“Message sent.” or “Follow-up queued.” Confirmation does not mean the agent has
+finished. Check the message queue or **Tasks** for queued work.
+
 - `/new` starts a fresh conversation in the same session; **New Session** starts
   a separate background session. `/resume` switches a running session to an
   earlier transcript for its folder; **Resume Session** restarts a stopped host.
@@ -276,14 +282,15 @@ default, or `followUp`). Slash, shell and snippet drafts keep their own parsing.
 |**Queue background task**|Adds a separate text-only task. `Alt+Enter` or `Ctrl/Cmd+Shift+Enter` also queues the draft as a task. See [Tasks and reviews](tasks-and-reviews.md).|
 |**Interrupt and send**|Makes the new prompt's admission depend on aborting the current turn. It is not a hard kill or proof that the earlier work completed.|
 
-An explicit rejection keeps the draft and attachments; OMP Pilot does not try
-another delivery. An accepted send removes only the attachments that went with
-that message; files you added or replaced while waiting stay in the composer.
-If the acknowledgement times out or the connection drops after sending,
-admission is unknown even if the draft stays visible. Before retrying a
-background task, check **Tasks**: it may already be saved even if chat never
-showed it. Before resending a prompt, check the conversation, message queue
-and any effects of the earlier attempt. OMP Pilot does not replay the send
+An explicit rejection leaves a visible error and keeps the draft and attachments;
+OMP Pilot does not try another delivery. Acceptance clears only the submitted
+draft and attachments that still match; newer text and files you added or
+replaced while waiting stay in the composer. If the acknowledgement times out or
+the connection drops after sending, the warning stays visible and admission is
+unknown even if the draft stays visible. Before retrying a background task,
+check **Tasks**: the task may already be saved even if chat never showed it.
+Before resending a prompt, check the conversation, message queue and any effects
+of the earlier attempt. OMP Pilot does not replay the send
 automatically. [Host timeout overrides](reference.md#host-environment-variables)
 do not extend the editor’s separate acknowledgement deadline.
 

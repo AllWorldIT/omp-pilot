@@ -45,12 +45,13 @@ Remote-SSH counterpart.
   timeout overrides. Longer host deadlines do not fix protocol or policy
   incompatibility or extend the VS Code client's wait for acknowledgement.
 
-  An explicit rejection that says nothing was admitted lets you fix the cause
-  before retrying. A client timeout or lost connection while waiting for an
-  acknowledgement does not cancel the request: the outcome may be unknown and
-  Pilot does not replay it. Check **Tasks** for background work, even if the
-  draft remains and chat shows nothing. For a prompt, check the chat, its
-  message queue and any changes or external effects before resending.
+  The composer replaces **Sending…** with an error or warning when submission
+  fails or cannot be confirmed. If it explicitly says nothing was admitted,
+  fix the cause before retrying. A timeout or lost connection while waiting for
+  acknowledgement does not cancel the request. The outcome may be unknown, and
+  Pilot does not replay it. Check **Tasks** for background work, even if the draft
+  remains. For a prompt, check the chat, its message queue and any changes or
+  external effects before resending.
 - **Doctor reports that Unix socket paths are too long.** OMP Pilot uses a shorter
   temporary socket path when the state path is too long. If both paths are too
   long, use a shorter `TMPDIR` or `OMP_PILOT_HOME` on that host. OMP Pilot rejects

@@ -110,7 +110,7 @@ export function captureRowUiState(row: HTMLElement, previous?: RowUiState): RowU
 		const top = element.scrollTop;
 		const left = element.scrollLeft;
 		if (top || left) {
-			const diffRows = element.matches(".diff") && !element.querySelector(":scope > button.show-more") ? element.childElementCount : undefined;
+			const diffRows = element.matches(".diff") && !element.querySelector(":scope > .show-more") ? element.childElementCount : undefined;
 			positions.set(id, { top, left, diffRows });
 		} else if (positions.has(id) && !pending?.positions.has(id) && readyPane(element)) positions.delete(id);
 	}
@@ -135,7 +135,7 @@ function applyAvailable(row: HTMLElement, disclosures: Map<string, boolean>, pos
 		if (element.scrollTop || element.scrollLeft) continue;
 		// Restore enough of an expanded diff to make its saved scroll position reachable.
 		if (position.diffRows !== undefined && position.diffRows >= element.childElementCount) {
-			element.querySelector<HTMLButtonElement>(":scope > button.show-more")?.click();
+			element.querySelector<HTMLElement>(":scope > .show-more")?.click();
 		}
 		if (position.top) element.scrollTop = position.top;
 		if (position.left) element.scrollLeft = position.left;

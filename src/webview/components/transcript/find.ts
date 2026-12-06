@@ -164,7 +164,7 @@ function occurrenceCount(text: string, needle: string, sensitive: boolean): numb
 
 const ROW = "[data-row-key]";
 const OMIT_FROM_FIND = [
-	".find-bar", ".transcript-activity", ".thinking-summary-prefix", ".thinking-summary-metadata", "script", "style", ".hidden", "[hidden]",
+	".find-bar", ".transcript-activity", ".msg-speaker", ".thinking-summary-prefix", ".thinking-summary-metadata", "script", "style", ".hidden", "[hidden]",
 	".block-evidence", ".inert-content-evidence", ".server-tool-evidence", ".async-notify-evidence",
 	'.content-block[data-kind="image"] > details', ".ctx > .md", ".record-fallback", ".pilot-question .record-content",
 	".tool-input", ".tool-structured", ".tool-dispatch", ".read-original", ".wait-raw-evidence", ".prior-diagnostics", ".sa-result-evidence", ".sa-snapshot-source",

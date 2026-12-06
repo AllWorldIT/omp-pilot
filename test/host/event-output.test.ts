@@ -464,11 +464,11 @@ test("host suppresses only repeated nested assistant snapshots, not raw frames o
 	const forwarded = live(from);
 	assert.deepEqual(traced, burst);
 	assert.equal(forwarded.length, 1);
-	const projected = (frame: { payload: { id: string; event: OmpFrame } }) => {
+	const projected = (frame: { payload: { id: string; event: OmpFrame } }, headerReceipt: number) => {
 		const { assistantMessageEvent: _delta, ...event } = frame.payload.event;
-		return { ...frame.payload, event, transcriptIndex: 0 };
+		return { ...frame.payload, event, transcriptIndex: 0, headerPlacement: { transcriptIndex: 0, receipt: headerReceipt } };
 	};
-	assert.deepEqual(withoutChildPlacement(forwarded[0]).payload, projected(a));
+	assert.deepEqual(withoutChildPlacement(forwarded[0]).payload, projected(a, 1));
 
 	const b = nested("worker", { ...a.payload.event, message: { ...message, usage: { output: 2 } } });
 	const lifecycle = { type: "subagent_lifecycle", payload: { id: "worker", status: "started" } };
@@ -478,12 +478,14 @@ test("host suppresses only repeated nested assistant snapshots, not raw frames o
 	const tool = nested("worker", receipt);
 	from = client.mark();
 	assert.equal((await client.rpc({ id: "boundaries", type: "get_test_emit", frames: [b, a, other, a, lifecycle, a, metadata, end, tool, tool] })).success, true);
-	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload), [b, a, other, a, metadata, end, tool, tool].map(projected));
+	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload),
+		[b, a, other, a, metadata, end, tool, tool].map(frame => projected(frame, frame.payload.id === "other" ? 4 : 1)));
 
 	const { snapshot } = await h.connect();
 	assert.equal(snapshot.conversationId, session);
 	const worker = snapshot.subagents.find(frame => isRecord(frame.payload) && frame.payload.id === "worker");
 	assert.ok(isRecord(worker?.payload));
+	assert.deepEqual(worker.payload.headerPlacement, { transcriptIndex: 0, receipt: 1 });
 	const entries = subagentTranscript(worker.payload.transcript).entries.filter(entry => entry.kind === "message");
 	assert.deepEqual(entries.map(entry => ({ message: entry.message, done: entry.done })), [{ message, done: true }]);
 
@@ -495,14 +497,14 @@ test("host suppresses only repeated nested assistant snapshots, not raw frames o
 	}) === true, from);
 	from = client.mark();
 	assert.equal((await client.rpc({ id: "after-registry", type: "get_test_emit", frames: [other, other] })).success, true);
-	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload), [projected(other)]);
+	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload), [projected(other, 4)]);
 
 	from = client.mark();
 	assert.equal((await client.rpc({ id: "bind-other", type: "new_session" })).success, true);
 	await client.waitFor("reset", value => !!value.conversationId && value.conversationId !== session, from);
 	from = client.mark();
 	assert.equal((await client.rpc({ id: "after-rebind", type: "get_test_emit", frames: [other, other] })).success, true);
-	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload), [projected(other)]);
+	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload), [projected(other, 1)]);
 });
 
 test("host keeps the child frame separating root tool updates for panel batching", async t => {
@@ -515,7 +517,7 @@ test("host keeps the child frame separating root tool updates for panel batching
 	const from = client.mark();
 	assert.equal((await client.rpc({ id: "interleave", type: "get_test_emit", frames: [nested, longer, nested, shorter] })).success, true);
 	const events = client.msgs.slice(from).flatMap(value => value.t === "event" && (value.ev.type === "subagent_event" || value.ev.toolCallId === "root-tool") ? [value.ev] : []);
-	const forwarded = { ...nested, payload: { ...nested.payload, transcriptIndex: 0 } };
+	const forwarded = { ...nested, payload: { ...nested.payload, transcriptIndex: 0, headerPlacement: { transcriptIndex: 0, receipt: 1 } } };
 	const placement = events[1]?.pilotPlacement;
 	assert.ok(isRecord(placement) && typeof placement.receipt === "number");
 	assert.deepEqual(events.map(withoutChildPlacement), [forwarded, { ...longer, pilotPlacement: placement }, forwarded, { ...shorter, pilotPlacement: placement }]);

@@ -17,8 +17,8 @@ import { renderIrcMessage, renderUser, ownedTranscriptType, createOwnedTranscrip
 import { formatToolDuration } from "./tool-duration";
 import { toolOutputChanged, type ToolCard, type ToolCardView } from "./tool-cards";
 import { matchesTaskAssignment, type TaskAssignment } from "./tool-presentations";
-import type { ScheduleRetainedSubagentRow } from "../../subagent-placement";
-import type { TranscriptRowSink } from "./transcript-rows";
+import { retainedPlacement, type ScheduleRetainedSubagentRow } from "../../subagent-placement";
+import type { TranscriptRowOptions, TranscriptRowSink } from "./transcript-rows";
 
 type Prompt = { rowKey: string; order: number; batch: number; visible: boolean; queued: boolean; text: string };
 type StructuredGroup = { complete: number; wrappers: Map<string, SubagentEntry>; shown?: SubagentEntry };
@@ -28,6 +28,8 @@ const TITLE_REGIONS = [["goal", "Current goal"], ["queue", "Current queue"], ["t
 const SNAPSHOT_TITLE = "Progress snapshot";
 const SNAPSHOT_STATUS = "Partial";
 const FINAL_OUTPUT_TITLE = "Final output";
+const PREVIEW_TITLE = "Preview";
+const DIAGNOSTIC_TITLE = "Diagnostic";
 
 function promptBefore(left: Prompt, right: Prompt): boolean {
 	return left.batch < right.batch || left.batch === right.batch && left.order < right.order;
@@ -164,7 +166,8 @@ function deliverySearchText(key: string, entry: SubagentEntry): string {
 	const data = structured ? rec(entry.structuredOutput)?.data : undefined;
 	const collection = data && typeof data === "object" ? data : entry.completeOutput ? taskOutputCollection(entry.text ?? "") : undefined;
 	const text = collection ? taskOutputSearchText(collection) : structured ? JSON.stringify(data) : entry.text;
-	return [`Task: ${key}`, FINAL_OUTPUT_TITLE, text].join("\n");
+	const title = entry.deliveryRole === "preview" ? PREVIEW_TITLE : entry.deliveryRole === "diagnostic" ? DIAGNOSTIC_TITLE : structured || entry.completeOutput ? FINAL_OUTPUT_TITLE : "Output";
+	return [`Task: ${key}`, title, entry.fullOutput ? `Full output: ${entry.fullOutput}` : undefined, text].filter(Boolean).join("\n");
 }
 
 interface ChildTitle {
@@ -237,7 +240,7 @@ function fallbackSearchText(key: string, output: string, error: string): string 
 	return [`Task: ${key}`, "Task result", collection ? taskOutputSearchText(collection) : output, error].join("\n");
 }
 
-export function createSubagentView({ getCard, mountCardView, scheduleCard, unmountWithin, visibleSearchText, retractToolPreview, refreshTaskLaunch, refreshFind, renderAssistantInto, renderOther, getSink, updateEmpty, queueScroll }: {
+export function createSubagentView({ getCard, mountCardView, scheduleCard, unmountWithin, visibleSearchText, retractToolPreview, refreshTaskLaunch, refreshFind, refreshWaitAgentLinks, renderAssistantInto, renderOther, getSink, updateEmpty, queueScroll }: {
 	getCard: (id: string, name: string) => ToolCard;
 	mountCardView: (card: ToolCard) => ToolCardView;
 	scheduleCard: (card: ToolCard) => void;
@@ -246,6 +249,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 	retractToolPreview: (id: string) => void;
 	refreshTaskLaunch: (id: string) => void;
 	refreshFind: () => void;
+	refreshWaitAgentLinks?: () => void;
 	renderAssistantInto: (el: HTMLElement, message: Record<string, unknown>, live: boolean, toolPrefix: string) => void;
 	renderOther: (message: Record<string, unknown>) => HTMLElement | null;
 	getSink: () => TranscriptRowSink;
@@ -260,6 +264,10 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 	let currentBatch = 0;
 	interface SubagentView extends ChildTitle {
 		key: string;
+		headerPlacement?: SubagentPlacement;
+		headerRetained: boolean;
+		headerIndex?: number;
+		headerAnchor?: string;
 		prefix: string;
 		assignmentPrompt?: string;
 		assignment?: TaskAssignment & { launchId: string };
@@ -525,7 +533,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		const dependencies = typeof raw === "string" ? taskEnvelopeDependencies(key, raw) : undefined;
 		updateRawEvidence(view, raw, dependencies?.every(text => subagentIngestion.delivery(key, text)) === true, dependencies);
 		if (typeof raw === "string") {
-			const entry = subagentIngestion.delivery(key, raw);
+			const entry = subagentIngestion.delivery(key, raw, "raw");
 			if (entry) hideRow(view, entryKey(view, entry.id));
 		}
 	}
@@ -601,11 +609,16 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 	}
 
 	function updateTitle(view: SubagentView): void {
+		if (!view.headerRetained) return;
 		const sink = getSink();
 		const key = titleKey(view);
 		const hidden = titleHidden(view);
 		const focusPrompt = hidden && sink.mounted(key)?.contains(document.activeElement) ? view.assignmentPrompt : undefined;
 		sink.set(key, current => renderTitle(view, current), {
+			placement: view.headerPlacement,
+			index: view.headerIndex,
+			atBoundaryStart: !view.headerPlacement && view.headerIndex !== undefined,
+			pageAnchor: view.headerAnchor,
 			hidden,
 			text: () => titleSearchText(view.key, view, !!view.assignmentPrompt),
 			unmount: row => unmountRow(view, row),
@@ -630,7 +643,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		view.fallback = fallbackEvidence(agent, progress, result);
 	}
 
-	function applyToolEntry(card: ToolCard, entry: SubagentEntry): void {
+	function applyToolEntry(card: ToolCard, entry: SubagentEntry, inactive = false): void {
 		card.name = entry.toolName || "tool";
 		card.transportName = entry.transportToolName || card.name;
 		card.args = rec(entry.args) ?? card.args;
@@ -638,7 +651,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		card.dispatch = entry.dispatch;
 		card.normalized = true;
 		card.result = entry.done ? entry.result : undefined;
-		card.missingFinalResult = entry.missingFinalResult;
+		card.missingFinalResult = entry.missingFinalResult || inactive && !entry.done;
 		card.partial = !entry.done ? entry.result : undefined;
 		card.priorOutputs = entry.priorOutputs;
 		card.background = entry.background;
@@ -647,15 +660,16 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		card.preview = entry.preview;
 		card.previewOnly = entry.previewOnly;
 		card.live = !entry.done ? contentText(entry.result?.content) : undefined;
-		card.status = entry.done ? entry.isError ? "error" : "done" : "running";
+		card.status = entry.done || inactive ? entry.isError ? "error" : "done" : "running";
 	}
 
 	function renderToolEntry(view: SubagentView, entry: SubagentEntry): void {
 		const card = getCard(`${view.key}:${entry.id.slice(5)}`, entry.toolName || "tool");
-		applyToolEntry(card, entry);
+		applyToolEntry(card, entry, subagentIngestion.states.get(view.key)?.registryInactive === true);
 		registerToolRow(view, entry.id, card, entry.placement);
 		scheduleCard(card);
 	}
+
 
 	function updatePromptAttributes(row: HTMLElement | undefined, assignment: boolean): void {
 		if (!row) return;
@@ -727,7 +741,10 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 			text: () => messageRowText(view.key, entry, message),
 			unmount: row => unmountRow(view, row),
 		});
-		if ((user || retained.prompt) && updateAssignmentPrompt(view)) updateTitle(view);
+		if ((user || retained.prompt) && updateAssignmentPrompt(view)) {
+			updateTitle(view);
+			if (!view.headerRetained) refreshWaitAgentLinks?.();
+		}
 	}
 
 	function renderSnapshot(view: SubagentView, entry: SubagentEntry, retained: RetainedEntry): void {
@@ -766,10 +783,18 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		// The exact envelope has one disclosure, not a second copy in the stream.
 		const hidden = structured && !view.visibleStructured?.has(entry.id) || entry.kind === "delivery" && view.rawEvidence?.has(entry.text) === true;
 		getSink().set(rowKey, current => {
-			const row = current ?? createEntry(view, entry.id, FINAL_OUTPUT_TITLE, "output");
+			const label = entry.deliveryRole === "preview" ? PREVIEW_TITLE : entry.deliveryRole === "diagnostic" ? DIAGNOSTIC_TITLE : structured || entry.completeOutput ? FINAL_OUTPUT_TITLE : "Output";
+			const row = current ?? createEntry(view, entry.id, label, "output");
+			const header = row.querySelector<HTMLElement>(".sa-entry-label");
+			if (header && current) for (const child of header.childNodes) if (child.nodeType === Node.TEXT_NODE) { child.textContent = label; break; }
 			const body = row.querySelector<HTMLElement>(".sa-entry-content")!;
 			const text = structured ? JSON.stringify(data, null, 2) : entry.text;
 			subagentText(body, text ?? "", entry.completeOutput ? "final" : "markdown", data && typeof data === "object" ? data : undefined);
+			let reference = body.querySelector<HTMLElement>(":scope > .sa-full-output-reference");
+			if (entry.fullOutput) {
+				if (!reference) { reference = h("div", { class: "sa-full-output-reference dim small" }); body.append(reference); }
+				updateOwnedText(reference, `Full output: ${entry.fullOutput}`);
+			} else reference?.remove();
 			return row;
 		}, {
 			placement: entry.placement,
@@ -802,7 +827,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		if (!view.fallback) return;
 		const { output, errors } = view.fallback;
 		const finalOutput = subagentIngestion.delivery(key, output) ? "" : output;
-		const error = errors.filter(text => !subagentIngestion.delivery(key, text)).join("\n\n");
+		const error = errors.filter(text => !subagentIngestion.delivery(key, text, "diagnostic")).join("\n\n");
 		const rowKey = `${view.prefix}:fallback`;
 		if (!finalOutput && !error) { hideRow(view, rowKey); return; }
 		getSink().set(rowKey, current => {
@@ -919,7 +944,10 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 			view.entries.delete(id);
 			if (row.prompt) {
 				row.prompt.visible = false;
-				if (updateAssignmentPrompt(view)) updateTitle(view);
+				if (updateAssignmentPrompt(view)) {
+					updateTitle(view);
+					if (!view.headerRetained) refreshWaitAgentLinks?.();
+				}
 			}
 			for (let segment = 0; segment < (row.segments ?? 1); segment++) removeRow(view, entryKey(view, id, segment));
 		}
@@ -928,17 +956,28 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 	function renderSubagentState(key: string, next: Record<string, unknown>, changes: SubagentRowChange[], metadata: "metadata" | "duration" | undefined, live = false): void {
 		let view = subagentViews.get(key);
 		if (!view) {
-			view = { key, prefix: `child:${key.length}:${key}`, pills: new Set(), entries: new Map(), prompts: [] };
+			view = { key, prefix: `child:${key.length}:${key}`, pills: new Set(), entries: new Map(), prompts: [], headerRetained: next.headerInPage !== false,
+				...(typeof next.transcriptIndex === "number" && Number.isSafeInteger(next.transcriptIndex) && next.transcriptIndex >= 0 ? { headerIndex: next.transcriptIndex } : {}),
+				...(typeof next.headerAnchor === "string" && next.headerAnchor ? { headerAnchor: next.headerAnchor } : {}),
+				...(retainedPlacement(next.headerPlacement) ? { headerPlacement: retainedPlacement(next.headerPlacement) } : {}) };
 			subagentViews.set(key, view);
+			refreshWaitAgentLinks?.();
 		}
 		if (metadata === "duration") {
 			view.elapsed = childDuration(next, subagentStatus(next));
 			const mounted = getSink().mounted(titleKey(view));
 			if (mounted) renderDuration(mounted, view.elapsed);
 		} else if (metadata === "metadata") {
+			const headerWasRetained = view.headerRetained;
+			if (next.headerInPage === true) view.headerRetained = true;
+			view.headerPlacement = retainedPlacement(next.headerPlacement) ?? view.headerPlacement;
+			if (typeof next.transcriptIndex === "number" && Number.isSafeInteger(next.transcriptIndex) && next.transcriptIndex >= 0) view.headerIndex = next.transcriptIndex;
+			view.headerAnchor = str(next.headerAnchor) || view.headerAnchor;
 			updateSubagentMetadata(key, view, next);
-			updateAssignmentPrompt(view);
+			const promptChanged = updateAssignmentPrompt(view);
+			if (!headerWasRetained && view.headerRetained || !view.headerRetained && promptChanged) refreshWaitAgentLinks?.();
 			updateTitle(view);
+			for (const { rendered } of view.entries.values()) if (rendered.kind === "tool") renderToolEntry(view, rendered);
 		}
 		const deliveryChanged = changes.some(({ before, after }) => before?.kind === "delivery" || before?.kind === "structured-delivery" || after?.kind === "delivery" || after?.kind === "structured-delivery");
 		if (deliveryChanged) indexDeliveryChanges(key, view, changes);
@@ -977,10 +1016,33 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 			scheduleRetainedRow = previous;
 			currentBatch = previousBatch;
 		}
+		const payload = rec(frame.payload);
+		const id = str(rec(payload?.progress)?.id) || str(payload?.id);
+		const view = id ? subagentViews.get(id) : undefined;
+		if (view) {
+			const wasRetained = view.headerRetained;
+			if (payload?.headerInPage === true) view.headerRetained = true;
+			let coordinatesChanged = false;
+			if (view.headerRetained) {
+				const placement = retainedPlacement(payload?.headerPlacement);
+				if (placement && !sameValue(placement, view.headerPlacement)) { view.headerPlacement = placement; coordinatesChanged = true; }
+				const anchor = str(payload?.headerAnchor);
+				if (anchor && anchor !== view.headerAnchor) { view.headerAnchor = anchor; coordinatesChanged = true; }
+				if (typeof payload?.transcriptIndex === "number" && Number.isSafeInteger(payload.transcriptIndex) && payload.transcriptIndex >= 0 && payload.transcriptIndex !== view.headerIndex) {
+					view.headerIndex = payload.transcriptIndex;
+					coordinatesChanged = true;
+				}
+				if (!wasRetained || coordinatesChanged) updateTitle(view);
+			}
+			if (!wasRetained && view.headerRetained) {
+				refreshWaitAgentLinks?.();
+				refreshFind();
+			}
+		}
 	}
 
 	/** Project catalogue candidates with the exact keys that page replay will register. */
-	function* searchSnapshot(frame: Record<string, unknown>): Generator<FindSearchEntry & { placement?: SubagentPlacement; index?: number }> {
+	function* searchSnapshot(frame: Record<string, unknown>): Generator<FindSearchEntry & Pick<TranscriptRowOptions, "placement" | "index" | "atBoundaryStart" | "pageAnchor">> {
 		const payload = rec(frame.payload);
 		if (!payload) return;
 		const key = str(rec(payload.progress)?.id) || str(payload.id);
@@ -991,7 +1053,8 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		const results = retainedResultEntries(payload);
 		const entries = results.length ? [...scoped.entries, ...results] : scoped.entries;
 		const position = payload.transcriptIndex;
-		const index = typeof position === "number" && Number.isSafeInteger(position) && position >= 0 ? position : entries.find(entry => entry.placement)?.placement?.transcriptIndex;
+		const headerIndex = typeof position === "number" && Number.isSafeInteger(position) && position >= 0 ? position : undefined;
+		const index = headerIndex ?? entries.find(entry => entry.placement)?.placement?.transcriptIndex;
 		const rawEnvelope = rec(payload.result)?.rawEnvelope;
 		const delivered = new Set<string>();
 		const completeOutputs = new Set<string>();
@@ -1004,12 +1067,14 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 			completeOutputs.add(receivedKey(entry.text));
 			try { completeOutputs.add(receivedKey(JSON.parse(entry.text))); } catch { /* A prose delivery matches only its text. */ }
 		}
-		if (!view) {
+		if (!view?.headerRetained && payload.headerInPage !== false) {
 			const fields = childTitleFields(payload, scoped);
 			const prompt = entries.find(({ message }) => message?.role === "user" && message.display !== false && message.customType !== "async-result" && !parentIrcRecord(message));
 			const hasPrompt = !!prompt && matchesTaskAssignment(contentText(prompt.message?.content).trim().replace(/\r\n?/g, "\n"), fields.taskText.trim().replace(/\r\n?/g, "\n"));
 			const rawNeeded = typeof rawEnvelope === "string" && (showRawEvidence || taskEnvelopeDependencies(key, rawEnvelope)?.every(text => delivered.has(text)) !== true);
-			if (!hasPrompt || titleHasDetails(fields) || rawNeeded) yield { key: titleKey(scope), index, text: () => titleSearchText(key, fields, hasPrompt) };
+			const placement = retainedPlacement(payload.headerPlacement);
+			if (!hasPrompt || titleHasDetails(fields) || rawNeeded) yield { key: titleKey(scope), placement, index: headerIndex,
+				atBoundaryStart: !placement && headerIndex !== undefined, pageAnchor: str(payload.headerAnchor) || undefined, text: () => titleSearchText(key, fields, hasPrompt) };
 		}
 		const seen = new Set<string>();
 		const structuredData = new Set<string>();
@@ -1022,7 +1087,7 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 				const id = `${key}:${entry.id.slice(5)}`;
 				yield { key: rowKey, placement, index, text: () => {
 					const card: ToolCard = { id, name: "tool", transportName: "tool", args: {}, status: "pending" };
-					applyToolEntry(card, entry);
+					applyToolEntry(card, entry, payload.registryInactive === true);
 					return [`Task: ${key}`, ...visibleSearchText(id, card)].join("\n");
 				} };
 			} else if (message?.role === "assistant") {
@@ -1103,7 +1168,6 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		subagentViews.clear();
 		launchAssignments.clear();
 		pendingRows = pendingRegistrations = rawEvidence = structuredGroups = 0;
-		promptOrder = 0;
 		olderBatches = 0;
 		currentBatch = 0;
 	}
@@ -1116,5 +1180,14 @@ export function createSubagentView({ getCard, mountCardView, scheduleCard, unmou
 		};
 	}
 
-	return { ingestion: subagentIngestion, replaySnapshot, searchSnapshot, findDelivery, taskAssignments: (id: string): readonly TaskAssignment[] => launchAssignments.get(id) ?? [], configureEvidence, clear, scaleStats };
+	return { ingestion: subagentIngestion, replaySnapshot, searchSnapshot, findDelivery, retainedHeaderKey: (id: string): string | undefined => {
+		const view = subagentViews.get(id);
+		return view?.headerRetained ? titleKey(view) : undefined;
+	}, originalAgentTarget: (id: string): (() => HTMLElement | undefined) | undefined => {
+		const view = subagentViews.get(id);
+		if (!view || !view.headerRetained && !view.assignmentPrompt) return;
+		return () => subagentViews.get(id) === view
+			? (view.headerRetained ? getSink().reveal(titleKey(view)) : undefined) ?? (view.assignmentPrompt ? getSink().reveal(view.assignmentPrompt) : undefined)
+			: undefined;
+	}, taskAssignments: (id: string): readonly TaskAssignment[] => launchAssignments.get(id) ?? [], configureEvidence, clear, scaleStats };
 }

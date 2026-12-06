@@ -330,9 +330,9 @@ test("indexed child delivery and legacy evidence dedup preserve structural equal
 	store.event({ type: "auto_retry_end", reason: "one" });
 	store.event({ reason: "one", type: "auto_retry_end" });
 	store.event({ type: "auto_retry_end", reason: "two" });
-	store.appendOutput("same");
+	store.appendOutput({ text: "same" });
 	const partial = store.capture();
-	store.appendOutput("same", true);
+	store.appendOutput({ text: "same", completeOutput: true });
 	store.appendStructuredOutput({ source: "schema", data: { value: ["one"], count: 1 } });
 	store.appendStructuredOutput({ data: { count: 1, value: ["one"] }, source: "schema" });
 	store.appendStructuredOutput({ source: "wait", data: { value: ["one"], count: 1 } });

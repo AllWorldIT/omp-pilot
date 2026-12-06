@@ -321,7 +321,7 @@ test("late and duplicate wait receipts check delivery evidence without revisitin
 	event(wait);
 	event(wait);
 	assert.equal(ingestion.retainsDelivery(id, received), true);
-	assert.equal(ingestion.delivery(id, "Late diagnostic")?.text, "Late diagnostic");
+	assert.equal(ingestion.delivery(id, "Late diagnostic", "diagnostic")?.text, "Late diagnostic");
 	assert.equal(visits, 0);
 	assert.equal(subagentTranscript(before.transcript).entries.length, 512);
 	assert.equal(live.length, 515);
@@ -349,8 +349,50 @@ test("a task preview is not proof of complete structured output", () => {
 	const f = fixture();
 	f.event(lifecycle("Worker", "started"));
 	f.event(waitResult([{ id: "Worker", type: "task", status: "completed", resultText, structured }]));
+	assert.equal(f.ingestion.retainsDelivery("Worker", resultText), false);
 	const transcript = subagentTranscript(f.ingestion.states.get("Worker")?.transcript);
 	assert.deepEqual([...subagentStructuredDeliveryTexts(transcript).values()], [JSON.stringify(data, null, 2)]);
+});
+
+test("native task previews preserve roles and confirm matching delivery in place", () => {
+	const f = fixture();
+	f.event(lifecycle("Worker", "started"));
+	const preview = [
+		'<task-result id="Worker" agent="task" status="completed" model="pi/test" fallback="true" duration="1s">',
+		"<error>same text</error>", '<preview full-output="agent://Worker">', "same text", "</preview>", "</task-result>",
+	].join("\n");
+	f.event(waitResult([{ id: "Worker", type: "task", status: "completed", resultText: preview }]));
+	let entries = subagentTranscript(f.ingestion.states.get("Worker")?.transcript).entries.filter(entry => entry.kind === "delivery");
+	assert.deepEqual(entries.map(entry => [entry.text, entry.deliveryRole, entry.completeOutput, entry.fullOutput]), [
+		["same text", "preview", undefined, "agent://Worker"], ["same text", "diagnostic", undefined, undefined], [preview, "raw", undefined, undefined],
+	]);
+	const final = ['<task-result id="Worker" agent="task" status="completed" model="pi/test" fallback="true" duration="2s">', "<error>same text</error>", "<output>", "same text", "</output>", "</task-result>"].join("\n");
+	f.event(waitResult([{ id: "Worker", type: "task", status: "completed", resultText: final }]));
+	entries = subagentTranscript(f.ingestion.states.get("Worker")?.transcript).entries.filter(entry => entry.kind === "delivery");
+	assert.deepEqual(entries.map(entry => [entry.text, entry.deliveryRole, entry.completeOutput]), [
+		["same text", undefined, true], ["same text", "diagnostic", undefined], [preview, "raw", undefined], [final, "raw", undefined],
+	]);
+	assert.equal((f.ingestion.states.get("Worker")?.result as Record<string, unknown>).preview, undefined);
+	assert.equal(f.ingestion.delivery("Worker", "same text")?.completeOutput, true);
+	assert.equal(f.ingestion.delivery("Worker", "same text", "diagnostic")?.deliveryRole, "diagnostic");
+	assert.equal((f.ingestion.states.get("Worker")?.result as Record<string, unknown>).fullOutput, undefined);
+	assert.equal(f.ingestion.retainsDelivery("Worker", preview), false);
+});
+
+test("complete task envelopes retain delivery ownership when diagnostics differ from output", () => {
+	const f = fixture();
+	f.event(lifecycle("Worker", "started"));
+	const resultText = [
+		'<task-result id="Worker" agent="task" status="completed" duration="1s">',
+		"<abort-reason>Stopped after partial work</abort-reason>", "<output>", "Useful result", "</output>", "</task-result>",
+	].join("\n");
+	f.event(waitResult([{ id: "Worker", type: "task", status: "completed", resultText }]));
+	assert.equal(f.ingestion.delivery("Worker", "Useful result")?.completeOutput, true);
+	assert.equal(f.ingestion.delivery("Worker", "Stopped after partial work", "diagnostic")?.deliveryRole, "diagnostic");
+	assert.equal(f.ingestion.retainsDelivery("Worker", resultText), true);
+	const newer = ['<task-result id="Worker" agent="task" status="completed" duration="2s">', "<output>", "New result", "</output>", "</task-result>"].join("\n");
+	f.event(waitResult([{ id: "Worker", type: "task", status: "completed", resultText: newer }]));
+	assert.equal(f.ingestion.retainsDelivery("Worker", resultText), true);
 });
 
 test("wait progress updates use the same ingestion route as terminal results", () => {

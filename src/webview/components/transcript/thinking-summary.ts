@@ -94,8 +94,19 @@ function updateLines(root: HTMLElement, heading: HTMLElement, lines: string[], p
 	}
 }
 
-/** Project an explicitly marked thinking block; never infer a summary from ordinary thoughts. */
+/** Project an explicitly marked thinking block, replacing its mounted view when necessary. */
 export function renderThinkingSummary(current: HTMLElement | undefined, block: Record<string, unknown>): HTMLElement {
+	const focused = current !== undefined && current.firstElementChild === current.ownerDocument.activeElement;
+	const root = projectThinkingSummary(current, block);
+	if (current && root !== current) {
+		current.replaceWith(root);
+		const doc = current.ownerDocument;
+		if (focused && doc.activeElement === doc.body && !root.hidden) (root.firstElementChild as HTMLElement).focus({ preventScroll: true });
+	}
+	return root;
+}
+
+function projectThinkingSummary(current: HTMLElement | undefined, block: Record<string, unknown>): HTMLElement {
 	const previous = current && views.get(current);
 	const view = previous ?? { source: "", lines: [] };
 	const source = str(block.thinking);

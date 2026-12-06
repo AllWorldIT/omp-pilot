@@ -353,22 +353,31 @@ position. Use **OMP Pilot: Search Session History…** to search across sessions
 For provider thinking summaries, Find matches the provider’s text, not the
 **Thinking ·** label or details such as duration. Task labels remain searchable.
 
-- Expand tool cards to inspect results and status. A provisional preview or
-  interrupted partial result is not a final result. **Read** cards show returned
-  ranges, truncation and failures when known. **Open current file** opens the
+- A collapsed tool card identifies a reported error or truncation without
+  requiring you to expand it. Expand the card for the retained result. A
+  provisional preview or interrupted partial result is not a final result.
+  **Read** cards show returned ranges. **Open current file** opens the
   live file, not the retained read snapshot. Optional **Original tool output**,
   **Complete arguments** and **Raw result evidence** disclosures are off by
   default; see [settings in the reference](reference.md). A summary is not the
   whole artifact; follow an available artifact link for more.
+- In a final edit diff, activate a new-side line number to open that line in
+  the current file. A deleted line has no current location; use the recorded
+  comparison to inspect it. An omission without a count means the number of
+  intervening lines is unknown.
 - A provider summary in retained chat or task output starts with
   **Thinking ·** and the provider’s first nonblank line. The heading wraps in a
   narrow panel. A chevron opens any additional lines or readable details. If
   there’s nothing to expand, only a heading with a reported duration receives
   `Tab` focus. Focus or hover over that heading to see the exact reported value.
+  If the provider marks a passage as narration for you, it appears in the
+  reply instead. **Copy response** includes that narration in order, not the
+  private reasoning.
 - A background bash or eval job can keep updating the original tool card after
   the invocation itself has settled. **Earlier received output** shows distinct
-  prior results when retained. A completed subagent is also not proof that each
-  command it ran succeeded.
+  prior results when retained. A launch receipt describes the child at launch,
+  not its current status. If the child stops without reporting a tool result,
+  the last partial output remains available; it does not establish success.
 - Look for **Task: …** labels to distinguish child messages and tool calls.
   Expand an outbound message to read its text and delivery status. `/agents`
   can open an available transcript, or **Steer…** or **Cancel** a running

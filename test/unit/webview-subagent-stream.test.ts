@@ -26,6 +26,14 @@ function start(id: string, transcriptIndex = 0): OmpFrame {
 	return { type: "subagent_lifecycle", payload: { id, agent: "task", status: "started", transcriptIndex } };
 }
 
+
+test("pure subagent event reduction forwards its observed placement", () => {
+	const placement = { transcriptIndex: 12, receipt: 34 };
+	const reduced = reduceSubagentEvent({ entries: [] }, {
+		type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "placed" }] },
+	}, placement);
+	assert.deepEqual(reduced.entries[0].placement, placement);
+});
 test("elapsed-only progress does not read retained child entries, and reconnect retains the terminal duration", () => {
 	const id = "Worker";
 	let entryReads = 0;
@@ -218,7 +226,7 @@ test("nested restarts retract only the abandoned attempt's non-executed previews
 	const preview = (toolCallId: string, messageId = "m") => ({ type: "tool_stream_update", toolCallId, toolName: "edit", update: { diff: "preview" }, pilotPreviewStream: { messageId, attempt: 0 } });
 	const initial = [first, preview("abandoned"), preview("executing"), { type: "tool_execution_start", toolCallId: "executing", toolName: "edit" },
 		preview("finished"), { type: "tool_execution_end", toolCallId: "finished", toolName: "edit", result: { content: "executed" } }, preview("unrelated", "other"),
-	].reduce(reduceSubagentEvent, subagentTranscript(undefined));
+	].reduce((current, event) => reduceSubagentEvent(current, event), subagentTranscript(undefined));
 	const restart = { ...first, message: { ...first.message, content: "", pilotStreamAttempt: 1 } };
 	const resumed = reduceSubagentEvent(initial, restart);
 	assert.deepEqual(resumed.entries.map(entry => entry.id), ["message:assistant:m", "tool:executing", "tool:finished", "tool:unrelated"]);

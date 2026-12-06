@@ -2242,7 +2242,10 @@ function applyFrame(frame: OmpFrame): void {
 			const before = typeof id === "string" ? subagents.get(id) : undefined;
 			const retained = rec(before?.payload);
 			const placement = { transcriptIndex: messages.length, receipt: ++subagentReceipt };
-			const projected = { ...frame, payload: { ...payload, transcriptIndex: retained?.transcriptIndex ?? placement.transcriptIndex, placement } };
+			// A later live receipt cannot establish where an already-known, unplaced header first appeared.
+			const headerPlacement = before ? retained?.headerPlacement : placement;
+			const transcriptIndex = before ? retained?.transcriptIndex : placement.transcriptIndex;
+			const projected = { ...frame, payload: { ...payload, transcriptIndex, headerPlacement, placement } };
 			const next = subagents.apply(projected);
 			if (cacheSnapshot && typeof id === "string") {
 				// A rejected transcript update can still change envelope metadata on first receipt.

@@ -180,7 +180,8 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .follow-output[aria-
 	background: var(--vscode-textCodeBlock-background, var(--card));
 	padding: 1px 5px; border-radius: 4px;
 }
-.md table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; margin: 0.6em 0; font-size: 12px; }
+.md table, .msg.user .bubble table { display: block; max-width: 100%; overflow: auto; }
+.md table { border-collapse: collapse; margin: 0.6em 0; font-size: 12px; }
 .md th, .md td { border: 1px solid var(--border-soft); padding: 5px 8px; text-align: left; vertical-align: top; }
 .md th { background: var(--canvas); }
 .md blockquote { margin: 0.5em 0; padding: 2px 12px; border-left: 3px solid var(--border-soft); color: var(--muted); }
@@ -202,6 +203,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .follow-output[aria-
 
 a, .ext-link, .file-link { color: var(--link); cursor: pointer; text-decoration: none; }
 a:hover, .ext-link:hover, .file-link:hover { text-decoration: underline; }
+.transcript :where(.md, .msg.user .bubble, .task-output-card > .sa-entry-content) :is(.ext-link, .file-link) { text-decoration: underline; }
 code.file-link { color: var(--link); }
 
 .thinking { margin: 4px 0 8px; color: var(--muted); font-size: 0.93em; }
@@ -362,7 +364,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.read-action, .r
 .wait-row-head > :empty { display: none; }
 .wait-kind, .wait-label { color: var(--muted); }
 .wait-state { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
-.wait-label { flex: 1 1 6ch; min-inline-size: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.wait-label { flex: 1 1 6ch; min-inline-size: 0; }
 .wait-row-detail > a { flex: none; }
 .wait-row-detail[hidden] { display: none; }
 .wait-summary { color: var(--muted); }
@@ -396,9 +398,10 @@ pre.out.error { color: var(--danger); }
 	max-height: 520px;
 	background: var(--vscode-editor-background);
 }
-.dl { display: flex; white-space: pre; line-height: 1.5; cursor: pointer; min-width: max-content; }
-.dl:hover { outline: 1px solid var(--vscode-list-focusOutline, var(--focus)); outline-offset: -1px; }
+.dl { display: flex; white-space: pre; line-height: 1.5; min-width: max-content; }
 .dl .ln { width: 3.4em; flex: none; text-align: right; padding-right: 6px; color: var(--vscode-editorLineNumber-foreground, var(--muted)); user-select: none; }
+.diff-open-line { border: 0; padding-block: 0; padding-inline-start: 0; background: transparent; font: inherit; cursor: pointer; }
+.diff-open-line:hover { text-decoration: underline; }
 .dl .sg { width: 1.4em; flex: none; text-align: center; user-select: none; }
 .dl .tx { flex: 1; padding-right: 12px; }
 .dl.add { background: var(--add-bg); }
@@ -862,6 +865,7 @@ details.ctx > .md { margin-top: 4px; max-height: 360px; overflow: auto; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 summary:focus-visible, [tabindex]:focus-visible, a:focus-visible, .ext-link:focus-visible, .file-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .transcript:focus-visible { outline-offset: -2px; }
+.diff:focus-visible, .diff-open-line:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .msg:focus-within > .msg-actions, .out-wrap:focus-within .icon-btn { opacity: 1; }
 body.vscode-high-contrast, body.vscode-high-contrast-light { --border-structural: var(--vscode-contrastBorder, var(--text)); --border-subtle: var(--vscode-contrastBorder, var(--text)); --border-control: var(--vscode-contrastBorder, var(--text)); --border: var(--border-structural); --border-soft: var(--border-subtle); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .icon-btn { --vscode-button-border: var(--border-control); }
@@ -876,10 +880,9 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .menu vscode-button:
 /* Persistent lossless tool regions keep independent disclosure and scroll state. */
 .content-block { position: relative; min-width: 0; }
 .content-block > .icon-btn { position: absolute; right: 4px; top: 4px; }
+.block-source-actions { display: flex; justify-content: flex-end; }
 .tool-preview { border-left: 2px dashed var(--muted); padding-left: 8px; margin: 6px 0; }
 .proposed-file .file-head { overflow-wrap: anywhere; }
-.proposed-file .dl { cursor: text; }
-.proposed-file .dl:hover { outline: none; }
 .proposed-file .out { margin: 0; }
 .proposed-file .out.error { white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-output, .tool-structured, .content-block { overflow-wrap: anywhere; }

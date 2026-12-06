@@ -380,6 +380,53 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		init([], { meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
 		check(element<VscodeTextarea>(".input").value === "Keep the restored session separate", "Session switching overwrote the restored draft");
 	}, false);
+	run("a wide sent table scrolls to its last column without panning Conversation", () => shortChat((doc, sendToChat) => {
+		const columns = Array.from({ length: 32 }, (_, i) => `Column ${i + 1}`);
+		const tableSource = [
+			`| ${columns.join(" | ")} |`,
+			`| ${columns.map(() => "---").join(" | ")} |`,
+			`| ${columns.map((_, i) => `Result ${i + 1}`).join(" | ")} |`,
+		].join("\n");
+		sendToChat({ type: "event", ev: { type: "message_end", messageId: "sent-table", message: { role: "user", content: [{ type: "text", text: tableSource }] } } });
+		const transcript = element(".transcript", doc);
+		const table = element<HTMLTableElement>(".msg.user table", doc);
+		const last = element("tbody td:last-child", table);
+		const clip = table.getBoundingClientRect();
+		const pageLeft = transcript.scrollLeft;
+		check(last.textContent === "Result 32" && last.getBoundingClientRect().right > clip.right && table.scrollWidth > table.clientWidth,
+			"The sent table did not have a final column beyond its visible width");
+		table.scrollLeft = table.scrollWidth;
+		const lastBounds = last.getBoundingClientRect();
+		check(table.scrollLeft > 0 && lastBounds.left >= clip.left && lastBounds.right <= clip.left + table.clientWidth + 1 && isHit(last, lastBounds),
+			"Scrolling the sent table did not reveal the final column");
+		check(transcript.scrollLeft === pageLeft && transcript.scrollWidth <= transcript.clientWidth + 1,
+			"The sent table widened or panned Conversation");
+	}, 500));
+	run("sent and delivered Markdown links keep their theme color, resting underline and keyboard focus", async () => {
+		const url = "https://example.test/guide";
+		const deliveredUrl = "https://example.test/findings";
+		const id = "WorkerDeliveryLink";
+		init([], { messages: [{ role: "user", content: [{ type: "text", text: `Read the [release guide](${url}) before deploying.` }] }] });
+		event({ type: "subagent_lifecycle", payload: { id, status: "started" } });
+		event({ type: "subagent_progress", payload: { id, progress: { id, status: "completed" }, result: { output: `Read the [review findings](${deliveredUrl}).` } } });
+		const delivered = element(`.task-output-card[data-agent-id="${id}"]`);
+		check(element(".sa-entry-label", delivered).textContent?.includes("Final output"), "The child link did not reach delivered Final output");
+		const links = [
+			[element(".msg.user .ext-link"), "release guide", url],
+			[element(".sa-entry-content .ext-link", delivered), "review findings", deliveredUrl],
+		] as const;
+		for (const [index, [link, label, href]] of links.entries()) {
+			check(link.textContent === label && document.activeElement !== link && !link.matches(":hover") &&
+				getComputedStyle(link).textDecorationLine === "underline" && getComputedStyle(link).color === "rgb(71, 139, 206)",
+				`The ${label} link lacked its resting underline or lost the theme link color`);
+			link.focus();
+			await browserStep("keyboard-enter");
+			check(document.activeElement === link && getComputedStyle(link).outlineColor === "rgb(97, 167, 240)" && getComputedStyle(link).outlineWidth === "2px",
+				`Keyboard activation lost ${label}'s focus or its themed outline`);
+			const opened = posts.filter(post => post.type === "openLink");
+			check(opened.length === index + 1 && opened[index]?.url === href, `Enter did not open the exact ${label} link once`);
+		}
+	});
 	run("a live burst yields to input without letting later output overtake it", () => {
 		const dispatch = (data: Record<string, unknown>) => window.dispatchEvent(new MessageEvent("message", { data }));
 		const notice = (message: string) => ({ type: "notice", message });
@@ -788,7 +835,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			source.remove();
 		}
 	});
-	run("inline diffs keep native actions before loading and expose remaining rows on demand", () => {
+	for (const activation of ["keyboard-enter", "restore"] as const) run(`lazy inline diffs keep native actions and expand across a hunk gap (${activation})`, async () => {
 		const toolCallId = "lazy-edit";
 		const file = "/project/large.ts";
 		init([], { diffGeneration: 2, inlineDiffSources: [{ toolCallId, revision: 1, paths: [file] }] });
@@ -796,22 +843,121 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		event({ type: "tool_stream_update", toolCallId, toolName: "edit", update: { delta: "Proposed edit: const value99 = 99;" } });
 		check(text(`[data-tool-call-id="${toolCallId}"] .tool-preview:not(.hidden)`).includes("Proposed edit"), "Running edit lost its preview");
 		event({ type: "tool_execution_end", toolCallId, toolName: "edit", result: { content: [] } });
-		const card = element(`[data-tool-call-id="${toolCallId}"]`);
-		const nativeDiff = card.querySelector<VscodeButton>('vscode-button[title="Open in VS Code\'s diff editor"]');
+		const card = element<HTMLDetailsElement>(`[data-tool-call-id="${toolCallId}"]`);
+		const nativeDiffSelector = 'vscode-button[title="Open in VS Code\'s diff editor"]';
+		const nativeDiff = card.querySelector<VscodeButton>(nativeDiffSelector);
 		check(nativeDiff, "Inline diff demand blocked the native Diff action");
 		nativeDiff.click();
 		check(posts.some(post => post.type === "openDiff" && post.toolCallId === toolCallId && post.path === file), "Native Diff did not address the correct file");
-		const lines = Array.from({ length: 100 }, (_, i) => ({ t: "+", n: i + 1, s: `const value${i} = ${i};` }));
-		const patch = { type: "diffs", toolCallId, revision: 1, diffs: { [file]: { hunks: [{ oldStart: 1, newStart: 1, skipped: 0, lines }], added: 100, removed: 0, trailing: 0 } } };
+		const first = Array.from({ length: 80 }, (_, i) => ({ t: "+", n: i + 1, s: `const value${i} = ${i};` }));
+		const rest = Array.from({ length: 20 }, (_, i) => ({ t: "+", n: i + 101, s: `const value${i + 80} = ${i + 80};` }));
+		const hunks = [{ oldStart: 1, newStart: 1, skipped: 0, lines: first }, { oldStart: 21, newStart: 101, skipped: 20, lines: rest }];
+		const patch = { type: "diffs", toolCallId, revision: 1, diffs: { [file]: { hunks, added: 100, removed: 0, trailing: 0 } } };
 		send({ ...patch, generation: 1 });
 		check(!card.querySelector(".dl"), "A stale diff reply hydrated the current transcript");
 		check(card.querySelector(".tool-preview:not(.hidden)"), "Preview disappeared before the inline diff arrived");
 		send({ ...patch, generation: 2 });
 		check(!card.querySelector(".tool-preview:not(.hidden)") && !card.textContent?.includes("Proposed edit"), "Final inline diff left a duplicate preview");
 		check(card.querySelectorAll(".dl").length === 80 && !card.textContent?.includes("value99"), "Large inline diff exceeded its initial preview");
-		element<VscodeButton>(`[data-tool-call-id="${toolCallId}"] .show-more`).click();
-		check(card.textContent?.includes("value99"), "Expanding the diff did not expose its last line");
+		const pane = element(".diff", card);
+		const more = element<VscodeButton>(".show-more", pane);
+		await more.updateComplete;
+		if (activation === "restore") {
+			// Hydration replaces the file header; hold focus on the mounted action, not the pre-hydration reference.
+			const currentDiff = element<VscodeButton>(nativeDiffSelector, card);
+			await currentDiff.updateComplete;
+			currentDiff.focus();
+			check(document.activeElement === currentDiff, "Could not focus the native Diff action before restoration");
+			more.click();
+			check(document.activeElement === currentDiff, "Programmatic diff expansion stole focus from native Diff");
+		} else {
+			more.focus();
+			check(document.activeElement === more, "Could not focus Show more before native activation");
+			await browserStep(activation);
+			const firstRevealed = element(".gap + .dl", pane);
+			const outline = getComputedStyle(pane);
+			check(document.activeElement === pane && outline.outlineStyle === "solid" && outline.outlineColor === "rgb(97, 167, 240)",
+				"Keyboard expansion did not move visible focus into the diff pane");
+			check(firstRevealed.textContent?.includes("const value80 = 80;"), "Expansion did not reveal the first code line after the hunk gap");
+			const clip = pane.getBoundingClientRect();
+			const boundary = firstRevealed.getBoundingClientRect();
+			check(boundary.top >= clip.top && boundary.bottom <= clip.bottom && isHit(firstRevealed, boundary),
+				"The first newly expanded row is outside the visible diff pane");
+		}
+		check(pane.textContent?.includes("value99") && !more.isConnected, "Expanding the diff did not expose its last line");
 	});
+	run("a numbered partial patch only gains live navigation when its identical final result arrives", () => {
+		const toolCallId = "settled-numbered-edit";
+		const toolName = "edit";
+		const path = "/project/settled.ts";
+		const result = { content: [], details: { diff: [" 15|Existing code", "+16|Appended code"].join("\n") } };
+		event({ type: "tool_execution_start", toolCallId, toolName, args: { path } });
+		event({ type: "tool_execution_update", toolCallId, toolName, partialResult: result });
+		const card = element(`[data-tool-call-id="${toolCallId}"]`);
+		const proposed = element(".tool-diffs .dl.add", card);
+		check(proposed.textContent?.includes("Appended code") && !proposed.querySelector("button, [title], [tabindex]"),
+			"A received partial patch was absent or advertised live navigation");
+		proposed.click();
+		check(!posts.some(post => post.type === "openFile"), "A partial patch opened an unconfirmed live line");
+		event({ type: "tool_execution_end", toolCallId, toolName });
+		const unconfirmed = element(".tool-diffs .dl.add", card);
+		check(unconfirmed.textContent?.includes("Appended code") && !unconfirmed.querySelector("button, [title], [tabindex]"),
+			"A resultless end must retain the partial patch without advertising live navigation");
+		unconfirmed.click();
+		check(!posts.some(post => post.type === "openFile"), "A resultless end made the retained partial line navigable");
+		event({ type: "tool_execution_end", toolCallId, toolName, result });
+		element(".tool-diffs .dl.add button.diff-open-line", card).click();
+		const opened = posts.filter(post => post.type === "openFile");
+		check(opened.length === 1 && opened[0]?.path === path && opened[0]?.line === 16,
+			"The settled patch did not gain exact live navigation when its content stayed the same");
+	});
+	run("an otherwise unlabeled tool failure has a visible cue without color or hover", () => {
+		for (const isError of [false, true]) event({ type: "tool_execution_end", toolCallId: `empty-result-${isError}`, toolName: "custom-tool", isError, result: { content: [] } });
+		const success = element<HTMLDetailsElement>('[data-tool-call-id="empty-result-false"]');
+		const failed = element<HTMLDetailsElement>('[data-tool-call-id="empty-result-true"]');
+		const failedIcon = element(":scope > summary .card-icon", failed);
+		const successIcon = element(":scope > summary .card-icon", success);
+		const failureCue = element(":scope > summary .tool-outcome", failed);
+		const successCue = element(":scope > summary .tool-outcome", success);
+		for (const item of [failedIcon, successIcon, failureCue, successCue]) item.style.color = "#777";
+		check(failedIcon.dataset.icon === successIcon.dataset.icon && failedIcon.getAttribute("aria-label") === "Error",
+			"Adding a visible cue must preserve the tool's identity glyph and accessible error label");
+		check(!failed.matches(":hover") && !success.open && !failed.open, "Tool comparison must start with unhovered, collapsed cards");
+		for (const expanded of [false, true]) {
+			success.open = expanded;
+			failed.open = expanded;
+			check(failureCue.textContent === "Error" && failureCue.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+				failureCue.getBoundingClientRect().width > 0 && !successCue.checkVisibility(),
+				`The ${expanded ? "expanded" : "collapsed"} failure and routine success were indistinguishable without color`);
+		}
+	});
+	run("narrow wait cards show distinct intent endings and retain keyboard access to Open log", () => shortChat(async (doc, sendToChat, chatPosts) => {
+		const shared = "Inspect the rendered workspace changes and confirm the stored output for ";
+		const jobs = ["Alpha", "Beta"].map((suffix, index) => ({ id: `job-${suffix}`, type: "bash", status: "failed",
+			intent: shared + suffix, stage: `Stage ${index + 1}`, meta: { truncation: { artifactId: String(21 + index) } } }));
+		sendToChat({ type: "event", ev: { type: "tool_execution_end", toolCallId: "wrapped-wait", toolName: "wait", result: { content: [], details: { jobs } } } });
+		const transcript = element(".transcript", doc);
+		const card = element<HTMLDetailsElement>('[data-tool-call-id="wrapped-wait"]', doc);
+		card.open = true;
+		for (const [index, suffix] of ["Alpha", "Beta"].entries()) {
+			const row = element(`.wait-row:nth-child(${index + 1})`, card);
+			readEnding(transcript, element(".wait-label", row), `${suffix} · Stage ${index + 1}`);
+			const log = element("a.ext-link", row);
+			log.scrollIntoView({ block: "nearest" });
+			check(log.textContent === "Open log" && isHit(log), "Wrapping the intent made Open log unreachable");
+		}
+		const summary = element(":scope > summary", card);
+		summary.focus();
+		for (const [index, job] of jobs.entries()) {
+			await browserStep("keyboard-tab");
+			const log = element(`.wait-row:nth-child(${index + 1}) a.ext-link`, card);
+			check(doc.activeElement === log, `Tab did not reach Open log for ${job.id}`);
+			await browserStep("keyboard-enter");
+			const opened = chatPosts.filter(post => post.type === "openLink");
+			check(opened.length === index + 1 && opened[index]?.url === `local://${job.meta.truncation.artifactId}.log`,
+				`Enter did not open the exact log URI for ${job.id}`);
+		}
+	}, 480));
 	for (const suffix of ["#CD34", ""]) {
 		run(`edit results deduplicate OMP's ${suffix ? "tagged" : "tagless"} file excerpt`, () => {
 			const toolCallId = "file-edit";
@@ -869,7 +1015,10 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(document.activeElement === close, "End must focus Close session");
 			close.click();
 			check(!document.querySelector(".menu"), "Selecting Close session must dismiss the menu");
-			check(posts.length === 1 && posts[0]?.type === "command" && posts[0]?.name === "closeSession", "Close must request only chat closure, not stop or deletion");
+			// Getting real DOM focus may also report that the chat was focused; it is not a menu action.
+			const actions = posts.filter(post => post.type !== "chatFocused");
+			check(actions.length === 1 && actions[0]?.type === "command" && actions[0]?.name === "closeSession",
+				`Close must request only chat closure, not stop or deletion: ${JSON.stringify(actions)}`);
 		});
 	}
 
@@ -3988,7 +4137,7 @@ test("root operational events and non-dialog extension UI reach production brows
 		"<!doctype html>",
 		'<meta charset="utf-8">',
 		'<link rel="stylesheet" href="webview.css">',
-		"<style>:root { --vscode-charts-purple: #bf9aff; --vscode-charts-orange: #bf6d28; --vscode-charts-blue: #4daafc; --vscode-charts-red: #f14c4c; --vscode-testing-iconPassed: #40a060; --vscode-panel-border: #777; }</style>",
+		"<style>:root { --vscode-charts-purple: #bf9aff; --vscode-charts-orange: #bf6d28; --vscode-charts-blue: #4daafc; --vscode-charts-red: #f14c4c; --vscode-testing-iconPassed: #40a060; --vscode-panel-border: #777; --vscode-textLink-foreground: #478bce; --vscode-focusBorder: #61a7f0; }</style>",
 		'<body data-empty-banner="pilot-banner.svg" data-pilot-version="1.2.3">',
 		'<div id="app"></div><pre id="test-result">PENDING</pre>',
 		"<script>",
@@ -4013,6 +4162,8 @@ test("root operational events and non-dialog extension UI reach production brows
 	const steps: BrowserStep[] = [
 		["welcome-end", "Input.dispatchKeyEvent", { type: "keyDown", key: "End", code: "End", windowsVirtualKeyCode: 35 }],
 		["welcome-home", "Input.dispatchKeyEvent", { type: "keyDown", key: "Home", code: "Home", windowsVirtualKeyCode: 36 }],
+		["keyboard-enter", "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }],
+		["keyboard-tab", "Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 }],
 	];
 	const controller = new AbortController();
 	const encodedResult = readBrowserResult(executable, page, profile, "#test-result", { args: ["--allow-file-access-from-files"] }).finally(() => controller.abort());

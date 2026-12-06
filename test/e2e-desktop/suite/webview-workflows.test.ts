@@ -358,6 +358,8 @@ describe("OMP Pilot — Webview workflows", () => {
 		const file = path.join(cwd, filename);
 		const reference = `${filename}:2:4`;
 		const missing = `missing-${filename}`;
+		const created = path.join(cwd, missing);
+		const anchor = `${missing}#L2`;
 		fs.writeFileSync(file, ["First line", "Target line", ""].join("\n"), { flag: "wx" });
 		try {
 			await workbench.sendComposerMessage(`Open ${reference} or ${missing}`);
@@ -373,11 +375,25 @@ describe("OMP Pilot — Webview workflows", () => {
 				const editor = vscode.window.activeTextEditor;
 				return editor?.document.uri.fsPath === file && editor.selection.active.isEqual(new vscode.Position(1, 3));
 			});
+			fs.writeFileSync(created, ["First line", "Newly created target", ""].join("\n"), { flag: "wx" });
+			await workbench.sendComposerMessage(`Now open \`${anchor}\``);
+			await waitForChatView("fresh transcript citation rechecks the new file and exposes its whole anchor", `
+				const links = [...doc.querySelectorAll('.msg.user .bubble [role="link"]')];
+				const link = links.find(item => item.textContent === ${JSON.stringify(anchor)});
+				if (!link?.checkVisibility() || links.some(item => item.textContent === ${JSON.stringify(missing)})) return false;
+				link.focus();
+				return doc.activeElement === link && !link.dispatchEvent(new doc.defaultView.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+			`);
+			await waitFor("the rechecked citation selects line 2 in the newly created file", () => {
+				const editor = vscode.window.activeTextEditor;
+				return editor?.document.uri.fsPath === created && editor.selection.isEmpty && editor.selection.active.isEqual(new vscode.Position(1, 0));
+			});
 		} finally {
 			const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
-				tab.input instanceof vscode.TabInputText && tab.input.uri.fsPath === file);
+				tab.input instanceof vscode.TabInputText && [file, created].includes(tab.input.uri.fsPath));
 			await vscode.window.tabGroups.close(tabs);
 			fs.rmSync(file);
+			fs.rmSync(created, { force: true });
 		}
 	}));
 

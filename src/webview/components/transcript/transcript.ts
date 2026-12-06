@@ -8,6 +8,7 @@ import type { ChatTranscriptPage, FileChange, OmpFrame, UiRequest } from "../../
 import { finishScaleTiming, getScaleWork, startScaleTiming } from "../../../shared/scale-stats";
 import { sameReceived as sameValue } from "../../../shared/tool-result";
 import { subagentTranscript, type SubagentPlacement } from "../../../shared/subagent-transcript";
+import { compareTranscriptCursors } from "../../../shared/transcript-page";
 import { replayInlineSubagentSteps, retainedPlacement, type ScheduleRetainedSubagentRow } from "../../subagent-placement";
 import { h, rec, str } from "../../dom";
 import { FindBar, messageSearchText, type FindSearchEntry } from "./find";
@@ -50,12 +51,21 @@ function forEachRootTool(value: unknown, visit: (id: string, evidence: Record<st
 
 type InflightMessage = { messageId: string; message: unknown };
 type PagePosition = Pick<ChatTranscriptPage, "offset" | "messageIndices" | "runtimePlacements" | "activeSubagents"> & { anchor?: string | null };
-type ReplayAnchor = { key: string; index: number; receipt: number };
+type ReplayAnchor = { key: string; index: number; receipt: number; boundaryAnchor?: string };
 type ToolAnchor = { key: string; placement: SubagentPlacement };
-type PositionedSearch = FindSearchEntry & Pick<TranscriptRowOptions, "placement" | "index">;
+type RowPosition = Pick<TranscriptRowOptions, "placement" | "index" | "atBoundaryStart" | "pageAnchor">;
+type PositionedSearch = FindSearchEntry & RowPosition;
 type PendingRow = { render: RowRender; options: TranscriptRowOptions };
 type SearchOlder = (signal: AbortSignal, query: string) => AsyncIterable<FindSearchEntry>;
 type RevealOlder = (key: string, signal: AbortSignal) => Promise<void>;
+
+function receiptOrder(placement?: SubagentPlacement, atBoundaryStart?: boolean): number {
+	return placement?.receipt ?? (atBoundaryStart ? -Infinity : Infinity);
+}
+
+function compareBoundaryAnchors(left?: string, right?: string): number {
+	return left && right ? compareTranscriptCursors(left, right) ?? 0 : 0;
+}
 
 /** Task progress creates inline subagents; wait delivers results to already-running agents. */
 function projectsSubagents(name: unknown, args: unknown, details: unknown): boolean {
@@ -104,6 +114,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		retractToolPreview: id => tools.retractAssistantPreview(id),
 		refreshFind: scheduleFindRefresh,
 		refreshTaskLaunch: id => { tools.refreshTaskLaunch(id); tools.afterCardRenders(scheduleFindRefresh); },
+		refreshWaitAgentLinks: tools.refreshWaitAgentLinks,
 	});
 	const { ingestion: subagentIngestion, replaySnapshot: replaySubagentSnapshot } = subagents;
 
@@ -142,18 +153,20 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 	let stagePlacement: SubagentPlacement | undefined;
 	let stageIndex: number | undefined;
 	let stageAnchor: string | undefined;
-	function beforeKey(placement?: SubagentPlacement, index?: number): string | undefined {
+	function beforeKey({ placement, index, atBoundaryStart, pageAnchor }: RowPosition): string | undefined {
 		const position = placement?.transcriptIndex ?? index;
 		if (position !== undefined && replayAnchors) {
 			const { offset, rows } = replayAnchors;
 			const slot = Math.max(offset, position);
-			const receipt = placement?.receipt ?? Infinity;
+			const receipt = receiptOrder(placement, atBoundaryStart);
+			const boundaryAnchor = atBoundaryStart ? pageAnchor : undefined;
 			let low = 0;
 			let high = rows.length;
 			while (low < high) {
 				const middle = (low + high) >>> 1;
 				const next = rows[middle];
-				if (next.index < slot || next.index === slot && next.receipt <= receipt) low = middle + 1;
+				if (next.index < slot || next.index === slot && (next.receipt < receipt ||
+					next.receipt === receipt && compareBoundaryAnchors(next.boundaryAnchor, boundaryAnchor) <= 0)) low = middle + 1;
 				else high = middle;
 			}
 			for (; low < rows.length; low++) {
@@ -164,11 +177,11 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		return prependBefore;
 	}
 	function setRow(key: string, render: RowRender, options: TranscriptRowOptions = {}): void {
-		rows.set(key, render, options, rows.has(key) ? undefined : beforeKey(options.placement, options.index));
+		rows.set(key, render, options, rows.has(key) ? undefined : beforeKey(options));
 	}
 	const sink: TranscriptRowSink = {
 		set(key, render, options = {}) {
-			if (stageAnchor) options = { ...options, pageAnchor: stageAnchor };
+			if (stageAnchor && options.pageAnchor === undefined) options = { ...options, pageAnchor: stageAnchor };
 			unresolvedTools.delete(key);
 			if (stagedRows && !rows.has(key)) {
 				const previous = stagedRows.get(key)?.options;
@@ -526,7 +539,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			scheduleFindRefresh();
 		}
 		const retained = m;
-		const options: TranscriptRowOptions = { placement, index, text: () => rootSearchText(retained, rowKey) };
+		const options: TranscriptRowOptions = { placement, index, citationRevision: role === "assistant" ? attempt : undefined, text: () => rootSearchText(retained, rowKey) };
 		if (evolvingRecord) {
 			sink.set(rowKey, current => {
 				if (!current) return createOwnedTranscript(retained);
@@ -633,9 +646,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		return `root:${stableMessageKey(value, supplied, index, false)}`;
 	}
 
-	function comparePosition(left: Pick<TranscriptRowOptions, "placement" | "index">, right: Pick<TranscriptRowOptions, "placement" | "index">): number {
+	function comparePosition(left: RowPosition, right: RowPosition): number {
 		return (left.placement?.transcriptIndex ?? left.index ?? Infinity) - (right.placement?.transcriptIndex ?? right.index ?? Infinity) ||
-			(left.placement?.receipt ?? Infinity) - (right.placement?.receipt ?? Infinity) || 0;
+			receiptOrder(left.placement, left.atBoundaryStart) - receiptOrder(right.placement, right.atBoundaryStart) ||
+			(left.atBoundaryStart && right.atBoundaryStart ? compareBoundaryAnchors(left.pageAnchor, right.pageAnchor) : 0);
 	}
 
 	function searchMessages(messages: readonly unknown[], page: PagePosition, events: readonly OmpFrame[], legacy = false): PositionedSearch[] {
@@ -925,21 +939,35 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		} finally { finish(); }
 	}
 
-	function* refreshMessages(messages: unknown[], subagents: OmpFrame[], inflight: InflightMessage | null, events: readonly OmpFrame[], page?: PagePosition): Generator<void, boolean> {
+	function* refreshMessages(messages: unknown[], frames: OmpFrame[], inflight: InflightMessage | null, events: readonly OmpFrame[], page?: PagePosition): Generator<void, boolean> {
 		const visible = page ? 0 : hiddenMessages.length;
 		yield* setHiddenMessages(messages.slice(0, visible));
 		yield* prepareInlineTools(events);
 		let restarted = false;
-		// Rebase existing anchors against the incoming snapshot. Canonical rows without receipts
-		// occupy the end of their slot, so a recovered prefix can precede already-mounted rows.
+		// Rebase existing anchors against incoming evidence before inserting missed rows.
 		const placements = new Map<number, number>();
+		const canonical = new Map<string, number>();
+		let headerAnchors: Map<string, string> | undefined;
 		function remember(raw: unknown): void {
 			const position = retainedPlacement(raw);
 			if (position) placements.set(position.receipt, position.transcriptIndex);
 		}
-		for (const frame of subagents) {
+		function rememberHeader(payload: Record<string, unknown> | undefined): void {
+			remember(payload?.headerPlacement);
+			const index = payload?.transcriptIndex;
+			if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) return;
+			const id = str(rec(payload?.progress)?.id) || str(payload?.id);
+			const key = id && subagents.retainedHeaderKey(id);
+			if (!key) return;
+			// Legacy headers have no receipt to map, but their owner's root boundary can move.
+			canonical.set(key, index);
+			const anchor = str(payload?.headerAnchor);
+			if (anchor) (headerAnchors ??= new Map()).set(key, anchor);
+		}
+		for (const frame of frames) {
 			const payload = rec(frame.payload);
 			remember(payload?.placement);
+			rememberHeader(payload);
 			remember(payload?.resultPlacement);
 			for (const entry of subagentTranscript(payload?.transcript).entries) {
 				remember(entry.placement);
@@ -949,6 +977,11 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			}
 			yield;
 		}
+		// Active-only owners can have a mounted header but no evidence in this page.
+		for (const frame of page?.activeSubagents ?? []) {
+			rememberHeader(rec(frame.payload));
+			yield;
+		}
 		for (const event of events) {
 			const work = getScaleWork();
 			if (work) work.runtimeVisited++;
@@ -956,7 +989,6 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			yield;
 		}
 		remember(rec(inflight?.message)?.pilotPlacement);
-		const canonical = new Map<string, number>();
 		for (let i = visible; i < messages.length; i++) {
 			const message = rec(messages[i]);
 			if (message) {
@@ -968,16 +1000,17 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			yield;
 		}
 		const anchors: ReplayAnchor[] = [];
-		for (const { key, placement, index: retainedIndex, promoted } of rows.entries()) {
+		for (const { key, placement, index: retainedIndex, atBoundaryStart, pageAnchor, promoted } of rows.entries()) {
 			const index = placement ? placements.get(placement.receipt) ?? placement.transcriptIndex : canonical.get(key) ?? retainedIndex;
-			if (!promoted && index !== undefined) anchors.push({ key, index: Math.max(visible, index), receipt: placement?.receipt ?? Infinity });
+			if (!promoted && index !== undefined) anchors.push({ key, index: Math.max(visible, index), receipt: receiptOrder(placement, atBoundaryStart),
+				boundaryAnchor: atBoundaryStart ? headerAnchors?.get(key) ?? pageAnchor : undefined });
 			yield;
 		}
-		anchors.sort((left, right) => left.index - right.index || left.receipt - right.receipt);
+		anchors.sort((left, right) => left.index - right.index || left.receipt - right.receipt || compareBoundaryAnchors(left.boundaryAnchor, right.boundaryAnchor));
 		replayAnchors = { offset: visible, rows: anchors };
 		try {
-			if (page) restarted = yield* replayPageRows(messages, subagents, events, page, inflight);
-			else yield* replayInlineSubagentSteps(messages.slice(visible), subagents, visible, function* (message, index) {
+			if (page) restarted = yield* replayPageRows(messages, frames, events, page, inflight);
+			else yield* replayInlineSubagentSteps(messages.slice(visible), frames, visible, function* (message, index) {
 				if ((yield* addMessageSteps(message, undefined, false, undefined, index)) === "restarted") restarted = true;
 			}, replaySubagentSnapshot, inflightReplay(inflight, () => { restarted = true; }), inlineToolRows());
 		} finally { replayAnchors = undefined; }
@@ -1019,15 +1052,17 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 	}
 
 	function finalizeMessage(id: string): void {
-		const el = rows.mounted(`root:${id}`);
-		if (el) linkify(el);
+		rows.withMountedCitationScope(`root:${id}`, linkify);
 	}
 
 	function* refreshSnapshotRows(): Generator<void> {
 		rows.refresh();
 		for (const row of transcript.children) {
 			if (!(row instanceof HTMLElement) || !row.dataset.rowKey) continue;
-			linkify(row, ".tool-output-history > .prior-diagnostics");
+			// Side-question rows scan only their settled answer bodies as they render.
+			if (!row.classList.contains("side-q")) {
+				rows.withMountedCitationScope(row.dataset.rowKey, el => linkify(el, ".tool-output-history > .prior-diagnostics"));
+			}
 			yield;
 		}
 		findBar.refresh();

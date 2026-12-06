@@ -1156,11 +1156,10 @@ export class ChatPanel implements vscode.Disposable {
 		this.postComposerAction({ type: "focusComposer" });
 	}
 
-	private resolveCandidate(candidate: string): string | undefined {
+	private candidatePath(candidate: string): string {
 		const cwd = this.meta?.cwd ?? os.homedir();
 		const expanded = candidate.startsWith("~/") ? path.join(os.homedir(), candidate.slice(2)) : candidate;
-		const abs = path.resolve(cwd, expanded);
-		return fs.existsSync(abs) ? abs : undefined;
+		return path.resolve(cwd, expanded);
 	}
 
 	/** Writes pasted/dropped files next to the session; returns prompt lines describing every attachment. */
@@ -1468,8 +1467,7 @@ export class ChatPanel implements vscode.Disposable {
 				return;
 			}
 			case "openFile": {
-				const abs = this.resolveCandidate(m.path) ?? path.resolve(this.meta?.cwd ?? "", m.path);
-				await openFile(abs, m.line, m.column, this.surface.viewColumn);
+				await openFile(this.candidatePath(m.path), m.line, m.column, this.surface.viewColumn);
 				return;
 			}
 			case "openLink":
@@ -1501,9 +1499,9 @@ export class ChatPanel implements vscode.Disposable {
 				return;
 			case "resolvePaths": {
 				const resolved: Record<string, string> = {};
-				for (const c of m.candidates.slice(0, 500)) {
-					const abs = this.resolveCandidate(c);
-					if (abs) resolved[c] = abs;
+				for (const candidate of m.candidates) {
+					const abs = this.candidatePath(candidate);
+					if (fs.existsSync(abs)) resolved[candidate] = abs;
 				}
 				this.post({ type: "pathsResolved", reqId: m.reqId, resolved });
 				return;

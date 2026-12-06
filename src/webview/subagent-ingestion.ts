@@ -13,6 +13,10 @@ type Delivery = { status: string; result: Agent; completeOutput: boolean };
 type Owner = { store: SubagentTranscriptStore; deliveries: Map<string, SubagentEntry> };
 type RenderChange = "metadata" | "duration" | undefined;
 
+
+function deliveryKey(text: string, role?: SubagentEntry["deliveryRole"]): string {
+	return `${role === "diagnostic" || role === "raw" ? role : "output"}:${text}`;
+}
 function textContent(content: unknown): string {
 	if (typeof content === "string") return content;
 	return Array.isArray(content) ? content.map(rec).filter(block => block?.type === "text").map(block => str(block?.text)).join("\n") : "";
@@ -26,7 +30,7 @@ function taskEnvelope(text: string, id: string): Delivery | undefined {
 	const end = text.lastIndexOf("\n</task-result>");
 	if (end < start) return undefined;
 	const envelope = text.slice(start, end);
-	const header = /^<task-result id="([^"\n]+)" agent="([^"\n]*)" status="(completed|cancelled|merge failed|failed \(exit -?\d+\))" duration="[^"\n]*">\n/.exec(envelope);
+	const header = /^<task-result id="([^"\n]+)" agent="([^"\n]*)" status="(completed|cancelled|merge failed|failed \(exit -?\d+\))"(?: model="[^"\n]*")?(?: fallback="true")? duration="[^"\n]*">\n/.exec(envelope);
 	if (!header || header[1] !== id) return undefined;
 	const body = envelope.slice(header[0].length);
 	const output = /(?:^|\n)<(output|preview)(?: full-output="([^"\n]+)")?>\n([\s\S]*)\n<\/\1>(?=\n|$)/.exec(body);
@@ -34,10 +38,11 @@ function taskEnvelope(text: string, id: string): Delivery | undefined {
 	const error = /(?:^|\n)<error>([\s\S]*?)<\/error>(?=\n|$)/.exec(body)?.[1];
 	const abortReason = /(?:^|\n)<abort-reason>([\s\S]*?)<\/abort-reason>(?=\n|$)/.exec(body)?.[1];
 	const mergeSummary = /(?:^|\n)<merge-summary>([\s\S]*?)<\/merge-summary>(?=\n|$)/.exec(body)?.[1];
+	const preview = output[1] === "preview";
 	return {
 		status: header[3] === "completed" ? "completed" : header[3] === "cancelled" ? "aborted" : "failed",
-		completeOutput: output[1] === "output",
-		result: { output: output[3], rawEnvelope: text, ...(mergeSummary ? { mergeSummary } : {}), ...(output[1] === "preview" ? { preview: true, ...(output[2] ? { fullOutput: output[2] } : {}) } : {}), ...(error ? { error } : {}), ...(abortReason ? { abortReason } : {}) },
+		completeOutput: !preview && output[1] === "output",
+		result: { output: output[3], rawEnvelope: text, ...(mergeSummary ? { mergeSummary } : {}), ...(preview ? { preview: true, ...(output[2] ? { fullOutput: output[2] } : {}) } : {}), ...(error ? { error } : {}), ...(abortReason ? { abortReason } : {}) },
 	};
 }
 
@@ -52,18 +57,19 @@ export function taskEnvelopeDependencies(id: string, text: string): string[] | u
 
 function* resultEvidence(result: Agent, completeOutput: boolean, placement?: SubagentPlacement): Generator<Omit<SubagentEntry, "id">> {
 	const output = str(result.output);
-	if (output) yield { kind: "delivery", text: output, ...(completeOutput ? { completeOutput: true } : {}), placement, done: true };
+	const role = result.preview === true ? "preview" : result.outputIsDiagnostic === true ? "diagnostic" : undefined;
+	if (output) yield { kind: "delivery", text: output, ...(role ? { deliveryRole: role } : completeOutput ? { completeOutput: true } : {}), ...(typeof result.fullOutput === "string" ? { fullOutput: result.fullOutput } : {}), placement, done: true };
 	for (const text of [result.stderr, result.error, result.abortReason, result.mergeSummary, rec(result.structuredOutput)?.error]) {
-		if (typeof text === "string" && text) yield { kind: "delivery", text, placement, done: true };
+		if (typeof text === "string" && text) yield { kind: "delivery", text, deliveryRole: "diagnostic", placement, done: true };
 	}
 	if (result.structuredOutput !== undefined) yield { kind: "structured-delivery", structuredOutput: result.structuredOutput, placement, done: true };
 	const envelope = str(result.rawEnvelope);
-	if (envelope) yield { kind: "delivery", text: envelope, placement, done: true };
+	if (envelope) yield { kind: "delivery", text: envelope, deliveryRole: "raw", placement, done: true };
 }
 
 function retainResult(store: SubagentTranscriptStore, result: Agent, completeOutput: boolean, placement?: SubagentPlacement): void {
 	for (const entry of resultEvidence(result, completeOutput, placement)) {
-		if (entry.kind === "delivery") store.appendOutput(entry.text!, !!entry.completeOutput, placement);
+		if (entry.kind === "delivery") store.appendOutput({ text: entry.text, completeOutput: entry.completeOutput, deliveryRole: entry.deliveryRole, fullOutput: entry.fullOutput }, placement);
 		else store.appendStructuredOutput(entry.structuredOutput, placement);
 	}
 }
@@ -76,9 +82,10 @@ export function retainedResultEntries(payload: Agent): SubagentEntry[] {
 	const seen = new Set<string>();
 	const entries: SubagentEntry[] = [];
 	for (const entry of resultEvidence(result, result.preview !== true && result.truncated !== true, placement)) {
+		const key = `${entry.deliveryRole ?? "output"}:${entry.text ?? ""}`;
 		if (entry.text !== undefined) {
-			if (seen.has(entry.text)) continue;
-			seen.add(entry.text);
+			if (seen.has(key)) continue;
+			seen.add(key);
 		}
 		entries.push({ ...entry, id: `catalogue-result:${placement?.receipt ?? "unplaced"}:${entries.length}` });
 	}
@@ -93,7 +100,7 @@ function sameFrameMetadata(previous: Agent, next: Agent): boolean {
 	for (const key of ["status", "assignment", "task", "description", "parentAgentId", "parentToolCallId", "index", "extractedToolData", "retryFailure", "retryState"]) {
 		if (!sameReceived(before?.[key], after?.[key])) return false;
 	}
-	for (const key of ["status", "agent", "assignment", "task", "description", "registryInactive", "detached", "parentAgentId", "parentToolCallId", "relationshipUnavailable", "index", "result", "error"]) {
+	for (const key of ["status", "agent", "assignment", "task", "description", "registryInactive", "detached", "parentAgentId", "parentToolCallId", "relationshipUnavailable", "index", "result", "error", "headerPlacement", "headerInPage", "transcriptIndex", "headerAnchor"]) {
 		if (!sameReceived(previous[key], next[key])) return false;
 	}
 	return true;
@@ -142,21 +149,21 @@ export class SubagentIngestion {
 		if (state && owner) return { ...state, transcript: owner.store.capture() };
 	}
 
-	delivery(id: string, text: string): SubagentEntry | undefined {
-		return this.owners.get(id)?.deliveries.get(text);
+	delivery(id: string, text: string, role?: SubagentEntry["deliveryRole"]): SubagentEntry | undefined {
+		return this.owners.get(id)?.deliveries.get(deliveryKey(text, role));
 	}
 
 	private takeChanges(owner: Owner): SubagentRowChange[] {
 		const changes = owner.store.takeChanges();
 		const previousDeliveries = owner.deliveries.size;
 		for (const { before, after } of changes) {
-			if (before?.kind === "delivery" && before.text !== undefined) owner.deliveries.delete(before.text);
+			if (before?.kind === "delivery" && before.text !== undefined) owner.deliveries.delete(deliveryKey(before.text, before.deliveryRole));
 			this.childRows += Number(!!after) - Number(!!before);
 			this.priorOutputs += (after?.priorOutputs?.length ?? 0) - (before?.priorOutputs?.length ?? 0);
 			this.priorDiagnostics += (after?.priorDiagnostics?.length ?? 0) - (before?.priorDiagnostics?.length ?? 0);
 			this.previews += Number(after?.preview !== undefined) - Number(before?.preview !== undefined);
 			this.backgroundJobs += Number(!!str(after?.background?.jobId)) - Number(!!str(before?.background?.jobId));
-			if (after?.kind === "delivery" && after.text !== undefined) owner.deliveries.set(after.text, after);
+			if (after?.kind === "delivery" && after.text !== undefined) owner.deliveries.set(deliveryKey(after.text, after.deliveryRole), after);
 		}
 		this.deliveryIndex += owner.deliveries.size - previousDeliveries;
 		return changes;
@@ -166,13 +173,15 @@ export class SubagentIngestion {
 	retainsDelivery(id: string, text: string): boolean {
 		const agent = this.states.get(id);
 		if (!agent) return false;
-		const result = rec(agent.result);
-		if (result?.rawEnvelope !== text) return this.delivery(id, text) !== undefined;
+		if (!this.delivery(id, text, "raw")) return false;
 		const completeOutput = completeTaskEnvelopeOutput(text, id);
-		if (result.preview === true || completeOutput === undefined || completeOutput !== result.output) return false;
+		if (completeOutput === undefined) return false;
 		const parsed = taskEnvelope(text, id);
-		if (!parsed || parsed.result.preview === true) return false;
-		return [parsed.result.output, parsed.result.error, parsed.result.abortReason, parsed.result.mergeSummary].every(value => typeof value !== "string" || !value || this.delivery(id, value) !== undefined);
+		if (!parsed || parsed.result.preview === true || parsed.result.output !== completeOutput) return false;
+		const result = rec(agent.result);
+		if (result?.rawEnvelope === text && (result.preview === true || result.output !== completeOutput)) return false;
+		if (!this.delivery(id, completeOutput)?.completeOutput) return false;
+		return [parsed.result.error, parsed.result.abortReason, parsed.result.mergeSummary].every(value => typeof value !== "string" || !value || this.delivery(id, value, "diagnostic") !== undefined);
 	}
 
 	event(event: Record<string, unknown>, parentAgentId?: string, live = false): void {
@@ -327,10 +336,11 @@ export class SubagentIngestion {
 			const error = str(job.errorText);
 			const envelope = taskEnvelope(output || error, id);
 			const structured = rec(job.structured);
+			const result = envelope?.result ?? (!output && error ? { output: error, outputIsDiagnostic: true } : output ? { output } : {});
 			this.deliver(id, {
 				status: status === "completed" ? envelope?.status ?? status : status,
 				completeOutput: envelope?.completeOutput ?? !!output,
-				result: { ...envelope?.result, ...(!envelope && (output || error) ? { output: output || error } : {}), ...(error && error !== output && (!envelope || output) ? { stderr: error } : {}), ...(structured ? { structuredOutput: structured } : {}) },
+				result: { ...result, ...(error && output && error !== output ? { stderr: error } : {}), ...(structured ? { structuredOutput: structured } : {}) },
 			}, live);
 		}
 	}
@@ -381,9 +391,11 @@ export class SubagentIngestion {
 	private mergeDelivery(agent: Agent, delivery: Delivery, store: SubagentTranscriptStore): Agent {
 		const previousStatus = subagentStatus(agent);
 		const status = terminalSubagent(previousStatus) && previousStatus !== "completed" ? previousStatus : delivery.status;
-		const next = mergeSubagentFrame(agent, { result: { ...rec(agent.result), ...delivery.result }, progress: { status } }, false);
+		const result = { ...rec(agent.result), ...delivery.result };
+		if (delivery.completeOutput) { delete result.preview; delete result.fullOutput; }
+		if (typeof delivery.result.output === "string" && delivery.result.outputIsDiagnostic !== true) delete result.outputIsDiagnostic;
+		const next = mergeSubagentFrame(agent, { result, progress: { status } }, false);
 		retainResult(store, delivery.result, delivery.completeOutput);
-		next.transcript = store.current;
 		return next;
 	}
 

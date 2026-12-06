@@ -13,7 +13,8 @@ import { compareTranscriptCursors, TRANSCRIPT_PAGE_SIZE } from "../shared/transc
 import type { ChatSettingDefaults, DiffsByPath, EventDropReason, InlineDiffSource, SlashCommand, SlimState, ToWebview, WebviewEventBatch } from "../shared/webview";
 import { Dialogs } from "./components/session/dialogs";
 import { h, post, rec, str, vscode } from "./dom";
-import { installLinkHandler, onPathsResolved } from "./links";
+import { installLinkHandler, onPathsResolved, setPathResolutionScope } from "./links";
+import { resolveToolPath } from "./path-resolution";
 import { getSessionLifecycle, type SessionState } from "./session-state";
 import { createAnnouncementRegion, mountChatShell } from "./components/chat/chat-shell";
 import { createComposer } from "./components/composer/composer";
@@ -244,9 +245,7 @@ function relativeDisplayPath(path: string, root: string | undefined, windows: bo
 }
 
 function absPath(p: string): string {
-	if (p.startsWith("/")) return p;
-	if (p.startsWith("~/")) return `${home}/${p.slice(2)}`;
-	return `${meta?.cwd ?? ""}/${p.replace(/^\.\//, "")}`;
+	return resolveToolPath(p, meta?.cwd ?? "", home);
 }
 
 function applyPresentation(presentation: SessionPresentation): void {
@@ -789,6 +788,7 @@ function bindSession(msg: Extract<ToWebview, { type: "bootstrap" | "init" }>): v
 	}
 	composer.beginSession(msg.meta.id);
 	meta = msg.meta;
+	setPathResolutionScope(meta.id, meta.cwd);
 	if (meta.status === "stopped") hasConnected = false;
 	if (meta.status === "starting") transcriptReady = false;
 	commands = msg.commands;
@@ -1459,6 +1459,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			if (meta?.id !== msg.meta.id || msg.meta.status === "stopped") workingSummaries = undefined;
 			if (meta?.id !== msg.meta.id) usage.close();
 			meta = msg.meta;
+			setPathResolutionScope(meta.id, meta.cwd);
 			agentBusy = meta.status === "working" || (agentBusy && meta.status !== "idle" && meta.status !== "stopped");
 			restoreActivityPhase(meta);
 			if (sessionChanged && meta.status !== "stopped") {

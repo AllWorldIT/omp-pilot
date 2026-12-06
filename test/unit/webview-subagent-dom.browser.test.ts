@@ -10,7 +10,10 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type * as Esbuild from "esbuild";
-import { readBrowserResult } from "../browser-result";
+import type { VscodeButton, VscodeTextfield } from "@vscode-elements/elements";
+import type { SubagentPresentationStore } from "../../src/shared/presentation";
+import type { TranscriptPageIndex } from "../../src/shared/transcript-page";
+import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 
 function chromium(): string {
 	if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
@@ -47,10 +50,50 @@ async function browserAssertions(): Promise<void> {
 				for (const callback of callbacks) callback(0);
 			}
 		}
-		function event(ev: Record<string, unknown>): void {
-			window.dispatchEvent(new MessageEvent("message", { data: { type: "event", ev } }));
+		function send(data: Record<string, unknown>): void {
+			window.dispatchEvent(new MessageEvent("message", { data }));
 			flush();
 		}
+		function event(ev: Record<string, unknown>): void {
+			send({ type: "event", ev });
+		}
+		async function browserStep(step: string): Promise<void> {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			document.addEventListener("test-browser-step", () => resolve(), { once: true });
+			document.documentElement.dataset.browserStep = step;
+			await promise;
+			flush();
+		}
+		async function paint(): Promise<void> {
+			const frame = Reflect.get(window, "testPaint") as typeof requestAnimationFrame;
+			for (let i = 0; i < 2; i++) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				frame(() => resolve());
+				await promise;
+				flush();
+			}
+		}
+		async function open(disclosure: HTMLDetailsElement): Promise<void> {
+			if (disclosure.open) return;
+			disclosure.querySelector<HTMLElement>(":scope > summary")!.focus();
+			await browserStep("Enter");
+			check(disclosure.open, "Enter did not open the focused disclosure");
+			await paint();
+		}
+		async function focusButton(button: VscodeButton): Promise<void> {
+			await button.updateComplete;
+			button.focus();
+			check(document.activeElement === button, `Could not focus ${button.textContent}: connected=${button.isConnected}, bounds=${JSON.stringify(button.getBoundingClientRect())}, actual=${document.activeElement?.outerHTML.slice(0, 180)}`);
+		}
+		const Subagents = Reflect.get(window, "testSubagents") as typeof SubagentPresentationStore;
+		const PageIndex = Reflect.get(window, "testPageIndex") as typeof TranscriptPageIndex;
+		const pageSize = Reflect.get(window, "testPageSize") as number;
+		const posts = Reflect.get(window, "testPosted") as Record<string, unknown>[];
+		const childEvent = (id: string, value: Record<string, unknown>) => ({ type: "subagent_event", payload: { id, event: value } });
+		const startChild = (id: string, extra?: Record<string, unknown>) => ({ type: "subagent_lifecycle", payload: { id, status: "started", ...extra } });
+		const titleSelector = (id: string) => `.transcript > .subagent[data-agent-id="${id}"]`;
+		const outputSelector = (id: string) => `.transcript > .task-output-card[data-agent-id="${id}"]`;
+		const scopedCard = (id: string) => element<HTMLDetailsElement>(`details[data-tool-call-id="${id}"]`);
 		function raw(payload: Record<string, unknown>): void {
 			event({ type: "subagent_event", payload: { id: "Worker", event: payload } });
 		}
@@ -387,23 +430,41 @@ async function browserAssertions(): Promise<void> {
 		window.dispatchEvent(new MessageEvent("message", { data: firstAttach }));
 		flush();
 		const mountedChild = byId("PrependWorker", liveChild.id);
+		const rebasedRoot = { ...liveRoot, pilotPlacement: { ...liveRoot.pilotPlacement, transcriptIndex: 1 } };
 		const rebased = {
 			...firstAttach,
-			messages: [recovered, { ...liveRoot, pilotPlacement: { ...liveRoot.pilotPlacement, transcriptIndex: 1 } }],
+			messages: [recovered, rebasedRoot],
 			subagents: [childFrame(2)],
 			runtimeEvents: [{ type: "tool_execution_end", toolCallId: "missed-detached", toolName: "bash", args: { command: "detached" }, pilotPlacement: { transcriptIndex: 2, receipt: 12 }, result: { content: [{ type: "text", text: "Detached tool result" }] } }],
 		};
+		const rebaseChecks: Array<{ restored: boolean; ordered: boolean; retained: boolean; details: unknown }> = [];
 		for (const conversationId of [rebased.conversationId, "cold-rebase-replay"]) {
 			window.dispatchEvent(new MessageEvent("message", { data: { ...rebased, conversationId } }));
 			flush();
-			const prefix = [...transcript.children].find(row => row.textContent?.includes(recovered.content));
-			const assistant = [...transcript.children].find(row => row.textContent?.includes(liveRoot.content));
+			const prefix = transcript.querySelector<HTMLElement>(':scope > [data-row-key="root:recovered-prefix"]');
+			const assistant = transcript.querySelector<HTMLElement>(':scope > [data-row-key="root:live-root"]');
 			const cards = document.querySelectorAll('[data-tool-call-id="missed-detached"]');
-			const child = byId("PrependWorker", liveChild.id);
-			check(prefix && assistant && cards.length === 1 && cards[0].textContent?.includes("Detached tool result"), "Rebased attach must restore the prefix, root assistant and single detached result");
-			check(before(prefix, assistant) && before(assistant, cards[0]) && before(cards[0], child), "Rebased prefix, detached tool and child must appear in receipt order on refresh and cold attach");
-			if (conversationId === rebased.conversationId) check(child === mountedChild, "Same-conversation prepend must retain the mounted child row");
+			const child = transcript.querySelector<HTMLElement>(`:scope > [data-agent-id="PrependWorker"][data-entry-id="${liveChild.id}"]`);
+			const tool = cards[0];
+			const selection = (node: Element | null | undefined) => {
+				if (!(node instanceof HTMLElement)) return null;
+				const row = node.closest<HTMLElement>("[data-row-key]");
+				return { tag: node.localName, ...node.dataset, rowKey: row?.dataset.rowKey, directRow: node.parentElement === transcript, label: node.textContent?.trim().replace(/\s+/g, " ").slice(0, 100) };
+			};
+			rebaseChecks.push({
+				restored: !!(prefix?.textContent?.includes(recovered.content) && assistant?.textContent?.includes(liveRoot.content) && child && cards.length === 1 && tool?.textContent?.includes("Detached tool result")),
+				ordered: !!(prefix && assistant && tool && child && before(prefix, assistant) && before(assistant, tool) && before(tool, child)),
+				retained: conversationId !== rebased.conversationId || child === mountedChild,
+				details: { conversationId, selected: { prefix: selection(prefix), assistant: selection(assistant), tools: Array.from(cards, selection), child: selection(child) }, rows: Array.from(transcript.querySelectorAll(":scope > [data-row-key]"), selection) },
+			});
 		}
+		const rebaseDetails = JSON.stringify({
+			receipts: { root: rebasedRoot.pilotPlacement, detached: rebased.runtimeEvents[0].pilotPlacement, child: liveChild.placement },
+			reattachments: rebaseChecks,
+		});
+		check(rebaseChecks.every(attach => attach.restored), `Rebased attach must restore the prefix, root assistant and single detached result: ${rebaseDetails}`);
+		check(rebaseChecks.every(attach => attach.ordered), `Rebased prefix, detached tool and child must appear in receipt order on refresh and cold attach: ${rebaseDetails}`);
+		check(rebaseChecks.every(attach => attach.retained), `Same-conversation prepend must retain the mounted child row: ${rebaseDetails}`);
 		event({ type: "message_end", messageId: "inline-tool-owner", message: { role: "assistant", content: [
 			{ type: "text", text: "Assistant prose stays in place" },
 			{ type: "toolCall", id: "inline-tool", name: "bash", arguments: { command: "inline command" } },
@@ -449,6 +510,298 @@ async function browserAssertions(): Promise<void> {
 		event({ type: "subagent_lifecycle", payload: { id: "SnapshotWorker", status: "completed", result: { output: "Snapshot worker final delivery" } } });
 		const final = element('.task-output-card[data-agent-id="SnapshotWorker"]');
 		check(snapshot.open && final.textContent?.includes("Snapshot worker final delivery"), "Final delivery is separate and leaves the snapshot open");
+
+		// A wait receipt has two distinct destinations even when neither is mounted.
+		{
+			send({ ...reset, conversationId: "retained-wait-navigation", messages: [] });
+			transcript.style.cssText = "height: 420px; flex: 0 0 420px;";
+			const assignment = "Verify the fallback assignment.";
+			event(startChild("WaitTitle"));
+			event(startChild("WaitPrompt", { assignment }));
+			event(startChild("WaitOnlyPreview"));
+			event(childEvent("WaitPrompt", { type: "message_end", messageId: "wait-assignment", message: { role: "user", content: assignment } }));
+			const promptSelector = '.transcript > [data-task-assignment-prompt][data-agent-id="WaitPrompt"]';
+			check(element(promptSelector).checkVisibility() && !document.querySelector(`${titleSelector("WaitPrompt")}:not([hidden])`), "The assignment must replace its duplicate title in this fixture");
+			const delivered = "Native wait delivers the separate result";
+			const failure = "The worker reported a distinct diagnostic";
+			event({ type: "subagent_lifecycle", payload: { id: "WaitTitle", status: "failed", result: { output: delivered, error: failure } } });
+			for (let i = 0; i < pageSize; i++) event({ type: "message_end", messageId: `wait-gap-${i}`, message: { role: "user", content: `Intervening prompt ${i}.` } });
+			const envelope = ['<task-result id="WaitTitle" agent="task" status="failed (exit 1)" duration="1.0s">', `<error>${failure}</error>`, "<output>", delivered, "</output>", "</task-result>"].join("\n");
+			const job = { id: "wait-title-job", type: "task", status: "failed", label: "Title owner result", agentUrlId: "WaitTitle", resultText: envelope };
+			const previewText = "Native wait carries an excerpt, not a confirmed final";
+			const preview = ['<task-result id="WaitOnlyPreview" agent="task" status="completed" model="anthropic/claude" fallback="true" duration="1s">', '<preview full-output="agent://WaitOnlyPreview">', previewText, "</preview>", "</task-result>"].join("\n");
+			const previewJob = { id: "wait-preview-job", type: "task", status: "completed", label: "Attribution preserved", agentUrlId: "WaitOnlyPreview", resultText: preview };
+			const text = ["## Completed (2)", "", ...[job, previewJob].flatMap(value => [`### ${value.id} [task] — ${value.status}`, `Label: ${value.label}`, `Agent: agent://${value.agentUrlId}, history://${value.agentUrlId}`, "Delivery: delivered directly to wait.", "```", value.resultText, "```", ""])].join("\n");
+			event({ type: "tool_execution_end", toolCallId: "retained-wait", toolName: "wait", result: { content: [{ type: "text", text }], details: { op: "wait", jobs: [job, previewJob], agents: [{ id: "WaitPrompt" }, { id: "UnknownWaitOwner" }] } } });
+			const openWait = async () => {
+				transcript.focus({ preventScroll: true });
+				await browserStep("End");
+				await paint();
+				const wait = scopedCard("retained-wait");
+				await open(wait);
+				return wait;
+			};
+			const inViewport = (target: HTMLElement) => {
+				const bounds = target.getBoundingClientRect();
+				const viewport = transcript.getBoundingClientRect();
+				return target.checkVisibility() && bounds.top < viewport.bottom && bounds.bottom > viewport.top;
+			};
+			const wait = await openWait();
+			check(wait.innerText.includes("UnknownWaitOwner") && !wait.querySelector('[data-agent-target="UnknownWaitOwner"]'), "Unknown wait targets must remain plain text");
+			const waitOutput = element(".tool-wait-output");
+			const titleAction = element<VscodeButton>('.tool-rich [data-agent-target="WaitTitle"]');
+			await titleAction.updateComplete;
+			const follow = element<HTMLButtonElement>(".follow-output");
+			if (follow.getAttribute("aria-pressed") === "true") follow.click();
+			titleAction.scrollIntoView({ block: "center" });
+			transcript.dispatchEvent(new Event("scroll"));
+			await paint();
+			check(waitOutput.innerText.includes(previewText) && !waitOutput.querySelector('[data-agent-target="WaitOnlyPreview"]'), "An attributed excerpt must stay readable, not become a Delivered output link");
+			check(!document.querySelector(titleSelector("WaitTitle")), "The wait title must start retained but unmounted");
+			await browserStep("click-retained-title");
+			const focusedTitle = element(`${titleSelector("WaitTitle")} > summary`);
+			check(document.activeElement === focusedTitle && inViewport(focusedTitle), "Pointer activation did not mount and focus the original task title in the viewport");
+			await openWait();
+			check(!document.querySelector(promptSelector), "The wait assignment must start retained but unmounted");
+			await focusButton(element<VscodeButton>('.tool-rich [data-agent-target="WaitPrompt"]'));
+			await browserStep("Enter");
+			const focusedPrompt = element(promptSelector);
+			check(document.activeElement === focusedPrompt && inViewport(focusedPrompt), "Enter did not mount and focus the visible assignment fallback in the viewport");
+			await openWait();
+			check(!document.querySelector(outputSelector("WaitTitle")), "The confirmed delivery must also start retained but unmounted");
+			const delivery = element<VscodeButton>('.tool-wait-output [data-agent-target="WaitTitle"]');
+			check(delivery.textContent?.includes("Delivered output"), "Wait lost the distinct delivery action");
+			await focusButton(delivery);
+			await browserStep("Enter");
+			const focusedDelivery = element(outputSelector("WaitTitle"));
+			check(document.activeElement === focusedDelivery && inViewport(focusedDelivery) && focusedDelivery.innerText.includes(delivered), "Delivered output returned to the original task instead of its result");
+			transcript.removeAttribute("style");
+		}
+
+		// Drive a completed launch nested inside an owner and preserve the reader's active control.
+		{
+			const conversationId = "nested-launch-receipt";
+			const meta = { id: conversationId, cwd: "/project", title: "Nested launch", status: "working", pid: 1, socket: "", createdAt: 0, updatedAt: 0, changedFiles: 0 };
+			send({ ...reset, type: "init", conversationId, messages: [], meta, commands: [], pendingUi: [], connected: true, home: "/home/test" });
+			const id = "ReceiptChild";
+			const parent = "ReceiptParent";
+			const call = { toolCallId: "nested-receipt", toolName: "task" };
+			const result = (currentTool: string) => ({ content: [{ type: "text", text: "Started background task" }], details: { progress: [{ id, status: "running", currentTool }], async: { jobId: "same-job", type: "task", state: "running" } } });
+			event(startChild(parent));
+			event(childEvent(parent, { type: "tool_execution_start", ...call, args: { name: id } }));
+			event(startChild(id, { parentAgentId: parent, parentToolCallId: call.toolCallId, detached: true }));
+			event(childEvent(parent, { type: "tool_execution_end", ...call, result: result("read") }));
+			const launch = scopedCard(`${parent}:${call.toolCallId}`);
+			await open(launch);
+			const linkSelector = `.tool-rich [data-agent-target="${id}"]`;
+			const link = element<VscodeButton>(linkSelector);
+			check(launch.contains(link) && link.checkVisibility() && link.textContent?.includes("currentTool: read"), "The nested launch receipt did not expose its original child and tool");
+			const running = element<HTMLDetailsElement>(".active-tasks");
+			check(!running.hidden && running.querySelector(".active-task-list")?.textContent?.includes(id), "The child must start in Background tasks");
+			const follow = element<HTMLButtonElement>(".follow-output");
+			if (follow.getAttribute("aria-pressed") === "true") follow.click();
+			await focusButton(link);
+			await paint();
+			const viewportTop = link.getBoundingClientRect().top;
+			event(childEvent(parent, { type: "tool_execution_update", ...call, partialResult: result("bash") }));
+			await paint();
+			check(document.activeElement === link && link.textContent?.includes("currentTool: bash") && Math.abs(link.getBoundingClientRect().top - viewportTop) <= 1, "A same-job update lost the focused launch link or moved the paused viewport");
+			await browserStep("Enter");
+			check(document.activeElement === element(`${titleSelector(id)} > summary`), "Enter on the retained receipt did not reveal the child without re-tabbing");
+			event({ type: "subagent_lifecycle", payload: { id, status: "completed" } });
+			event({ type: "subagent_progress", payload: { progress: { id, status: "running", currentTool: "stale-read" } } });
+			event(childEvent(parent, { type: "tool_execution_update", ...call, partialResult: result("stale-read") }));
+			check(running.hidden || !running.querySelector(".active-task-list")?.textContent?.includes(id), "Late launch progress put the completed child back in Background tasks");
+			check(launch.open && element(linkSelector).innerText.includes("At launch") && element(linkSelector).innerText.includes("running"), "The receipt must visibly qualify the historical running status");
+			await focusButton(element<VscodeButton>(linkSelector));
+			await browserStep("Enter");
+			const completed = element(`${titleSelector(id)} > summary`);
+			check(document.activeElement === completed && completed.querySelector(".card-icon")?.getAttribute("aria-label") === "Completed", "The historical receipt lost its link to the settled child");
+		}
+
+		// Submit native wait and async-result messages through the live and cold replay routes.
+		for (const route of ["wait", "async-result"]) {
+			const id = route === "wait" ? "WaitPreview" : "AsyncPreview";
+			const excerpt = `findable-${route}-delivery`;
+			const structured = { data: { finding: excerpt } };
+			const output = JSON.stringify(structured.data);
+			const reason = `Diagnostic for ${id}`;
+			const reference = `agent://${id}`;
+			const cancelled = route === "wait";
+			const status = cancelled ? "cancelled" : "completed";
+			const diagnostic = cancelled ? "abort-reason" : "error";
+			const envelope = [`<task-result id="${id}" agent="task" status="${status}" model="anthropic/claude" fallback="true" duration="1s">`, '<meta lines="2000" size="20 KB" />', `<${diagnostic}>${reason}</${diagnostic}>`, `<preview full-output="${reference}">`, output, "</preview>", "</task-result>"].join("\n");
+			const details = { op: "wait", jobs: [{ id: `${id}-job`, agentUrlId: id, type: "task", status, resultText: envelope, structured }] };
+			const waitResult = { toolCallId: "native-wait-preview", toolName: "wait", details, content: [] };
+			const notice = { role: "custom", customType: "async-result", display: false, content: ["<system-notice>", `Background job ${id}-job has completed.`, "Resume your work using the result below.", envelope, "</system-notice>"].join("\n"), details: { jobs: [{ jobId: `${id}-job`, agentId: id, type: "task", status, schema: structured }] } };
+			for (const replay of [false, true]) {
+				const initial = { ...reset, conversationId: `${id}-${replay}`, messages: [], subagents: [] };
+				if (replay) send({ ...initial, subagents: [startChild(id)], messages: [cancelled ? { role: "toolResult", ...waitResult } : notice] });
+				else {
+					send(initial);
+					event(startChild(id));
+					if (cancelled) event({ type: "tool_execution_end", toolCallId: waitResult.toolCallId, toolName: waitResult.toolName, result: { content: [], details } });
+					else event({ type: "message_end", messageId: "native-async-preview", message: notice });
+				}
+				const rows = () => [...document.querySelectorAll<HTMLElement>(outputSelector(id))].filter(row => row.checkVisibility());
+				const preview = rows().find(row => row.querySelector("header")?.textContent?.includes("Preview"));
+				check(preview, `${route}: the retained excerpt is not visibly labelled Preview`);
+				check(preview.innerText.includes(output) && (preview.innerText.includes(reference) || preview.querySelector(`[data-url="${reference}"]`)?.checkVisibility()), `${route}: the preview must display the excerpt and a separate full-output reference`);
+				check(rows().some(row => row.querySelector("header")?.textContent?.includes("Diagnostic") && row.innerText.includes(reason)), `${route}: the diagnostic was lost or mislabeled`);
+				const structuredRow = rows().find(row => row.querySelector(".task-output-fields")?.textContent?.includes(excerpt));
+				check(structuredRow && structuredRow !== preview, `${route}: preview alone must not suppress matching structured output`);
+				const evidence = element<HTMLDetailsElement>(titleSelector(id));
+				await open(evidence);
+				const raw = element<HTMLDetailsElement>(`${titleSelector(id)} .sa-result-evidence:not([hidden])`);
+				await open(raw);
+				check(raw.querySelector("pre")?.textContent === envelope, `${route}: exact raw envelope did not survive ${replay ? "replay" : "live delivery"}`);
+				if (cancelled) {
+					const readable = rows().map(row => row.innerText).join("\n");
+					check(readable.split(reason).length === 2, "Cancelled wait repeated its diagnostic as fallback task output");
+				}
+				event({ type: "subagent_progress", payload: { id, result: { output }, progress: { id, status: "completed" } } });
+				check(preview.isConnected && preview.querySelector("header")?.textContent?.includes("Final output") && !structuredRow.checkVisibility(), `${route}: confirmation did not relabel the retained row and suppress its duplicate`);
+				const search = element<VscodeTextfield>(".find-input");
+				search.value = excerpt;
+				document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+				await paint();
+				check(element(".find-status").textContent === "1/1" && preview.querySelector("mark")?.textContent === excerpt, `${route}: Find did not count exactly one confirmed delivery`);
+				await browserStep("Escape");
+			}
+		}
+
+		// Build the actual host roster and page index from the same live events before reopening.
+		{
+			const pages = new PageIndex("receipt-order");
+			const roster = new Subagents([], (frame, changes) => {
+				if (changes) pages.updateSubagent(frame, changes);
+				else pages.replaceSubagent(frame);
+			});
+			const user = (messageId: string, content: string) => ({ role: "user", messageId, content });
+			const earlier = user("prior-root", "Root prompt before the interleaved tasks");
+			send({ ...reset, conversationId: "live-receipt-order", messages: [earlier] });
+			const order = () => [...transcript.querySelectorAll<HTMLElement>(`:scope > :is(.subagent,.task-output-card)[data-agent-id^="Placed"]`)].filter(row => row.checkVisibility()).map(row => `${row.dataset.agentId}:${row.matches(".subagent") ? "header" : "output"}`).join(", ");
+			for (const [id, state, receipt] of [["PlacedFirst", "started", 1], ["PlacedSecond", "started", 2], ["PlacedSecond", "completed", 3], ["PlacedFirst", "completed", 4]] as const) {
+				const placement = { transcriptIndex: 1, receipt };
+				const frame = { type: "subagent_lifecycle", payload: { id, status: state, transcriptIndex: 1, placement, ...(state === "started" ? { headerPlacement: placement } : { result: { output: `${id} delivered result` } }) } };
+				roster.apply(frame);
+				event(frame);
+			}
+			const liveOrder = order();
+			check(liveOrder === "PlacedFirst:header, PlacedSecond:header, PlacedSecond:output, PlacedFirst:output", `Unexpected live order: ${liveOrder}`);
+			const roots = [user("recovered-before-tasks", "Recovered earlier prompt"), earlier, ...Array.from({ length: pageSize }, (_, i) => user(`newer-${i}`, `Newer prompt ${i}`))];
+			pages.rebuildRoot(roots);
+			roster.rebasePlacements(index => index + 1);
+			const latest = pages.page(4, null);
+			check(latest.before, "The cold reopen must leave the interleaved tasks on an earlier page");
+			send({ ...reset, conversationId: "cold-receipt-order", messages: [], transcriptPage: latest });
+			check(!order(), "Cold tail mounted the earlier interleaved tasks before paging");
+			transcript.focus({ preventScroll: true });
+			await browserStep("Home");
+			const request = posts.findLast(post => post.type === "requestTranscriptPage" && post.generation === latest.generation && post.direction === "oldest");
+			check(request, "Home did not request the earlier transcript page");
+			send({ type: "transcriptPage", generation: latest.generation, requestId: request.requestId, page: pages.page(4, null, undefined, "oldest") });
+			await paint();
+			check(order() === liveOrder, `Cold paged reopen reversed the interleaved task headers and outputs: ${order()}`);
+			check(before(element('[data-row-key="root:prior-root"]'), element(titleSelector("PlacedFirst"))), "Rebasing did not keep the prior root prompt before the original header");
+			check(element(outputSelector("PlacedFirst")).innerText.includes("PlacedFirst delivered result") && element(outputSelector("PlacedSecond")).innerText.includes("PlacedSecond delivered result"), "The earlier page lost or exchanged the owners' retained output");
+
+			// With one fewer root row, the initial page includes A's output but none of the other task rows.
+			pages.rebuildRoot(roots.slice(0, -1));
+			const splitTail = pages.page(4, null);
+			check(splitTail.before && splitTail.messages.length === pageSize - 1, "The cold tail must split the four interleaved rows after their third receipt");
+			const firstPost = posts.length;
+			send({ ...reset, conversationId: "split-receipt-order", messages: [], transcriptPage: splitTail });
+			const follow = element<HTMLButtonElement>(".follow-output");
+			if (follow.getAttribute("aria-pressed") === "true") follow.click();
+			transcript.scrollTop = 0;
+			transcript.dispatchEvent(new Event("scroll"));
+			await paint();
+			check(order() === "PlacedFirst:output", `The cold tail must not repeat an earlier task title beside its output: ${order()}`);
+			const previousRequest = posts.slice(firstPost).find(post => post.type === "requestTranscriptPage" && post.generation === splitTail.generation && post.before === splitTail.before);
+			check(previousRequest, "The earlier transcript page was not requested");
+			send({ type: "transcriptPage", generation: splitTail.generation, requestId: previousRequest.requestId, page: pages.page(4, splitTail.before) });
+			await paint();
+			transcript.focus({ preventScroll: true });
+			await browserStep("Home");
+			await paint();
+			check(order() === liveOrder, `Loading the preceding page changed the cross-page task order: ${order()}`);
+			check(element(outputSelector("PlacedFirst")).innerText.includes("PlacedFirst delivered result") && element(outputSelector("PlacedSecond")).innerText.includes("PlacedSecond delivered result"), "Cross-page replay lost or exchanged the owners' retained output");
+
+			for (const paged of [false, true]) {
+				const legacy = new Subagents();
+				const id = "LegacyTask";
+				const conversationId = paged ? "split-legacy-header-index" : "cold-legacy-header-index";
+				const legacyDelivery = "Later observed delivery";
+				const intervening = user("intervening-legacy-root", "Root prompt between the recorded header and later delivery");
+				const prompts = paged ? [earlier, intervening, ...roots.slice(2, -1)] : [earlier, intervening, user("after-legacy-delivery", "Root prompt after the delivery")];
+				legacy.prependRecorded(startChild(id, { transcriptIndex: 1 }), false);
+				legacy.apply({ type: "subagent_lifecycle", payload: { id, status: "completed", placement: { transcriptIndex: paged ? prompts.length : 2, receipt: 9 }, result: { output: legacyDelivery } } });
+				const [retainedLegacy] = legacy.capture();
+				const payload = retainedLegacy.payload as Record<string, unknown>;
+				const resultPlacement = payload.resultPlacement;
+				check(payload.headerPlacement === undefined && resultPlacement && typeof resultPlacement === "object" && "receipt" in resultPlacement && resultPlacement.receipt === 9, "A later observed result must not fabricate a receipt for an older header");
+				const legacyPages = new PageIndex(conversationId);
+				legacyPages.rebuildRoot(prompts);
+				legacyPages.replaceSubagent(retainedLegacy);
+				const tail = legacyPages.page(9, null);
+				const startPost = posts.length;
+				send({ ...reset, conversationId, messages: [], transcriptPage: tail });
+				if (paged) {
+					check(tail.before && tail.messages.length === pageSize - 1, "The legacy result must share the tail page with exactly 99 root prompts");
+					check(element(outputSelector(id)).innerText.includes(legacyDelivery) && !document.querySelector(titleSelector(id)), "The cold tail must show the legacy result without reconstructing the earlier header");
+					transcript.focus({ preventScroll: true });
+					await browserStep("Home");
+					const request = posts.slice(startPost).find(post => post.type === "requestTranscriptPage" && post.direction === "oldest" && post.generation === tail.generation);
+					check(request, "Home did not request the page containing the legacy header");
+					send({ type: "transcriptPage", generation: tail.generation, requestId: request.requestId, page: legacyPages.page(9, tail.before) });
+					await paint();
+				}
+				const legacyHeader = element(titleSelector(id));
+				const interveningRow = element('[data-row-key="root:intervening-legacy-root"]');
+				check(legacyHeader.checkVisibility() && before(element('[data-row-key="root:prior-root"]'), legacyHeader) && before(legacyHeader, interveningRow), "The recorded header must keep its earlier root boundary, separate from the observed result receipt");
+				if (paged) {
+					await browserStep("End");
+					await paint();
+					const lastPrompt = element(`[data-row-key="root:${prompts.at(-1)?.messageId}"]`);
+					check(before(lastPrompt, element(outputSelector(id))), "The legacy result must remain after the final root prompt");
+				} else check(before(interveningRow, element(outputSelector(id))), "The observed result must remain after the intervening root prompt");
+			}
+		}
+
+		{
+			const id = "InactiveShell";
+			const initial = { ...reset, conversationId: "inactive-shell", messages: [] };
+			const roster = new Subagents();
+			const call = { toolCallId: "unfinished-shell", toolName: "bash" };
+			const partial = "Retained partial shell output";
+			send(initial);
+			for (const frame of [startChild(id), childEvent(id, { type: "tool_execution_start", ...call, args: { command: "print partial" } }), childEvent(id, { type: "tool_execution_update", ...call, partialResult: { content: [{ type: "text", text: partial }] } })]) {
+				roster.apply(frame);
+				event(frame);
+			}
+			let shell = scopedCard(`${id}:${call.toolCallId}`);
+			await open(shell);
+			const status = () => shell.querySelector("summary .card-icon")?.getAttribute("aria-label");
+			check(status() === "Running", "The tool must initially be in flight");
+			const reconcile = { type: "subagent_progress", payload: { id, registryInactive: true } };
+			roster.apply(reconcile);
+			event(reconcile);
+			for (const mode of ["reconciled", "late lifecycle completion", "reattached", "reopened"]) {
+				if (mode === "late lifecycle completion") {
+					const complete = { type: "subagent_lifecycle", payload: { id, status: "completed" } };
+					roster.apply(complete);
+					event(complete);
+					check(element(`${titleSelector(id)} > summary .card-icon`).getAttribute("aria-label") === "Completed", "The lifecycle completion was not reflected on the child");
+				} else if (mode !== "reconciled") send({ ...initial, conversationId: mode === "reopened" ? "reopened-inactive-shell" : initial.conversationId, subagents: roster.capture() });
+				shell = scopedCard(`${id}:${call.toolCallId}`);
+				await open(shell);
+				check(status() === "No final result received" && shell.querySelector<HTMLElement>(".tool-outcome")?.checkVisibility() && shell.querySelector(".out")?.textContent === partial, `${mode}: the shell card did not retain and qualify partial output without inventing a tool end`);
+			}
+			const finalText = `${partial}\nReal late failure`;
+			event(childEvent(id, { type: "tool_execution_end", ...call, isError: true, result: { content: [{ type: "text", text: finalText }], details: { exitCode: 23 } } }));
+			check(status() === "Error" && shell.querySelector(".out")?.textContent === finalText && shell.innerText.includes("23") && !shell.innerText.includes("No final result received"), "The actual late outcome did not replace the unknown state on the same tool");
+		}
 		const errors = Reflect.get(window, "testErrors") as string[];
 		check(errors.length === 0, `Production renderer raised errors: ${errors.join("; ")}`);
 		result.textContent = "PASS";
@@ -457,12 +810,18 @@ async function browserAssertions(): Promise<void> {
 	}
 }
 
-test("production subagent DOM preserves retained tool output and scroll while rendering changed entries", async t => {
+test("production subagent DOM preserves retained evidence, navigation, and reader state in live and restored transcripts", async t => {
 	const executable = chromium();
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-stream-dom-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
-	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
+	const sources = [
+		'import "./src/webview/main";',
+		'import { SubagentPresentationStore } from "./src/shared/presentation";',
+		'import { TranscriptPageIndex, TRANSCRIPT_PAGE_SIZE } from "./src/shared/transcript-page";',
+		'Object.assign(window, { testSubagents: SubagentPresentationStore, testPageIndex: TranscriptPageIndex, testPageSize: TRANSCRIPT_PAGE_SIZE });',
+	];
+	await build({ stdin: { contents: sources.join("\n"), resolveDir: process.cwd(), loader: "ts" }, outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
 	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
 	const html = [
 		"<!doctype html>",
@@ -472,8 +831,9 @@ test("production subagent DOM preserves retained tool output and scroll while re
 		'<div id="app"></div><pre id="test-result">PENDING</pre>',
 		"<script>",
 		"window.testErrors = []; window.addEventListener('error', event => window.testErrors.push(event.message));",
-		"window.acquireVsCodeApi = () => ({ postMessage() {}, getState() {}, setState() {} });",
+		"window.testPosted = []; window.acquireVsCodeApi = () => ({ postMessage(message) { window.testPosted.push(message); }, getState() {}, setState() {} });",
 		"window.testFrames = new Map(); let frameId = 0;",
+		"window.testPaint = window.requestAnimationFrame.bind(window);",
 		"window.requestAnimationFrame = callback => { const id = ++frameId; window.testFrames.set(id, callback); return id; };",
 		"window.cancelAnimationFrame = id => window.testFrames.delete(id);",
 		"</script>",
@@ -484,6 +844,29 @@ test("production subagent DOM preserves retained tool output and scroll while re
 	const file = path.join(dir, "index.html");
 	fs.writeFileSync(file, html);
 	// This fixture compares mounted nodes across receipts; keep its short transcript in view.
-	const result = await readBrowserResult(executable, pathToFileURL(file).href, path.join(dir, "profile"), "#test-result", { args: ["--window-size=1280,1024"] });
+	const page = pathToFileURL(file).href;
+	const profile = path.join(dir, "profile");
+	const steps: BrowserStep[] = ([["Enter", 13], ["Home", 36], ["End", 35], ["Escape", 27]] as const).map(([key, windowsVirtualKeyCode]) => [key, "Input.dispatchKeyEvent", {
+		type: key === "Enter" ? "keyDown" : "rawKeyDown", key, code: key, windowsVirtualKeyCode,
+		...(key === "Enter" ? { text: "\r", unmodifiedText: "\r" } : {}),
+	}]);
+	steps.push(["click-retained-title", async request => {
+		const point = await request("Runtime.evaluate", { expression: `(() => {
+			const button = document.querySelector('[data-tool-call-id="retained-wait"] .tool-rich [data-agent-target="WaitTitle"]');
+			const viewport = document.querySelector('.transcript');
+			const rect = button?.getBoundingClientRect();
+			const x = rect ? rect.x + rect.width / 2 : 0, y = rect ? rect.y + rect.height / 2 : 0;
+			const hit = document.elementFromPoint(x, y);
+			return { x, y, clickable: !!(rect?.width && rect.height && button.contains(hit)),
+				bounds: rect?.toJSON(), viewport: viewport?.getBoundingClientRect().toJSON(), scroll: viewport?.scrollTop,
+				pinned: button?.closest('[data-row-key]')?.classList.contains('transcript-pinned'), hit: hit?.outerHTML.slice(0, 180) };
+		})()`, returnByValue: true }) as { x: number; y: number; clickable: boolean };
+		assert.ok(point.clickable, `The retained wait title button must be visible and hit-testable: ${JSON.stringify(point)}`);
+		for (const type of ["mousePressed", "mouseReleased"]) await request("Input.dispatchMouseEvent", { type, x: point.x, y: point.y, button: "left", clickCount: 1 });
+	}]);
+	const controller = new AbortController();
+	const browserResult = readBrowserResult(executable, page, profile, "#test-result", { args: ["--window-size=1280,1024"] });
+	const driving = driveBrowser(page, profile, steps, controller.signal).catch(error => { if (!controller.signal.aborted) throw error; });
+	const [result] = await Promise.all([browserResult.finally(() => controller.abort()), driving]);
 	assert.equal(result, "PASS", result);
 });

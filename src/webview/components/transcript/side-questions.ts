@@ -3,12 +3,17 @@
 
 import { reduceBtwRecord } from "../../../shared/host-events";
 import { cardIcon, h, rec, setCardIconState, str } from "../../dom";
+import { linkify, withCitationScope } from "../../links";
 import { renderMarkdownInto, updateEvidence, renderContentInto } from "./content-blocks";
 import { contentText, setStatusPill, updateOwnedText } from "./received-text";
 import type { TranscriptRowSink } from "./transcript-rows";
 
 function topicTurns(record: Record<string, unknown>): Record<string, unknown>[] {
 	return [record, ...(Array.isArray(record.followUps) ? record.followUps.map(value => rec(value) ?? {}) : [])];
+}
+
+function settledAnswer(status: string | undefined): boolean {
+	return status === "complete" || status === "completed" || status === "cancelled" || status === "error" || status === "interrupted";
 }
 
 export function sideQuestionKey(id: string): string { return `root:side-question:${id}`; }
@@ -21,10 +26,12 @@ export function sideQuestionSearchText(record: Record<string, unknown>): string 
 	}).join("\n");
 }
 
+type AnswerCitationScopes = Map<string, { text: string }>;
+
 export function createSideQuestions({ getSink, updateEmpty, queueScroll, refreshFind }: { getSink: () => TranscriptRowSink; updateEmpty: () => void; queueScroll: () => void; refreshFind: () => void }) {
-	const sideQuestions = new Map<string, Record<string, unknown>>();
+	const sideQuestions = new Map<string, { record: Record<string, unknown>; citations: AnswerCitationScopes }>();
 	const mountedTurns = new WeakMap<HTMLElement, Map<string, HTMLElement>>();
-	function render(record: Record<string, unknown>, current?: HTMLElement): HTMLElement {
+	function render(record: Record<string, unknown>, citations: AnswerCitationScopes, current?: HTMLElement): HTMLElement {
 		const el = current ?? h("section", { class: "side-q", "aria-label": "Side question" });
 		let nodes = mountedTurns.get(el);
 		if (!nodes) mountedTurns.set(el, nodes = new Map());
@@ -56,10 +63,11 @@ export function createSideQuestions({ getSink, updateEmpty, queueScroll, refresh
 				el.insertBefore(row, following ?? el.querySelector(":scope > details"));
 			}
 			row.dataset.turn = String(index);
-			row.dataset.status = str(turn.status);
+			const wasSettled = settledAnswer(row.dataset.status);
 			updateOwnedText(row.querySelector<HTMLElement>(".btw-question")!, str(turn.question));
 			const outcome = row.querySelector<HTMLElement>(".btw-status")!;
 			const status = str(turn.status);
+			row.dataset.status = status;
 			const label = status === "complete" ? "Complete" : status === "error" ? "Error" : status;
 			updateOwnedText(outcome, label);
 			if (index === 0) {
@@ -69,7 +77,17 @@ export function createSideQuestions({ getSink, updateEmpty, queueScroll, refresh
 			setStatusPill(outcome, status === "complete" ? "success" : status === "error" ? "error" : undefined);
 			const answer = row.querySelector<HTMLElement>(".btw-answer")!;
 			const text = str(turn.answer);
-			if (answer.dataset.src !== text) { answer.dataset.src = text; renderMarkdownInto(answer, text); }
+			const settled = settledAnswer(status);
+			const changed = answer.dataset.src !== text;
+			if (changed || (wasSettled && !settled)) {
+				answer.dataset.src = text;
+				renderMarkdownInto(answer, text);
+			}
+			if (settled && (changed || !wasSettled)) {
+				let scope = citations.get(key);
+				if (scope?.text !== text) citations.set(key, scope = { text });
+				withCitationScope(scope, () => linkify(answer));
+			}
 			updateOwnedText(row.querySelector<HTMLElement>(".btw-error")!, str(turn.error));
 			renderContentInto(row.querySelector<HTMLElement>(".btw-attachments")!, turn.attachments);
 		});
@@ -79,19 +97,20 @@ export function createSideQuestions({ getSink, updateEmpty, queueScroll, refresh
 		return el;
 	}
 	function setRecord(id: string, record: Record<string, unknown>, index?: number): void {
-		sideQuestions.set(id, record);
-		getSink().set(sideQuestionKey(id), current => render(record, current), { index, text: () => sideQuestionSearchText(record) });
+		const citations = sideQuestions.get(id)?.citations ?? new Map();
+		sideQuestions.set(id, { record, citations });
+		getSink().set(sideQuestionKey(id), current => render(record, citations, current), { index, text: () => sideQuestionSearchText(record) });
 		updateEmpty(); queueScroll(); refreshFind();
 	}
 	function onBtwRecord(record: Record<string, unknown>, index?: number, older = false): void {
 		const id = str(record.id);
 		if (!id) return;
-		const previous = sideQuestions.get(id);
+		const previous = sideQuestions.get(id)?.record;
 		if (older && previous) return;
 		setRecord(id, reduceBtwRecord(previous, { type: "btw_record", record }) ?? record, index);
 	}
 	function onBtwDelta(recordId: string, delta: string): void {
-		const next = reduceBtwRecord(sideQuestions.get(recordId), { type: "btw_delta", recordId, delta });
+		const next = reduceBtwRecord(sideQuestions.get(recordId)?.record, { type: "btw_delta", recordId, delta });
 		if (next) setRecord(recordId, next);
 	}
 

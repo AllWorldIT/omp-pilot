@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { on, once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import * as path from "node:path";
@@ -32,12 +32,22 @@ export async function driveBrowser(page: string, profile: string, steps: readonl
 	try {
 		await once(socket, "open", { signal });
 		let id = 0;
+		// Buffer notifications and replies even when Chromium sends both in one socket read.
+		// readBrowserResult owns process exit and closes Chromium before its caller aborts this driver.
+		const responses = on(socket, "message", { signal });
 		async function request(method: string, params: Record<string, unknown>): Promise<unknown> {
-			const response = once(socket, "message", { signal });
-			socket.send(JSON.stringify({ id: ++id, method, params }));
-			const [message] = await response as [MessageEvent<string>];
-			const reply = JSON.parse(message.data) as { id: number; error?: { message: string }; result?: { result?: { value?: unknown }; exceptionDetails?: { text: string } } };
-			assert.equal(reply.id, id);
+			const requestId = ++id;
+			signal.throwIfAborted();
+			socket.send(JSON.stringify({ id: requestId, method, params }));
+			type Reply = { id?: number; error?: { message: string }; result?: { result?: { value?: unknown }; exceptionDetails?: { text: string } } };
+			let reply: Reply;
+			for (;;) {
+				const next = await responses.next();
+				if (next.done) throw new Error(`DevTools input stream ended before replying to ${method}`);
+				const [message] = next.value as [MessageEvent<string>];
+				reply = JSON.parse(message.data) as Reply;
+				if (reply.id === requestId) break;
+			}
 			const error = reply.error?.message ?? reply.result?.exceptionDetails?.text;
 			if (method === "Runtime.evaluate" && /^(Execution context was destroyed\.|Cannot find default execution context)$/.test(error ?? "")) return undefined;
 			assert.equal(error, undefined, method);

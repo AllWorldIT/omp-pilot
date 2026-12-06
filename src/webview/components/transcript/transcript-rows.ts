@@ -3,6 +3,7 @@
 
 import { finishScaleTiming, startScaleTiming } from "../../../shared/scale-stats";
 import type { SubagentPlacement } from "../../../shared/subagent-transcript";
+import { withCitationScope } from "../../links";
 import { captureRowUiState, restoreRowUiState, type RowUiState } from "./row-ui-state";
 import { TranscriptWindowIndex } from "./window-index";
 
@@ -13,6 +14,8 @@ export type RowRender = (current?: HTMLElement) => HTMLElement | undefined;
 export interface TranscriptRowOptions {
 	placement?: SubagentPlacement;
 	index?: number;
+	atBoundaryStart?: boolean;
+	citationRevision?: number;
 	text?: () => string;
 	unmount?: (row: HTMLElement) => void;
 	pageAnchor?: string;
@@ -28,7 +31,7 @@ export interface TranscriptRowSink {
 	promote(key: string): void;
 }
 
-type Row = { key: string; render: RowRender; options: TranscriptRowOptions; index: number; height: number; element?: HTMLElement; ui?: RowUiState; promoted?: boolean };
+type Row = { key: string; render: RowRender; options: TranscriptRowOptions; index: number; height: number; element?: HTMLElement; ui?: RowUiState; promoted?: boolean; citationOwner?: object };
 const ESTIMATED_HEIGHT = 48;
 const FOCUSABLE = 'a[href], button:not([disabled]), summary, input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"]), vscode-button:not([disabled]), vscode-textfield:not([disabled]), vscode-textarea:not([disabled])';
 const FOLLOW_OVERSCAN = 160;
@@ -119,12 +122,14 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		const old = keys.get(key);
 		if (old) {
 			const hidden = old.options.hidden;
+			if (options.citationRevision !== undefined && options.citationRevision !== old.options.citationRevision) old.citationOwner = {};
 			old.render = render;
 			old.options = {
 				...options,
 				pageAnchor: options.pageAnchor ?? old.options.pageAnchor,
 				placement: options.placement ?? old.options.placement,
 				index: options.index ?? old.options.index,
+				citationRevision: options.citationRevision ?? old.options.citationRevision,
 			};
 			if (old.element && !options.hidden) {
 				const element = old.element;
@@ -192,7 +197,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 
 	function draw(row: Row): HTMLElement | undefined {
 		const old = row.element;
-		const el = row.render(old);
+		const el = withCitationScope(row.citationOwner ?? row, () => row.render(old));
 		if (el === old) return el;
 		unmount(row);
 		if (!el) return;
@@ -522,6 +527,11 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		get loadedCount() { return rows.length; }, get mountedCount() { return mountedRows.size; },
 		get gapCount() { return gaps.size; },
 		has: (key: string) => keys.has(key), mounted: (key: string) => keys.get(key)?.element,
+		withMountedCitationScope(key: string, scan: (el: HTMLElement) => void): void {
+			const row = keys.get(key);
+			const el = row?.element;
+			if (row && el) withCitationScope(row.citationOwner ?? row, () => scan(el));
+		},
 		readerAnchor: () => following() || !anchor ? undefined : { key: anchor.row.key, offset: anchor.offset, pageAnchor: anchor.row.options.pageAnchor },
 		*entries(reverse = false) {
 			for (let i = reverse ? rows.length - 1 : 0; i >= 0 && i < rows.length; i += reverse ? -1 : 1) {

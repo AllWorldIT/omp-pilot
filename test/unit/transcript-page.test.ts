@@ -43,6 +43,84 @@ test("paging a shared boundary preserves child receipt order and omits nested lo
 	assert.equal(index.page(9, tail.before), null);
 });
 
+test("a page seam retains each observed child header independently of its result", () => {
+	const index = new TranscriptPageIndex("interleaved-children");
+	const store = new SubagentPresentationStore([], (frame, changes) => {
+		if (changes) index.updateSubagent(frame, changes);
+		else index.replaceSubagent(frame);
+	});
+	for (const [id, status, receipt] of [["a", "started", 1], ["b", "started", 2], ["b", "completed", 3], ["a", "completed", 4]] as const) {
+		const placement = { transcriptIndex: 1, receipt };
+		store.apply({ type: "subagent_lifecycle", payload: { id, status, transcriptIndex: 1, placement,
+			...(status === "started" ? { headerPlacement: placement } : { result: { output: `${id} output` } }) } });
+	}
+	index.rebuildRoot(["first prompt", ...Array.from({ length: TRANSCRIPT_PAGE_SIZE - 1 }, (_, index) => `later prompt ${index}`)]);
+	const tail = index.page(4, null);
+	assert.ok(tail.before);
+	const childRows = (page: typeof tail) => page.subagents.map(({ payload }) => {
+		const { id, headerInPage, result } = payload as Record<string, unknown>;
+		return { id, headerInPage, result };
+	});
+	assert.deepEqual(childRows(tail), [{ id: "a", headerInPage: false, result: { output: "a output" } }]);
+	const earlier = index.page(4, tail.before);
+	assert.ok(earlier?.after);
+	assert.deepEqual(childRows(earlier), [
+		{ id: "a", headerInPage: true, result: undefined },
+		{ id: "b", headerInPage: true, result: { output: "b output" } },
+	]);
+	const headerAnchor = (tail.subagents[0].payload as Record<string, unknown>).headerAnchor;
+	assert.ok(typeof headerAnchor === "string");
+	const reopened = index.page(4, null, headerAnchor);
+	assert.equal(reopened.anchor, headerAnchor);
+	assert.ok(!reopened.messages.includes("first prompt"));
+	assert.deepEqual(childRows(reopened), [
+		{ id: "a", headerInPage: true, result: { output: "a output" } },
+		{ id: "b", headerInPage: true, result: { output: "b output" } },
+	]);
+});
+
+test("known legacy headers keep their root boundary when the result is on another page", () => {
+	const index = new TranscriptPageIndex("legacy-header-seam");
+	const roots = Array.from({ length: TRANSCRIPT_PAGE_SIZE + 1 }, (_, i) => `root ${i}`);
+	index.rebuildRoot(roots);
+	index.replaceSubagent({ type: "subagent_progress", payload: { id: "z", transcriptIndex: 1,
+		resultPlacement: { transcriptIndex: roots.length, receipt: 9 }, result: { output: "Later delivery" } } });
+	index.replaceSubagent({ type: "subagent_progress", payload: { id: "a", transcriptIndex: 1 } });
+
+	const tail = index.page(9, null);
+	assert.ok(tail.before);
+	assert.deepEqual(tail.messages, roots.slice(2));
+	const [delivery] = tail.subagents.map(frame => frame.payload as Record<string, unknown>);
+	assert.equal(delivery.headerInPage, false);
+	assert.equal(delivery.headerPlacement, undefined);
+	assert.deepEqual(delivery.result, { output: "Later delivery" });
+
+	const earlier = index.page(9, tail.before);
+	assert.ok(earlier);
+	assert.deepEqual(earlier.messages, roots.slice(0, 2));
+	const headers = earlier.subagents.map(frame => frame.payload as Record<string, unknown>);
+	assert.deepEqual(headers.map(({ id, headerInPage, headerPlacement, result }) => [id, headerInPage, headerPlacement, result]), [
+		["z", true, undefined, undefined], ["a", true, undefined, undefined],
+	]);
+	const anchor = headers[1].headerAnchor;
+	assert.ok(typeof anchor === "string");
+	const reopened = index.page(9, null, anchor);
+	assert.equal(reopened.anchor, anchor);
+	assert.equal(reopened.messages[0], roots[1]);
+	assert.deepEqual(reopened.subagents.map(frame => (frame.payload as Record<string, unknown>).id), ["a"]);
+});
+
+test("a delivery cursor does not turn an unknown legacy header into an indexed row", () => {
+	const index = new TranscriptPageIndex("unknown-legacy-header");
+	index.rebuildRoot(["first prompt", "second prompt"]);
+	index.replaceSubagent({ type: "subagent_progress", payload: { id: "legacy",
+		resultPlacement: { transcriptIndex: 1, receipt: 9 }, result: { output: "Later delivery" } } });
+	const [delivery] = index.page(9, null).subagents.map(frame => frame.payload as Record<string, unknown>);
+	assert.deepEqual(delivery.result, { output: "Later delivery" });
+	assert.equal(delivery.headerAnchor, undefined);
+	assert.equal(delivery.headerInPage, undefined);
+});
+
 test("explicit oldest pages have no next cursor when all retained evidence fits", () => {
 	const index = new TranscriptPageIndex("recorded");
 	const empty = index.page(0, null, undefined, "oldest");

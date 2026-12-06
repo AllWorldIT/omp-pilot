@@ -8,7 +8,7 @@ import { projectServerTool, readableFields } from "../../../shared/transcript-pr
 import { hasAnsi, renderAnsi } from "../../ansi";
 import { cardIcon, copyButton, escapeHtml, h, icon, rec, str } from "../../dom";
 import { highlight, languageFor } from "../../highlight";
-import { linkify, wrapTextLinks } from "../../links";
+import { linkify, matchUncCitation, wrapTextLinks } from "../../links";
 import { showImagePreview, zoomImage } from "../image-preview";
 import { receivedDataText, updateOwnedText } from "./received-text";
 import { renderThinkingSummary } from "./thinking-summary";
@@ -26,6 +26,17 @@ function remoteImageConsent(src: string, alt: string, label?: HTMLElement): HTML
 
 const md = new Marked({ gfm: true, breaks: false });
 md.use({
+	extensions: [{
+		name: "uncCitation",
+		level: "inline",
+		tokenizer(source, tokens) {
+			// Preserve plain UNC text before Marked interprets its leading pair as an escape.
+			const raw = matchUncCitation(source);
+			if (!raw || this.lexer.state.inLink || this.lexer.state.inRawBlock || tokens.at(-1)?.raw.endsWith("\\")) return;
+			return { type: "uncCitation", raw };
+		},
+		renderer(token) { return escapeHtml(token.raw); },
+	}],
 	renderer: {
 		html(token: Tokens.HTML | Tokens.Tag) {
 			return escapeHtml(token.text);
@@ -81,6 +92,13 @@ export function markdownSearchText(text: string): string {
 }
 
 export function renderMarkdownInto(el: HTMLElement, text: string): void {
+	const doc = el.ownerDocument;
+	const active = doc.activeElement;
+	const focusedBlock = active?.matches(".code-actions > .icon-btn") && el.contains(active) ? active.closest<HTMLElement>(".codeblock") : null;
+	let focusedIndex = -1;
+	if (focusedBlock) for (const [index, block] of el.querySelectorAll(".codeblock").entries()) {
+		if (block === focusedBlock) { focusedIndex = index; break; }
+	}
 	setMarkdown(el, text);
 	for (const source of el.querySelectorAll<HTMLElement>(".md-image-source")) {
 		const src = source.dataset.src!;
@@ -97,9 +115,17 @@ export function renderMarkdownInto(el: HTMLElement, text: string): void {
 			}
 		} else source.replaceWith(control);
 	}
-	for (const block of el.querySelectorAll<HTMLElement>(".codeblock")) {
+	for (const [index, block] of el.querySelectorAll<HTMLElement>(".codeblock").entries()) {
 		const code = block.querySelector("code");
-		block.querySelector(".code-actions")?.append(copyButton(() => code?.textContent ?? "", "Copy code"));
+		const copy = copyButton(() => code?.textContent ?? "", "Copy code");
+		block.querySelector(".code-actions")?.append(copy);
+		// A prose delta can rebuild the markup without changing this fence.
+		if (index === focusedIndex && doc.activeElement === doc.body && focusedBlock?.dataset.lang === block.dataset.lang
+			&& focusedBlock?.querySelector("code")?.textContent === code?.textContent) {
+			// Elements reflects tabIndex on its first update; make the host focusable before another snapshot arrives.
+			copy.setAttribute("tabindex", "0");
+			copy.focus({ preventScroll: true });
+		}
 	}
 }
 
@@ -246,7 +272,6 @@ export function renderContentInto(host: HTMLElement, content: unknown, mode: Con
 		if (mode === "task-history" && kind === "thinking" && block?.summary === true) {
 			const summary = renderThinkingSummary(child, block);
 			if (!child) host.append(summary);
-			else if (summary !== child) child.replaceWith(summary);
 			return;
 		}
 		if (!child || child.dataset.kind !== kind || !child.classList.contains("content-block")) {
@@ -261,25 +286,23 @@ export function renderContentInto(host: HTMLElement, content: unknown, mode: Con
 		if (kind === "text") {
 			const text = str(block?.text);
 			child.dataset.output = text;
-			if (markdown) {
-				child.classList.add("md");
+			let body = child.querySelector<HTMLElement>(markdown ? ":scope > .md" : ":scope > .out");
+			if (!body) {
+				body = markdown ? h("div", { class: "md" }) : h("pre", { class: "out" });
+				const target = child;
+				const copy = copyButton(() => target.dataset.output ?? "", "Copy raw output");
 				const evidence = child.querySelector<HTMLDetailsElement>(":scope > .block-evidence");
-				renderMarkdownInto(child, text);
-				child.append(copyButton(() => child?.dataset.output ?? "", "Copy formatted output (Markdown)"));
-				child.append(copyButton(() => child?.dataset.output ?? "", "Copy raw output"));
+				child.replaceChildren(body, markdown ? h("div", { class: "block-source-actions" }, copy) : copy);
 				if (evidence) child.append(evidence);
-			} else {
-				let pre = child.querySelector<HTMLElement>(".out");
-				if (!pre) {
-					pre = h("pre", { class: "out" });
-					child.append(pre, copyButton(() => child?.dataset.output ?? "", "Copy raw output"));
-				}
+			}
+			if (markdown) renderMarkdownInto(body, text);
+			else {
 				// Fresh output has no reader scroll position to preserve.
-				const top = previous ? pre.scrollTop : 0;
-				const left = previous ? pre.scrollLeft : 0;
-				pre.classList.toggle("error", error);
-				renderText(pre, text);
-				if (previous) { pre.scrollTop = top; pre.scrollLeft = left; }
+				const top = previous ? body.scrollTop : 0;
+				const left = previous ? body.scrollLeft : 0;
+				body.classList.toggle("error", error);
+				renderText(body, text);
+				if (previous) { body.scrollTop = top; body.scrollLeft = left; }
 			}
 			if (block) updateBlockEvidence(child, block, ["type", "text", "phase", "channel"]);
 		} else if (kind === "image") {

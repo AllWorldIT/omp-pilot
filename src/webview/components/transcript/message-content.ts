@@ -60,6 +60,7 @@ export function renderUser(m: Record<string, unknown>): HTMLElement {
 		bubble.append(row);
 	}
 	el.append(
+		h("span", { class: "sr-only msg-speaker" }, userAuthored ? "User: " : "Agent: "),
 		h("div", { class: "user-bubble-row" }, cardIcon(userAuthored ? "person" : "agent"), bubble),
 		h(
 			"div",
@@ -410,15 +411,24 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 		el.dataset.phase = phase;
 		el.classList.toggle("assistant-commentary", phase === "commentary");
 		el.classList.toggle("assistant-final", phase === "final");
-		el.setAttribute("aria-label", phase === "commentary" ? "Assistant commentary" : phase === "final" ? "Assistant final answer" : "Assistant");
+		const label = phase === "commentary" ? "Assistant commentary" : phase === "final" ? "Assistant final answer" : "Assistant";
+		el.setAttribute("aria-label", label);
+		const agent = el.closest<HTMLElement>(".sa-entry")?.dataset.agentId;
+		const attribution = `${label}${agent ? ` (${agent})` : ""}: `;
 		if (!host) {
 			host = h("div", { class: "blocks" });
-			el.prepend(host);
+			el.prepend(h("span", { class: "sr-only msg-speaker no-link" }, attribution), host);
+		} else {
+			const speaker = el.querySelector<HTMLElement>(":scope > .msg-speaker")!;
+			if (speaker.textContent !== attribution) speaker.textContent = attribution;
 		}
+		const reply: string[] | undefined = live ? undefined : [];
 		for (let i = 0; i < blocks.length; i++) {
 			const raw = blocks[i];
 			const b = rec(raw) ?? {};
-			const kind = str(b.type);
+			// Provider-marked narration is prose in the transcript, but remains signed thinking for replay.
+			const narration = b.type === "thinking" && b.narration === true;
+			const kind = narration ? "text" : str(b.type);
 			let child = host.children[i] as HTMLElement | undefined;
 			if (child && child.dataset.kind !== kind) {
 				if (child.dataset.kind === "toolCall") unmountWithin(child);
@@ -426,7 +436,8 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 				child = undefined;
 			}
 			if (kind === "text") {
-				const text = str(b.text);
+				const text = str(narration ? b.thinking : b.text);
+				reply?.push(text);
 				if (!child) {
 					child = h("div", { class: "md", "data-kind": kind });
 					host.insertBefore(child, host.children[i] ?? null);
@@ -441,13 +452,11 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 					if (evidence) child.append(evidence);
 					if (!live) linkify(child);
 				}
-				updateBlockEvidence(child, b, ["type", "text", "phase", "channel"]);
+				updateBlockEvidence(child, b, narration ? ["type", "thinking", "narration", "phase", "channel"] : ["type", "text", "phase", "channel"]);
 			} else if (kind === "thinking") {
 				if (b.summary === true && (!live || !!toolPrefix)) {
 					const summary = renderThinkingSummary(child, b);
 					if (!child) host.insertBefore(summary, host.children[i] ?? null);
-					else if (summary !== child) child.replaceWith(summary);
-					child = summary;
 				} else {
 					const text = str(b.thinking);
 					if (child && (child.localName !== "details" || child.classList.contains("thinking-summary"))) { child.remove(); child = undefined; }
@@ -499,8 +508,8 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 		}
 		if (!live && m.stopReason === "aborted") el.append(h("div", { class: "msg-aborted" }, "Interrupted"));
 		if (m.pilotInterrupted && !el.querySelector(":scope > .recovery-interrupted")) el.append(h("div", { class: "recovery-interrupted msg-aborted" }, "Interrupted before host recovery; available partial output"));
-		const text = blocks.map(b => rec(b)).filter(b => b?.type === "text").map(b => str(b?.text)).join("\n\n");
-		if (!live && text.trim()) {
+		const text = reply?.join("\n\n");
+		if (text?.trim()) {
 			const usage = rec(m.usage);
 			const cost = usageCost(m) ? `$${usageCost(m).toFixed(4)}` : "";
 			const tokens = typeof usage?.totalTokens === "number" ? `${Math.round(usage.totalTokens / 100) / 10}k tok` : "";

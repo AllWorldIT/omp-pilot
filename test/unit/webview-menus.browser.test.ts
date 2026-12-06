@@ -1195,6 +1195,236 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				expectPosts({ type: "openFile", path: "/project/src/main.ts", line: 12, column: 4 });
 				break;
 			}
+			case "citation-refresh": {
+				async function prompt(id: string, text: string): Promise<HTMLElement> {
+					event({ type: "message_end", messageId: id, message: { role: "user", content: text } });
+					await updated();
+					return element(`[data-row-key="root:${id}"] .bubble`);
+				}
+				function expectResolution(...candidates: string[]): number {
+					const request = posts[0];
+					check(request?.type === "resolvePaths", `No resolution request for ${candidates.join(", ")}`);
+					expectPosts({ type: "resolvePaths", reqId: request.reqId, candidates });
+					return request.reqId;
+				}
+				const file = "docs/x.md";
+				const miss = "src/late.ts";
+				const drive = String.raw`D:\work\main.ts`;
+				const share = String.raw`\\server\build$\src\main.ts`;
+				const decoy = String.raw`src\main.ts`;
+				const spacedShare = String.raw`\\server\share\release notes.md`;
+				const makefile = String.raw`D:\work\build.d\Makefile`;
+				const first = await prompt("first-citation", `Read ${file}#L7 and \`${file}#L7\`, compare ${drive}:2:4 with main.ts, and see ${share}#L7, \`${share}#L7\`, \`${decoy}\`, \`${spacedShare}#L8\`, ${makefile}#L9 and \`${miss}\`.`);
+				const initial = expectResolution(file, drive, "main.ts", share, decoy, spacedShare, makefile, miss);
+				check(!first.querySelector('[role="link"]'), "A citation was actionable before path resolution");
+				send({ type: "pathsResolved", reqId: initial, resolved: {
+					[file]: `/project/${file}`, [drive]: drive, "main.ts": "/project/main.ts", [share]: share, [decoy]: "/project/src/main.ts", [spacedShare]: spacedShare, [makefile]: makefile,
+				} });
+				expectPosts();
+				const anchorLinks = [...first.querySelectorAll<HTMLElement>('[role="link"]')].filter(link => link.textContent === `${file}#L7`);
+				check(anchorLinks.length === 2, "Plain and inline citations did not retain the whole line locator");
+				click(anchorLinks[0]);
+				anchorLinks[1].focus();
+				check(active() === anchorLinks[1] && press(anchorLinks[1], "Enter").defaultPrevented, "Inline citation was not keyboard operable");
+				expectPosts({ type: "openFile", path: `/project/${file}`, line: 7 }, { type: "openFile", path: `/project/${file}`, line: 7 });
+				const pathLinks = [...first.querySelectorAll<HTMLElement>('[role="link"]')];
+				const uncLinks = pathLinks.filter(link => link.textContent === `${share}#L7`);
+				check(uncLinks.length === 2, "Plain and inline UNC text did not both retain the hidden share and line locator");
+				click(uncLinks[0]);
+				uncLinks[1].focus();
+				check(active() === uncLinks[1] && press(uncLinks[1], "Enter").defaultPrevented, "The inline UNC path was not keyboard operable");
+				expectPosts({ type: "openFile", path: share, line: 7 }, { type: "openFile", path: share, line: 7 });
+				const workspaceFile = pathLinks.find(link => link.textContent === decoy);
+				check(workspaceFile, "The same-named workspace file was not independently resolved");
+				click(workspaceFile);
+				expectPosts({ type: "openFile", path: "/project/src/main.ts" });
+				for (const [text, path, line, column] of [
+					[`${drive}:2:4`, drive, 2, 4], [`${spacedShare}#L8`, spacedShare, 8, undefined], [`${makefile}#L9`, makefile, 9, undefined],
+				] as const) {
+					const link = pathLinks.find(link => link.textContent === text);
+					check(link, `The Windows citation ${text} was split or shadowed by a workspace file`);
+					click(link);
+					expectPosts({ type: "openFile", path, line, column });
+				}
+				function firstMissIsInert(): void {
+					check(first.textContent?.includes(miss) && ![...first.querySelectorAll('[role="link"]')].some(link => link.textContent === miss), "The initial miss stopped being inert");
+				}
+				firstMissIsInert();
+				const next = await prompt("second-citation", `Read ${miss}#L3 now.`);
+				const retry = expectResolution(miss);
+				send({ type: "pathsResolved", reqId: initial, resolved: {} });
+				check(!next.querySelector('[role="link"]'), "An earlier reply settled the retry");
+				expectPosts();
+				send({ type: "pathsResolved", reqId: retry, resolved: { [miss]: `/project/${miss}` } });
+				const late = element<HTMLElement>('[role="link"]', next);
+				check(late.textContent === `${miss}#L3`, "The fresh citation lost its locator");
+				click(late);
+				late.focus();
+				check(active() === late && press(late, "Enter").defaultPrevented, "The fresh citation was not keyboard operable");
+				expectPosts({ type: "openFile", path: `/project/${miss}`, line: 3 }, { type: "openFile", path: `/project/${miss}`, line: 3 });
+				firstMissIsInert();
+
+				const handoff = "src/handoff.ts";
+				await prompt("before-cwd-change", `See ${handoff}.`);
+				const oldCwdRequest = expectResolution(handoff);
+				send({ type: "meta", meta: { ...meta, cwd: "/new-worktree" } });
+				const moved = await prompt("after-cwd-change", `See ${file}#L2 and ${handoff}.`);
+				const newCwdRequest = expectResolution(file, handoff);
+				send({ type: "pathsResolved", reqId: oldCwdRequest, resolved: { [handoff]: `/project/${handoff}` } });
+				check(!moved.querySelector('[role="link"]'), "A reply or cached hit from the old working directory was reused");
+				send({ type: "pathsResolved", reqId: newCwdRequest, resolved: { [file]: `/new-worktree/${file}`, [handoff]: `/new-worktree/${handoff}` } });
+				const movedLinks = [...moved.querySelectorAll<HTMLElement>('[role="link"]')];
+				check(movedLinks.length === 2, "The new working directory did not resolve both citations");
+				for (const link of movedLinks) click(link);
+				expectPosts({ type: "openFile", path: `/new-worktree/${file}`, line: 2 }, { type: "openFile", path: `/new-worktree/${handoff}` });
+				break;
+			}
+			case "citation-remount": {
+				const file = "src/late.ts";
+				const citation = `${file}#L7`;
+				const original = { role: "user", messageId: "retained-citation", content: `Open ${citation}.` };
+				const selector = '[data-row-key="root:retained-citation"] .bubble';
+				event({ type: "message_end", messageId: original.messageId, message: original });
+				await updated();
+				const first = element(selector);
+				const initial = posts[0];
+				check(initial?.type === "resolvePaths", "The initial citation did not request resolution");
+				expectPosts({ type: "resolvePaths", reqId: initial.reqId, candidates: [file] });
+				send({ type: "pathsResolved", reqId: initial.reqId, resolved: {} });
+				expectPosts();
+				const later = Array.from({ length: 60 }, (_, index) => ({ role: "user", messageId: `later-${index}`, content: `Later retained prompt ${index}` }));
+				send({ type: "reset", conversationId: context.sessionId, messages: [original, ...later], state, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [] });
+				await updated();
+				click(element('[aria-label="Jump to latest"]'));
+				await updated();
+				check(!first.isConnected, "The old citation did not leave the virtual transcript window on replay");
+				expectPosts();
+				const jumpStart = element('[aria-label="Jump to start"]');
+				click(jumpStart);
+				await updated();
+				const remounted = element(selector);
+				check(remounted !== first && remounted.textContent?.includes(citation) && !remounted.querySelector('[role="link"]'), "The remounted miss did not remain inert");
+				expectPosts();
+				const follow = element('[aria-label="Follow output"]');
+				if (follow.getAttribute("aria-pressed") === "false") click(follow);
+				await updated();
+				event({ type: "message_end", messageId: "fresh-citation", message: { role: "user", content: `Now open ${citation}.` } });
+				await updated();
+				const retry = posts[0];
+				check(retry?.type === "resolvePaths", "The same citation in a fresh message did not recheck the file");
+				expectPosts({ type: "resolvePaths", reqId: retry.reqId, candidates: [file] });
+				send({ type: "pathsResolved", reqId: retry.reqId, resolved: { [file]: `/project/${file}` } });
+				click(element('[data-row-key="root:fresh-citation"] .bubble [role="link"]'));
+				expectPosts({ type: "openFile", path: `/project/${file}`, line: 7 });
+				click(jumpStart);
+				await updated();
+				check(!element(selector).querySelector('[role="link"]'), "A later successful check promoted the old missed citation on remount");
+				break;
+			}
+			case "edit-path-links": {
+				const drive = String.raw`D:\work\main.ts`;
+				const share = String.raw`\\server\share\main.ts`;
+				const targets = [
+					[drive, drive],
+					[share, share],
+					["./src/main.ts", "/project/src/main.ts"],
+					["/other/main.ts", "/other/main.ts"],
+					["~/src/main.ts", "/home/test/src/main.ts"],
+				];
+				for (const [index, [path, absolute]] of targets.entries()) {
+					const toolCallId = `local-edit-${index}`;
+					event({ type: "tool_execution_start", toolCallId, toolName: "edit", args: { path } });
+					const details = { path, firstChangedLine: 2, diff: ["-2|old text", "+2|new text"].join("\n") };
+					event({ type: "tool_execution_end", toolCallId, toolName: "edit", result: { content: [], details } });
+					await updated();
+					const card = element<HTMLDetailsElement>(`details[data-tool-call-id="${toolCallId}"]`);
+					const header = element(":scope > summary .file-link", card);
+					click(header);
+					header.focus();
+					check(active() === header && press(header, "Enter").defaultPrevented, `The ${path} edit header was not operable with Enter`);
+					expectPosts({ type: "openFile", path: absolute }, { type: "openFile", path: absolute });
+					if (!card.open) {
+						const { promise: opened, resolve } = Promise.withResolvers<void>();
+						card.addEventListener("toggle", () => resolve(), { once: true });
+						click(element(":scope > summary", card));
+						await opened;
+					}
+					click(element(".file-head .file-link", card));
+					expectPosts({ type: "openFile", path: absolute, line: 2 });
+				}
+				break;
+			}
+			case "side-question-links": {
+				function openAnswer(file: string, root: ParentNode = document): void {
+					const request = posts[0];
+					check(request?.type === "resolvePaths", `The settled answer did not resolve ${file}`);
+					expectPosts({ type: "resolvePaths", reqId: request.reqId, candidates: [file] });
+					const path = `/project/${file}`;
+					send({ type: "pathsResolved", reqId: request.reqId, resolved: { [file]: path } });
+					const link = element('.btw-answer [role="link"]', root);
+					check(link.textContent === `${file}:12`, "The settled answer lost its line citation");
+					click(link);
+					link.focus();
+					check(active() === link && press(link, "Enter").defaultPrevented, "The settled answer link was not keyboard operable");
+					expectPosts({ type: "openFile", path, line: 12 }, { type: "openFile", path, line: 12 });
+				}
+				const live = { id: "live-btw", question: "Where?", status: "running", evidence: "src/raw.ts" };
+				event({ type: "btw_record", record: live });
+				event({ type: "btw_delta", recordId: live.id, delta: "See src/main.ts:12." });
+				await updated();
+				check(!document.querySelector('.btw-answer [role="link"]'), "A streaming answer became actionable");
+				expectPosts();
+				event({ type: "btw_record", record: { id: live.id, status: "complete" } });
+				await updated();
+				openAnswer("src/main.ts");
+
+				const firstFollowUp = { id: "first-follow-up", question: "Where is the new file?", status: "complete", answer: "See src/late.ts:12." };
+				event({ type: "btw_record", record: { id: live.id, followUps: [firstFollowUp] } });
+				await updated();
+				const missing = posts[0];
+				check(missing?.type === "resolvePaths", "The first follow-up did not resolve its citation");
+				expectPosts({ type: "resolvePaths", reqId: missing.reqId, candidates: ["src/late.ts"] });
+				send({ type: "pathsResolved", reqId: missing.reqId, resolved: {} });
+				expectPosts();
+				event({ type: "btw_record", record: { id: live.id, followUps: [firstFollowUp, { ...firstFollowUp, id: "new-follow-up", question: "And now?" }] } });
+				await updated();
+				openAnswer("src/late.ts", element('.btw-turn[data-turn="2"]'));
+				check(!element('.btw-turn[data-turn="1"] .btw-answer').querySelector('[role="link"]'), "The fresh follow-up promoted the previous answer's miss");
+
+				send({ type: "reset", conversationId: "restored-side-questions", messages: [], state, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], runtimeEvents: [
+					{ type: "btw_record", record: { id: "replayed-btw", question: "Where in the replay?", status: "complete", answer: "See src/restored.ts:12.", evidence: "src/raw.ts" } },
+					{ type: "btw_record", record: { id: "running-btw", question: "Not finished?", status: "running", answer: "Maybe src/unfinished.ts:12." } },
+				] });
+				await updated();
+				openAnswer("src/restored.ts");
+				check(!document.querySelector('.btw-turn[data-status="running"] [role="link"], .side-q > details [role="link"]'), "Snapshot promoted a streaming answer or raw evidence to links");
+				break;
+			}
+			case "read-artifact-links": {
+				function read(id: string, url: string, shapedUrl: string): void {
+					event({ type: "tool_execution_start", toolCallId: id, toolName: "read", args: { path: "docs/readme.md" } });
+					event({ type: "tool_execution_end", toolCallId: id, toolName: "read", result: { content: [{ type: "text", text: "Retained output" }], details: { spotlight: { original: { url, shapedUrl } } } } });
+				}
+				read("spotlight-captures", "local://91.log", "local://92.log");
+				read("inert-references", "local://../bad.log", "https://example.invalid/preview");
+				await updated();
+				expectPosts();
+				const card = element<HTMLDetailsElement>('details[data-tool-call-id="spotlight-captures"]');
+				if (!card.open) click(element(":scope > summary", card));
+				const links = [...card.querySelectorAll<HTMLElement>('.read-artifact [role="link"]')];
+				check(links.length === 2, "The Read card did not expose both Spotlight captures");
+				for (const [index, url] of ["local://91.log", "local://92.log"].entries()) {
+					const link = links[index];
+					link.focus();
+					check(visible(link) && active() === link && press(link, "Enter").defaultPrevented, "The artifact was not keyboard operable");
+					expectPosts({ type: "openLink", url });
+					click(element('[title="Copy artifact reference"]', link.parentElement!));
+					expectPosts({ type: "copy", text: url });
+				}
+				const inert = element('details[data-tool-call-id="inert-references"]');
+				check(inert.querySelectorAll('.read-artifact code').length === 2 && !inert.querySelector('.read-artifact [role="link"]'), "Unsupported capture references were not retained as inert text");
+				break;
+			}
 			case "attachment-and-voice": {
 				const attach = element<VscodeButton>('vscode-button[aria-label="Add context"]');
 				const mic = element<VscodeButton>('[aria-label="Start voice mode"]');
@@ -1303,6 +1533,11 @@ test("chat webview menus and actions in Chromium", async t => {
 		["starter-replacement", "starter cancellation keeps restored and newly typed drafts, and explicit Replace never sends"],
 		["prompt-actions", "prompt row actions target only the selected user message"],
 		["transcript-links", "resolved transcript paths open the exact editor position and missing paths remain text"],
+		["citation-remount", "replaying and remounting an old citation do not retry its miss or promote it after a later hit"],
+		["citation-refresh", "whole citations resolve without shadowing and misses only recheck on a fresh citation"],
+		["edit-path-links", "edit headers and final file rows agree on Windows, relative, POSIX and home paths"],
+		["side-question-links", "settled side answers resolve citations live and in a restored transcript without scanning raw evidence"],
+		["read-artifact-links", "validated Read captures open only on activation and remain copyable"],
 		["attachment-and-voice", "attachment selection, image previews and voice controls follow confirmed availability"],
 	];
 	for (const [scenario, name] of scenarios) {

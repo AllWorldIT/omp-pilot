@@ -531,7 +531,9 @@ function browserAssertions(): void {
 			equal(status.getAttribute("aria-label"), "Truncated", "Warning icon describes truncation instead of claiming complete output");
 			equal(status.title, "Truncated", "Truncated output has a matching tooltip");
 			check(status.getClientRects().length > 0, "Truncation warning icon is visible in the read header");
-			check(!current.querySelector(":scope > summary .tool-outcome:not([hidden])"), "Truncation does not add a redundant outcome label");
+			const outcome = element<HTMLElement>(":scope > summary .tool-outcome", current);
+			check(!outcome.hidden && outcome.getClientRects().length > 0, "Truncation status is visible plain text without hover");
+			equal(outcome.textContent, "Truncated", "Visible outcome identifies incomplete read output");
 			expand(current);
 			equal([...current.querySelectorAll(".read-gutter")].map(row => row.textContent).join(","), "18,19,,43,44", "Gap has no invented source number and the last blank row has its actual number");
 			equal([...current.querySelectorAll(".read-code-row code")].map(row => row.textContent).join("\n"), read.lines.join("\n"), "Disjoint snapshot keeps literal returned lines, the gap marker and final blank row");

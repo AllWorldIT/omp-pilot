@@ -269,12 +269,12 @@ async function newWorktreeSession(api: OmpApi, arg: unknown): Promise<void> {
 		void vscode.window.showErrorMessage(plain(`Could not create the worktree: ${errorText(err)}`));
 		return;
 	}
-	const panel = await api.launchAndOpen({ cwd: created.cwd, title: taskTitle(task), reviewRestore });
-	if (!panel) return;
-	writeWorktreeInfo(panel.sessionId, created);
+	const launched = await api.launchAndOpen({ cwd: created.cwd, title: taskTitle(task), reviewRestore });
+	if (!launched) return;
+	writeWorktreeInfo(launched.id, created);
 	api.refreshTree();
-	if (start.start && !(await startPrompt(api, panel.sessionId, task))) void vscode.window.showWarningMessage("The session did not accept the task; send it from the chat.");
-	panel.focusComposer();
+	void launched.panel.then(chat => chat?.focusComposer());
+	if (start.start && !(await startPrompt(api, launched.id, task))) void vscode.window.showWarningMessage("The session did not accept the task; send it from the chat.");
 }
 
 async function bestOfN(api: OmpApi, arg: unknown): Promise<void> {
@@ -322,14 +322,14 @@ async function bestOfN(api: OmpApi, arg: unknown): Promise<void> {
 	const title = taskTitle(task, 50);
 	const started = await Promise.all(
 		created.map(async ({ wt, model, index }) => {
-			const panel = await api.launchAndOpen({
+			const launched = await api.launchAndOpen({
 				cwd: wt.cwd,
 				title: `${title} #${index}${model ? ` · ${model.split("/").pop()}` : ""}`,
 				ompArgs: model ? [...defaults, "--model", model] : undefined,
 			});
-			if (!panel) return false;
-			writeWorktreeInfo(panel.sessionId, { ...wt, batch });
-			return startPrompt(api, panel.sessionId, task);
+			if (!launched) return false;
+			writeWorktreeInfo(launched.id, { ...wt, batch });
+			return startPrompt(api, launched.id, task);
 		}),
 	);
 	api.refreshTree();

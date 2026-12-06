@@ -30,7 +30,7 @@ import { boundedString, integer, messageId, messageRecord, parseFromWebview, WEB
 import { prepareDirtyContext } from "./dirty-context";
 import { Checkpoints } from "./checkpoints";
 import { type CommandContext, LOCAL_COMMANDS, handleComposerInput, runSessionAction } from "./commands";
-import { readLauncherSettings, setSessionPermissionMode } from "../shared/launch";
+import { readLauncherSettings, readRawMeta, setSessionPermissionMode } from "../shared/launch";
 import { parseTaskInput } from "./tasks";
 import { chatSymbolInfo, openChatSymbol } from "./bridge";
 import { type SnapshotProvider, openFile, openTextDiff, openToolDiff } from "./diff";
@@ -173,6 +173,7 @@ const WEBVIEW_EVENT_BATCH = 512;
 type DiffRequest = Extract<FromWebview, { type: "requestDiff" }>;
 type TranscriptPageRequest = Extract<FromWebview, { type: "requestTranscriptPage" }>;
 type EditText = { path: string; oldText: string; newText: string };
+type ComposerAction = Extract<ToWebview, { type: "insertText" | "focusComposer" }>;
 
 function mergeCommands(server: SlashCommand[], snippets: PromptSnippet[]): SlashCommand[] {
 	const available = server.filter(c => c.name.toLowerCase() !== "export");
@@ -186,6 +187,8 @@ export class ChatPanel implements vscode.Disposable {
 	private readonly dialogSurface: DialogSurface;
 	private readonly subs: vscode.Disposable[] = [];
 	private webviewReady = false;
+	private composerBound = false;
+	private deferredComposerActions: ComposerAction[] | undefined;
 	private followOutputId: string | undefined;
 	private get snapshot(): Extract<HostToClient, { t: "snapshot" }> | undefined { return this.connection.mirror.current; }
 	private state: SlimState | null = null;
@@ -208,6 +211,7 @@ export class ChatPanel implements vscode.Disposable {
 	private diffRevision = 0;
 	private authoritativeTranscript = false;
 	private stoppedRestore: object | undefined;
+	private stoppedMeta: SessionMeta | undefined;
 	private stoppedTranscript: TranscriptPageIndex | undefined;
 	private transcriptGeneration = 0;
 	private scaleGeneration = 0;
@@ -254,6 +258,8 @@ export class ChatPanel implements vscode.Disposable {
 	};
 	private readonly disposeEmitter = new vscode.EventEmitter<void>();
 	readonly onDidDispose = this.disposeEmitter.event;
+	private readonly focusEmitter = new vscode.EventEmitter<void>();
+	readonly onDidFocus = this.focusEmitter.event;
 	private readonly checkpoints: Checkpoints;
 
 	constructor(
@@ -339,13 +345,7 @@ export class ChatPanel implements vscode.Disposable {
 		this.lastStatus = this.meta?.status;
 		const unregister = this.connection.dialogs.register(this.dialogSurface);
 		this.lastClient = this.client;
-		this.subs.push({ dispose: unregister }, connection.onMessage(message => this.onHostMessage(message)), connection.onConnection(connected => {
-			this.cancelFilePicker();
-			this.composerGeneration++;
-			this.postComposerContext();
-			this.post({ type: "connection", connected });
-			if (connected && this.webviewReady) this.refreshSettingDefaults();
-		}));
+		this.subs.push({ dispose: unregister }, connection.onMessage(message => this.onHostMessage(message)), connection.onConnection(connected => this.onConnectionChanged(connected)));
 	}
 
 	private starredModels(): string[] {
@@ -446,7 +446,7 @@ export class ChatPanel implements vscode.Disposable {
 	}
 
 	reveal(): void {
-		this.surface.reveal();
+		if (!this.disposed) this.surface.reveal();
 	}
 
 	followOutput(): void {
@@ -530,6 +530,11 @@ export class ChatPanel implements vscode.Disposable {
 			if (m.type !== "event" && events) break;
 			this.outbox[this.outboxIndex++] = undefined;
 			if (m.type === "followOutput" && m.id !== this.followOutputId) continue;
+			if ((m.type === "insertText" || m.type === "focusComposer") && !this.composerBound) {
+				m.requireFocus = true;
+				(this.deferredComposerActions ??= []).push(m);
+				continue;
+			}
 			if (m.type !== "event") {
 				let summary: string | undefined;
 				switch (m.type) {
@@ -543,6 +548,13 @@ export class ChatPanel implements vscode.Disposable {
 						break;
 				}
 				post(m, summary);
+				if (m.type === "bootstrap" || m.type === "init") {
+					// These messages bind the session and restore its draft before any explicit action.
+					this.composerBound = true;
+					const actions = this.deferredComposerActions;
+					this.deferredComposerActions = undefined;
+					if (actions) for (const action of actions) post(action);
+				}
 				continue;
 			}
 			const ev = slimFrame(m.ev);
@@ -577,6 +589,44 @@ export class ChatPanel implements vscode.Disposable {
 		this.post({ type: "bootstrap", meta, connected: meta.status !== "stopped" && !!this.client?.connected, home: os.homedir(), commands: mergeCommands(this.serverCommands, this.snippets) });
 	}
 
+	private publishStopped(meta: SessionMeta): void {
+		const previous = this.stoppedMeta;
+		this.stoppedMeta = meta;
+		if (previous?.pid === meta.pid && previous.socket === meta.socket) return;
+		this.pendingTranscriptHead = undefined;
+		this.authoritativeTranscript = false;
+		if (this.deferredComposerActions) this.deferredComposerActions = this.deferredComposerActions.filter(action => action.type !== "insertText");
+		let write = this.outboxIndex;
+		for (let read = write; read < this.outbox.length; read++) {
+			const message = this.outbox[read];
+			if (message?.type !== "insertText") this.outbox[write++] = message;
+		}
+		this.outbox.length = write;
+		this.post({ type: "meta", meta });
+	}
+
+	private onConnectionChanged(connected: boolean): void {
+		if (this.disposed) return;
+		this.cancelFilePicker();
+		this.composerGeneration++;
+		this.postComposerContext();
+		if (!connected) {
+			const meta = this.meta;
+			if (meta?.status === "stopped") {
+				// The transport detaches in the Sessions listener registered before this panel's.
+				this.onSessionsChanged();
+				return;
+			}
+			if (!this.stoppedMeta && meta && this.client) {
+				// The host persists its terminal status before closing. Do not infer a stop from socket failure.
+				const recorded = readRawMeta(this.sessionId);
+				if (recorded?.status === "stopped" && recorded.pid === meta.pid && recorded.socket === this.client.socketPath) this.publishStopped(recorded);
+			}
+		}
+		this.post({ type: "connection", connected });
+		if (connected && this.webviewReady) this.refreshSettingDefaults();
+	}
+
 	private onSessionsChanged(): void {
 		if (this.disposed) return;
 		const meta = this.meta;
@@ -588,12 +638,11 @@ export class ChatPanel implements vscode.Disposable {
 		const transportChanged = this.lastClient !== client;
 		this.lastClient = client;
 		if (meta.status === "stopped" && previous !== "stopped") {
+			this.publishStopped(meta);
 			this.post({ type: "connection", connected: false });
-			this.post({ type: "meta", meta });
-			this.pendingTranscriptHead = undefined;
-			this.authoritativeTranscript = false;
 			this.restoreStopped(meta);
 		} else if (meta.status !== "stopped" && (previous === "stopped" || transportChanged)) {
+			this.stoppedMeta = undefined;
 			this.cancelFilePicker();
 			this.composerGeneration++;
 			this.stoppedRestore = undefined;
@@ -605,7 +654,7 @@ export class ChatPanel implements vscode.Disposable {
 			this.bootstrap(meta);
 		} else if (previous === undefined) {
 			this.bootstrap(meta);
-		} else if (meta.status === "starting" && !this.snapshot) {
+		} else if (meta.status === "starting" && !this.stoppedMeta && !this.snapshot) {
 			this.post({ type: "meta", meta });
 		}
 	}
@@ -830,7 +879,13 @@ export class ChatPanel implements vscode.Disposable {
 	// ---------- host -> webview ----------
 	private onHostMessage(m: HostToClient): void {
 		if (this.disposed) return;
+		if ((m.t === "meta" || m.t === "snapshot") && m.meta.status === "stopped") {
+			this.publishStopped(m.meta);
+			if (m.t === "meta") return;
+		}
 		if (m.t === "snapshot") {
+			// A successor can reuse the socket before the debounced Sessions index observes the stop.
+			if (this.stoppedMeta && m.meta.status !== "stopped" && (m.meta.pid !== this.stoppedMeta.pid || m.meta.socket !== this.stoppedMeta.socket)) this.stoppedMeta = undefined;
 			this.stoppedRestore = undefined;
 			this.stoppedTranscript = undefined;
 			this.pendingTranscriptHead = undefined;
@@ -1055,18 +1110,25 @@ export class ChatPanel implements vscode.Disposable {
 		if (this.settingDefaultsCwd !== meta.cwd) this.refreshSettingDefaults();
 	}
 
-	/** Send a prompt as if typed in the composer (used by editor integrations). */
+	/** Submit an editor action once, independently of webview readiness. */
 	async sendPrompt(text: string): Promise<void> {
 		this.reveal();
-		await this.onWebviewMessage({ type: "prompt", text });
+		await this.submitPrompt({ type: "prompt", text }, message => { void vscode.window.showErrorMessage(message); });
+	}
+
+	private postComposerAction(action: ComposerAction): void {
+		if (this.disposed || (action.type === "insertText" && (this.stoppedMeta || this.meta?.status === "stopped"))) return;
+		if (!this.composerBound) action.requireFocus = true;
+		if (this.webviewReady) this.post(action);
+		else (this.deferredComposerActions ??= []).push(action);
 	}
 
 	insertText(text: string): void {
-		this.post({ type: "insertText", text });
+		this.postComposerAction({ type: "insertText", text });
 	}
 
 	focusComposer(): void {
-		this.post({ type: "focusComposer" });
+		this.postComposerAction({ type: "focusComposer" });
 	}
 
 	private resolveCandidate(candidate: string): string | undefined {
@@ -1131,7 +1193,7 @@ export class ChatPanel implements vscode.Disposable {
 		return { state, meta };
 	}
 
-	private async submitPrompt(m: Extract<FromWebview, { type: "prompt" }>): Promise<void> {
+	private async submitPrompt(m: Extract<FromWebview, { type: "prompt" }>, reportFailure?: (message: string) => void): Promise<void> {
 		try {
 			this.assertComposerContext(m.context);
 			const context = m.context ?? { sessionId: this.sessionId, generation: this.composerGeneration };
@@ -1174,7 +1236,8 @@ export class ChatPanel implements vscode.Disposable {
 				else if (!attached && await handleComposerInput(text, commandContext, name => this.runCommand(name, commandContext))) {
 					if (commandError) throw new Error(commandError);
 				} else {
-					if (!client?.connected) throw new Error("Session is not running. Resume it first.");
+					if (this.stoppedMeta || this.meta?.status === "stopped") throw new Error("Session is stopped. Resume it first.");
+					if (!client?.connected) throw new Error("Session is not connected. Wait for the chat to connect before trying again.");
 					const cwd = this.meta?.cwd;
 					const dirtyContext = cwd ? await prepareDirtyContext(cwd) : "";
 					const expansion = await expandContextMentions(text, cwd);
@@ -1199,6 +1262,7 @@ export class ChatPanel implements vscode.Disposable {
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			if (m.requestId !== undefined) this.post({ type: "promptResult", requestId: m.requestId, accepted: false, message });
+			else if (reportFailure) reportFailure(message);
 			else this.post({ type: "error", message });
 		}
 	}
@@ -1313,6 +1377,7 @@ export class ChatPanel implements vscode.Disposable {
 				return;
 			case "ready": {
 				this.webviewReady = true;
+				this.composerBound = false;
 				// A reloaded webview cannot acknowledge deliveries to the previous instance.
 				this.pendingEventBatch = undefined;
 				this.scheduleFlush(0);
@@ -1326,17 +1391,21 @@ export class ChatPanel implements vscode.Disposable {
 				if (this.lifecycle.debugEnabled) void this.postDiagnostic({ type: "eventDiagnostics", enabled: true });
 				this.lifecycle.write("webview-ready");
 				this.connection.dialogs.refresh();
-				const meta = this.meta;
+				const current = this.meta;
+				const meta = this.stoppedMeta ?? current;
 				if (!meta) return;
 				this.bootstrap(meta);
 				const snap = this.snapshot;
-				if (meta.status === "stopped") this.restoreStopped(meta);
-				else if (snap) {
+				if (current?.status === "stopped") this.restoreStopped(current);
+				else if (meta.status !== "stopped" && snap) {
 					this.authoritativeTranscript = snap.meta.status !== "starting";
 					this.sendSnapshot(snap, true);
 				}
 				return;
 			}
+			case "chatFocused":
+				this.focusEmitter.fire();
+				return;
 			case "requestTranscriptPage":
 				this.relayTranscriptPage(m);
 				return;
@@ -1557,7 +1626,7 @@ export class ChatPanel implements vscode.Disposable {
 				await vscode.commands.executeCommand("ompPilot.stopSession", this.sessionId);
 				return;
 			case "resumeSession":
-				await vscode.commands.executeCommand("ompPilot.resumeSession", this.sessionId);
+				await vscode.commands.executeCommand("ompPilot.resumeSession", this.sessionId, true);
 				return;
 			case "rename":
 				await vscode.commands.executeCommand("ompPilot.renameSession", this.sessionId);
@@ -1618,6 +1687,7 @@ export class ChatPanel implements vscode.Disposable {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.webviewReady = false;
+		this.deferredComposerActions = undefined;
 		this.cancelFilePicker();
 		this.stoppedRestore = undefined;
 		this.pendingTranscriptHead = undefined;
@@ -1637,6 +1707,7 @@ export class ChatPanel implements vscode.Disposable {
 			// Remove controller registries before any physical surface release can throw.
 			this.disposeEmitter.fire();
 			this.disposeEmitter.dispose();
+			this.focusEmitter.dispose();
 			if (releaseSurface) this.surface.release();
 		}
 	}

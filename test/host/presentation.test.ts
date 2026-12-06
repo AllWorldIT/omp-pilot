@@ -90,12 +90,14 @@ test("failed busy transition refreshes history without losing existing presentat
 	await client.prompt("presentation keep-busy");
 	const from = client.mark();
 	client.send({ t: "rpc", cmd: { id: "busy-work", type: "prompt", message: "slow 5000" } });
-	await client.event("tool_execution_start", () => true, from);
+	const started = await client.event("tool_execution_start", () => true, from);
+	// The failed transition fences approvals. Exercise a tool already past that boundary.
+	await client.event("tool_execution_update", ev => ev.toolCallId === started.toolCallId, from);
 	assert.equal((await client.rpc({ id: "fail-busy", type: "new_session" })).success, false);
 	const reset = await client.waitFor("reset", () => true, from);
 	assert.equal(reset.presentation.composerText, "Draft keep-busy");
 	assert.equal(reset.subagents.length, 2);
-	assert.equal(reset.runningTools.length, 1);
+	assert.deepEqual(reset.runningTools.map(tool => tool.toolCallId), [started.toolCallId]);
 	assert.ok(h.fakeCommands("get_messages").length > 0);
 	await client.rpc({ id: "stop-work", type: "abort" });
 });

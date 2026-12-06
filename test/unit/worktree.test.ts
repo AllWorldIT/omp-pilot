@@ -7,8 +7,12 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import net, { createServer, type Socket } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createInterface } from "node:readline";
+import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type * as Esbuild from "esbuild";
 import { after, before, test } from "node:test";
@@ -38,10 +42,10 @@ import {
 	checkoutIdentity,
 	checkoutIdentityProblem,
 } from "../../src/ext/worktree-git";
-import type { SessionMeta } from "../../src/shared/protocol";
+import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type SessionMeta, sessionDir } from "../../src/shared/protocol";
 import { processIsGone, sessionProcessGone, sessionUsesWorktree, stopWorktreeSessions } from "../../src/ext/worktree-safety";
 import { processStamp } from "../../src/shared/process-lock";
-import { claimTerminalHandoff, launchHost, releaseTerminalHandoff } from "../../src/shared/launch";
+import { claimTerminalHandoff, type LaunchOptions, launchHost, releaseTerminalHandoff } from "../../src/shared/launch";
 import { reserveWorktreeCleanup, withWorktreeLaunch } from "../../src/shared/worktree-lock";
 
 let tmp = "";
@@ -608,6 +612,7 @@ interface WorktreeCommandUi {
 	commands: Map<string, (arg?: unknown) => Promise<void>>;
 	errors: string[];
 	warning: (message: string, ...args: unknown[]) => Promise<string | undefined>;
+	task?: string;
 }
 
 let controllerLoaded: Promise<{ registerWorktrees(api: object): void; projectRoot(cwd: string): ProjectInfo }> | undefined;
@@ -625,8 +630,13 @@ async function commandController(ui: WorktreeCommandUi): Promise<{ registerWorkt
 			builder.onLoad({ filter: /.*/, namespace: "worktree-ui" }, () => ({ loader: "js", contents: [
 				'const ui = () => Reflect.get(globalThis, Symbol.for("omp-worktree-command-ui"));',
 				'export const commands = { registerCommand(name, fn) { ui().commands.set(name, fn); return { dispose() {} }; } };',
-				'export const workspace = { registerTextDocumentContentProvider() { return { dispose() {} }; } };',
-				'export const window = { showWarningMessage(...args) { return ui().warning(...args); }, showErrorMessage(message) { ui().errors.push(message); } };',
+				'export const workspace = { getConfiguration() { return { get: key => key === "path" ? process.execPath : undefined }; }, registerTextDocumentContentProvider() { return { dispose() {} }; } };',
+				'export const window = {',
+				'  showWarningMessage(...args) { return ui().warning(...args); }, showErrorMessage(message) { ui().errors.push(message); },',
+				'  showInputBox() { return ui().task; }, showQuickPick(items) { return items.find(item => item.start || item.restore === false); },',
+				'  withProgress(_options, task) { return task(); },',
+				'  createQuickPick() { let accept; return { get selectedItems() { return this.items.slice(0, 1); }, onDidAccept(fn) { accept = fn; }, onDidHide() {}, onDidChangeValue() {}, show() { accept(); }, dispose() {} }; }',
+				'};',
 				'export class EventEmitter { constructor() { throw new Error("Unexpected VS Code boundary: EventEmitter"); } }',
 				'export const Uri = { from() { throw new Error("Unexpected VS Code boundary: Uri.from"); } };',
 				'export const ProgressLocation = { Notification: 15 };',
@@ -646,6 +656,72 @@ test("projectRoot: a previously plain folder discovers a newly initialized enclo
 	assert.deepEqual(projectRoot(cwd), { root: cwd, isRepo: false });
 	sh(root, "init", "-q", "-b", "main");
 	assert.deepEqual(projectRoot(cwd), { root, isRepo: true });
+});
+
+test("starting a worktree task does not wait for or depend on the sidebar selection", { timeout: 5_000 }, async t => {
+	const main = repo();
+	const id = "worktree-without-sidebar";
+	const task = "Inspect the new checkout";
+	const address = process.platform === "win32" ? `\\\\.\\pipe\\omp-worktree-${process.pid}` : path.join(tmp, "worktree-prompt.sock");
+	const panel = Promise.withResolvers<undefined>();
+	const submitted = Promise.withResolvers<void>();
+	const prompts: unknown[] = [];
+	const sockets = new Set<Socket>();
+	const exchanges: Promise<unknown>[] = [];
+	const connect = net.createConnection;
+	const tracked = t.mock.method(net, "createConnection", (...args: Parameters<typeof connect>) => {
+		const socket = connect(...args);
+		if (args[0] === address) exchanges.push(once(socket, "close"));
+		return socket;
+	});
+	syncBuiltinESMExports();
+	t.after(() => { tracked.mock.restore(); syncBuiltinESMExports(); });
+	let meta: SessionMeta | undefined;
+	const host = createServer(socket => {
+		sockets.add(socket);
+		socket.on("close", () => sockets.delete(socket));
+		createInterface({ input: socket }).on("line", line => {
+			const frame = JSON.parse(line) as ClientToHost;
+			if (frame.t === "hello") {
+				assert.ok(meta);
+				const snapshot: HostToClient = { t: "snapshot", protocolVersion: HOST_PROTOCOL_VERSION, meta, messages: [], inflight: null, runningTools: [], pendingUi: [], state: null, commands: [], changes: [], presentation: { statuses: {}, widgets: {} }, subagents: [] };
+				socket.write(`${JSON.stringify(snapshot)}\n`);
+			} else if (frame.t === "rpc") {
+				prompts.push(frame.cmd);
+				submitted.resolve();
+			}
+		});
+	});
+	host.listen(address);
+	await once(host, "listening");
+	t.after(async () => {
+		for (const socket of sockets) socket.destroy();
+		const closed = once(host, "close");
+		host.close();
+		await closed;
+	});
+	const ui: WorktreeCommandUi = { commands: new Map(), errors: [], task, warning: message => { assert.fail(message); } };
+	const controller = await commandController(ui);
+	controller.registerWorktrees({
+		context: { subscriptions: [] }, pickFolder: () => main, refreshTree() {}, sessions: { get: (sessionId: string) => sessionId === id ? meta : undefined },
+		async launchAndOpen(opts: LaunchOptions) {
+			meta = { ...sessionMeta(id, opts.cwd, process.pid), socket: address, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } };
+			fs.mkdirSync(sessionDir(id), { recursive: true });
+			fs.writeFileSync(path.join(sessionDir(id), "meta.json"), JSON.stringify(meta));
+			return { id, panel: panel.promise };
+		},
+	});
+	const open = ui.commands.get("ompPilot.newWorktreeSession");
+	assert.ok(open);
+	await Promise.all([open(main), submitted.promise]);
+	panel.resolve(undefined); // A later sidebar selection replaced the pending worktree chat.
+	// Let binding continuations initiate any replay, then drain those exchanges before counting.
+	await setImmediate();
+	await Promise.all(exchanges);
+	const worktree = readWorktreeInfo(id);
+	assert.ok(worktree);
+	assert.equal(worktree.worktree, meta?.cwd);
+	assert.deepEqual(prompts, [{ type: "prompt", message: task }]);
 });
 
 test("Remove Worktree command refuses terminal-owned nested sessions and keeps the branch", async () => {

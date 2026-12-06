@@ -15,7 +15,7 @@ import { readScheduler, writeScheduler } from "../../../src/shared/scheduler";
 import { SYSTEMD_UNIT, ServerClient, serviceUnitPaths, stopServer } from "../../../src/shared/server-client";
 import { readLaunchArgs } from "../../../src/shared/session-config";
 import { DevTools } from "./history-probe";
-import { HostClient, env, hostPids, pidAlive, readMeta, readQueue, sessionIds, waitFor } from "./util";
+import { HostClient, env, hostPids, joinEditorGroups, pidAlive, readMeta, readQueue, sessionIds, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
@@ -941,6 +941,16 @@ describe("OMP Pilot — Native menus", () => {
 			await workbench.quickInput(`New group inside “${renamed}”`, { text: childName });
 			const child = await waitFor("new subgroup belongs to the selected parent", () => readOrgFile().groups.find(entry => entry.name === childName && entry.parentId === group.id));
 
+			// With a selected group, the command goes straight to its confirmation.
+			await workbench.useNativeControl(sessionLabels, renamed);
+			await workbench.waitForNativeControl(`${treeRows("Sessions")}[aria-selected="true"] .monaco-icon-name-container`, renamed);
+			await activate("Delete Group…");
+			await workbench.confirm("Cancel", renamed);
+			assert.ok(readOrgFile().groups.some(entry => entry.id === group.id));
+
+			// Exercise the separate chooser path without a visible Sessions selection.
+			await vscode.commands.executeCommand("workbench.view.explorer");
+			await workbench.waitForNativeControl(sessionLabels, renamed, false);
 			await select("Delete Group…", "Delete which group?", renamed);
 			await workbench.confirm("Delete Group", renamed);
 			await waitFor("parent removed, subgroup promoted, and session detached", () => {
@@ -1130,29 +1140,72 @@ describe("OMP Pilot — Native menus", () => {
 		}, ["Resume Selected Sessions", "Stop Selected Sessions", "Remove Selected Stopped Sessions…"]));
 	}
 
-	it("resumes and stops the same transcript from the chat Session actions menu", async () => {
-		const { id, transcript } = await addTranscript("Retained chat Session actions transcript.");
+	for (const surface of ["sidebar", "editor"] as const) it(`resumes the same transcript and draft in the ${surface} despite the opposite default`, async () => {
+		const token = `Retained ${surface} Session actions transcript.`;
+		const { id, transcript } = await addTranscript(token);
 		const originalTranscript = fs.readFileSync(transcript, "utf8");
-		await vscode.commands.executeCommand("ompPilot.openInEditor", id);
-		try {
-			await workbench.waitForDraft("");
-			await workbench.chooseChatSessionAction("Resume session");
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const settingTarget = vscode.ConfigurationTarget.Workspace;
+		const originalLocation = config.inspect<string>("chatLocation")?.workspaceValue;
+		await vscode.commands.executeCommand("workbench.view.explorer");
+		await joinEditorGroups();
+		const exercise = async () => {
+			await workbench.waitForRestoredAssistant(token);
+			await workbench.waitForWebview("the saved transcript is read-only and offers Resume", `
+				return doc.querySelector('vscode-textarea.input')?.disabled === true
+					&& !!doc.querySelector('.banner vscode-button')?.checkVisibility();
+			`, true);
+			await workbench.activateChatControl(".banner vscode-button", "Resume");
 			const before = await waitFor("resumed chat host with the saved transcript", () => {
 				const meta = readMeta(id);
 				return meta?.status === "idle" && meta.permissionState?.status === "ready" && meta.ompSessionFile === transcript ? meta : undefined;
 			});
+			await workbench.waitForWebview("resumed chat still owns focus and has an enabled composer", `
+				return doc.hasFocus() && doc.querySelector('vscode-textarea.input')?.disabled === false;
+			`, true);
+			assert.equal(subjectTabs().length, surface === "editor" ? 1 : 0);
+			if (surface === "editor") await workbench.waitForNativeControl(".part.sidebar .pane-header h3.title", "Chat", false);
+			const draft = `Unsent ${surface} draft across Resume`;
+			await workbench.waitForWebview("focus the existing composer to write an unsent draft", `
+				const field = doc.querySelector('vscode-textarea.input')?.shadowRoot?.querySelector('textarea');
+				if (!field || field.disabled) return false;
+				field.focus();
+				return doc.hasFocus() && field.matches(':focus');
+			`, true);
+			await workbench.insertText(draft);
+			await workbench.waitForDraft(draft);
 			await workbench.chooseChatSessionAction("Stop session");
-			await waitFor("chat session host stopped", () => readMeta(id)?.status === "stopped");
+			await waitFor("chat session host stopped", () => readMeta(id)?.status === "stopped" && !pidAlive(before.pid));
 			assert.equal(readMeta(id)?.ompSessionFile, before.ompSessionFile);
+			await workbench.waitForDraft(draft);
+			await workbench.activateChatControl(".session-menu:not([open]) > summary", "Session actions");
 			await workbench.chooseChatSessionAction("Resume session");
 			const after = await waitFor("same chat session resumed again", () => {
 				const meta = readMeta(id);
 				return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
 			});
+			await workbench.waitForWebview("original focused surface kept its enabled, unsent draft", `
+				const input = doc.querySelector('vscode-textarea.input');
+				return doc.hasFocus() && input?.disabled === false && input.value === ${JSON.stringify(draft)};
+			`, true);
+			assert.equal(subjectTabs().length, surface === "editor" ? 1 : 0);
+			if (surface === "editor") await workbench.waitForNativeControl(".part.sidebar .pane-header h3.title", "Chat", false);
 			assert.equal(after.ompSessionFile, before.ompSessionFile);
 			assert.equal(after.ompSessionId, before.ompSessionId);
-			assert.equal(fs.readFileSync(transcript, "utf8"), originalTranscript, "resuming and stopping without a prompt must retain the transcript");
+			assert.equal(fs.readFileSync(transcript, "utf8"), originalTranscript, "Resume must not send the draft or rewrite the transcript");
+			if (surface === "sidebar") await workbench.chooseChatSessionAction("Close session");
+		};
+		try {
+			await config.update("chatLocation", surface === "sidebar" ? "editor" : "sidebar", settingTarget);
+			await vscode.commands.executeCommand(surface === "sidebar" ? "ompPilot.openInSidebar" : "ompPilot.openInEditor", id);
+			if (surface === "sidebar") await workbench.withRoomForSidebarChat(exercise);
+			else {
+				await waitFor("the stopped editor chat is the active editor tab", () => subjectTabs().some(tab => tab.isActive));
+				await workbench.waitForNativeControl(".part.sidebar .pane-header h3.title", "Chat", false);
+				await exercise();
+			}
 		} finally {
+			await config.update("chatLocation", originalLocation, settingTarget);
 			if (readMeta(id)?.status !== "stopped") {
 				await vscode.commands.executeCommand("ompPilot.stopSession", id);
 				await waitFor("chat lifecycle fixture stopped", () => readMeta(id)?.status === "stopped");
@@ -2009,10 +2062,35 @@ describe("OMP Pilot — Native menus", () => {
 		});
 	}
 
-	async function checkSelectionDraft(activate: (label: string) => Promise<void>): Promise<void> {
-		const id = await addSession(subject);
-		await vscode.commands.executeCommand("ompPilot.openInEditor", id);
+	async function addLiveDraftSession(): Promise<{ id: string; transcript: string }> {
+		// Keep the detached survival-test host running, but do not let an unrelated
+		// editor chat compete with the fixture when the stopped reader is last used.
+		const otherChats = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
+			tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat"));
+		if (otherChats.length) assert.ok(await vscode.window.tabGroups.close(otherChats));
+		await joinEditorGroups();
+		await vscode.commands.executeCommand("workbench.view.explorer");
+		const token = "A live draft target must not submit or rewrite this transcript.";
+		const live = await addTranscript(token);
+		await vscode.commands.executeCommand("ompPilot.resumeSession", live.id);
+		await waitFor("live draft target idle with acknowledged permissions", () => {
+			const meta = readMeta(live.id);
+			return meta?.status === "idle" && meta.permissionState?.status === "ready" && pidAlive(meta.ompPid);
+		});
+		await vscode.commands.executeCommand("ompPilot.openInEditor", live.id);
+		await waitFor("the live draft target is the active editor tab", () => subjectTabs().some(tab => tab.isActive));
+		await workbench.waitForRestoredAssistant(token);
+		await workbench.waitForRootActivity("ready");
+		// Establish last use on the stable composer, not a header menu that a snapshot can replace.
+		await workbench.activateChatControl("vscode-textarea.input", "Message omp");
+		await workbench.waitForComposerFocus();
 		await workbench.waitForDraft("");
+		return live;
+	}
+
+	async function checkSelectionDraft(activate: (label: string) => Promise<void>): Promise<void> {
+		const { transcript } = await addLiveDraftSession();
+		const originalTranscript = fs.readFileSync(transcript, "utf8");
 		const name = "selection.txt";
 		const lines = ["first selected line", "last selected line", "not selected"];
 		const file = path.join(fixture, name);
@@ -2028,12 +2106,33 @@ describe("OMP Pilot — Native menus", () => {
 		await workbench.waitForDraft(draft);
 		await workbench.placeDraftCaretAtEnd(draft);
 
-		await vscode.window.showTextDocument(editor.document, { selection: new vscode.Range(2, 0, 2, lines[2].length) });
-		assert.equal(vscode.window.activeTextEditor?.document.uri.fsPath, file, "selection command must target the intended editor");
-		assert.ok(vscode.window.activeTextEditor?.selection.isEqual(new vscode.Range(2, 0, 2, lines[2].length)));
-		await activate("Send Selection to omp");
-		await workbench.waitForDraft(`${draft}${[`${relative}:3`, "```plaintext", lines[2], "```", ""].join("\n")}`);
-		assert.equal(readMeta(id)?.status, "stopped", "the selection should become a draft, not a sent prompt");
+		const stopped = await addSession(comparison);
+		const reader = await Workbench.connect(comparison);
+		try {
+			await vscode.commands.executeCommand("ompPilot.openInEditor", stopped);
+			await reader.waitForDraft("");
+			await reader.activateChatControl(".session-menu:not([open]) > summary", "Session actions");
+			await reader.waitForWebview("the stopped reader opened Session actions", `
+				return doc.hasFocus() && !!doc.querySelector('.session-menu[open] [role="menu"]')?.checkVisibility();
+			`, true);
+			await reader.dismissNativeOverlay();
+			await vscode.window.showTextDocument(editor.document);
+			await workbench.pressPilotShortcut("o");
+			await reader.waitForWebview("Focus Chat can still return to the stopped reader", "return doc.hasFocus();", true);
+			const selection = new vscode.Range(2, 0, 2, lines[2].length);
+			await vscode.window.showTextDocument(editor.document, { selection });
+			assert.equal(vscode.window.activeTextEditor?.document.uri.fsPath, file, "selection command must target the intended editor");
+			assert.ok(vscode.window.activeTextEditor?.selection.isEqual(selection));
+			await activate("Send Selection to omp");
+			await workbench.waitForDraft(`${draft}${[`${relative}:3`, "```plaintext", lines[2], "```", ""].join("\n")}`);
+			await vscode.commands.executeCommand("ompPilot.openInEditor", stopped);
+			await reader.waitForDraft("");
+			assert.equal(fs.readFileSync(transcript, "utf8"), originalTranscript, "the selection must remain an unsent draft");
+		} finally {
+			reader.close();
+			const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.label === comparison && tab.input instanceof vscode.TabInputWebview);
+			if (tabs.length) await vscode.window.tabGroups.close(tabs);
+		}
 	}
 
 	it("drafts the selected editor text and its exact line range from the editor context menu", () => checkSelectionDraft(async label => {
@@ -2044,9 +2143,7 @@ describe("OMP Pilot — Native menus", () => {
 	for (const [placement, activate] of [["Command Palette", clickPaletteCommand], ["Command Center", chooseCenterCommand]] as const) {
 		it(`drafts the selected editor text and its exact line range from the ${placement}`, () => checkSelectionDraft(activate));
 		it(`adds the active editor file as a chat reference from the ${placement}`, async () => {
-			const id = await addSession(subject);
-			await vscode.commands.executeCommand("ompPilot.openInEditor", id);
-			await workbench.waitForDraft("");
+			await addLiveDraftSession();
 			const file = path.join(fixture, "picker-reference.txt");
 			fs.writeFileSync(file, ["picker reference", ""].join("\n"));
 			await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: false, selection: new vscode.Range(0, 0, 0, 0) });
@@ -2059,9 +2156,7 @@ describe("OMP Pilot — Native menus", () => {
 	}
 
  	it("returns to the same chat draft through the focus shortcut, Command Palette, and Command Center", async () => {
-		const id = await addSession(subject);
-		await vscode.commands.executeCommand("ompPilot.openInEditor", id);
-		await workbench.waitForDraft("");
+		await addLiveDraftSession();
 		const file = path.join(fixture, "shortcut-target.txt");
 		fs.writeFileSync(file, ["editor shortcut target", ""].join("\n"));
 		const editor = await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: false });
@@ -2087,9 +2182,7 @@ describe("OMP Pilot — Native menus", () => {
 	});
 
 	it("adds distinct chat references from the editor tab, Explorer, and editor context menus", async () => {
-		const id = await addSession(subject);
-		await vscode.commands.executeCommand("ompPilot.openInEditor", id);
-		await workbench.waitForDraft("");
+		await addLiveDraftSession();
 		const name = "menu-target.txt";
 		const file = path.join(fixture, name);
 		fs.writeFileSync(file, ["menu target", ""].join("\n"));

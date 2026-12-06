@@ -15,10 +15,10 @@ export interface OmpApi {
 	readonly context: vscode.ExtensionContext;
 	readonly sessions: SessionManager;
 	readonly snapshots: SnapshotProvider;
-	/** Open (or reveal) a session's chat; `where` overrides `ompPilot.chatLocation`. */
-	openPanel(id: string, where?: "editor" | "sidebar"): ChatPanel | undefined;
-	/** Start a session, wait until it listens, open its chat. Shows errors itself. */
-	launchAndOpen(opts: LaunchOptions): Promise<ChatPanel | undefined>;
+	/** Open or reveal a chat (`where` overrides the configured location). A superseded sidebar open returns no panel. */
+	openPanel(id: string, where?: "editor" | "sidebar"): Promise<ChatPanel | undefined>;
+	/** Start a session and request its chat. The launch ID does not depend on the chat binding. */
+	launchAndOpen(opts: LaunchOptions): Promise<{ id: string; panel: Promise<ChatPanel | undefined> } | undefined>;
 	/** Quick pick over sessions; undefined if cancelled or none match. */
 	pickSession(placeHolder: string, filter?: (m: SessionMeta) => boolean): Promise<string | undefined>;
 	/** Folder for a new session from a command argument (Uri, project node, path) or by asking. */

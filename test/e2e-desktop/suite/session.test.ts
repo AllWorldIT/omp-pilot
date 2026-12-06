@@ -200,6 +200,150 @@ describe("OMP Pilot — local desktop extension host", () => {
 		);
 	});
 
+	it("keeps sidebar attention and the last interacted-with chat separate", async function () {
+		this.timeout(75_000);
+		await joinEditorGroups();
+		const liveEditor = readMeta(id);
+		assert.ok(liveEditor);
+		const previous = new Set(sessionIds());
+		const title = "Sidebar attention fixture";
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const target = vscode.ConfigurationTarget.Workspace;
+		const originalLocation = config.inspect<string>("chatLocation")?.workspaceValue;
+		const originalGrouping = config.inspect<string>("groupBy")?.workspaceValue;
+		const directory = fs.mkdtempSync(path.join(workspace, "sidebar-focus-"));
+		const file = path.join(directory, "source.txt");
+		const source = "source editor keeps typing";
+		fs.writeFileSync(file, [source].join("\n"));
+		const sidebar = await Workbench.connect(title);
+		const editor = await Workbench.connect(liveEditor.title);
+		let sideId: string | undefined;
+		let client: HostClient | undefined;
+		try {
+			await config.update("chatLocation", "sidebar", target);
+			await config.update("groupBy", "none", target);
+			await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+			const session = sideId = await waitFor("new sidebar session", () => sessionIds().find(id => !previous.has(id)));
+			const sideMeta = await waitFor("sidebar session ready", () => {
+				const meta = readMeta(session);
+				return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
+			});
+			const { client: observer } = await HostClient.connect(sideMeta.socket, "e2e-sidebar-attention");
+			client = observer;
+			observer.send({ t: "rename", title });
+			await observer.next("named sidebar session", msg => msg.t === "meta" && msg.meta.title === title);
+			const layout = '.part.sidebar .pane-header';
+			await sidebar.waitForNativeControl(`${layout} h3.title`, "Chat");
+			await sidebar.withRoomForSidebarChat(async () => {
+				await sidebar.waitForRootActivity("ready");
+				await editor.waitForRootActivity("ready");
+				for (const chat of [editor, sidebar, editor, sidebar]) {
+					await chat.activateChatControl("vscode-textarea.input", "Message omp");
+					await chat.waitForComposerFocus();
+					await chat.waitForWebview("move focus from the composer into this conversation", `
+						const transcript = doc.querySelector('.transcript');
+						transcript.focus();
+						return doc.hasFocus() && doc.activeElement === transcript;
+					`, true);
+					await chat.pressPilotShortcut("o");
+					await chat.waitForComposerFocus();
+				}
+
+				// Forgetting the last-used sidebar would now make Focus Chat choose the editor default.
+				await config.update("chatLocation", "editor", target);
+				const position = new vscode.Position(0, source.length);
+				const tab = await vscode.window.showTextDocument(vscode.Uri.file(file), {
+					viewColumn: vscode.ViewColumn.Two, selection: new vscode.Range(position, position), preview: false,
+				});
+				const since = Date.now();
+				// Reload the visible webviews without opening or focusing them again.
+				await vscode.commands.executeCommand("workbench.action.webview.reloadWebviewAction");
+				const initialized = `const perf = doc.defaultView.performance;
+					return perf.timeOrigin >= ${since} && perf.getEntriesByName('omp-pilot:webview:init').length > 0;`;
+				await sidebar.waitForWebview("passive sidebar reinitialization while the source editor is active", initialized, true);
+				await editor.waitForWebview("passive editor chat reinitialization beside the source editor", initialized, true);
+				await sidebar.insertText(" here");
+				try {
+					await waitFor("source editor receives the keystrokes after passive chat init", () => tab.document.getText() === `${source} here`, 5_000);
+				} finally {
+					if (tab.document.isDirty) await tab.document.save();
+				}
+				// Reloading the visible editor chat must not supplant the sidebar’s last actual use.
+				await sidebar.pressPilotShortcut("o");
+				await sidebar.waitForComposerFocus();
+				assert.ok(!vscode.window.tabGroups.all.flatMap(group => group.tabs).some(tab => tab.label === title && tab.input instanceof vscode.TabInputWebview),
+					"Focus Chat must return to the last-used sidebar rather than opening its session in the editor");
+			});
+
+			const log = env("OMP_E2E_PILOT_LOG");
+			const completed = async (label: string, matchingVisible = false) => {
+				const start = fs.readFileSync(log, "utf8").split("\n").length - 1;
+				const lines = () => fs.readFileSync(log, "utf8").split("\n").slice(start).filter(line => line.includes(`[lifecycle] [${session}] window `));
+				observer.send({ t: "rpc", cmd: { id: label, type: "prompt", message: label, testHoldAdmission: true } });
+				observer.send({ t: "rpc", cmd: { id: `start-${label}`, type: "get_test_emit", frames: [{ type: "agent_start" }] } });
+				await waitFor(`${label}: the window observed the working session`, () => lines().some(line => line.includes("->working")));
+				if (matchingVisible) await sidebar.waitForRootActivity("working");
+				observer.send({ t: "rpc", cmd: { id: `release-${label}`, type: "get_test_release_prompt" } });
+				await waitFor(`${label}: the window observed completion`, () => lines().some(line => line.includes("working->idle")));
+				if (matchingVisible) await sidebar.waitForRootActivity("ready");
+				return lines();
+			};
+			await waitFor("desktop window is focused", () => vscode.window.state.focused);
+			await sidebar.withRoomForSidebarChat(async () => {
+				await sidebar.waitForRootActivity("ready");
+				const lines = await completed("sidebar-visible", true);
+				assert.ok(!lines.some(line => line.includes("notification=finished")), "visible Sidebar Chat must not raise a completion toast");
+			});
+			await vscode.commands.executeCommand("ompPilot.sessions.focus");
+			await sidebar.waitForSessionUnread(title, false);
+			const notification = `omp finished: ${title}`;
+			await sidebar.waitForNativeControl(".notification-toast-container .notification-list-item-message", notification, false);
+			const resultsBadge = '.activitybar .badge[aria-label^="OMP Pilot"][aria-label*="1 with new results"]';
+			await sidebar.waitForNativeControl(resultsBadge, "1", false);
+
+			const sidebarTitle = `${layout}[aria-expanded="true"] h3.title + .description`;
+			await vscode.commands.executeCommand("ompPilot.openInSidebar", liveEditor.id);
+			await sidebar.waitForNativeControl(sidebarTitle, liveEditor.title);
+			await completed("sidebar-showing-a-different-session");
+			await sidebar.waitForNativeControl(sidebarTitle, liveEditor.title);
+			await sidebar.waitForNotification(notification);
+			await sidebar.waitForSessionUnread(title, true);
+			await sidebar.waitForNativeControl(resultsBadge, "1");
+			await vscode.commands.executeCommand("notifications.clearAll");
+			await sidebar.waitForNativeControl(".notification-toast-container .notification-list-item-message", notification, false);
+			await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
+			await sidebar.waitForNativeControl(sidebarTitle, title);
+			await sidebar.waitForSessionUnread(title, false);
+
+			await sidebar.useNativeControl(`${layout}[aria-expanded="true"] h3.title`, "Chat");
+			await sidebar.waitForNativeControl(`${layout}[aria-expanded="false"] h3.title`, "Chat");
+			await completed("sidebar-hidden");
+			await sidebar.waitForNotification(notification);
+			await sidebar.waitForSessionUnread(title, true);
+			await sidebar.waitForNativeControl(resultsBadge, "1");
+			await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
+			await sidebar.withRoomForSidebarChat(() => sidebar.chooseChatSessionAction("Close session"));
+			await sidebar.waitForNativeControl(resultsBadge, "1", false);
+		} finally {
+			client?.close();
+			try {
+				const session = sideId;
+				if (session) {
+					await vscode.commands.executeCommand("ompPilot.stopSession", session);
+					await waitFor("sidebar fixture stopped", () => readMeta(session)?.status === "stopped");
+				}
+				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.input instanceof vscode.TabInputText && tab.input.uri.fsPath === file);
+				if (tabs.length) await vscode.window.tabGroups.close(tabs);
+			} finally {
+				await config.update("chatLocation", originalLocation, target);
+				await config.update("groupBy", originalGrouping, target);
+				fs.rmSync(directory, { recursive: true, force: true });
+				sidebar.close();
+				editor.close();
+			}
+		}
+	});
+
 	it("logs OMP traffic at inherited and direct Trace while retaining Info tool registration", async function () {
 		this.timeout(90_000);
 		const logPath = env("OMP_E2E_PILOT_LOG");
@@ -235,13 +379,6 @@ describe("OMP Pilot — local desktop extension host", () => {
 			tab.input instanceof vscode.TabInputText && tab.input.uri.fsPath === pickerEditor.fsPath);
 		const originalEditorTabs = new Set(pickerEditorTabs());
 		const setLogLevel = async (level: "Trace" | "Info", channel?: "OMP Pilot") => {
-			// A late initial snapshot can focus a chat in another editor group even
-			// after showTextDocument resolves. Close these test chats before the picker.
-			for (const [id, tab] of sessions) {
-				if (!tab) continue;
-				await vscode.window.tabGroups.close(tab);
-				sessions.set(id, undefined);
-			}
 			await vscode.window.showTextDocument(pickerEditor, { preview: false });
 			const selection = vscode.commands.executeCommand("workbench.action.setLogLevel");
 			// Both stages offer log levels. Accept only in the picker for the intended scope.

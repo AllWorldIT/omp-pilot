@@ -34,6 +34,7 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 	const banner = h("div", { class: "banner hidden" });
 	const reconnecting = createSpinner({ ...workingSpinner, message: "Connection lost — reconnecting. Current remote activity and interruption outcome are unknown." });
 	const loading = createSpinner({ ...workingSpinner, message: "Connecting to OMP…" });
+	const reviewRequest = h("button", { onclick: () => dialogs.reviewPending(), class: "review-request" }, "Review request");
 
 	const cmd = (name: PanelCommand) => () => post({ type: "command", name });
 	const dashboardButton = h("button", { class: "icon-btn", title: "Usage Dashboard", onclick: cmd("openDashboard") }, icon("graph"));
@@ -66,9 +67,10 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 		closeUnavailablePrewalk();
 		const redoCount = getRedoCount();
 		const status = session.meta?.status ?? "starting";
+		const lifecycle = session.lifecycle;
 		const label = status === "waiting" ? "needs input" : status;
-		const stopped = status === "stopped";
-		const focusedHeader = header.contains(document.activeElement) && document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+		const stopped = lifecycle === "stopped";
+		const focusedHeader = document.hasFocus() && header.contains(document.activeElement) && document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
 		const retainedMenu = header.querySelector<HTMLDetailsElement>(".session-menu");
 		const retainMenu = !!retainedMenu?.open && !stopped;
 		const menuBtn = h("summary", { class: "icon-btn menu-btn", title: "Session actions", "aria-label": "Session actions" }, icon("more"));
@@ -136,12 +138,12 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 			followButton,
 			retainMenu ? retainedMenu! : menuDisclosure),
 		);
-		if (focusedHeader?.isConnected) focusedHeader.focus({ preventScroll: true });
+		if (focusedHeader?.isConnected && document.hasFocus()) focusedHeader.focus({ preventScroll: true });
 		const historyLoad = session.meta?.historyLoad;
-		const waitingForInput = session.connected && (status === "starting" || status === "waiting") && dialogs.hasPending;
+		const waitingForInput = session.connected && session.hasPendingInput;
 		const awaitingTranscript = status === "starting" || session.transcriptReady === false || session.restoringTranscript === true;
-		const showLoading = !stopped && awaitingTranscript && !waitingForInput && session.meta?.permissionState?.status !== "error";
-		if (stopped || session.connected || showLoading) reconnecting.stop();
+		const showLoading = !waitingForInput && (lifecycle === "connecting" || (lifecycle === "loading" && session.meta?.permissionState?.status !== "error"));
+		if (lifecycle !== "disconnected") reconnecting.stop();
 		if (!showLoading) loading.stop();
 		if (stopped) {
 			banner.className = "banner";
@@ -151,18 +153,17 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 			);
 		} else if (waitingForInput) {
 			banner.className = "banner waiting";
-			banner.replaceChildren(h("span", {}, "omp needs your input. Review the pending request before responding."), h("button", { onclick: () => dialogs.reviewPending(), class: "review-request" }, "Review request"));
+			if (reviewRequest.parentElement !== banner) banner.replaceChildren(h("span", {}, "omp needs your input. Review the pending request before responding."), reviewRequest);
 		} else if (showLoading) {
-			const label = !session.connected ? "Connecting to OMP…"
+			const label = lifecycle === "connecting" ? "Connecting to OMP…"
 				: session.restoringTranscript || historyLoad?.phase === "restoring" ? "Restoring transcript…"
-				: !historyLoad ? "Connecting to OMP…"
-				: historyLoad.received === undefined || historyLoad.total === undefined ? "Reading history…"
+				: historyLoad?.received === undefined || historyLoad.total === undefined ? "Reading history…"
 				: `Reading history · ${historyLoad.received.toLocaleString()} of ${historyLoad.total.toLocaleString()} messages`;
 			loading.setMessage(label);
 			banner.className = "banner";
 			if (loading.el.parentElement !== banner) banner.replaceChildren(loading.el);
 			loading.start();
-		} else if (!session.connected) {
+		} else if (lifecycle === "disconnected") {
 			banner.className = "banner warn";
 			banner.replaceChildren(reconnecting.el);
 			reconnecting.start();

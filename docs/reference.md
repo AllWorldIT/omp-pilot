@@ -133,7 +133,7 @@ window or Remote Settings for a remote host, not in workspace settings.
 |---|---|---|---|
 |`ompPilot.sendWhileBusy`|`"steer"`|Window|Initial Send/Enter delivery during work: `steer` or `followUp`. The session's busy-delivery choice overrides it.|
 |`ompPilot.attachDirtyBuffers`|`true`|Window|Attach bounded unsaved text and notebook context from the session folder without saving source files.|
-|`ompPilot.notifications`|`true`|Window|Notify when a session finishes and its chat is hidden. Does not turn native approval or question dialogs off.|
+|`ompPilot.notifications`|`true`|Window|Notify when a session finishes unless its chat is visible in an editor tab or side bar in the focused window. Does not turn native approval or question dialogs off.|
 |`ompPilot.notifyAllSessions`|`false`|Window|Notify for sessions outside the window's workspace as well.|
 |`ompPilot.terminalHints`|`true`|Window|Show a 15-second failed-command hint for an integrated terminal in a running session's folder. Both hint and fix action require VS Code shell integration.|
 |`ompPilot.chat.snippets`|`[]`|Window|Add `/p:<name>` prompt snippets to composer completion.|

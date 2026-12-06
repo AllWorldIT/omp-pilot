@@ -100,7 +100,7 @@ export function parseFromWebview(raw: unknown): FromWebview | undefined {
 			(v.direction === "oldest" ? v.before === null && v.anchor === undefined
 				: v.before === null ? v.direction === undefined && optional(v.anchor, messageId)
 					: messageId(v.before) && v.anchor === undefined && (v.direction === undefined || v.direction === "newer")); break;
-		case "getModels": valid = shape([]); break;
+		case "chatFocused": case "getModels": valid = shape([]); break;
 		case "pickFiles": valid = shape(["operationId", "target"]) && (v.operationId === undefined ? v.target === undefined : integer(v.operationId, 1) && oneOf(v.target, ["attachment", "reference"])); break;
 		case "eventBatchStage": valid = shape(["receipt", "stage", "at"]) && integer(v.receipt, 1) && oneOf(v.stage, ["received", "applied"]) && integer(v.at); break;
 		case "eventBatchApplied": valid = shape(["receipt", "handled", "drops"]) && integer(v.receipt, 1) && integer(v.handled) &&

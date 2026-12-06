@@ -27,6 +27,7 @@ async function harness() {
 		discovery,
 		readFlags,
 		parseConfigList,
+		readRawMeta: (id: string) => id === indexedMeta.id ? indexedMeta : undefined,
 	};
 	Reflect.set(globalThis, "busySendVscode", api);
 	bundle ??= (async () => {
@@ -40,6 +41,7 @@ async function harness() {
 					'export const readFlags = api.readFlags;',
 					'export const parseConfigList = api.parseConfigList;',
 					'export const newSessionLaunch = () => ({ ompArgs: api.discovery.args });',
+					'export const readRawMeta = api.readRawMeta;',
 					'export const readLauncherSettings = () => api.discovery.launcher;',
 					'export const setSessionPermissionMode = async () => true;',
 					'export const runOmp = async (_omp, args) => { api.discovery.calls.push(args); return args[0] === "config" ? api.discovery.config : api.discovery.models; };',

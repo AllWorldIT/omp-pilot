@@ -220,7 +220,7 @@ export function registerDoctor(api: OmpApi, server: ServerControl): void {
 			authNotified.add(m.id);
 			void vscode.window.showWarningMessage(plain(`omp can't use a model in "${m.title}" (${m.authProblem}). Log in to a model provider?`), "Log In", "Open Chat", "Run Doctor").then(a => {
 				if (a === "Log In") void vscode.commands.executeCommand("ompPilot.login");
-				else if (a === "Open Chat") api.openPanel(m.id);
+				else if (a === "Open Chat") return api.openPanel(m.id);
 				else if (a === "Run Doctor") void vscode.commands.executeCommand("ompPilot.doctor");
 			});
 		}

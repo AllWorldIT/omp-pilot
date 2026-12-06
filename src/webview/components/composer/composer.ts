@@ -30,6 +30,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	onPromptSent: () => void;
 }) {
 	let composerRevision: string | undefined;
+	let initialDraftVersion: number | undefined;
 	let draftSessionId: string | undefined;
 
 	const promptHistory: string[] = [];
@@ -412,6 +413,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			composerRevision = saved?.revision;
 			selectedBusySendAction = saved?.selectedBusySendAction;
 			setComposer(saved?.text ?? "");
+			initialDraftVersion = draftVersion;
 		}
 	}
 
@@ -419,7 +421,20 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		if (revision !== composerRevision) {
 			composerRevision = revision;
 			setComposer(text);
+			// A live host replacement is not a local edit to preserve over a later startup snapshot.
+			if (initialDraftVersion !== undefined) initialDraftVersion = draftVersion;
 		}
+	}
+
+	function restoreSnapshotEditorText(revision: string | undefined, text: string | undefined): void {
+		const keepLocalDraft = initialDraftVersion !== undefined && initialDraftVersion !== draftVersion;
+		initialDraftVersion = undefined;
+		if (!revision || revision === composerRevision) return;
+		if (keepLocalDraft) {
+			// An initial snapshot supplies historical editor state; consume its revision without replacing newer local edits.
+			composerRevision = revision;
+			saveDraft();
+		} else applyEditorText(revision, text ?? "");
 	}
 
 	function onContext(msg: Extract<ToWebview, { type: "composerContext" }>): void {
@@ -474,7 +489,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	}
 
 	function renderActivity(busy: boolean): void {
-		if ((!busy || !session.connected || providerFailed) && document.activeElement === stopBtn) input.focus();
+		if ((!busy || !session.connected || providerFailed) && document.hasFocus() && document.activeElement === stopBtn) input.focus();
 		stopBtn.classList.toggle("hidden", !busy || !session.connected || providerFailed);
 		stopBtn.disabled = !!interruption;
 	}
@@ -491,11 +506,11 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		if (warnings.lastElementChild!.textContent !== warningText) warnings.lastElementChild!.textContent = warningText;
 	}
 
-	function insertText(text: string): void {
+	function insertText(text: string, focus: boolean): void {
 		const pos = input.wrappedElement?.selectionStart ?? input.value.length;
 		const sep = pos > 0 && !/\s$/.test(input.value.slice(0, pos)) ? "\n" : "";
 		setComposer(`${input.value.slice(0, pos)}${sep}${text}${input.value.slice(pos)}`);
-		input.focus();
+		if (focus) input.focus();
 	}
 
 	function attachFiles(msg: Extract<ToWebview, { type: "attachFiles" }>): void {
@@ -517,6 +532,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 
 	return { el, input, help, mount, connectInput, bindDeliveryDismissal, bindInput,
 		fillComposer, setComposer, updateBusySend, updateSendState, beginSession, restoreDraft, applyEditorText,
+		restoreSnapshotEditorText,
 		onContext, onPromptResult, onAbortResult, setDefaultDelivery, onTurnStarted, onProviderStopped, reportInterruption,
 		get interruptRequested() { return !!interruption; }, get providerFailed() { return providerFailed; },
 		renderActivity, renderWarnings, insertText, attachFiles, showFileSuggestions: completion.showFileSuggestions,

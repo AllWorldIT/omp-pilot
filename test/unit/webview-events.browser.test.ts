@@ -51,6 +51,11 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	function includes(selector: string, expected: string): void {
 		check(text(selector).includes(expected), `${selector} must contain ${JSON.stringify(expected)}; got ${JSON.stringify(text(selector))}`);
 	}
+	function assertStatus(activity: string, label: string, announcement: string): void {
+		const status = element(`.footer [data-activity="${activity}"]`);
+		check(status.checkVisibility() && status.textContent === label, `Expected visible status ${label}`);
+		check(text('[role="status"][aria-live="polite"].sr-only') === announcement, `Expected announcement ${announcement}`);
+	}
 	function assertDivider(rule: HTMLElement, label: string, width: string, lineStyle: string, color: string): void {
 		check(rule.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && rule.innerText === label &&
 			rule.getAttribute("role") === "separator" && rule.getAttribute("aria-label") === label, `Expected a visible separator labelled ${label}`);
@@ -65,14 +70,16 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 				parseFloat(style.width) > 0, `${label} ${side}: expected ${width} ${lineStyle} ${expectedColor}, got ${style.borderTop}`);
 		}
 	}
+	const coldStatus = text(".footer [data-activity]");
+	const coldAnnouncement = text('[role="status"][aria-live="polite"].sr-only');
 	async function updated(): Promise<void> {
 		await Promise.all([...document.querySelectorAll<VscodeButton | VscodeTextarea | VscodeTextfield>("vscode-button, vscode-textarea, vscode-textfield")].map(control => control.updateComplete));
 		await Promise.resolve();
 	}
-	function flush(): void {
-		while (frames.size) {
-			const callbacks = [...frames.values()];
-			frames.clear();
+	function flush(pending = frames): void {
+		while (pending.size) {
+			const callbacks = [...pending.values()];
+			pending.clear();
 			for (const callback of callbacks) callback(0);
 		}
 	}
@@ -335,6 +342,196 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(!bannerVisible(), "Restored conversation showed the empty chat banner alongside its prompt");
 		check(!version.checkVisibility(), "Restored conversation still showed the banner version");
 	}, false);
+
+	run("footer and polite announcement distinguish startup, history, live disconnect and intentional stop", () => {
+		check(coldStatus === "Connecting to OMP…" && coldAnnouncement === "Connecting to OMP", "Cold start claimed connection loss before first contact");
+		const starting = { ...meta, id: currentId, status: "starting" };
+		send({ type: "bootstrap", meta: starting, connected: false, home: "/home/test", commands: [] });
+		send({ type: "connection", connected: false });
+		assertStatus("connecting", "Connecting to OMP…", "Connecting to OMP");
+		send({ type: "connection", connected: true });
+		assertStatus("loading", "Loading history…", "Loading history");
+		includes(".banner", "Reading history");
+		send({ type: "connection", connected: false });
+		assertStatus("disconnected", "Connection lost · activity unknown", "Connection lost; current activity is unknown");
+		send({ type: "connection", connected: true });
+		assertStatus("loading", "Loading history…", "Loading history");
+		init();
+		assertStatus("ready", "Ready", "omp is ready");
+		send({ type: "connection", connected: false });
+		assertStatus("disconnected", "Connection lost · activity unknown", "Connection lost; current activity is unknown");
+		includes(".banner", "Connection lost");
+		send({ type: "connection", connected: true });
+		assertStatus("loading", "Loading history…", "Loading history");
+		init();
+		assertStatus("ready", "Ready", "omp is ready");
+		const stopped = { ...meta, id: currentId, status: "stopped" };
+		send({ type: "meta", meta: stopped });
+		assertStatus("stopped", "Stopped", "Session stopped");
+		send({ type: "connection", connected: false });
+		assertStatus("stopped", "Stopped", "Session stopped");
+		includes(".banner", "transcript is read-only");
+	}, false);
+
+	run("assigned input and the focused answer survive the authoritative snapshot", async () => {
+		const request = { id: "pending-confirmation", method: "confirm", title: "Approve?", message: "Review this action" };
+		const inputRequest = { id: "pending-input", method: "input", title: "Project name" };
+		const obsolete = { id: "obsolete-confirmation", method: "confirm", title: "No longer pending" };
+		const idle = { ...meta, id: currentId };
+		const initializing = { status: "initializing", revision: 1 };
+		send({ type: "dialogs", requests: [request, inputRequest, obsolete] });
+		send({ type: "bootstrap", meta: { ...idle, status: "starting", permissionState: initializing }, connected: true, home: "/home/test", commands: [] });
+		assertStatus("needs-input", "Needs input", "omp needs your input");
+		includes(".banner", "Review request");
+		await updated();
+		const no = element<VscodeButton>('[data-request-id="pending-confirmation"] .dactions vscode-button:nth-child(2)');
+		const input = element<VscodeTextfield>('[data-request-id="pending-input"] vscode-textfield');
+		input.wrappedElement.value = "Unsubmitted answer";
+		input.wrappedElement.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true }));
+		no.focus();
+		check(no.textContent === "No" && document.activeElement === no, "Could not focus No before the snapshot");
+		init([], { pendingUi: [request, inputRequest] });
+		await updated();
+		check(document.activeElement === no, "The snapshot replaced the focused No answer");
+		check(element<VscodeTextfield>('[data-request-id="pending-input"] vscode-textfield').wrappedElement.value === "Unsubmitted answer", "The snapshot discarded an unsubmitted answer");
+		check(!document.querySelector('[data-request-id="obsolete-confirmation"]'), "The snapshot kept an obsolete assignment");
+		assertStatus("needs-input", "Needs input", "omp needs your input");
+		send({ type: "uiResolved", id: request.id });
+		send({ type: "uiResolved", id: inputRequest.id });
+		assertStatus("ready", "Ready", "omp is ready");
+		send({ type: "dialogs", requests: [request] });
+		assertStatus("needs-input", "Needs input", "omp needs your input");
+		send({ type: "meta", meta: { ...idle, permissionState: initializing } });
+		send({ type: "dialogs", requests: [] });
+		assertStatus("blocked", "Policy blocked", "Permission policy is not ready; execution is blocked");
+		send({ type: "meta", meta: { ...idle, permissionState: { status: "ready", revision: 1 } } });
+		assertStatus("ready", "Ready", "omp is ready");
+		send({ type: "dialogs", requests: [inputRequest] });
+		await updated();
+		element<VscodeTextfield>('[data-request-id="pending-input"] vscode-textfield').wrappedElement.value = "Private answer from previous session";
+		currentId += "-different-session";
+		init([], { pendingUi: [{ ...inputRequest, title: "Project name in the new session" }] });
+		await updated();
+		includes('[data-request-id="pending-input"] .dtitle', "Project name in the new session");
+		check(element<VscodeTextfield>('[data-request-id="pending-input"] vscode-textfield').wrappedElement.value === "", "A reused request ID carried an answer across sessions");
+	}, false);
+
+	run("an insert delivered before init preserves the unsent draft through startup editor history", async () => {
+		const starting = { ...meta, id: currentId, status: "starting" };
+		send({ type: "bootstrap", meta: starting, connected: true, home: "/home/test", commands: [] });
+		await updated();
+		const input = element<VscodeTextarea>(".input");
+		draft("Local draft");
+		input.wrappedElement.setSelectionRange(input.value.length, input.value.length);
+		send({ type: "insertText", text: "Selected source", requireFocus: true });
+		const presentation = { statuses: {}, widgets: {}, composerRevision: "historical-editor", composerText: "Older editor text" };
+		init([], { presentation });
+		check(input.value === "Local draft\nSelected source", "Historical editor text discarded the draft or duplicated the selection");
+		init([], { presentation });
+		check(input.value === "Local draft\nSelected source", "Another copy of the snapshot replaced the newer local draft");
+		noSubmission();
+		ui("set_editor_text", { id: "live-editor", text: "New live editor text" });
+		check(String(input.value) === "New live editor text", "Startup draft protection masked a new live editor command");
+	}, false);
+
+	run("a reconnect snapshot replaces an earlier host draft when there was no local edit", async () => {
+		send({ type: "bootstrap", meta: { ...meta, id: currentId, status: "starting" }, connected: true, home: "/home/test", commands: [] });
+		await updated();
+		ui("set_editor_text", { id: "live-before-init", text: "Earlier host draft" });
+		check(element<VscodeTextarea>(".input").value === "Earlier host draft", "Live editor text was not applied");
+		send({ type: "connection", connected: false });
+		init([], { presentation: { statuses: {}, widgets: {}, composerRevision: "on-reconnect", composerText: "Newer host draft" } });
+		check(element<VscodeTextarea>(".input").value === "Newer host draft", "Earlier host text was mistaken for a local edit");
+		noSubmission();
+	}, false);
+
+	run("an insert delivered after init extends the restored startup editor text once", async () => {
+		init([], { presentation: { statuses: {}, widgets: {}, composerRevision: "historical-editor", composerText: "Restored editor text" } });
+		await updated();
+		const input = element<VscodeTextarea>(".input");
+		input.wrappedElement.setSelectionRange(input.value.length, input.value.length);
+		send({ type: "insertText", text: "Selected source", requireFocus: true });
+		check(input.value === "Restored editor text\nSelected source", "Insertion did not extend the restored editor text exactly once");
+		noSubmission();
+	}, false);
+
+	run("passive snapshot and confirmation leave external focus alone; actual chat focus is reported", async () => {
+		const source = document.createElement("input");
+		const frame = document.createElement("iframe");
+		frame.srcdoc = [
+			"<!doctype html>",
+			'<link rel="stylesheet" href="webview.css">',
+			'<div id="app"></div>',
+			`<script>${element<HTMLScriptElement>("script:not([src])").textContent}</script>`,
+			'<script src="webview.js"></script>',
+		].join("\n");
+		const { promise: loaded, resolve: onLoad } = Promise.withResolvers<void>();
+		frame.addEventListener("load", () => onLoad(), { once: true });
+		document.body.append(source, frame);
+		try {
+			source.focus();
+			await loaded;
+			const chatWindow = frame.contentWindow!;
+			const chatDocument = chatWindow.document;
+			const chatPosts = Reflect.get(chatWindow, "testPosts") as Array<Record<string, unknown>>;
+			const chatFrames = Reflect.get(chatWindow, "testFrames") as Map<number, FrameRequestCallback>;
+			const focusReports = () => chatPosts.filter(message => message.type === "chatFocused").length;
+			const externalFocus = () => document.activeElement === source && !chatDocument.hasFocus();
+			function sendToChat(data: Record<string, unknown>): void {
+				chatWindow.dispatchEvent(new MessageEvent("message", { data }));
+				flush(chatFrames);
+			}
+			check(externalFocus() && focusReports() === 0, "Passive startup claimed focus");
+			const snapshot = {
+				type: "init", meta: { ...meta, id: currentId }, conversationId: currentId, state: baseState,
+				commands: [], messages: [], inflight: null, runningTools: [], pendingUi: [],
+				presentation: { statuses: {}, widgets: {} }, subagents: [], changes: [], diffGeneration: 0,
+				inlineDiffSources: [], connected: true, home: "/home/test", queue: null,
+			};
+			sendToChat(snapshot);
+			const composer = chatDocument.querySelector<VscodeTextarea>(".input");
+			check(composer, "Missing composer in focused chat fixture");
+			await composer.updateComplete;
+			check(externalFocus() && focusReports() === 0, "Late init took focus from the source input");
+			sendToChat({ type: "focusComposer", requireFocus: true });
+			sendToChat({ type: "insertText", text: "Selected source", requireFocus: true });
+			check(composer.value === "Selected source" && externalFocus() && focusReports() === 0, "Deferred composer actions failed to save the selection without disturbing external focus");
+			sendToChat({ type: "dialogs", requests: [{ id: "late-confirmation", method: "confirm", title: "Allow action?" }] });
+			const confirm = chatDocument.querySelector<VscodeButton>('[data-request-id="late-confirmation"] vscode-button');
+			const review = chatDocument.querySelector<VscodeButton>(".review-request");
+			check(confirm && review, "The pending confirmation is not accessible from Review request");
+			await Promise.all([confirm.updateComplete, review.updateComplete]);
+			check(externalFocus() && focusReports() === 0, "Late confirmation took focus from the source input");
+			sendToChat({ type: "focusComposer" });
+			check(chatDocument.activeElement === composer && focusReports() === 1, "Explicit Focus Chat did not focus and report the composer");
+			source.focus();
+			review.focus();
+			review.click();
+			await confirm.updateComplete;
+			check(chatDocument.activeElement === confirm && focusReports() === 2, "Returning to chat did not report focus or allow reviewing the confirmation");
+			sendToChat({ type: "uiResolved", id: "late-confirmation" });
+			sendToChat({ type: "event", ev: { type: "agent_start" } });
+			const stop = chatDocument.querySelector<VscodeButton>(".composer .stop");
+			check(stop && !stop.classList.contains("hidden"), "No active turn to settle while focus is external");
+			await stop.updateComplete;
+			stop.focus();
+			source.focus();
+			sendToChat(snapshot);
+			check(externalFocus() && focusReports() === 2, "Late settlement stole focus trying to restore it from the Stop button");
+			sendToChat({ type: "focusComposer" });
+			composer.wrappedElement.blur();
+			check(chatDocument.hasFocus() && chatDocument.activeElement === chatDocument.body, "Chat did not own focus at the start of confirmation assignment");
+			sendToChat({ type: "dialogs", requests: [{ id: "deferred-confirmation", method: "confirm", title: "Allow deferred action?" }] });
+			const deferred = chatDocument.querySelector<VscodeButton>('[data-request-id="deferred-confirmation"] vscode-button');
+			check(deferred, "Missing deferred confirmation");
+			source.focus();
+			await deferred.updateComplete;
+			check(externalFocus() && focusReports() === 3, "Deferred confirmation focus took over after the source input became active");
+		} finally {
+			frame.remove();
+			source.remove();
+		}
+	});
 	run("inline diffs keep native actions before loading and expose remaining rows on demand", () => {
 		const toolCallId = "lazy-edit";
 		const file = "/project/large.ts";

@@ -14,11 +14,14 @@ interface Reply {
 		sessionId?: string;
 		frameTree?: { childFrames?: { frame: { id: string; url: string } }[] };
 		executionContextId?: number;
+		backendNodeId?: number;
+		model?: { content: number[] };
 	};
 	error?: { message: string };
 }
 
 interface ChatFrame {
+	frameId: string;
 	evaluate(body: string): Promise<unknown>;
 	detach?(): Promise<void>;
 }
@@ -164,19 +167,39 @@ export class Workbench {
 
 	/** Give the chat the available sidebar height without changing its webview layout. */
 	async withRoomForSidebarChat(run: () => Promise<void>): Promise<void> {
-		const selector = '.part.sidebar .pane-header[aria-expanded="true"]';
+		const togglePane = async (label: string, expanded: boolean): Promise<boolean> => {
+			const selector = `.part.sidebar .pane-header[aria-expanded="${expanded}"] h3.title`;
+			const expression = `(() => {
+				const title = ${this.nativeControl(selector, label)};
+				if (!title) return false;
+				title.click(); return true;
+			})()`;
+			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
+			return result?.result?.value === true;
+		};
 		const collapsed: string[] = [];
 		try {
 			for (const label of ["Sessions", "Tasks"]) {
-				const result = await this.request("Runtime.evaluate", { expression: `!!(${this.nativeControl(selector, label)})`, returnByValue: true });
-				if (!result?.result?.value) continue;
-				await this.useNativeControl(selector, label);
-				collapsed.push(label);
+				if (await togglePane(label, true)) collapsed.push(label);
 			}
 			await run();
 		} finally {
-			for (const label of collapsed) await this.useNativeControl('.part.sidebar .pane-header[aria-expanded="false"]', label);
+			// Closing Chat can expand its neighbors. Restore only panes still collapsed.
+			for (const label of collapsed) await togglePane(label, false);
 		}
+	}
+
+	async waitForSessionUnread(title: string, unread: boolean): Promise<void> {
+		const expression = `(() => {
+			const labels = document.querySelectorAll('.customview-tree [role="tree"][aria-label="Sessions"] [role="treeitem"] .label-name');
+			const label = [...labels].find(label => label.checkVisibility() && label.textContent === ${JSON.stringify(title)});
+			const row = label?.closest('[role="treeitem"]');
+			return !!row && !!row.querySelector('.label-description')?.textContent.includes('● new') === ${unread};
+		})()`;
+		await waitFor(`Sessions marks “${title}” as ${unread ? "unread" : "read"}`, async () => {
+			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
+			return result?.result?.value === true;
+		}, 7_000);
 	}
 
 	async waitForNativeListSettled(selector: string): Promise<void> {
@@ -371,6 +394,8 @@ export class Workbench {
 			expression: `({
 				focused: document.activeElement?.outerHTML.slice(0, 400),
 				pickers: [...document.querySelectorAll('.quick-input-widget input')].filter(input => input.checkVisibility()).map(input => input.placeholder),
+				dialogs: [...document.querySelectorAll('.monaco-dialog-box')].filter(el => el.checkVisibility()).map(el => el.innerText),
+				selectedSessionsRows: [...document.querySelectorAll('.customview-tree [role="tree"][aria-label="Sessions"] [role="treeitem"][aria-selected="true"]')].filter(row => row.checkVisibility()).map(row => row.innerText),
 				notifications: [...document.querySelectorAll('.notification-toast-container .notification-list-item-message')].filter(item => item.checkVisibility()).map(item => item.textContent),
 				sidebar: [...document.querySelectorAll('.part.sidebar .pane-header')].map(header => header.innerText.trim()),
 				webviews: [...document.querySelectorAll('iframe.webview')].map(frame => [frame.title, frame.checkVisibility()]),
@@ -394,6 +419,18 @@ export class Workbench {
 		for (const type of ["rawKeyDown", "keyUp"]) {
 			await this.request("Input.dispatchKeyEvent", { type, key, code: `Key${letter}`, windowsVirtualKeyCode: letter.charCodeAt(0), modifiers });
 		}
+	}
+
+	async insertText(text: string): Promise<void> {
+		await this.request("Input.insertText", { text });
+	}
+
+	waitForComposerFocus(): Promise<void> {
+		return this.waitForChat("composer owns workbench keyboard focus", `
+			const input = doc.querySelector('vscode-textarea.input');
+			const field = input?.shadowRoot?.querySelector('textarea');
+			return !!field && doc.hasFocus() && doc.activeElement === input && input.shadowRoot.activeElement === field;
+		`);
 	}
 
 	async clearDraft(): Promise<void> {
@@ -524,8 +561,7 @@ export class Workbench {
 			const result = await this.request("Runtime.evaluate", { expression: picker, returnByValue: true });
 			return result?.result?.value === true;
 		}, 7_000).catch(async (error: unknown) => {
-			const result = await this.request("Runtime.evaluate", { expression: "[...document.querySelectorAll('.quick-input-widget input')].filter(input => input.checkVisibility()).map(input => input.placeholder)", returnByValue: true });
-			throw new Error(`${String(error)}; visible picker placeholders: ${JSON.stringify(result?.result?.value)}`, { cause: error });
+			throw new Error(`${String(error)}; workbench: ${JSON.stringify(await this.nativeContext())}`, { cause: error });
 		});
 		await this.request("Input.insertText", { text: label });
 		if (acceptWithPointer) {
@@ -541,7 +577,8 @@ export class Workbench {
 			const rows = [...(widget?.querySelectorAll('.quick-input-list .monaco-list-row') ?? [])];
 			const target = rows.findIndex(row => row.querySelector('.label-name')?.textContent.trim() === ${JSON.stringify(label)});
 			const focused = rows.findIndex(row => row.classList.contains('focused'));
-			if (target < 0 || focused < 0) return;
+			// With an exact match but no focused row, ArrowDown starts keyboard navigation.
+			if (target < 0) return;
 			return Math.sign(target - focused);
 		})()`;
 		await waitFor(`focused quick input option “${label}”`, async () => {
@@ -1695,8 +1732,17 @@ export class Workbench {
 		}
 	}
 
-	waitForWebview(what: string, body: string, matchTitle = false): Promise<void> {
-		return this.waitForChat(what, body, matchTitle);
+	async waitForWebview(what: string, body: string, matchTitle = false): Promise<void> {
+		try { await this.waitForChat(what, body, matchTitle); }
+		catch (error) {
+			const chat = await this.findChat("return true;", matchTitle);
+			try {
+				const observed = await chat?.evaluate(`return { title: doc.title, header: doc.querySelector('.header')?.innerText,
+					banner: doc.querySelector('.banner')?.innerText, composerDisabled: doc.querySelector('.input')?.disabled, focused: doc.hasFocus(),
+					viewport: [doc.documentElement.clientWidth, doc.documentElement.clientHeight] };`);
+				throw new Error(`${String(error)}; visible webview: ${JSON.stringify(observed)}`, { cause: error });
+			} finally { await chat?.detach?.(); }
+		}
 	}
 
 	async activateWebviewLink(selector: string, label: string): Promise<void> {
@@ -1706,7 +1752,38 @@ export class Workbench {
 			link.focus();
 			return doc.activeElement === link && doc.hasFocus();
 		`);
-		await this.pressQuickInputKey("Enter");
+		const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+		await this.request("Input.dispatchKeyEvent", { ...enter, type: "keyDown", text: "\r", unmodifiedText: "\r" });
+		await this.request("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
+	}
+
+	async activateChatControl(selector: string, label: string): Promise<void> {
+		const geometry = `
+			const control = [...doc.querySelectorAll(${JSON.stringify(selector)})].find(el =>
+				el.textContent === ${JSON.stringify(label)} || el.getAttribute('aria-label') === ${JSON.stringify(label)});
+			if (!control?.checkVisibility() || control.matches(':disabled')) return false;
+			control.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+			const rect = control.getBoundingClientRect();
+			const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+			if (!control.contains(doc.elementFromPoint(x, y))) return false;
+			const origin = frame.getBoundingClientRect();
+			return { x: origin.left + x, y: origin.top + y };
+		`;
+		const point = await waitFor(`visible webview control “${label}”`, async () => {
+			const chat = await this.findChat(`return !!(() => { ${geometry} })();`);
+			if (!chat) return;
+			try {
+				const local = await chat.evaluate(geometry) as { x: number; y: number } | false;
+				if (!local) return;
+				// Mouse events sent to the workbench need the outer webview's content origin.
+				const owner = await this.request("DOM.getFrameOwner", { frameId: chat.frameId });
+				const box = await this.request("DOM.getBoxModel", { backendNodeId: owner?.backendNodeId });
+				const quad = box?.model?.content;
+				if (quad) return { x: quad[0]! + local.x, y: quad[1]! + local.y };
+			} finally { await chat.detach?.(); }
+		}, 10_000);
+		await this.request("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", buttons: 1, clickCount: 1 });
+		await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", buttons: 0, clickCount: 1 });
 	}
 
 	private async waitForChat(what: string, body: string, matchTitle = true): Promise<void> {
@@ -1733,9 +1810,17 @@ export class Workbench {
 		};
 		// The outer VS Code webview frame is cross-origin to the workbench. Evaluate there;
 		// its same-origin active frame contains the extension's rendered DOM.
-		const { targetInfos = [] } = await this.request("Target.getTargets", {}) ?? {};
+		// A retained, hidden view can still report visible content in its own document.
+		const [targets, visible] = await Promise.all([
+			this.request("Target.getTargets", {}),
+			this.request("Runtime.evaluate", { expression: `Array.from(document.querySelectorAll('iframe.webview')).filter(frame =>
+				frame.checkVisibility({ visibilityProperty: true }) && frame.getBoundingClientRect().width && frame.getBoundingClientRect().height).map(frame => frame.name)`, returnByValue: true }),
+		]);
+		const { targetInfos = [] } = targets ?? {};
+		const visibleNames = new Set(visible?.result?.value as string[]);
+		const visibleWebview = (url: string) => url.startsWith("vscode-webview://") && visibleNames.has(new URL(url).searchParams.get("id") ?? "");
 		for (const target of targetInfos) {
-			if (target.type !== "iframe" || !target.url.startsWith("vscode-webview://")) continue;
+			if (target.type !== "iframe" || !visibleWebview(target.url)) continue;
 			const { sessionId } = await this.request("Target.attachToTarget", { targetId: target.targetId, flatten: true }) ?? {};
 			if (!sessionId) continue;
 			const inTarget = (body: string) => evaluate(body, sessionId);
@@ -1743,18 +1828,18 @@ export class Workbench {
 			let found = false;
 			try {
 				found = await inTarget(body) === true;
-				if (found) return { evaluate: inTarget, detach };
+				if (found) return { frameId: target.targetId, evaluate: inTarget, detach };
 			} finally {
 				if (!found) await detach();
 			}
 		}
 		const { frameTree } = await this.request("Page.getFrameTree", {}) ?? {};
 		for (const { frame } of frameTree?.childFrames ?? []) {
-			if (!frame.url.startsWith("vscode-webview://") || targetInfos.some(target => target.targetId === frame.id)) continue;
+			if (!visibleWebview(frame.url) || targetInfos.some(target => target.targetId === frame.id)) continue;
 			const { executionContextId } = await this.request("Page.createIsolatedWorld", { frameId: frame.id, worldName: "pilot-desktop-test" }) ?? {};
 			if (executionContextId === undefined) continue;
 			const inFrame = (body: string) => evaluate(body, undefined, executionContextId);
-			if (await inFrame(body) === true) return { evaluate: inFrame };
+			if (await inFrame(body) === true) return { frameId: frame.id, evaluate: inFrame };
 		}
 	}
 

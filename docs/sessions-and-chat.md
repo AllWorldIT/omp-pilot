@@ -56,7 +56,7 @@ finished nor whether an interruption succeeded.
 |---|---|
 |Read or return to an existing OMP Pilot session|Select it in **Sessions** or run **Open Session…**. A stopped session opens as read-only until resumed.|
 |Change where the chat appears|Use **Open in Side Bar** or **Open in Editor Tab**. **Close session** closes the current chat; in the side bar it returns to the chooser. None of these stop OMP.|
-|Exit OMP but keep the conversation|Use **Stop Session**. Use **Resume Session** or the chat's **Resume** button to restart with the saved working directory and launch settings. An interrupted turn is not replayed automatically.|
+|Exit OMP but keep the conversation|Use **Stop Session**. The chat's **Resume** button restarts the session in the same editor tab or side bar, regardless of the default chat location. It does not send the draft or replay the interrupted turn.|
 |Find a session outside the current filter|Use **Show All Sessions** or clear the view filter. **Archive** only hides the OMP Pilot entry by default; use **Show Archived Sessions** and **Unarchive** to bring it back. Archiving does not stop OMP or archive its native transcript.|
 |Bring a native OMP conversation into OMP Pilot|Use **Resume omp Transcript in Background…**, choose the folder, then pick a transcript recorded for that directory. This launches a new OMP Pilot record for the chosen conversation, including transcripts created in OMP's terminal UI. Native transcripts archived by `omp gc` are restored before resume. Exit any other writer to the transcript first.|
 |Remove OMP Pilot's record|Stop the session, then confirm **Remove Session**. This removes OMP Pilot metadata and file snapshots, and closes the chats showing that session in the current window. It leaves the native OMP transcript intact.|
@@ -109,15 +109,16 @@ contain secrets.
   choose **Send Terminal Selection to omp**. OMP Pilot inserts the text in the
   draft and preserves your clipboard. If nothing is selected, it shows a hint
   and leaves the draft unchanged. **Ask omp about this…** adds selected code
-  for a question you write yourself.
+  to a live chat’s draft; it does not send a prompt or change a stopped chat.
 - **Explain with omp** and **Fix with omp** send prepared prompts rather than
   filling a draft. The Source Control prompts for commit, review, and PR
   descriptions go only to a running session in the selected Git checkout. If
   none is running there, start one there; a different worktree is not a match.
   **Fix Failed Command with omp** needs VS Code shell integration in a terminal
   associated with a running session.
-- **Focus Chat** uses `Ctrl+Alt+O` (`Cmd+Alt+O` on macOS). **Send Selection to
-  omp** uses `Ctrl+Alt+K` (`Cmd+Alt+K` on macOS).
+- **Focus Chat** returns to the chat you last used, including a stopped chat
+  you were reading. Use `Ctrl+Alt+O` (`Cmd+Alt+O` on macOS). **Send Selection
+  to omp** uses `Ctrl+Alt+K` (`Cmd+Alt+K` on macOS).
 
 To insert an inline path instead of attaching a file, choose an `@path` result
 from completion or type it directly. If the path contains spaces, quote it after

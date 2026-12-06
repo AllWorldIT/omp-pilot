@@ -14,7 +14,7 @@ import type { ChatSettingDefaults, DiffsByPath, EventDropReason, InlineDiffSourc
 import { Dialogs } from "./components/session/dialogs";
 import { h, post, rec, str, vscode } from "./dom";
 import { installLinkHandler, onPathsResolved } from "./links";
-import type { SessionState } from "./session-state";
+import { getSessionLifecycle, type SessionState } from "./session-state";
 import { createAnnouncementRegion, mountChatShell } from "./components/chat/chat-shell";
 import { createComposer } from "./components/composer/composer";
 import { createActiveTasks } from "./components/queue/active-tasks";
@@ -37,6 +37,7 @@ let meta: SessionMeta | null = null;
 let state: SlimState | null = null;
 let commands: SlashCommand[] = [];
 let connected = false;
+let hasConnected = false;
 let transcriptReady = false;
 let activeTaskSnapshotReady = false;
 let restoringTranscript = false;
@@ -91,6 +92,8 @@ const session: SessionState = {
 	get meta() { return meta; },
 	get state() { return state; },
 	get connected() { return connected; },
+	get lifecycle() { return getSessionLifecycle(meta?.status, connected, hasConnected, transcriptReady && !restoringTranscript); },
+	get hasPendingInput() { return dialogView.hasPending; },
 	get transcriptReady() { return transcriptReady; },
 	get restoringTranscript() { return restoringTranscript; },
 	get home() { return home; },
@@ -208,11 +211,10 @@ function renderFooter(): void {
 	footer.setToolCount(connected ? inFlightTools.size : undefined);
 	const busy = isBusy();
 	if (!busy) workingSummaries = undefined;
-	footer.render(busy || awaitingAsyncWork, busy ? turnStartedAt : undefined, awaitingAsyncWork && !busy ? awaitingBackgroundLabel : undefined);
+	const ready = footer.render(busy || awaitingAsyncWork, busy ? turnStartedAt : undefined, awaitingAsyncWork && !busy ? awaitingBackgroundLabel : undefined);
 	activeTasks.setAvailable(connected && activeTaskSnapshotReady && meta?.status !== "stopped");
 	renderWorkingActivity(busy);
-	viewport.renderReady(tailTurn === "ready" && connected && !busy && !awaitingAsyncWork && !composer.interruptRequested && !composer.providerFailed &&
-		meta?.status !== "stopped" && meta?.status !== "waiting" && (!meta?.permissionState || meta.permissionState.status === "ready"));
+	viewport.renderReady(tailTurn === "ready" && ready);
 }
 function appendNotice(text: string, level?: "info" | "warning" | "error", markdown?: boolean): void { transcript.appendNotice(text, level, markdown); }
 
@@ -245,7 +247,7 @@ function applyPresentation(presentation: SessionPresentation): void {
 	widgets.clear();
 	for (const [key, value] of Object.entries(presentation.widgets)) widgets.set(key, value);
 	runtimeTitle = presentation.title;
-	if (presentation.composerRevision) composer.applyEditorText(presentation.composerRevision, presentation.composerText ?? "");
+	composer.restoreSnapshotEditorText(presentation.composerRevision, presentation.composerText);
 	renderWidgets();
 }
 
@@ -262,7 +264,6 @@ function resetTranscript(): void {
 	receivedRuntimeFrames.clear();
 	inFlightTools.clear();
 	dialogView.clearAskPreviews();
-	dialogView.replace([]);
 	runtimeStatuses.clear();
 	dictation.reset();
 	composer.clearPromptHistory();
@@ -274,6 +275,8 @@ function* reconcileSnapshot(msg: SnapshotMessage, messages: unknown[], events: r
 	const same = snapshotConversation !== undefined && snapshotConversation === identity;
 	if (!same) {
 		resetTranscript();
+		// A reset has no pending-request snapshot; an init reconciles its own assignments by ID.
+		if (msg.type === "reset") dialogView.replace([]);
 	}
 	snapshotConversation = identity;
 	if (same) {
@@ -679,7 +682,7 @@ function handleUiRequest(req: UiRequest): EventDropReason | void {
 		case "form":
 			return;
 		case "cancel":
-			dialogView.remove(str(req.targetId));
+			resolveDialog(str(req.targetId));
 			return;
 		case "notify":
 			appendNotice(str(req.message), (str(req.notifyType) as "info" | "warning" | "error") || "info");
@@ -728,21 +731,45 @@ function updateDiffSource(source: InlineDiffSource): void {
 	tools.updateDiff(source.toolCallId);
 }
 
+function setConnected(value: boolean): void {
+	if (value) {
+		// Offline history remains readable, but a new live connection is not ready until its snapshot arrives.
+		if (!connected) transcriptReady = false;
+		hasConnected = true;
+	}
+	connected = value;
+}
+
+function resolveDialog(id: string): void {
+	dialogView.remove(id);
+	if (restoringTranscript) return;
+	renderHeader();
+	renderFooter();
+}
+
 /** Set connection chrome before any transcript replay, without touching existing rows. */
 function bindSession(msg: Extract<ToWebview, { type: "bootstrap" | "init" }>): void {
 	if (meta?.id !== msg.meta.id) {
 		workingSummaries = undefined;
 		tailTurn = undefined;
 		usage.close();
+		hasConnected = false;
 		transcriptReady = false;
 		activeTaskSnapshotReady = false;
 		activeTasks.queue(null);
+		// A newly loaded surface can receive its own assignments before its first bootstrap.
+		if (meta) {
+			dialogView.clearAskPreviews();
+			dialogView.replace([]);
+		}
 	}
 	composer.beginSession(msg.meta.id);
 	meta = msg.meta;
+	if (meta.status === "stopped") hasConnected = false;
+	if (meta.status === "starting") transcriptReady = false;
 	commands = msg.commands;
 	composer.restoreDraft(meta.id);
-	connected = msg.connected;
+	setConnected(msg.connected);
 	home = msg.home;
 }
 
@@ -1096,6 +1123,7 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 	if (msg.type === "init") {
 		modelPicker.clearLevels();
 		bindSession(msg);
+		dialogView.replace(msg.pendingUi);
 	} else usage.close();
 	cancelTranscriptPages();
 	const page = msg.transcriptPage;
@@ -1116,6 +1144,8 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 	const root = msg.transcriptPage?.messages ?? msg.messages;
 	try {
 		renderHeader();
+		footer.renderStatus(false);
+		viewport.renderReady(false);
 		replaceDiffSources(msg.diffGeneration, msg.changes, msg.inlineDiffSources);
 		const children = msg.transcriptPage?.subagents ?? msg.subagents;
 		const messages = [...root, ...recoverVoiceHistory(events, root)];
@@ -1154,7 +1184,6 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 	transcriptReady = true;
 	if (msg.type === "init") {
 		activeTaskSnapshotReady = msg.connected && msg.meta.status !== "stopped";
-		dialogView.replace(msg.pendingUi);
 		transcript.replaceLiveFormQuestions(msg.pendingUi);
 		agentBusy = msg.meta.status === "working";
 		if (tailTurn === undefined && agentBusy) tailTurn = "running";
@@ -1181,7 +1210,7 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 	if (viewport.followButton.getAttribute("aria-pressed") === "true") fillCurrentTail();
 	queuePrefetch();
 	if (msg.type === "init") {
-		if (!sameConversation && msg.meta.status !== "stopped" && document.activeElement === document.body) input.focus();
+		if (!sameConversation) focusEmptyChat();
 		performance.clearMeasures("omp-pilot:webview:init");
 		performance.measure("omp-pilot:webview:init", { start });
 	}
@@ -1392,22 +1421,29 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			renderTodos();
 			renderQueue(state?.queuedMessages?.steering ?? [], state?.queuedMessages?.followUp ?? []);
 			return;
-		case "meta":
+		case "meta": {
+			const sessionChanged = meta !== null && meta.id !== msg.meta.id;
 			if (meta?.id !== msg.meta.id || msg.meta.status === "stopped") workingSummaries = undefined;
 			if (meta?.id !== msg.meta.id) usage.close();
 			meta = msg.meta;
 			agentBusy = meta.status === "working" || (agentBusy && meta.status !== "idle" && meta.status !== "stopped");
 			restoreActivityPhase(meta);
-			if (meta.status === "stopped") {
-				activeTaskSnapshotReady = false;
-				inFlightTools.clear();
+			if (sessionChanged || meta.status === "stopped") {
 				dialogView.clearAskPreviews();
 				dialogView.replace([]);
+				transcript.replaceLiveFormQuestions([]);
+			}
+			if (meta.status === "stopped") {
+				setConnected(false);
+				hasConnected = false;
+				activeTaskSnapshotReady = false;
+				inFlightTools.clear();
 				voice.clear();
 			}
 			renderHeader();
 			renderFooter();
 			return;
+		}
 		case "change": {
 			changesByTool.set(msg.change.toolCallId, msg.change);
 			updateDiffSource(msg.source);
@@ -1432,13 +1468,13 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			dialogView.replace(msg.requests);
 			transcript.replaceLiveFormQuestions(msg.requests);
 			renderHeader();
+			renderFooter();
 			return;
 		case "uiRejected":
 			dialogView.reject(msg.id, msg.message);
 			return;
 		case "uiResolved":
-			dialogView.remove(msg.id);
-			renderHeader();
+			resolveDialog(msg.id);
 			return;
 		case "connection":
 			if (!msg.connected) {
@@ -1450,7 +1486,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 				tailTurn = undefined;
 				activeTaskSnapshotReady = false;
 			}
-			connected = msg.connected;
+			setConnected(msg.connected);
 			renderHeader();
 			renderFooter();
 			return;
@@ -1499,13 +1535,13 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			activeTasks.queue(msg.queue);
 			return;
 		case "insertText":
-			composer.insertText(msg.text);
+			composer.insertText(msg.text, !msg.requireFocus || document.hasFocus());
 			return;
 		case "attachFiles":
 			composer.attachFiles(msg);
 			return;
 		case "focusComposer":
-			input.focus();
+			if (!msg.requireFocus || document.hasFocus()) input.focus();
 			return;
 		case "followOutput": {
 			const storage = rec(vscode.getState()) ?? {};
@@ -1529,9 +1565,26 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 	}
 }
 
-window.addEventListener("focus", () => {
-	if (meta?.status !== "stopped" && document.activeElement === document.body) input.focus();
+function focusEmptyChat(): void {
+	if (meta?.status !== "stopped" && document.hasFocus() && document.activeElement === document.body) input.focus();
+}
+
+let reportedChatFocus = false;
+function reportChatFocus(event: Event): void {
+	if (!event.isTrusted || reportedChatFocus || !document.hasFocus()) return;
+	reportedChatFocus = true;
+	post({ type: "chatFocused" });
+}
+
+window.addEventListener("focus", event => {
+	if (!event.isTrusted) return;
+	reportChatFocus(event);
+	queueMicrotask(focusEmptyChat);
 });
+window.addEventListener("blur", () => { reportedChatFocus = false; });
+document.addEventListener("focusin", reportChatFocus);
+document.addEventListener("pointerdown", reportChatFocus, { capture: true, passive: true });
+document.addEventListener("keydown", reportChatFocus, { capture: true });
 
 viewport.mount();
 renderHeader();

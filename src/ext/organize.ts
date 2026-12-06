@@ -644,8 +644,8 @@ export function registerOrganize(api: OmpApi): void {
 		if (!g) return;
 		const cwd = await api.pickFolder();
 		if (!cwd) return;
-		const panel = await api.launchAndOpen({ cwd });
-		if (panel) store.setGroup([panel.sessionId], g.id);
+		const launched = await api.launchAndOpen({ cwd });
+		if (launched) store.setGroup([launched.id], g.id);
 	});
 
 	// ---------- bulk lifecycle ----------

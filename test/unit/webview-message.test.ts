@@ -10,6 +10,12 @@ test("webview boundary accepts supported commands, positions and native mode val
 	for (const message of [{ type: "ready" }, { type: "prompt", text: "hello" }, { type: "openFile", path: "/work/a.ts", line: 2, column: 3 }, { type: "command", name: "undoTurn" }, { type: "setMode", mode: "plan" }, { type: "uiResponse", res: { id: "dialog", confirmed: false } }, { type: "uiResponse", res: { id: "ask", answers: [{ id: "question", selectedOptions: ["First"], customInput: "" }] } }]) assert.deepEqual(parseFromWebview(message), message);
 });
 
+test("chat focus reports cannot supply a session, visibility flag or other payload", () => {
+	assert.deepEqual(parseFromWebview({ type: "chatFocused" }), { type: "chatFocused" });
+	assert.equal(parseFromWebview({ type: "chatFocused", sessionId: "another-chat" }), undefined);
+	assert.equal(parseFromWebview({ type: "chatFocused", visible: true }), undefined);
+});
+
 test("Prewalk menu messages accept only explicit arm and disarm actions", () => {
 	for (const action of ["arm", "disarm"]) {
 		const message = { type: "prewalk", action };

@@ -7,10 +7,9 @@ import { isSessionId } from "../shared/vscode-open";
 import type { OmpApi } from "./api";
 
 export function registerVscodeOpen(api: OmpApi): void {
-	const open = (id: string) => api.openPanel(id)?.focusComposer();
 	api.context.subscriptions.push(
 		vscode.window.registerUriHandler({
-			handleUri(uri) {
+			async handleUri(uri) {
 				if (uri.path !== "/open") return;
 				const query = new URLSearchParams(uri.query).get("session")?.trim() ?? "";
 				if (!isSessionId(query)) {
@@ -25,7 +24,7 @@ export function registerVscodeOpen(api: OmpApi): void {
 					void vscode.window.showWarningMessage(`No omp session ${query} on ${here}: it runs on another machine. Open it from a VS Code window connected there.`);
 					return;
 				}
-				open(meta.id);
+				(await api.openPanel(meta.id))?.focusComposer();
 			},
 		}),
 	);

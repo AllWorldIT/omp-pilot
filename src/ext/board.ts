@@ -130,7 +130,7 @@ async function handle(api: OmpApi, msg: FromBoard): Promise<void> {
 			refresh(api);
 			break;
 		case "open":
-			api.openPanel(msg.id);
+			await api.openPanel(msg.id);
 			break;
 		case "stop":
 			for (const id of msg.ids) await vscode.commands.executeCommand("ompPilot.stopSession", id);

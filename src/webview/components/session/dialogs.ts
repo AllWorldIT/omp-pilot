@@ -49,9 +49,9 @@ function askHtml(args: unknown): string | undefined {
 }
 
 function focusControl(control: HTMLElement | null): void {
-	if (!control) return;
+	if (!control || !document.hasFocus()) return;
 	const focus = () => {
-		if (control.isConnected && !control.closest("[hidden]")) control.focus();
+		if (document.hasFocus() && control.isConnected && !control.closest("[hidden]")) control.focus();
 	};
 	if (control instanceof VscodeButton || control instanceof VscodeCheckbox || control instanceof VscodeRadio || control instanceof VscodeTextarea || control instanceof VscodeTextfield) {
 		if (!control.hasUpdated || control instanceof VscodeTextarea || control instanceof VscodeTextfield) {
@@ -185,6 +185,7 @@ export class Dialogs {
 	}
 
 	clearAskPreviews(): void {
+		for (const entry of this.entries.values()) entry.askCallId = undefined;
 		if (!this.asks.size) return;
 		const focused = document.activeElement;
 		for (const call of this.asks.values()) call.preview?.el.remove();

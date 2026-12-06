@@ -297,6 +297,8 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				send({ type: "meta", meta: { ...meta, status: "stopped" } });
 				await expectUnavailable("in a stopped session");
 				send({ type: "meta", meta });
+				await expectUnavailable("before the resumed host reconnects");
+				send({ type: "connection", connected: true });
 				await openActions();
 				choose("Prewalk…");
 				check(menuItem("Arm Prewalk"), "Expected an open Prewalk submenu before the catalog changed");

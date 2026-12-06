@@ -189,11 +189,19 @@ test("live trace preserves complete decoded frames before response consumption a
 	const resumed = traced.mark();
 	await traced.rpc({ id: "trace-resumed", type: "test_emit", frames: [{ type: "resumed_live_frame" }] });
 	assert.deepEqual(tracesSince(traced, resumed).map(m => m.frame.type), ["test_emit", "resumed_live_frame", "response"]);
+	const resumedResponse = tracesSince(traced, resumed).find(m => m.frame.type === "response");
+	assert.ok(resumedResponse);
+	await quiet.waitFor("trace", m => m.frame.type === "response" && m.frame.id === resumedResponse.frame.id);
+	const quietLargeFrom = quiet.mark();
 	const largeFrom = traced.mark();
 	await traced.rpc({ id: "trace-chunked", type: "test_emit", largeContent: 100000 });
 	const largeTraces = tracesSince(traced, largeFrom);
 	assert.deepEqual(largeTraces.map(m => m.frame.type), ["test_emit", "message_end", "response"]);
 	assert.deepEqual(largeTraces[1].frame, { type: "message_end", messageId: "large", message: { role: "assistant", content: "完整 output ".repeat(100000) } });
+	// The issuing client's RPC does not drain the observer's socket. Its matching trace
+	// response follows the large trace and domain event on that socket.
+	await quiet.waitFor("trace", m => m.frame.type === "response" && m.frame.id === largeTraces[0].frame.id, quietLargeFrom);
+	assert.deepEqual(tracesSince(quiet, quietLargeFrom), largeTraces);
 });
 
 test("trace captures internal transition responses and buffered frames once without replay", async t => {

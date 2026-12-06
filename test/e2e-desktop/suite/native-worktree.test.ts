@@ -273,16 +273,40 @@ describe("OMP Pilot — Native worktree menus", () => {
 		});
 	}
 
-	it("creates a linked checkout from the project menu’s selected base and starts the task", async () => {
+	it("starts one task in a sidebar worktree chat from the project menu’s selected base", async () => {
 		const baseCommit = await gitOk(repo, ["rev-parse", "HEAD"]);
 		const mainCommit = await advanceProjectMain();
 
-		const { meta } = await createFromProjectMenu(projectBase);
-		await assertCreatedCheckout(meta, repo, pilotBranch, projectBase, baseCommit);
-		assert.equal(await gitOk(repo, ["rev-parse", "HEAD"]), mainCommit);
-		assert.equal(fs.readFileSync(path.join(meta.cwd, trackedFile), "utf8"), baseText);
-		await waitFor("created worktree chat in an editor tab", () => fixtureTabs(fixture).some(tab => tab.isActive && tab.input instanceof vscode.TabInputWebview));
-		await workbench.waitForNativeControl(sessionLabels, title);
+		const configuration = vscode.workspace.getConfiguration("ompPilot");
+		const target = vscode.ConfigurationTarget.Workspace;
+		const original = configuration.inspect<string>("chatLocation")?.workspaceValue;
+		const mainSession = await projectMenu(newWorktreeAction);
+		await configuration.update("chatLocation", "sidebar", target);
+		try {
+			const meta = await finishNewWorktree(projectBase);
+			await assertCreatedCheckout(meta, repo, pilotBranch, projectBase, baseCommit);
+			assert.equal(await gitOk(repo, ["rev-parse", "HEAD"]), mainCommit);
+			assert.equal(fs.readFileSync(path.join(meta.cwd, trackedFile), "utf8"), baseText);
+			assert.ok(meta.ompSessionFile);
+			const turns = fs.readFileSync(meta.ompSessionFile, "utf8").split("\n").filter(line => line.includes('"role":"user"'));
+			assert.equal(turns.length, 1, "Start working on it must submit exactly one first prompt");
+			assert.ok(turns.some(line => line.includes(title)));
+			const chat = await Workbench.connect(title);
+			try {
+				await workbench.withRoomForSidebarChat(async () => {
+					await chat.waitForRootActivity("ready");
+					await workbench.waitForNativeControl('.part.sidebar .pane-header[aria-expanded="true"] h3.title + .description', title);
+					assert.equal(fixtureTabs(fixture).length, 0, "the ready sidebar worktree chat must not also open an editor tab");
+					await chat.chooseChatSessionAction("Close session");
+				});
+			} finally {
+				chat.close();
+			}
+			assert.equal(readMeta(mainSession)?.status, "stopped");
+			await workbench.waitForNativeControl(sessionLabels, title);
+		} finally {
+			await configuration.update("chatLocation", original, target);
+		}
 	});
 
 	for (const placement of ["Sessions toolbar", "project row", "Command Palette", "Command Center"] as const) {

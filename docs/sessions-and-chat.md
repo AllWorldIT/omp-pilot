@@ -65,11 +65,13 @@ whether the turn finished or an interruption succeeded.
 
 To continue the *same* OMP Pilot session in OMP's terminal UI, use **Continue
 Session in omp's Terminal UI** from the Sessions row, or `/tui` from a live
-chat. The row action also works for a stopped session that has a transcript.
-OMP Pilot waits for any running background host to exit before handing off the
-transcript and resumes background ownership only after terminal exit is verified.
-This handoff is unavailable in Plan mode; the native terminal does not enforce
-OMP Pilot's Plan gate.
+chat. The row action also works for a stopped session with a transcript and a
+known non-Plan mode. A live session needs an acknowledged policy. The native
+terminal cannot enforce Pilot's Plan gate, including an inherited Plan mode.
+If Pilot cannot establish the mode, resume in Pilot and wait for acknowledgement.
+Handoff interrupts a running turn or unanswered chat request; cancelling keeps
+it in chat. The terminal opens saved history only. Pilot waits for the background
+writer to exit first and normally resumes it after verifying terminal exit.
 
 ## Give OMP editor context
 

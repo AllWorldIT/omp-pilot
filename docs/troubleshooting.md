@@ -120,13 +120,24 @@ policy files to force readiness or open a terminal to bypass a failed change.
 [Permission modes and the Plan gate](how-it-works.md#workspace-trust-and-permissions)
 explain what OMP Pilot verifies before sending work.
 
-If terminal handoff is refused in Plan, choose another mode explicitly and
-wait for acknowledgement before trying again. If a session is reserved or OMP Pilot
-cannot confirm exit, close the existing OMP terminal session and verify that
-its process exited, not just that its UI disappeared. OMP Pilot waits for the old
-writer, then normally resumes the background session after the terminal closes.
-If necessary, use **Resume Session** once the writer is gone. Do not clear a
-reservation while the terminal or background writer may still be alive.
+If you intend to leave Plan, explicitly select a non-Plan mode. If the policy
+is unknown, resume in Pilot and wait for acknowledgement before trying again.
+
+- **No terminal opened:** if the background host did not exit, inspect the
+  session in Pilot and use **Stop Session**. A surviving OMP child still owns
+  the transcript even if the host has exited. On Windows, a `.cmd` launcher can
+  leave children Pilot cannot identify. If exit cannot be verified, a workspace
+  host reboot establishes that the old writers are gone. Pilot can recognize a
+  reboot only when it has a verifiable boot or process identity; an older record
+  may still refuse handoff. Use a directly executable OMP for new sessions to
+  avoid this launcher uncertainty. There is no new terminal process to close.
+- **A terminal opened:** exit OMP in that terminal. Closing the tab alone does
+  not prove its writer has exited. For a known process, **Resume Session** is
+  available after verified exit. If Pilot never identified the process, Resume
+  cannot clear its reservation. Have the workspace host administrator verify
+  that both writers have exited before treating the reservation as stale.
+
+Do not clear a reservation while either writer may still be alive.
 
 ## Recover a diff or restore
 

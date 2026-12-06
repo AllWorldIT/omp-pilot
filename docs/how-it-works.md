@@ -40,12 +40,12 @@ recordings for a stopped session. Scrolling, endpoint jumps and Find can load
 more retained evidence; none of those actions sends a prompt to OMP or the
 model provider. See [reading and searching history](sessions-and-chat.md#read-evidence-and-recover-history).
 
-**Continue Session in omp's Terminal UI** (or `/tui`) reserves the session and
-stops the background writer before opening OMP in the terminal with the saved
-session arguments and settings. OMP Pilot normally resumes the background session
-after it verifies that the terminal process exited. The reservation prevents
-two processes writing the same transcript. This handoff is unavailable in Plan
-mode because the terminal does not enforce OMP Pilot's Plan gate.
+**Continue Session in omp's Terminal UI** (or `/tui`) reserves this Pilot
+record and stops its background writer. The terminal opens saved history, not
+an in-flight turn or unanswered chat request. Do not separately import or open
+the same transcript for writing. Pilot normally resumes the background session
+once terminal exit is verified. Handoff requires a known non-Plan policy:
+stopping a session does not disable a Plan gate inherited from OMP settings.
 
 ### Scheduler startup and reboot recovery
 

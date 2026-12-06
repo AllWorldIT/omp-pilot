@@ -3,15 +3,21 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setImmediate as yieldToLoop, setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import type * as Esbuild from "esbuild";
+import type { TerminalExitStatus } from "vscode";
 import type * as Extension from "../../src/ext/extension";
+import { claimTerminalHandoff, hostLockPath, launchHost, readRawMeta, releaseTerminalHandoff, terminalHandoffActive, terminalLockPath, writeMetaFile } from "../../src/shared/launch";
+import { lockOwner, processStamp, stampAlive } from "../../src/shared/process-lock";
+import { writeLaunchArgs } from "../../src/shared/session-config";
 import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type SessionMeta } from "../../src/shared/protocol";
 import type { ToWebview } from "../../src/shared/webview";
 
@@ -84,6 +90,8 @@ class Memento {
 	async update(key: string, value: unknown): Promise<void> { this.values.set(key, value); }
 }
 
+const terminalExitReason = { Process: 2, User: 3 } as const;
+
 let bundle: string | undefined;
 let moduleId = 0;
 async function extension(api: unknown): Promise<typeof Extension> {
@@ -98,7 +106,7 @@ async function extension(api: unknown): Promise<typeof Extension> {
 					'const api = Reflect.get(globalThis, "chatLifecycleVscode");',
 					...[
 						"window", "workspace", "commands", "env", "Uri", "EventEmitter", "ThemeIcon", "ThemeColor", "RelativePattern", "TreeItem", "TreeItemCollapsibleState", "ViewColumn", "StatusBarAlignment", "ExtensionMode", "QuickPickItemKind", "DiagnosticSeverity", "ConfigurationTarget", "ProgressLocation", "languages", "CodeActionKind", "OverviewRulerLane",
-						"LogLevel",
+						"LogLevel", "TerminalExitReason",
 						"Disposable", "FileType", "Position", "Range", "SymbolKind", "Location", "MarkdownString", "SymbolInformation", "TabInputText", "TabInputTextDiff", "EndOfLine", "DocumentSymbol", "version", "Hover", "CodeAction", "Diagnostic", "CodeLens", "TreeItemCheckboxState", "DataTransferItem", "CancellationTokenSource",
 					].map(name => `export const ${name} = api[${JSON.stringify(name)}] ?? class { constructor() { throw new Error("Unexpected VS Code boundary: ${name}"); } };`),
 				].join("\n") }));
@@ -126,6 +134,9 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 	const logs = new Emitter<string>();
 	let warning: (message: string) => Promise<string | undefined> = async () => "Remove";
 	let provider: { resolveWebviewView(view: Surface): void } | undefined;
+	const errorShown = new Emitter<string>();
+	const terminals: { processId: Promise<number | undefined>; exitStatus: TerminalExitStatus | undefined; show(): void }[] = [];
+	const terminal = { writer: undefined as { pid?: number } | undefined, opened: terminals, closed: new Emitter<(typeof terminals)[number]>() };
 	const subscriptions: { dispose(): unknown }[] = [];
 	const workspaceState = new Memento();
 	const globalState = new Memento();
@@ -143,6 +154,7 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 	const api = {
 		Uri, EventEmitter: Emitter, ThemeIcon, ThemeColor: class { constructor(readonly id: string) {} }, RelativePattern: class {}, TreeItem: class {},
 		TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 }, ViewColumn: { Active: -1, Beside: -2 }, StatusBarAlignment: { Left: 1 }, ExtensionMode: { Development: 2 }, QuickPickItemKind: { Separator: -1 }, DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 }, ConfigurationTarget: { Global: 1, Workspace: 2 }, ProgressLocation: { Window: 10 },
+		TerminalExitReason: terminalExitReason,
 		CodeActionKind: { QuickFix: "quickfix", Empty: "" }, OverviewRulerLane: { Left: 1 },
 		TabInputTextDiff: class { constructor(readonly original: Uri, readonly modified: Uri) {} },
 		EndOfLine: { LF: 1, CRLF: 2 },
@@ -166,7 +178,7 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 			registerTextDocumentContentProvider: disposable, createFileSystemWatcher: watcher,
 		},
 		window: {
-			state: { focused: true }, activeTextEditor, visibleTextEditors: [], terminals: [],
+			state: { focused: true }, activeTextEditor, visibleTextEditors: [], terminals,
 			tabGroups: { all: [], onDidChangeTabs: event(), onDidChangeTabGroups: event() },
 			createTreeView: () => ({ selection: [], dispose() {}, onDidChangeSelection: event(), onDidExpandElement: event(), onDidCollapseElement: event(), onDidChangeCheckboxState: event() }),
 			createStatusBarItem: status,
@@ -174,9 +186,16 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 			registerWebviewViewProvider(_name: string, value: typeof provider) { provider = value; return disposable(); },
 			registerWebviewPanelSerializer: disposable, registerUriHandler: disposable, registerFileDecorationProvider: disposable, createTextEditorDecorationType: disposable,
 			createWebviewPanel() { const panel = new Surface(); panels.push(panel); return panel; },
-			onDidChangeWindowState: event(), onDidChangeActiveTextEditor: event(), onDidStartTerminalShellExecution: event(), onDidEndTerminalShellExecution: event(), onDidCloseTerminal: event(), onDidChangeTextEditorSelection: event(), onDidChangeVisibleTextEditors: event(),
+			createTerminal() {
+				assert.ok(terminal.writer, "no terminal should be opened without a terminal writer fixture");
+				const opened = { processId: Promise.resolve(terminal.writer.pid), exitStatus: undefined, show() {} };
+				terminals.push(opened);
+				return opened;
+			},
+			withProgress<T>(_options: unknown, run: () => Promise<T>): Promise<T> { return run(); },
+			onDidChangeWindowState: event(), onDidChangeActiveTextEditor: event(), onDidStartTerminalShellExecution: event(), onDidEndTerminalShellExecution: event(), onDidCloseTerminal: terminal.closed.event, onDidChangeTextEditorSelection: event(), onDidChangeVisibleTextEditors: event(),
 			async showWarningMessage(message: string) { warnings.push(message); return warning(message); },
-			async showErrorMessage(message: string) { errors.push(message); return undefined; },
+			async showErrorMessage(message: string) { errors.push(message); errorShown.fire(message); return undefined; },
 			async showInformationMessage() { return undefined; },
 			async showOpenDialog() { return undefined; },
 		},
@@ -203,6 +222,16 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 		fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta));
 		return dir;
 	};
+	const recordHandoff = (id: string, fields: Partial<SessionMeta>): string => {
+		const dir = record(id);
+		const meta = readRawMeta(id);
+		assert.ok(meta);
+		const transcript = path.join(dir, "history.jsonl");
+		fs.writeFileSync(transcript, [JSON.stringify({ type: "session", version: 3, id, cwd: root, timestamp: new Date().toISOString() }), ""].join("\n"));
+		writeMetaFile(id, { ...meta, ompSessionFile: transcript, ompSessionId: id, ...fields });
+		writeLaunchArgs(id, ["--approval-mode", "always-ask"]);
+		return dir;
+	};
 	const refresh = () => command("refresh");
 	const resolve = () => { const view = new Surface(); views.push(view); assert.ok(provider); provider.resolveWebviewView(view); return view; };
 	const close = async (surface: Surface) => { surface.received.fire({ type: "command", name: "closeSession" }); await sleep(0); };
@@ -213,7 +242,7 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 		return view;
 	};
 	const waitForConnection = (id: string) => waitFor(logs.event, message => message.startsWith(`[lifecycle] [${id}] host connected `));
-	return { root, panels, errors, warnings, settings, workspaceState, record, refresh, resolve, openSidebar, close, command, waitForConnection, sidebarRequested: sidebarRequested.promise, confirm: (fn: typeof warning) => { warning = fn; } };
+	return { root, panels, errors, warnings, errorShown, terminal, settings, workspaceState, record, recordHandoff, refresh, resolve, openSidebar, close, command, waitForConnection, sidebarRequested: sidebarRequested.promise, confirm: (fn: typeof warning) => { warning = fn; } };
 }
 
 function waitFor<T>(event: (listener: (value: T) => void) => { dispose(): void }, match: (value: T) => boolean): Promise<T> {
@@ -226,9 +255,10 @@ function webviewMessage<K extends ToWebview["type"]>(surface: Surface, type: K):
 	return waitFor(surface.posted.event, message => message.type === type) as Promise<Extract<ToWebview, { type: K }>>;
 }
 
-async function listenHost(t: TestContext, root: string) {
+async function listenHost(t: TestContext, root: string, onControlHello?: (socket: net.Socket) => void) {
 	const address = path.join(root, "host.sock");
 	const accepted = Promise.withResolvers<net.Socket>();
+	const stopped = Promise.withResolvers<void>();
 	const frames: ClientToHost[] = [];
 	const sockets = new Set<net.Socket>();
 	const connections = new Emitter<net.Socket>();
@@ -241,6 +271,8 @@ async function listenHost(t: TestContext, root: string) {
 		lines.on("line", line => {
 			const frame = JSON.parse(line) as ClientToHost;
 			frames.push(frame);
+			if (frame.t === "hello" && frame.client === "control") onControlHello?.(socket);
+			if (frame.t === "stop") stopped.resolve();
 			if (frame.t === "rpc") {
 				const success = frame.cmd.type === "get_state";
 				const res = { type: "response", id: frame.cmd.id, command: frame.cmd.type, success, ...(success ? { data: { isStreaming: false } } : { error: "The provider rejected the prompt." }) };
@@ -259,7 +291,7 @@ async function listenHost(t: TestContext, root: string) {
 		server.close(() => closed.resolve());
 		await closed.promise;
 	});
-	return { address, accepted: accepted.promise, frames, nextConnection: () => waitFor(connections.event, () => true) };
+	return { address, accepted: accepted.promise, stopped: stopped.promise, frames, nextConnection: () => waitFor(connections.event, () => true) };
 }
 
 function sendSnapshot(socket: net.Socket, dir: string, pid?: number): void {
@@ -698,4 +730,154 @@ test("closing both running-session surfaces leaves the actual host connection al
 	assert.equal(fs.existsSync(dir), true);
 	await h.command("openInSidebar", "a");
 	assert.equal(side.description, "Chat a");
+});
+
+for (const status of [undefined, "initializing", "error"] as const) {
+	test(`the handoff command opens no terminal for a live policy that is ${status ?? "unknown"}`, async t => {
+		const h = await harness(t);
+		h.settings.path = process.execPath;
+		const id = "handoff";
+		h.recordHandoff(id, {
+			status: "idle", permissionMode: "ask", permissionState: status && { status, requested: "plan", revision: 2 },
+		});
+		await h.refresh();
+		await h.command("continueInTerminal", id);
+		assert.match(h.warnings.at(-1) ?? "", /resume.*Pilot.*acknowledg/i);
+		assert.deepEqual(h.terminal.opened, []);
+		assert.equal(terminalHandoffActive(id), false);
+	});
+}
+
+for (const writer of ["background host", "terminal OMP process"] as const) {
+	test(`terminal handoff fails closed while the ${writer} still owns the transcript`, async t => {
+		const h = await harness(t);
+		h.settings.path = process.execPath;
+		const processFixture = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+		const exited = once(processFixture, "exit");
+		t.after(() => { processFixture.kill(); });
+		await once(processFixture, "spawn");
+		assert.ok(processFixture.pid);
+		const owner = processStamp(processFixture.pid);
+		const id = "handoff";
+		const host = writer === "background host" ? await listenHost(t, h.root, socket => sendSnapshot(socket, dir, owner.pid)) : undefined;
+		const dir = h.recordHandoff(id, {
+			status: host ? "idle" : "stopped", pid: host ? owner.pid : 0,
+			...(host && { hostProcess: owner, socket: host.address }),
+			permissionMode: "ask", permissionState: { status: "ready", revision: 1 },
+		});
+		if (host) fs.writeFileSync(hostLockPath(id), JSON.stringify(owner));
+		else h.terminal.writer = { pid: owner.pid };
+		await h.refresh();
+
+		// Advance wall time while leaving socket I/O and process identity checks real.
+		const now = Date.now;
+		let offset = 0;
+		const clock = t.mock.method(Date, "now", () => now() + offset);
+		const message = waitFor(h.errorShown.event, () => true);
+		try {
+			const handoff = h.command("continueInTerminal", id);
+			if (host) {
+				assert.equal(await Promise.race([host.stopped.then(() => true), handoff.then(() => false)]), true, "the handoff must ask the running host to stop");
+				// The stop request has reached the peer; let the command enter its writer-exit wait.
+				await yieldToLoop();
+				offset = 21_000;
+				await handoff;
+				assert.ok(host.frames.some(frame => frame.t === "stop"));
+				assert.deepEqual(h.terminal.opened, []);
+				assert.equal(terminalHandoffActive(id), false, "the unused terminal reservation does not replace the background host lock");
+				assert.equal(lockOwner(hostLockPath(id))?.pid, owner.pid);
+				assert.match(await message, /no terminal was opened/i);
+				assert.match(await message, /verify that both processes have exited before retrying/i);
+			} else {
+				await handoff;
+				const [terminal] = h.terminal.opened;
+				assert.ok(terminal);
+				assert.equal(lockOwner(terminalLockPath(id))?.pid, owner.pid);
+				h.terminal.closed.fire(terminal);
+				// The close callback awaits the already-resolved process identity before setting its deadline.
+				await Promise.resolve();
+				offset = 21_000;
+				assert.match(await message, /background resume was withheld/i);
+				assert.match(await message, /do not clear an active reservation/i);
+				assert.equal(terminalHandoffActive(id), true);
+				assert.equal(claimTerminalHandoff(id), undefined);
+			}
+			assert.ok(stampAlive(owner));
+			assert.match(await message, new RegExp(writer, "i"));
+		} finally {
+			clock.mock.restore();
+		}
+		if (!host) {
+			processFixture.stdin.end();
+			await exited;
+			const successor = claimTerminalHandoff(id);
+			assert.ok(successor, "the terminal reservation is reclaimable when its writer actually exits");
+			assert.equal(releaseTerminalHandoff(id, successor), true);
+		}
+	});
+}
+
+test("a surviving background OMP writer blocks handoff and resume after its host exits", async t => {
+	const h = await harness(t);
+	h.settings.path = process.execPath;
+	const host = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+	const omp = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+	const hostExited = once(host, "exit");
+	const ompExited = once(omp, "exit");
+	t.after(async () => { host.kill(); omp.kill(); await Promise.all([hostExited, ompExited]); });
+	await Promise.all([once(host, "spawn"), once(omp, "spawn")]);
+	assert.ok(host.pid && omp.pid);
+	const hostProcess = processStamp(host.pid);
+	const ompProcess = processStamp(omp.pid);
+	const id = "handoff";
+	h.recordHandoff(id, {
+		status: "idle", pid: host.pid, hostProcess, ompPid: omp.pid, ompProcess, ompDescendantsUnknown: false,
+		permissionMode: "ask", permissionState: { status: "ready", revision: 1 },
+	});
+	host.stdin.end();
+	await hostExited;
+	await h.refresh();
+
+	const now = Date.now;
+	let offset = 0;
+	const clock = t.mock.method(Date, "now", () => now() + offset);
+	try {
+		const handoff = h.command("continueInTerminal", id);
+		await yieldToLoop();
+		offset = 21_000;
+		await handoff;
+	} finally {
+		clock.mock.restore();
+	}
+	assert.match(h.errors.at(-1) ?? "", /no terminal was opened.*background.*omp/i);
+	assert.deepEqual(h.terminal.opened, []);
+	assert.ok(stampAlive(ompProcess));
+	assert.equal(lockOwner(terminalLockPath(id))?.pid, omp.pid);
+	const launcher = { hostScript: path.join(h.root, "out", "host.js"), omp: process.execPath, hostVersion: "test", extraArgs: [] };
+	assert.throws(() => launchHost(launcher, { id, cwd: h.root }), /reserved/i);
+
+	omp.stdin.end();
+	await ompExited;
+	assert.equal(terminalHandoffActive(id), false);
+	assert.equal(launchHost(launcher, { id, cwd: h.root }), id);
+});
+
+test("terminal handoff keeps the reservation when closing the terminal does not confirm writer exit", async t => {
+	const h = await harness(t);
+	h.settings.path = process.execPath;
+	h.terminal.writer = {};
+	const id = "handoff";
+	h.recordHandoff(id, { pid: 0 });
+	await h.refresh();
+	await h.command("continueInTerminal", id);
+	const [terminal] = h.terminal.opened;
+	assert.ok(terminal);
+	terminal.exitStatus = { code: undefined, reason: terminalExitReason.User };
+	const failure = waitFor(h.errorShown.event, () => true);
+	h.terminal.closed.fire(terminal);
+	assert.match(await failure, /could not verify that the terminal OMP process exited/i);
+	assert.equal(terminalHandoffActive(id), true);
+	await h.command("continueInTerminal", id);
+	assert.match(h.errors.at(-1) ?? "", /already reserved for a terminal handoff/i);
+	assert.deepEqual(h.terminal.opened, [terminal]);
 });

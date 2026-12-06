@@ -8,12 +8,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { gitOk } from "../../../src/ext/worktree-git";
-import { launchHost, readHostVersion, readLauncherSettings, sendToHost, sessionPermissionMode, writeLauncherSettings } from "../../../src/shared/launch";
+import { launchHost, readHostVersion, readLauncherSettings, sendToHost, sessionPermissionMode, terminalHandoffActive, terminalLockPath, writeLauncherSettings } from "../../../src/shared/launch";
+import { permissionModeInArgs } from "../../../src/shared/permissions";
 import { readOrgFile } from "../../../src/shared/organize";
+import { lockOwner } from "../../../src/shared/process-lock";
 import { type SessionMeta, sessionDir } from "../../../src/shared/protocol";
 import { readScheduler, writeScheduler } from "../../../src/shared/scheduler";
 import { SYSTEMD_UNIT, ServerClient, serviceUnitPaths, stopServer } from "../../../src/shared/server-client";
-import { readLaunchArgs } from "../../../src/shared/session-config";
+import { readLaunchArgs, writeLaunchArgs } from "../../../src/shared/session-config";
 import { DevTools } from "./history-probe";
 import { HostClient, env, hostPids, joinEditorGroups, pidAlive, readMeta, readQueue, sessionIds, waitFor } from "./util";
 import { Workbench } from "./workbench";
@@ -465,8 +467,9 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	}
 
-	async function checkTerminalHandoff(open: () => Promise<void>): Promise<void> {
-		const { id, transcript } = await addTranscript("Terminal handoff fixture text");
+	async function checkTerminalHandoff(open: () => Promise<void>, existing?: { id: string; transcript: string }): Promise<void> {
+		const { id, transcript } = existing ?? await addTranscript("Terminal handoff fixture text");
+		if (!existing) writeLaunchArgs(id, ["--approval-mode", "always-ask"]);
 		const log = env("FAKE_OMP_LOG");
 		const start = fs.existsSync(log) ? fs.statSync(log).size : 0;
 		let terminal: vscode.Terminal | undefined;
@@ -482,7 +485,7 @@ describe("OMP Pilot — Native menus", () => {
 				return fs.readFileSync(log).subarray(start).toString("utf8").split("\n").filter(Boolean).some(line => {
 					const row = JSON.parse(line) as { pid: number; argv?: string[] };
 					const args = row.argv;
-					return row.pid === terminalPid && args?.includes(transcript) && !args.includes("--mode");
+					return row.pid === terminalPid && args?.includes(transcript) && !args.includes("--mode") && args[args.indexOf("--approval-mode") + 1] === "always-ask";
 				});
 			});
 			assert.equal(readMeta(id)?.status, "stopped", "the background host must not run while the terminal owns the transcript");
@@ -506,6 +509,123 @@ describe("OMP Pilot — Native menus", () => {
 		await showSessions();
 		await sessionMenu("Continue Session in omp's Terminal UI");
 	}));
+
+	it("refuses terminal handoff for a stopped transcript with inherited Plan", async () => {
+		const { id, transcript } = await addTranscript("Inherited Plan handoff fixture", fixture);
+		const extension = vscode.extensions.getExtension("allworldit.omp-pilot");
+		const omp = vscode.workspace.getConfiguration("ompPilot").get<string>("path");
+		assert.ok(extension && omp);
+		const hostScript = path.join(extension.extensionPath, "out", "host.js");
+		const launcher = readLauncherSettings();
+		let active: SessionMeta;
+		try {
+			writeLauncherSettings({ ...launcher, mode: "plan" });
+			launchHost({ hostScript, omp, hostVersion: readHostVersion(hostScript), extraArgs: [] }, { id, cwd: fixture, resumeFile: transcript });
+			assert.equal(permissionModeInArgs(readLaunchArgs(id) ?? []), undefined);
+			active = await waitFor("background host acknowledges its permission policy", () => {
+				const meta = readMeta(id);
+				return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
+			});
+			assert.equal(active.permissionMode, "plan");
+		} finally {
+			writeLauncherSettings({ mode: launcher.mode });
+		}
+		await vscode.commands.executeCommand("ompPilot.refresh");
+		await vscode.commands.executeCommand("ompPilot.stopSession", id);
+		const stopped = await waitFor("the host exits and keeps its acknowledged policy", () => {
+			const meta = readMeta(id);
+			return meta?.status === "stopped" && !pidAlive(active.pid) ? meta : undefined;
+		});
+		assert.equal(stopped.permissionMode, "plan");
+		assert.equal(permissionModeInArgs(readLaunchArgs(id) ?? []), undefined);
+		await vscode.commands.executeCommand("ompPilot.refresh");
+		const previous = [...vscode.window.terminals];
+		await vscode.commands.executeCommand("ompPilot.continueInTerminal", id);
+		await workbench.waitForNotification("unavailable in Plan mode", "contains");
+		assert.deepEqual([...vscode.window.terminals], previous);
+		assert.equal(terminalHandoffActive(id), false);
+
+		// A later explicit stopped-mode selection in Session Settings supersedes the old acknowledgement.
+		await showSessions();
+		await sessionMenu("Session Settings…");
+		const settings = "Pick a setting to change, then Apply (Esc discards)";
+		await workbench.pickByPlaceholder(settings, "Permission mode");
+		await workbench.pickByPlaceholder("Native OMP approval policy (Plan adds a read-only tool gate)", "Ask");
+		await workbench.pickByPlaceholder(settings, "Apply");
+		await waitFor("new stopped mode saved", () => permissionModeInArgs(readLaunchArgs(id) ?? []) === "ask");
+		await checkTerminalHandoff(async () => { await vscode.commands.executeCommand("ompPilot.continueInTerminal", id); }, { id, transcript });
+	});
+
+	it("preserves a waiting question on terminal handoff cancellation and interrupts it on confirmation", async () => {
+		const { id, transcript } = await addTranscript("Saved before the waiting handoff");
+		writeLaunchArgs(id, ["--approval-mode", "always-ask"]);
+		await vscode.commands.executeCommand("ompPilot.resumeSession", id);
+		const live = await waitFor("live handoff fixture with acknowledged Ask policy", () => {
+			const meta = readMeta(id);
+			return meta?.status === "idle" && meta.permissionMode === "ask" && meta.permissionState?.status === "ready" ? meta : undefined;
+		});
+		await vscode.commands.executeCommand("ompPilot.openInEditor", id);
+		await workbench.waitForRootActivity("ready");
+		const previous = [...vscode.window.terminals];
+		const title = `Move "${subject}" to omp's terminal UI?`;
+		const matchingTerminal = () => vscode.window.terminals.find(terminal => !previous.includes(terminal) && terminal.name.includes(subject));
+		async function ask(): Promise<string> {
+			await workbench.sendComposerMessage("ask");
+			await waitFor("the fixture asks a live question", () => readMeta(id)?.status === "waiting");
+			const { client, snapshot } = await HostClient.connect(live.socket, "e2e-terminal-handoff");
+			try {
+				const pending = snapshot.pendingUi.find(request => request.method === "ask");
+				assert.ok(pending);
+				return pending.id;
+			} finally {
+				client.close();
+			}
+		}
+		try {
+			const original = await ask();
+			const cancelled = vscode.commands.executeCommand("ompPilot.continueInTerminal", id);
+			await workbench.confirm("Cancel", title);
+			await cancelled;
+			assert.equal(matchingTerminal(), undefined);
+			assert.equal(terminalHandoffActive(id), false);
+			assert.equal(readMeta(id)?.pid, live.pid);
+			const { client, snapshot } = await HostClient.connect(live.socket, "e2e-terminal-handoff-after-cancel");
+			try {
+				assert.ok(snapshot.pendingUi.some(request => request.id === original && request.method === "ask"));
+				client.send({ t: "ui_response", res: { id: original, answers: [{ id: "q1", selectedOptions: ["beta"] }] } });
+				await workbench.waitForRestoredAssistant("chose beta");
+			} finally {
+				client.close();
+			}
+			await workbench.waitForRootActivity("ready");
+			const interrupted = await ask();
+			assert.notEqual(interrupted, original);
+			const confirmed = vscode.commands.executeCommand("ompPilot.continueInTerminal", id);
+			await workbench.confirm("Continue in Terminal", title, "saved history", "unanswered", "interrupt", "cannot answer it in the terminal");
+			await confirmed;
+			const terminal = await waitFor("terminal opened after confirmation", matchingTerminal);
+			assert.equal(pidAlive(live.pid), false);
+			assert.equal(pidAlive(live.ompPid), false);
+			const terminalPid = await terminal.processId;
+			assert.ok(terminalPid);
+			await waitFor("the terminal holds the handoff reservation", () => lockOwner(terminalLockPath(id))?.pid === terminalPid);
+			terminal.dispose();
+			const resumed = await waitFor("Pilot resumed the saved transcript after the terminal exited", () => {
+				const meta = readMeta(id);
+				return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
+			});
+			assert.equal(resumed.ompSessionFile, transcript);
+			assert.equal(terminalHandoffActive(id), false);
+			const replacement = await HostClient.connect(resumed.socket, "e2e-terminal-handoff-resumed");
+			try {
+				assert.deepEqual(replacement.snapshot.pendingUi, []);
+			} finally {
+				replacement.client.close();
+			}
+		} finally {
+			matchingTerminal()?.dispose();
+		}
+	});
 
 	for (const [placement, activate] of [["Command Palette", chooseCommand], ["Command Center", chooseCenterCommand]] as const) {
 		it(`hands a stopped transcript to omp's Terminal UI via ${placement} and resumes it on exit`, () => checkTerminalHandoff(async () => {

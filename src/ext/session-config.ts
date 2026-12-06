@@ -343,7 +343,13 @@ async function applyToSession(api: OmpApi, id: string, original: string[], befor
 	api.refreshTree();
 	const meta = api.sessions.get(id);
 	if (!meta) return;
+	const mode = permissionModeOf(draft.flags.approvalMode);
+	const modeChanged = draft.flags.approvalMode !== before.flags.approvalMode;
 	if (meta.status === "stopped") {
+		if (mode && modeChanged && !(await setSessionPermissionMode(meta, mode))) {
+			void vscode.window.showWarningMessage("The session state changed. Resume in Pilot and wait for the selected permission mode to be acknowledged before terminal handoff.");
+			return;
+		}
 		const a = await vscode.window.showInformationMessage(plain(`Saved settings of "${meta.title}"; they apply when it is resumed.`), "Resume now");
 		if (a) await api.launchAndOpen({ cwd: meta.cwd, id });
 		return;
@@ -358,8 +364,6 @@ async function applyToSession(api: OmpApi, id: string, original: string[], befor
 	if (draft.flags.thinking && draft.flags.thinking !== before.flags.thinking) {
 		if (await sendToHost(meta, { t: "rpc", cmd: { type: "set_thinking_level", level: draft.flags.thinking } })) live.push(`thinking ${draft.flags.thinking}`);
 	}
-	const mode = permissionModeOf(draft.flags.approvalMode);
-	const modeChanged = draft.flags.approvalMode !== before.flags.approvalMode;
 	if (mode && modeChanged && (await setSessionPermissionMode(meta, mode))) live.push(`to ${PERMISSION_MODE_INFO[mode].label} mode`);
 	// Hosts that predate permission modes take the approval flag only at start.
 	const restartNeeded =

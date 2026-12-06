@@ -9,10 +9,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
-import { claimTerminalHandoff, hostAlive, hostLockPath, releaseTerminalHandoff, sendToHost, sessionPermissionMode, terminalResumeArgs, transferTerminalHandoff } from "../shared/launch";
+import { TerminalPolicyError, backgroundOmpDescendantsUnknown, claimTerminalHandoff, holdUnverifiedTerminalHandoff, hostAlive, hostLockPath, readRawMeta, releaseTerminalHandoff, retainBackgroundTerminalHandoff, sendToHost, terminalResumeArgs, terminalResumePolicy, transferTerminalHandoff } from "../shared/launch";
 import { prepareResume } from "../shared/omp-paths";
 import type { SessionMeta } from "../shared/protocol";
-import { lockOwner, processStamp, stampAlive } from "../shared/process-lock";
+import { type ProcessStamp, lockOwner, processStamp, stampAlive } from "../shared/process-lock";
 import type { OmpApi } from "./api";
 import { confirmSessionShare } from "./commands";
 import { plain } from "./plain";
@@ -30,6 +30,7 @@ import {
 	stripAnsi,
 	withModel,
 } from "./toolbox-core";
+import { sessionProcessGone } from "./worktree-safety";
 
 const OUTPUT_SCHEME = "omp-pilot-output";
 const RECENT_KEY = "ompPilot.commandCenter.recent";
@@ -177,28 +178,25 @@ export function registerToolbox(api: OmpApi): void {
 	 * omp's own terminal UI on a transcript, in an editor-area terminal beside the chat. The terminal
 	 * process is omp itself, so the terminal closes when omp exits (Windows: a shell runs the shim).
 	 */
-	function openTui(id: string, title: string, sessionFile: string, cwd: string): vscode.Terminal | undefined {
-		const omp = resolveOmpPath();
-		if (!omp) {
-			void showOmpMissing();
-			return undefined;
+	function openTui(title: string, cwd: string, omp: string, args: string[], viaShell: boolean): vscode.Terminal {
+		let shellPath = omp;
+		let shellArgs = args;
+		if (viaShell) {
+			// .cmd shims need a shell on Windows; it should exit after OMP returns.
+			shellPath = vscode.env.shell;
+			const kind = shellKind(shellPath, process.platform);
+			const command = commandLine(omp, args, kind);
+			shellArgs = kind === "powershell" ? ["-NoProfile", "-Command", `${command}; exit $LASTEXITCODE`]
+				: kind === "cmd" ? ["/d", "/s", "/c", command] : ["-c", command];
 		}
-		const args = terminalResumeArgs(id, sessionFile, omp, cwd);
-		const viaShell = process.platform === "win32";
-		const kind = shellKind(vscode.env.shell, process.platform);
-		const command = commandLine(omp, args, kind);
-		// .cmd shims need a shell on Windows; make the shell exit with OMP, not linger at a prompt.
-		const shellArgs = kind === "powershell" ? ["-NoProfile", "-Command", `${command}; exit $LASTEXITCODE`]
-			: kind === "cmd" ? ["/d", "/s", "/c", command] : ["-c", command];
-		const terminal = vscode.window.createTerminal({
+		return vscode.window.createTerminal({
 			name: `omp · ${title}`,
 			cwd: fs.existsSync(cwd) ? cwd : os.homedir(),
 			iconPath: new vscode.ThemeIcon("hubot"),
 			location: { viewColumn: vscode.ViewColumn.Beside },
-			...(viaShell ? { shellPath: vscode.env.shell, shellArgs } : { shellPath: omp, shellArgs: args }),
+			shellPath,
+			shellArgs,
 		});
-		terminal.show();
-		return terminal;
 	}
 
 	function onTerminalClosed(terminal: vscode.Terminal, fn: () => void): void {
@@ -474,97 +472,172 @@ export function registerToolbox(api: OmpApi): void {
 	reg("ompPilot.continueInTerminal", async (arg?: unknown) => {
 		const meta = await transcriptSession(arg, "Continue which session in omp's terminal UI?");
 		if (!meta) return;
-		if (meta.status !== "stopped" && meta.permissionState?.status !== "ready") {
-			void vscode.window.showWarningMessage("Wait for an acknowledged permission policy before terminal handoff. A pending or failed mode change cannot be bypassed by opening the terminal.");
-			return;
-		}
-		if (sessionPermissionMode(meta) === "plan") {
-			void vscode.window.showWarningMessage("Terminal handoff is unavailable in Plan mode: OMP's terminal does not enforce Pilot's read-only gate. Switch modes explicitly before continuing in the terminal.");
-			return;
-		}
-		if (meta.status === "working" || meta.status === "waiting") {
-			const ok = await vscode.window.showWarningMessage(
-				`Move "${meta.title}" to omp's terminal UI?`,
-				{ modal: true, detail: `omp is ${meta.status === "working" ? "working; its current turn is interrupted" : "waiting for your answer, which you then give in the terminal"}. The session comes back to the background when you exit omp in the terminal.` },
-				"Continue in Terminal",
-			);
-			if (ok !== "Continue in Terminal") return;
-		}
-		const lease = claimTerminalHandoff(meta.id, meta.cwd);
-		if (!lease) {
-			void vscode.window.showErrorMessage("This session is already reserved for a terminal handoff.");
-			return;
-		}
-		let terminalOwnsLease = false;
+		const { id, title, cwd } = meta;
 		try {
-			const stopped = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: plain(`Moving "${meta.title}" to the terminal…`) }, async () => {
-				api.sessions.refresh();
-				const current = api.sessions.get(meta.id) ?? meta;
-				if (hostAlive(current) && !(await sendToHost(current, { t: "stop" }))) {
-					// Do not signal an unverified/reused PID just because a socket was unreachable.
-					const owner = lockOwner(hostLockPath(current.id));
-					if (owner?.pid === current.pid && stampAlive(owner)) {
-						try { process.kill(current.pid, "SIGTERM"); } catch { /* already gone */ }
-					}
-				}
-				const deadline = Date.now() + 20_000;
-				while (Date.now() < deadline) {
-					api.sessions.refresh();
-					const latest = api.sessions.get(meta.id);
-					// stopped metadata precedes host exit: observe the process, not just its status.
-					if (!hostAlive(current) && (!latest || !hostAlive(latest)) && !stampAlive(lockOwner(hostLockPath(meta.id)))) return true;
-					await sleep(200);
-				}
-				return false;
-			});
-			if (!stopped) {
-				void vscode.window.showErrorMessage(plain(`"${meta.title}" did not exit; not opening it in a terminal to avoid two omp writers.`));
+			terminalResumePolicy(id);
+			const omp = resolveOmpPath();
+			if (!omp) {
+				void showOmpMissing();
 				return;
 			}
-			const terminal = openTui(meta.id, meta.title, meta.ompSessionFile, meta.cwd);
-			if (!terminal) return;
-			terminalOwnsLease = true;
-			let closed = false;
-			// Capture identity while the process is alive, rather than trusting a PID after close.
-			const terminalIdentity = Promise.resolve(terminal.processId).then(pid => {
-				if (pid === undefined) return undefined;
-				const stamp = processStamp(pid);
-				// Keep the guard after extension reload by assigning it to the terminal process.
-				if (!closed && !transferTerminalHandoff(meta.id, lease, pid)) {
-					void vscode.window.showErrorMessage("Could not transfer the terminal reservation. Keep this window open until OMP exits.");
-				}
-				return stamp;
-			}).catch(() => undefined);
-			onTerminalClosed(terminal, () => {
-				closed = true;
-				void (async () => {
-					const identity = await terminalIdentity;
-					// A closed terminal UI is not proof its process exited (notably on Windows).
-					if (identity) {
-						const deadline = Date.now() + 20_000;
-						while (stampAlive(identity) && Date.now() < deadline) await sleep(100);
-						if (stampAlive(identity)) {
-							void vscode.window.showErrorMessage("The terminal process has not exited. Background resume was withheld to avoid two writers.");
-							return;
-						}
-					} else if (terminal.exitStatus === undefined) {
-						void vscode.window.showErrorMessage("Terminal exit could not be confirmed. Background resume was withheld.");
+			const confirmed = readRawMeta(id);
+			const busy = confirmed?.status === "working" || confirmed?.status === "waiting";
+			if (busy) {
+				const interruption = "Continuing interrupts any active chat turn and discards any unanswered chat request. You cannot answer it in the terminal.";
+				const ok = await vscode.window.showWarningMessage(
+					plain(`Move "${title}" to omp's terminal UI?`),
+					{ modal: true, detail: `${interruption} The terminal continues saved history only. Pilot normally resumes the background session when OMP exits.` },
+					"Continue in Terminal",
+				);
+				if (ok !== "Continue in Terminal") return;
+			}
+			const lease = claimTerminalHandoff(id, cwd);
+			if (!lease) {
+				void vscode.window.showErrorMessage("This session is already reserved for a terminal handoff. Wait for the handoff to finish, or exit OMP if it opened in a terminal.");
+				return;
+			}
+			let retainLease = false;
+			const preserveBackgroundWriter = (writer?: ProcessStamp) => {
+				retainLease = true;
+				try {
+					if (retainBackgroundTerminalHandoff(id, lease, writer)) return;
+					if (writer && !stampAlive(writer)) {
+						retainLease = false;
 						return;
 					}
-					if (!releaseTerminalHandoff(meta.id, lease)) return;
-					api.sessions.refresh();
-					if (api.sessions.get(meta.id)?.status !== "stopped") return;
-					try {
-						await vscode.commands.executeCommand("ompPilot.resumeSession", meta.id);
-					} catch (err) {
-						void vscode.window.showErrorMessage(plain(`Could not resume "${meta.title}": ${err instanceof Error ? err.message : String(err)}`));
+					if (writer && retainBackgroundTerminalHandoff(id, lease)) return;
+				} catch { /* Leave the extension-owned guard in place on storage failure. */ }
+				void vscode.window.showErrorMessage("Could not persist the background writer reservation. Keep this window open until the previous OMP process has exited.");
+			};
+			const unverifiedDescendants = (): false => {
+				preserveBackgroundWriter();
+				const recovery = process.platform === "win32"
+					? "Restart Windows (not just VS Code) to ensure those processes have exited, then configure a direct OMP executable instead of a .cmd or .bat shim before resuming in Pilot."
+					: "Restart the machine to ensure those processes have exited before resuming in Pilot.";
+				void vscode.window.showErrorMessage(plain(`No terminal was opened for "${title}": Pilot cannot verify that descendants of the background OMP writer have exited. ${recovery} Do not clear an active reservation.`));
+				return false;
+			};
+			try {
+				const stopped = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: plain(`Moving "${title}" to the terminal…`) }, async () => {
+					const current = readRawMeta(id);
+					const newlyBusy = (current?.status === "working" || current?.status === "waiting") && (!busy || current.pid !== confirmed.pid);
+					if (!current || current.ompSessionId !== meta.ompSessionId || newlyBusy) {
+						void vscode.window.showWarningMessage("The chat changed before handoff. No terminal was opened. Review the current chat in Pilot and try again.");
+						return false;
 					}
-				})().catch(err => {
-					void vscode.window.showErrorMessage(plain(`Terminal handoff failed: ${err instanceof Error ? err.message : String(err)}`));
+					terminalResumePolicy(id);
+					if (backgroundOmpDescendantsUnknown(current)) return unverifiedDescendants();
+					if (hostAlive(current) && !(await sendToHost(current, { t: "stop" }))) {
+						// Do not signal an unverified/reused PID just because a socket was unreachable.
+						const owner = lockOwner(hostLockPath(id));
+						if (owner?.pid === current.pid && stampAlive(owner)) {
+							try { process.kill(current.pid, "SIGTERM"); } catch { /* already gone */ }
+						}
+					}
+					const hostLock = hostLockPath(id);
+					const hostGone = (writer: SessionMeta): boolean => writer.pid === 0 || sessionProcessGone(writer, "host");
+					const deadline = Date.now() + 20_000;
+					let latest: SessionMeta | undefined;
+					let sameWriter: boolean;
+					while (true) {
+						latest = readRawMeta(id);
+						if (latest && backgroundOmpDescendantsUnknown(latest)) return unverifiedDescendants();
+						const owner = lockOwner(hostLock);
+						// Stopped metadata (or a dead host) alone does not establish that OMP exited.
+						sameWriter = latest?.pid === current.pid && latest.ompPid === current.ompPid &&
+							latest.hostProcess?.start === current.hostProcess?.start && latest.ompProcess?.start === current.ompProcess?.start;
+						if (latest && hostGone(latest) && sessionProcessGone(latest, "omp") &&
+							(sameWriter || (hostGone(current) && sessionProcessGone(current, "omp"))) &&
+							(owner ? typeof owner.pid === "number" && owner.pid > 0 && !stampAlive(owner) : !fs.existsSync(hostLock))) return latest;
+						if (Date.now() >= deadline) break;
+						await sleep(200);
+					}
+					let surviving: ProcessStamp | undefined;
+					let unknown = false;
+					const writers = !latest ? [current] : sameWriter ? [latest] : [current, latest];
+					for (const writer of writers) {
+						if (sessionProcessGone(writer, "omp") || (writer.ompPid === undefined && !hostGone(writer))) continue;
+						const identity = writer.ompProcess;
+						if (!identity?.start || identity.pid !== writer.ompPid ||
+							(surviving && (surviving.pid !== identity.pid || surviving.start !== identity.start))) {
+							unknown = true;
+							break;
+						}
+						surviving = identity;
+					}
+					if (unknown || surviving) {
+						preserveBackgroundWriter(unknown ? undefined : surviving);
+						const recovery = !unknown && surviving ? `If the host is still running, use Stop Session in Pilot. Verify that OMP process ${surviving.pid} has exited before retrying or resuming.`
+							: "Restart the machine to guarantee its exit before resuming in Pilot.";
+						void vscode.window.showErrorMessage(plain(`No terminal was opened for "${title}": the background OMP writer may still be running. ${recovery} Do not clear an active reservation.`));
+					} else {
+						void vscode.window.showErrorMessage(plain(`No terminal was opened for "${title}": Pilot could not verify that the background host and its OMP process exited. Stop the session in Pilot and verify that both processes have exited before retrying.`));
+					}
+					return false;
 				});
-			});
-		} finally {
-			if (!terminalOwnsLease) releaseTerminalHandoff(meta.id, lease);
+				if (!stopped) return;
+				if (stopped.ompSessionId !== meta.ompSessionId) {
+					void vscode.window.showWarningMessage("The chat changed during handoff. No terminal was opened. Review the saved chat in Pilot and try again.");
+					return;
+				}
+				const transcript = prepareResume(stopped.ompSessionFile ?? meta.ompSessionFile);
+				if (transcript.kind === "missing") {
+					void vscode.window.showErrorMessage(plain(`No terminal was opened for "${title}": ${transcript.reason}.`));
+					return;
+				}
+				const viaShell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(omp);
+				const args = terminalResumeArgs(id, transcript.file, omp, cwd);
+				// The guard must survive an extension exit even before VS Code reports the writer's PID.
+				try {
+					if (!holdUnverifiedTerminalHandoff(id, lease)) throw new Error("the reservation changed before the terminal opened");
+				} catch (err) {
+					void vscode.window.showErrorMessage(plain(`No terminal was opened for "${title}": could not persist the writer reservation (${err instanceof Error ? err.message : String(err)}).`));
+					return;
+				}
+				const terminal = openTui(title, cwd, omp, args, viaShell);
+				retainLease = true;
+				let closed = false;
+				const transferFailed = () => vscode.window.showErrorMessage("Could not transfer the terminal reservation. Keep this window open until OMP exits.");
+				// Only a directly launched OMP PID is the writer. A Windows shim can leave descendants.
+				const terminalIdentity = Promise.resolve(terminal.processId).then(pid => {
+					if (pid === undefined || closed || viaShell) return undefined;
+					const stamp = processStamp(pid);
+					if (stamp.start === undefined) return undefined;
+					try {
+						if (!transferTerminalHandoff(id, lease, stamp) && stampAlive(stamp)) void transferFailed();
+					} catch {
+						void transferFailed();
+					}
+					return stamp;
+				}).catch(() => undefined);
+				onTerminalClosed(terminal, () => {
+					closed = true;
+					void (async () => {
+						const identity = await terminalIdentity;
+						const deadline = Date.now() + 20_000;
+						while (identity && stampAlive(identity) && Date.now() < deadline) await sleep(100);
+						const exit = terminal.exitStatus;
+						// Closing the tab is not a process-exit event. A shim must also have returned normally.
+						const exited = identity ? !stampAlive(identity) : exit !== undefined && exit.reason === vscode.TerminalExitReason.Process &&
+							typeof exit.code === "number" && (!viaShell || exit.code === 0);
+						if (!exited) {
+							void vscode.window.showErrorMessage("Pilot could not verify that the terminal OMP process exited. Background resume was withheld. Exit OMP in the terminal if it is still open, and verify that its process has exited. If exit cannot be verified, restart the machine before resuming. Do not clear an active reservation.");
+							return;
+						}
+						if (!releaseTerminalHandoff(id, lease)) return;
+						api.sessions.refresh();
+						if (api.sessions.get(id)?.status === "stopped") await vscode.commands.executeCommand("ompPilot.resumeSession", id);
+					})().catch(err => {
+						void vscode.window.showErrorMessage(plain(`Could not complete the terminal handoff for "${title}": ${err instanceof Error ? err.message : String(err)}`));
+					});
+				});
+				terminal.show();
+			} finally {
+				if (!retainLease) releaseTerminalHandoff(id, lease);
+			}
+		} catch (err) {
+			if (!(err instanceof TerminalPolicyError)) throw err;
+			void vscode.window.showWarningMessage(err.message);
 		}
 	});
 

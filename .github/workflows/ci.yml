@@ -39,6 +39,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
+      - name: Set up Bun for the real OMP desktop test
+        if: matrix.check == 'desktop'
+        uses: oven-sh/setup-bun@v2
       - name: Install desktop dependencies
         if: matrix.check == 'desktop'
         run: |

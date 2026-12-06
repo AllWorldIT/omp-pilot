@@ -135,9 +135,10 @@ in VS Code in a sample workspace with scripted OMP responses.
 ## What runs where
 
 Closing VS Code does not stop the session. The workspace machine must stay
-awake; a reboot ends the running process. Use **Stop Session** to stop it
-deliberately. If its queue is enabled, pause the queue first to keep the
-scheduler from starting it again.
+awake; a reboot ends the running process. **Stop Session** stops the host; it
+does not explicitly pause its queue or cancel a scheduled start. To prevent
+automatic relaunch, choose **Pause Queue** in Tasks first and verify the
+scheduled time is gone.
 
 OMP owns the credentials. Prompts and attached context can reach your
 configured provider, including unsaved editor text when dirty-buffer

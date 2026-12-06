@@ -52,8 +52,8 @@ anything already done. Use retries only when another attempt is safe.
   session must be ready and idle with its approval policy applied, and the
   scheduler must allow a start. Neither queue admission nor **Run Now**
   bypasses approvals or frees a slot.
-- **Pause Queue** stops future automatic dispatch in that session and clears
-  its scheduled start; it does not interrupt the current task. Right-click the
+- **Pause Queue** in the Tasks toolbar stops future automatic dispatch and clears
+  the session’s scheduled start; it does not interrupt the current task. Right-click the
   session row in **Tasks** for **Schedule Queue Start…**. Enter `+30m` or a date
   and time to set when the queue becomes eligible, not when it is guaranteed to
   start.
@@ -174,12 +174,15 @@ session and use `/share` or **Share Session…** to review the possible recipien
 
 In **Sessions**, use **Open Worktree in New Window** to inspect the checkout or
 **Compare Worktree Branch with Base** to open all changes or a selected file.
-Check the worktree diff and stop work before merging. **Merge Worktree Branch
-into Main Checkout…** names the target branch in the main checkout. Commit or
-stash local changes there first. Do not switch branches or change either
-reviewed revision while the prompt is open. If the checkout, target branch or
-tip, source revision, or target cleanliness has changed, Pilot refuses the
-merge. Review the current diff and start the command again.
+Before reviewing the final diff, use **Pause Queue** in Tasks for **every
+session sharing the checkout**. Verify that scheduled starts have cleared and
+wait for active work to finish. Stop alone leaves schedules in place. Now
+inspect the diff. **Merge Worktree Branch into Main Checkout…** names the
+target branch in the main checkout. Commit or stash local changes there first.
+Do not switch branches or change either reviewed revision while the prompt is
+open. If the checkout, target branch or tip, source revision, or target
+cleanliness has changed, Pilot refuses the merge. Review the current diff and
+start the command again.
 
 If the worktree has uncommitted changes, **Commit and Merge** commits them all,
 including untracked files, before the final merge prompt. If you want only

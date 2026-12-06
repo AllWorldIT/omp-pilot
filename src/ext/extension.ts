@@ -117,6 +117,12 @@ class SessionHosts implements vscode.Disposable {
 		attach();
 		return entry;
 	}
+	currentStatus(meta: SessionMeta): SessionMeta["status"] {
+		const entry = this.entries.get(meta.id);
+		const live = entry?.client?.connected ? entry.mirror.meta : undefined;
+		// Live status can arrive before the host flushes meta.json.
+		return live?.pid === meta.pid && live.updatedAt >= meta.updatedAt ? live.status : meta.status;
+	}
 	private refresh(): void {
 		for (const meta of this.sessions.all()) if (meta.status !== "stopped") this.get(meta.id);
 		for (const [id, entry] of this.entries) if (!this.sessions.get(id)) { entry.dispose(); this.entries.delete(id); }
@@ -521,10 +527,27 @@ export function activate(context: vscode.ExtensionContext): void {
 
 	reg("ompPilot.stopSession", async (arg?: unknown) => {
 		const id = idFrom(arg) ?? (await pickSession("Stop which session?", m => m.status !== "stopped"));
-		const meta = id ? sessions.get(id) : undefined;
+		const meta = id ? readMeta(id) : undefined;
 		if (!meta || meta.status === "stopped") return;
-		if (meta.status === "working") {
-			const ok = await vscode.window.showWarningMessage(`"${meta.title}" is working. Stop it?`, { modal: true, detail: "The omp process exits; the transcript is kept and can be resumed." }, "Stop");
+		const status = hosts.currentStatus(meta);
+		if (status === "stopped") return;
+		const busy = status === "working" || status === "waiting";
+		let queueWarning: string | undefined;
+		try {
+			const { autoRun, startAt } = sessions.queue(meta.id);
+			if (autoRun || startAt !== undefined) {
+				const reason = autoRun ? "Queue auto-run is on." : "A queue start is scheduled.";
+				queueWarning = `${reason} Stopping does not pause the queue, so it may relaunch this session. To prevent that, cancel, choose Pause Queue in the Tasks toolbar, and check that auto-run is off and no start time is shown before stopping.`;
+			}
+		} catch {
+			queueWarning = "The task queue could not be read. Stopping does not pause it, so it may still relaunch this session.";
+		}
+		if (busy || queueWarning) {
+			const message = busy ? `"${meta.title}" is ${status}. Stop it?` : `Stop "${meta.title}"?`;
+			const transcript = "The omp process exits; the transcript is kept and can be resumed.";
+			const ok = await vscode.window.showWarningMessage(message, {
+				modal: true, detail: queueWarning ? `${transcript}\n\n${queueWarning}` : transcript,
+			}, "Stop");
 			if (ok !== "Stop") return;
 		}
 		if (!(await sendToHost(meta, { t: "stop" }))) {

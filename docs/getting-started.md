@@ -50,9 +50,10 @@ or provider login on your laptop does not configure the remote extension host.
 3. Inspect the reply and expand the tool card to see what OMP actually read.
    Close the chat, then select the same entry in **Sessions**. Reopening it
    reconnects to the existing session; it does not resend your prompt.
-4. To stop its background process, run **OMP Pilot: Stop Session**. Closing
-   the chat or the VS Code window is not a stop request. Use **Resume Session**
-   when you want to continue a stopped session.
+4. To keep OMP stopped, use **Pause Queue** in Tasks if auto-run is enabled or
+   a start is scheduled. Check that the scheduled time clears, then run **OMP
+   Pilot: Stop Session**. Stop alone preserves that schedule; closing chat or
+   VS Code does not stop the host. Use **Resume Session** to continue later.
 
 Next: [attach a selection or steer a busy session](sessions-and-chat.md),
 [queue a task and review its changes](tasks-and-reviews.md), or

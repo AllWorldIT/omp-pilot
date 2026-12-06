@@ -36,6 +36,10 @@ export class HostSnapshot {
 		};
 	}
 
+	get meta(): Snapshot["meta"] | undefined {
+		return this.state?.meta;
+	}
+
 	get pendingUi(): UiRequest[] {
 		return this.state?.pendingUi ?? [];
 	}

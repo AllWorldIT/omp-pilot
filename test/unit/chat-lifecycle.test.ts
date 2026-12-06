@@ -732,6 +732,30 @@ test("closing both running-session surfaces leaves the actual host connection al
 	assert.equal(side.description, "Chat a");
 });
 
+test("interactive Stop warns while a due start is still recorded but auto-run is off", async t => {
+	const h = await harness(t);
+	const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+	await once(child, "spawn");
+	t.after(() => { child.kill(); });
+	assert.ok(child.pid);
+	const id = "due-stop";
+	const dir = h.record(id, "idle");
+	const meta = readRawMeta(id);
+	assert.ok(meta);
+	const writer = processStamp(child.pid);
+	writeMetaFile(id, { ...meta, pid: child.pid, hostProcess: writer });
+	const startAt = Date.now() - 1_000;
+	const file = path.join(dir, "queue.json");
+	const persisted = JSON.stringify({ tasks: [{ id: "due", title: "Due task", status: "pending", createdAt: 1, subtasks: [] }], autoRun: false, startAt });
+	fs.writeFileSync(file, persisted);
+	await h.refresh();
+	h.confirm(async () => undefined);
+	await h.command("stopSession", id);
+	assert.match(h.warnings.at(-1) ?? "", /Stop/);
+	assert.ok(stampAlive(writer));
+	assert.equal(fs.readFileSync(file, "utf8"), persisted);
+});
+
 for (const status of [undefined, "initializing", "error"] as const) {
 	test(`the handoff command opens no terminal for a live policy that is ${status ?? "unknown"}`, async t => {
 		const h = await harness(t);

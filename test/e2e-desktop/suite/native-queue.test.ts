@@ -11,8 +11,9 @@ import { TasksProvider } from "../../../src/ext/tasks";
 import { launchHost, readHostVersion, sendToHost } from "../../../src/shared/launch";
 import { type QueueSubtask, type QueueTask, type SessionMeta, type TaskQueue, sessionDir } from "../../../src/shared/protocol";
 import { queueSummary } from "../../../src/shared/queue";
+import { stopServer } from "../../../src/shared/server-client";
 import { formatStartTime } from "../../../src/shared/task-text";
-import { env, hostPids, joinEditorGroups, readMeta, readQueue, waitFor } from "./util";
+import { HostClient, env, hostPids, joinEditorGroups, readMeta, readQueue, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
@@ -23,6 +24,10 @@ const taskLabels = `${taskRows} .monaco-icon-name-container`;
 const hoveredTaskActions = `${taskRows}:hover .action-label`;
 const tasksToolbar = '.pane-header [aria-label="Tasks actions"]';
 const doneTaskLabels = `${taskRows}:has(.custom-view-tree-node-item-icon.codicon-pass-filled) .monaco-icon-name-container`;
+const sessionsTree = '.customview-tree [role="tree"][aria-label="Sessions"]';
+const sessionLabels = `${sessionsTree} [role="treeitem"] .monaco-icon-name-container`;
+const dialogButtons = ".monaco-dialog-box .monaco-button";
+const pauseQueueHint = "Pause Queue in the Tasks toolbar";
 
 function pendingTask(title: string): QueueTask {
 	return { id: randomUUID(), title, status: "pending", createdAt: Date.now(), subtasks: [] };
@@ -85,6 +90,18 @@ describe("OMP Pilot — Native queue", () => {
 		await workbench.waitForNativeListSettled(tasksTree);
 		await workbench.useNativeControl(taskLabels, row, "hover");
 		await workbench.useNativeControl(hoveredTaskActions, label);
+	}
+
+	async function stopFromSessions(row: string): Promise<void> {
+		await vscode.commands.executeCommand("ompPilot.sessions.focus");
+		await workbench.waitForNativeControl(sessionLabels, row);
+		await workbench.waitForNativeListSettled(sessionsTree);
+		await workbench.useNativeControl(sessionLabels, row, "right");
+		await workbench.chooseNativeMenu("Stop Session");
+	}
+
+	async function waitForStoppedHost(id: string): Promise<void> {
+		await waitFor("Stop Session exits the host", () => readMeta(id)?.status === "stopped" && hostPids(id).length === 0, 10_000);
 	}
 
 	async function resumeSelectionFixtures(...ids: string[]): Promise<void> {
@@ -627,6 +644,99 @@ describe("OMP Pilot — Native queue", () => {
 		await workbench.dragNativeRow(taskLabels, item.title, sessionTitle);
 		await waitFor("same-queue drag reorders without clearing interruption", () => readQueue(source)?.tasks[0]?.id === blocked.id);
 		assert.deepEqual(readQueue(source)?.tasks[0], blocked);
+	});
+
+	it("warns before Stop Session on a scheduled queue, and only Pause Queue disarms its relaunch", async () => {
+		const pausedTitle = "Native queue paused before Stop";
+		const task = pendingTask("echo native-queue-stop-retained-schedule");
+		const pausedTask = pendingTask("echo native-queue-stop-paused-schedule");
+		const id = await showQueue([task]);
+		const pausedId = await showQueue([pausedTask], { title: pausedTitle });
+		await resumeSelectionFixtures(id, pausedId);
+		const active = readMeta(id);
+		const paused = readMeta(pausedId);
+		assert.ok(active?.status === "idle" && paused?.status === "idle");
+
+		// Both queues have the same due time. The unpaused queue will prove the scheduler reached it.
+		const startAt = Date.now() + 18_000;
+		for (const meta of [active, paused]) {
+			assert.ok(await sendToHost(meta, { t: "queue", ops: [{ op: "schedule", at: startAt }] }));
+			await waitFor("scheduled start persisted in the queue and session metadata", () =>
+				readQueue(meta.id)?.startAt === startAt && readMeta(meta.id)?.queue?.startAt === startAt);
+			assert.equal(readQueue(meta.id)?.autoRun, false);
+		}
+		await vscode.commands.executeCommand("ompPilot.refresh");
+
+		const scheduled = { tasks: [task], autoRun: false, startAt };
+		const warning = [sessionTitle, "A queue start is scheduled", "may relaunch this session", pauseQueueHint];
+		await stopFromSessions(sessionTitle);
+		await workbench.confirm("Cancel", ...warning);
+		await workbench.waitForNativeControl(dialogButtons, "Stop", false);
+		assert.equal(readMeta(id)?.status, "idle");
+		assert.deepEqual(hostPids(id), [active.pid]);
+		assert.deepEqual(readQueue(id), scheduled);
+		assert.deepEqual(readMeta(id)?.queue, queueSummary(scheduled));
+
+		await vscode.commands.executeCommand("ompPilot.tasks.focus");
+		await workbench.useNativeControl(`${tasksToolbar} .action-label`, "Pause Queue");
+		await workbench.pickByPlaceholder("Add the task to which session?", pausedTitle);
+		const disarmed = { tasks: [pausedTask], autoRun: false };
+		await waitFor("Pause Queue clears the schedule from the queue and session metadata", () => {
+			const queue = readQueue(pausedId);
+			const summary = readMeta(pausedId)?.queue;
+			return queue && summary && queue.startAt === undefined && summary.startAt === undefined;
+		});
+		await stopFromSessions(pausedTitle);
+		await waitForStoppedHost(pausedId);
+		assert.deepEqual(readQueue(pausedId), disarmed);
+
+		await stopFromSessions(sessionTitle);
+		await workbench.confirm("Stop", ...warning);
+		await waitForStoppedHost(id);
+		assert.deepEqual(readQueue(id), scheduled);
+		assert.deepEqual(readMeta(id)?.queue, queueSummary(scheduled));
+
+		// Desktop runs disable server auto-start. Start the isolated scheduler only after
+		// the two original hosts have exited, so any later run is a scheduler relaunch.
+		try {
+			await vscode.commands.executeCommand("ompPilot.server.start");
+			const completed = await waitFor("the scheduler relaunches the queue whose schedule Stop Session preserved", () => {
+				const current = readQueue(id)?.tasks[0];
+				return current?.status === "done" ? current : undefined;
+			}, 25_000);
+			assert.ok(completed.startedAt && completed.startedAt >= startAt);
+			assert.equal(completed.summary, "native-queue-stop-retained-schedule");
+			assert.equal(readMeta(pausedId)?.status, "stopped");
+			assert.deepEqual(hostPids(pausedId), []);
+			assert.deepEqual(readQueue(pausedId), disarmed);
+		} finally {
+			await stopServer();
+		}
+	});
+
+	it("combines the working-session and auto-run warnings in one Stop Session confirmation", async () => {
+		const id = await showQueue([pendingTask("echo native-queue-stop-working")]);
+		await resumeSelectionFixtures(id);
+		const active = readMeta(id);
+		assert.ok(active?.status === "idle");
+		const gate = path.join(workspace, `.native-queue-stop-gate-${id}`);
+		const { client } = await HostClient.connect(active.socket, "native-queue-stop-working");
+		try {
+			client.send({ t: "rpc", cmd: { type: "prompt", id: randomUUID(), message: `benchmark-composer 1 24 ${gate}` } });
+			await client.next("working turn reaches the fake OMP file gate", frame => frame.t === "event" && frame.ev.type === "subagent_event");
+			client.send({ t: "queue", ops: [{ op: "autoRun", value: true }] });
+			await waitFor("the working host has pending auto-run work", () => {
+				const meta = readMeta(id);
+				return meta?.status === "working" && meta.queue?.autoRun === true && meta.queue.pending === 1;
+			});
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			await stopFromSessions(sessionTitle);
+			await workbench.confirm("Stop", sessionTitle, "is working", "Queue auto-run is on", "may relaunch this session", pauseQueueHint);
+			await waitForStoppedHost(id);
+			await workbench.waitForNativeControl(dialogButtons, "Stop", false);
+		} finally {
+			client.close();
+		}
 	});
 
 	it("saves and changes a delayed queue start, then starts it from the Tasks row", async () => {

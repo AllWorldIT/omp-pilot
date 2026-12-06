@@ -543,7 +543,7 @@ function helpText(): string {
 		"| `/` | omp + extension commands |",
 		"| `@` or Add context (paperclip) | choose a context type; **@File…** opens searchable file attachments |",
 		"| `@path` | complete a file reference inline |",
-		"| `@selection` `@file` `@problems` `@git` `@terminal` | attach editor selection, active file, diagnostics, uncommitted diff or terminal output when sending |",
+		"| `@selection` `@file` `@problems` `@git` `@terminal` | attach editor selection, active file, session-folder errors and warnings, uncommitted diff or terminal output when sending |",
 		"| `/p:<name>` | insert a prompt snippet (`ompPilot.chat.snippets`, `.omp/prompts/*.md`; `{{selection}}`, `{{file}}` filled in) |",
 		"| `!command` | run a shell command in the session (output goes to context) |",
 		"| paste or drop a file | attach from the clipboard or desktop |",

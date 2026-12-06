@@ -64,7 +64,7 @@ ownership and the difference between ordinary and recorded reviews.
 |Editor selection|**Send Selection to omp** / **Explain Selection with omp** / **Ask omp about Selection…**|`ompPilot.sendSelection` / `ompPilot.explainSelection` / `ompPilot.askAboutSelection`|
 |Writable file editor|**Edit with omp…**|`ompPilot.editWithOmp`|
 |Terminal with a selection|**Send Terminal Selection to omp**|`ompPilot.sendTerminalSelection`|
-|Terminal with a known failed command|**Fix Failed Command with omp**|`ompPilot.fixLastFailedCommand`|
+|Terminal with a captured failure and its original live session|**Fix Failed Command with omp** (direct send; use **Send Terminal Selection to omp** for a draft)|`ompPilot.fixLastFailedCommand`|
 |Editor or workspace diagnostics|**Fix Problems at Cursor with omp** / **Fix File Problems with omp** / **Fix Workspace Errors with omp**|`ompPilot.fixDiagnostics` / `ompPilot.fixFileProblems` / `ompPilot.fixWorkspaceProblems`|
 |Git Source Control actions|**Commit with omp** / **Review Uncommitted Changes with omp** / **Write PR Description with omp** / **Open omp Git UI**|`ompPilot.scm.commit` / `ompPilot.scm.review` / `ompPilot.scm.pr` / `ompPilot.gitUi`|
 
@@ -143,7 +143,7 @@ window or Remote Settings for a remote host, not in workspace settings.
 |`ompPilot.attachDirtyBuffers`|`true`|Window|Attach bounded unsaved text and notebook context from the session folder without saving source files.|
 |`ompPilot.notifications`|`true`|Window|Notify when a session finishes unless its chat is visible in an editor tab or side bar in the focused window. Does not turn native approval or question dialogs off.|
 |`ompPilot.notifyAllSessions`|`false`|Window|Notify for sessions outside the window's workspace as well.|
-|`ompPilot.terminalHints`|`true`|Window|Show a 15-second failed-command hint for an integrated terminal in a running session's folder. Both hint and fix action require VS Code shell integration.|
+|`ompPilot.terminalHints`|`true`|Window|Show a 15-second hint for a captured terminal failure. The hint sends that capture to its original live session, not the most recently active chat. Both hint and fix action require VS Code shell integration.|
 |`ompPilot.chat.snippets`|`[]`|Window|Add `/p:<name>` prompt snippets to composer completion.|
 |`ompPilot.voice.name`|`""`|Window|Override OMP's realtime voice; empty uses OMP's `live.voice`.|
 |`ompPilot.vscodeTools`|`true`|Window|Enable the private, session-scoped VS Code language-feature bridge.|

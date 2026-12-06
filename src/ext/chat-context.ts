@@ -97,15 +97,35 @@ function fileMention(cwd: string | undefined): MentionResult {
 	return { label: `\`${displayPath(doc.uri, cwd)}\` (${doc.lineCount} lines${doc.isDirty ? ", unsaved changes included" : ""})`, body: doc.getText(), lang: doc.languageId };
 }
 
+/** A lexical path under this folder, without accepting a sibling with the same prefix. */
+function relativeInFolder(cwd: string, file: string): string | undefined {
+	if (!path.isAbsolute(file)) return undefined;
+	const rel = path.relative(cwd, file);
+	return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? undefined : rel;
+}
+
 function problemsMention(cwd: string | undefined): MentionResult {
+	if (!cwd || !path.isAbsolute(cwd)) return { unavailable: "the session folder is unavailable" };
+	// cwd is a host path. A containing workspace folder can identify its remote URI namespace;
+	// diagnostics alone cannot establish that an authority refers to the same host.
+	let folder: vscode.Uri | undefined;
+	for (const { uri } of vscode.workspace.workspaceFolders ?? []) {
+		if (uri.scheme !== "file" && !(uri.scheme === "vscode-remote" && uri.authority)) continue;
+		if (relativeInFolder(uri.fsPath, cwd) === undefined) continue;
+		if (folder && (folder.scheme !== uri.scheme || folder.authority !== uri.authority)) {
+			return { unavailable: "the session folder's file location is ambiguous" };
+		}
+		folder = uri;
+	}
+	if (!folder && vscode.env.remoteName) return { unavailable: "the remote session folder cannot be matched to this workspace" };
+	const { scheme, authority } = folder ?? vscode.Uri.file(cwd);
 	const sev: Record<number, string> = { [vscode.DiagnosticSeverity.Error]: "error", [vscode.DiagnosticSeverity.Warning]: "warning" };
 	const rows: Array<{ severity: number; file: string; line: number; text: string }> = [];
 	for (const [uri, diags] of vscode.languages.getDiagnostics()) {
-		if (cwd && uri.scheme === "file") {
-			const rel = path.relative(cwd, uri.fsPath);
-			if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
-		}
-		const file = displayPath(uri, cwd);
+		if (uri.scheme !== scheme || uri.authority !== authority || uri.query || uri.fragment) continue;
+		const rel = relativeInFolder(cwd, uri.fsPath);
+		if (!rel) continue;
+		const file = rel.split(path.sep).join("/");
 		for (const d of diags) {
 			const label = sev[d.severity];
 			if (!label) continue;
@@ -116,8 +136,8 @@ function problemsMention(cwd: string | undefined): MentionResult {
 	}
 	const errors = rows.filter(r => r.severity === vscode.DiagnosticSeverity.Error).length;
 	const warnings = rows.length - errors;
-	const where = cwd ? `in \`${path.basename(cwd)}\`` : "in the workspace";
-	if (!rows.length) return { label: `no errors or warnings ${where}`, body: "VS Code reports no errors or warnings.", lang: "text" };
+	const where = `in \`${path.basename(cwd) || cwd}\` (session folder)`;
+	if (!rows.length) return { label: `no errors or warnings ${where}`, body: "VS Code reports no errors or warnings for files in the session folder.", lang: "text" };
 	rows.sort((a, b) => a.severity - b.severity || a.file.localeCompare(b.file) || a.line - b.line);
 	const shown = rows.slice(0, MAX_PROBLEMS).map(r => r.text);
 	if (rows.length > MAX_PROBLEMS) shown.push(`… ${rows.length - MAX_PROBLEMS} more not shown`);

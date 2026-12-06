@@ -163,8 +163,10 @@ OS level before any manual cleanup, particularly on Windows.
   include paths and source excerpts; inspect it before sharing.
 - **No failed-terminal-command hint.** Verify VS Code shell integration in the
   terminal and its current directory. Hints also require `ompPilot.terminalHints`
-  and a running session for the terminal folder. **Fix Failed Command with omp**
-  can still be used with hints off if VS Code captured a failed command.
+  and a running session for the terminal folder. With hints off, **Fix Failed
+  Command with omp** still works in the terminal that failed if its recorded
+  session is live. Otherwise select the output you want to send and use **Send
+  Terminal Selection to omp** to review it in a draft.
 - **Voice does not start.** Resume the session, confirm a compatible OMP
   runtime with realtime voice support, and log in with OpenAI (ChatGPT). Check
   microphone and speaker availability on the machine running OMP. Remote audio

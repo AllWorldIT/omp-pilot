@@ -10,7 +10,7 @@ export type MentionKind = "selection" | "file" | "problems" | "git" | "terminal"
 export const CONTEXT_MENTIONS: ReadonlyArray<{ name: MentionKind; description: string }> = [
 	{ name: "selection", description: "Selected text in the active editor (with path:lines)" },
 	{ name: "file", description: "The active editor's file" },
-	{ name: "problems", description: "Errors and warnings in the session folder" },
+	{ name: "problems", description: "Errors and warnings from files in the session folder" },
 	{ name: "git", description: "Uncommitted changes (staged + unstaged diff)" },
 	{ name: "terminal", description: "Terminal selection, else recent terminal output" },
 ];

@@ -19,6 +19,8 @@ const terminalScreen = ".integrated-terminal .xterm-screen";
 const terminalTab = '.integrated-terminal .terminal-tabs-entry';
 const menuItem = ".monaco-menu .action-label";
 const fixFailure = "Fix Failed Command with omp";
+const fixHint = "omp: fix failed command?";
+const statusBarItem = ".statusbar .statusbar-item a";
 const fixWorkspace = "Fix Workspace Errors with omp";
 const sendSelection = "Send Terminal Selection to omp";
 
@@ -117,12 +119,12 @@ describe("Native context menus", function () {
 		await vscode.commands.executeCommand("ompPilot.refresh");
 	});
 
-	async function readPrompt(): Promise<string> {
-		const event = await client.next("new user prompt from the native menu", frame => frame.t === "event" && userPrompt(frame.ev) !== undefined);
+	async function readPrompt(reader = client): Promise<string> {
+		const event = await reader.next("new user prompt from the native menu", frame => frame.t === "event" && userPrompt(frame.ev) !== undefined);
 		assert.ok(event.t === "event");
 		const text = userPrompt(event.ev);
 		assert.ok(text);
-		await client.next("fake model to settle the menu prompt", frame => frame.t === "event" && frame.ev.type === "session_settled");
+		await reader.next("fake model to settle the menu prompt", frame => frame.t === "event" && frame.ev.type === "session_settled");
 		return text;
 	}
 
@@ -228,12 +230,10 @@ describe("Native context menus", function () {
 		it("sends the failed command, exit code and output from every Terminal fix entry point", async () => {
 			const command = "printf '%s%s\\n' desktop-failure- output; (exit 23)";
 			assert.equal((await runInShell(terminal, command)).exitCode, 23);
-			const hint = "omp: fix failed command?";
-			const statusHint = ".statusbar .statusbar-item a";
-			for (const source of [statusHint, terminalScreen, terminalTab, "Command Palette", "Command Center"]) {
-				if (source === statusHint) {
-					await workbench.useNativeControl(statusHint, hint);
-					await workbench.waitForNativeControl(statusHint, hint, false);
+			for (const source of [statusBarItem, terminalScreen, terminalTab, "Command Palette", "Command Center"]) {
+				if (source === statusBarItem) {
+					await workbench.useNativeControl(statusBarItem, fixHint);
+					await workbench.waitForNativeControl(statusBarItem, fixHint, false);
 				} else if (source === "Command Palette") await chooseEditorCommand(fixFailure);
 				else if (source === "Command Center") await chooseCenterCommand(fixFailure);
 				else {
@@ -257,6 +257,93 @@ describe("Native context menus", function () {
 			await workbench.waitForNativeControl(menuItem, "Select All");
 			await workbench.waitForNativeControl(menuItem, fixFailure, false);
 			await closeContextMenu();
+		});
+
+		it("sends a native terminal fix only to its captured live session", async () => {
+			// The nested session wins capture by folder, but the parent chat can still be a routing fallback.
+			const cwd = fs.mkdtempSync(path.join(workspace, "native-failed-command-"));
+			const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
+			let failedClient: HostClient | undefined;
+			let failedTerminal: vscode.Terminal | undefined;
+			const promptCount = (reader: HostClient) => reader.received.filter(frame => frame.t === "event" && userPrompt(frame.ev) !== undefined).length;
+			async function chooseFix(target: vscode.Terminal): Promise<void> {
+				target.show();
+				await waitFor(`active terminal: ${target.name}`, () => vscode.window.activeTerminal === target);
+				await workbench.useNativeControl(terminalScreen, undefined, "right");
+				await workbench.chooseNativeMenu(fixFailure);
+			}
+			async function focusOtherChat(): Promise<void> {
+				await vscode.commands.executeCommand("ompPilot.openInEditor", session);
+				await workbench.waitForComposerFocus(chatTitle);
+			}
+			try {
+				await vscode.commands.executeCommand("ompPilot.newSession", cwd);
+				const id = await waitFor("failed-command session to start", () => sessionIds().find(id => readMeta(id)?.cwd === cwd));
+				const meta = await waitFor("failed-command session ready for prompts", () => {
+					const current = readMeta(id);
+					return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+				});
+				({ client: failedClient } = await HostClient.connect(meta.socket, "e2e-native-failed-command"));
+				const otherPrompts = promptCount(client);
+				await vscode.commands.executeCommand("ompPilot.refresh");
+				assert.equal((await runInShell(terminal, "true")).exitCode, 0);
+				failedTerminal = vscode.window.createTerminal({ name: "Native failing shell", cwd, shellPath: "/bin/bash", location: vscode.TerminalLocation.Panel });
+				failedTerminal.show();
+				assert.equal((await runInShell(failedTerminal, "printf '%s%s\\n' captured-session- output; (exit 23)")).exitCode, 23);
+				await workbench.waitForNativeControl(statusBarItem, fixHint);
+
+				await focusOtherChat();
+				terminal.show();
+				await waitFor("non-failing terminal is active", () => vscode.window.activeTerminal === terminal);
+				await workbench.useNativeControl(statusBarItem, fixHint);
+				assert.match(await readPrompt(failedClient), /captured-session-output/);
+				assert.equal(promptCount(failedClient), 1);
+				assert.equal(promptCount(client), otherPrompts);
+
+				await focusOtherChat();
+				// Use A's actual terminal screen; the selected chat and B's capture are unchanged.
+				await chooseFix(terminal);
+				await workbench.waitForNotification("No failed command was recorded for this terminal", "contains");
+				assert.equal(promptCount(client), otherPrompts);
+				assert.equal(promptCount(failedClient), 1);
+
+				await focusOtherChat();
+				await chooseFix(failedTerminal);
+				const prompt = await readPrompt(failedClient);
+				assert.match(prompt, /^This command failed with exit code 23 in the session folder:/);
+				assert.ok(prompt.includes(["Output:", "```text", "captured-session-output", "```"].join("\n")), prompt);
+				assert.equal(promptCount(failedClient), 2);
+				assert.equal(promptCount(client), otherPrompts);
+
+				await vscode.commands.executeCommand("ompPilot.stopSession", id);
+				await waitFor("captured session to stop", () => readMeta(id)?.status === "stopped");
+				await vscode.commands.executeCommand("ompPilot.refresh");
+				await focusOtherChat();
+				await chooseFix(failedTerminal);
+				await workbench.waitForNotification("the omp session recorded for this failed command is no longer running", "contains");
+				assert.equal(promptCount(client), otherPrompts);
+			} finally {
+				const terminalToClose = failedTerminal;
+				if (terminalToClose) {
+					terminalToClose.dispose();
+					await waitFor("failing terminal to close", () => !vscode.window.terminals.includes(terminalToClose));
+				}
+				const id = sessionIds().find(id => readMeta(id)?.cwd === cwd);
+				if (id && readMeta(id)?.status !== "stopped") {
+					if (failedClient) failedClient.send({ t: "stop" });
+					else await vscode.commands.executeCommand("ompPilot.stopSession", id);
+					await waitFor("failed-command session to stop", () => readMeta(id)?.status === "stopped");
+				}
+				failedClient?.close();
+				const opened = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview);
+				if (opened.length) await vscode.window.tabGroups.close(opened);
+				if (id) {
+					await waitFor("failed-command host to exit", () => hostPids(id).length === 0);
+					fs.rmSync(sessionDir(id), { recursive: true, force: true });
+					await vscode.commands.executeCommand("ompPilot.refresh");
+				}
+				fs.rmSync(cwd, { recursive: true, force: true });
+			}
 		});
 	});
 

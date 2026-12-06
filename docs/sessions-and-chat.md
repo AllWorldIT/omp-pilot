@@ -97,7 +97,7 @@ send:
 |---|---|---|
 |**@Editor Selection**|`@selection`|Selected text from the current or most recently used editor.|
 |**@Active File**|`@file`|The contents of that editor’s file, including unsaved text.|
-|**@Problems**|`@problems`|Diagnostic errors and warnings in the session folder.|
+|**@Problems**|`@problems`|Errors and warnings for files Pilot can attribute to the session folder on the same host. Sibling folders and untitled resources are excluded. Without a session folder, no diagnostics are sent.|
 |**@Git Changes**|`@git`|The session repository’s uncommitted diff and untracked filenames.|
 |**@Terminal Output**|`@terminal`|The terminal selection or recent command output captured through VS Code shell integration.|
 
@@ -118,8 +118,11 @@ contain secrets.
   filling a draft. The Source Control prompts for commit, review, and PR
   descriptions go only to a running session in the selected Git checkout. If
   none is running there, start one there; a different worktree is not a match.
-  **Fix Failed Command with omp** needs VS Code shell integration in a terminal
-  associated with a running session.
+  **Fix Failed Command with omp** sends the invoked terminal’s captured command,
+  exit code and output directly to the live session associated with that failure.
+  It requires shell integration. If that terminal has no captured failure or its
+  session is no longer live, nothing is sent to another chat. To review or trim
+  the output first, use **Send Terminal Selection to omp** instead.
 - **Focus Chat** returns to the chat you last used, including a stopped chat
   you were reading. Use `Ctrl+Alt+O` (`Cmd+Alt+O` on macOS). **Send Selection
   to omp** uses `Ctrl+Alt+K` (`Cmd+Alt+K` on macOS).

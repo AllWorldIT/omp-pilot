@@ -7,8 +7,11 @@
 import * as readline from "node:readline";
 import { type BridgeBinding, isRecord, isToolName, MCP_INSTRUCTIONS, pickWindows, readRegistry, TOOL_DEFS, type ToolArgs, validateArgs, verifyBridgeBinding } from "../shared/bridge";
 import { pidAlive } from "../shared/launch";
+import { stateRoot } from "../shared/protocol";
 import { BridgeConnection } from "./client";
 import { formatResult } from "./format";
+
+stateRoot();
 
 const cwd = process.env.OMP_PILOT_BRIDGE_CWD || process.cwd();
 const NOT_CONNECTED = "VS Code is not connected: open this Pilot session's project in a VS Code window with ompPilot.vscodeTools enabled, then reconnect the session. Use omp's built-in tools (read, grep, find, lsp…) instead.";

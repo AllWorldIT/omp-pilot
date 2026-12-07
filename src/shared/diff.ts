@@ -16,8 +16,8 @@ export interface DiffLine {
 export interface Hunk {
 	oldStart: number;
 	newStart: number;
-	/** Unchanged lines skipped before this hunk. */
-	skipped: number;
+	/** Unchanged lines skipped before this hunk, or null for an uncounted omission. */
+	skipped: number | null;
 	lines: DiffLine[];
 }
 
@@ -25,8 +25,8 @@ export interface FileDiff {
 	hunks: Hunk[];
 	added: number;
 	removed: number;
-	/** Unchanged lines after the last hunk. */
-	trailing: number;
+	/** Unchanged lines after the last hunk, or null for an uncounted omission. */
+	trailing: number | null;
 	/** Diff gave up (too many edits); hunks hold a whole-file replace. */
 	coarse?: boolean;
 }
@@ -177,9 +177,11 @@ export function parseOmpDiff(diff: string): FileDiff {
 	let removed = 0;
 	let lastOld = 0;
 	let lastNew = 0;
+	let trailing: number | null = 0;
 	for (const raw of diff.split("\n")) {
 		const m = /^([+\- ])\s*(\d+)\|(.*)$/.exec(raw);
 		if (!m) {
+			if (raw === "…") trailing = null;
 			cur = null;
 			continue;
 		}
@@ -202,10 +204,11 @@ export function parseOmpDiff(diff: string): FileDiff {
 			lastOld = num - delta;
 		}
 		if (!cur) {
-			cur = { oldStart: line.o ?? 1, newStart: line.n ?? 1, skipped: hunks.length ? 1 : 0, lines: [] };
+			cur = { oldStart: line.o ?? 1, newStart: line.n ?? 1, skipped: hunks.length ? null : trailing, lines: [] };
 			hunks.push(cur);
 		}
 		cur.lines.push(line);
+		trailing = 0;
 	}
-	return { hunks, added, removed, trailing: 0 };
+	return { hunks, added, removed, trailing };
 }

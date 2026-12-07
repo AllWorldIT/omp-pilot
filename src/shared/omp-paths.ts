@@ -31,6 +31,8 @@ export interface OmpPathOptions {
 	env?: NodeJS.ProcessEnv;
 	home?: string;
 	platform?: NodeJS.Platform;
+	/** Working directory of the native process when resolving relative storage paths. */
+	cwd?: string;
 	/** `--profile` flag value (wins over the environment). */
 	profile?: string;
 	/** `--session-dir` flag value (wins over `PI_CODING_AGENT_SESSION_DIR`). */
@@ -70,6 +72,7 @@ function exists(p: string): boolean {
 export function ompPaths(opts: OmpPathOptions = {}): OmpPaths {
 	const env = opts.env ?? process.env;
 	const home = opts.home ?? os.homedir();
+	const cwd = opts.cwd ?? process.cwd();
 	const platform = opts.platform ?? process.platform;
 	const profile = opts.profile !== undefined ? profileName(opts.profile) : profileName(env.OMP_PROFILE !== undefined ? env.OMP_PROFILE : env.PI_PROFILE);
 	const baseRoot = path.join(home, env.PI_CONFIG_DIR || ".omp");
@@ -80,11 +83,11 @@ export function ompPaths(opts: OmpPathOptions = {}): OmpPaths {
 	const legacyProfile = profileName(env.PI_PROFILE);
 	let override = profile ? undefined : env.PI_CODING_AGENT_DIR || undefined;
 	if (override && legacyProfile && override === path.join(baseRoot, "profiles", legacyProfile, "agent")) override = undefined;
-	const agentDir = override ? path.resolve(override) : defaultAgent;
+	const agentDir = override ? path.resolve(cwd, override) : defaultAgent;
 	let dataDir = agentDir;
 	const xdg = env.XDG_DATA_HOME;
 	if ((platform === "linux" || platform === "darwin") && agentDir === defaultAgent && xdg) {
-		const appRoot = path.join(xdg, APP_NAME);
+		const appRoot = path.resolve(cwd, xdg, APP_NAME);
 		const candidate = profile ? path.join(appRoot, "profiles", profile) : appRoot;
 		if (exists(candidate)) dataDir = candidate;
 	}
@@ -96,7 +99,7 @@ export function ompPaths(opts: OmpPathOptions = {}): OmpPaths {
 		agentDir,
 		sessionsDir,
 		archivedSessionsDir: path.join(path.dirname(sessionsDir), "archive", "sessions"),
-		sessionDir: sessionDirValue ? path.resolve(sessionDirValue) : undefined,
+		sessionDir: sessionDirValue ? path.resolve(cwd, sessionDirValue) : undefined,
 	};
 }
 

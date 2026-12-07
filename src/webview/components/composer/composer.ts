@@ -6,9 +6,9 @@ import { PERMISSION_MODES, type PermissionMode } from "../../../shared/permissio
 import { finishScaleTiming, getScaleWork, startScaleTiming } from "../../../shared/scale-stats";
 import type { BusySendAction, ComposerContext, FileAttachment, SlashCommand, ToWebview } from "../../../shared/webview";
 import { sameReceived as sameValue } from "../../../shared/tool-result";
-import { AttachmentTray } from "./attachments";
+import { AttachmentTray, type Attachments } from "./attachments";
 import { readComposerDraft, writeComposerDraft } from "../../composer-drafts";
-import { h, icon, post, vscode } from "../../dom";
+import { consumeButtonActivation, h, icon, post, vscode } from "../../dom";
 import type { SessionState } from "../../session-state";
 import { createComposerCompletion } from "./composer-completion";
 import { CONTEXT_DISPLAY, contextPill, filePillLabel } from "./context-pill";
@@ -17,7 +17,41 @@ import { createDeliveryChooser } from "./delivery-chooser";
 
 type ReplacementTarget = { kind: "attachment"; file: FileAttachment } | { kind: "reference"; draft: string; version: number; mentions: DraftMention[] };
 
-export function createComposer({ session, getCommands, voiceBtn, renderFooter, getSessionMenu, setMode, appendNotice, shortPath, queueScroll, onPromptSent }: {
+/** Local replacements in ascending, nonoverlapping ranges of the draft before the edit. */
+type ComposerEdit = { start: number; end: number; insertedLength: number };
+export type ComposerDraftChange = "input" | "replace" | readonly ComposerEdit[];
+
+const uriListType = "application/vnd.code.uri-list";
+const dropTypes = new Set(["files", uriListType, "text/uri-list", "resourceurls", "codefiles"]);
+
+/** Undefined leaves prose to the textarea; null is an invalid Explorer payload. */
+function droppedPaths(data: DataTransfer): string[] | null | undefined {
+	const list = data.getData(uriListType) || data.getData("text/uri-list");
+	const json = !list && (data.getData("ResourceURLs") || data.getData("CodeFiles"));
+	let entries: string[];
+	if (json) {
+		let decoded: unknown;
+		try { decoded = JSON.parse(json); } catch { return null; }
+		if (!Array.isArray(decoded) || !decoded.every((value): value is string => typeof value === "string")) return null;
+		entries = decoded;
+	} else entries = (list || data.getData("text/plain")).split(/\r?\n/).filter(entry => entry && !(list && entry.startsWith("#")));
+	const paths: string[] = [];
+	for (const entry of entries) {
+		if (/^(?:file|vscode-remote):\/\//i.test(entry)) {
+			try {
+				const uri = new URL(entry);
+				let path = decodeURIComponent(uri.pathname);
+				if (uri.protocol === "file:" && uri.hostname) path = `//${uri.hostname}${path}`;
+				else if (/^\/[a-z]:\//i.test(path)) path = path.slice(1);
+				paths.push(path);
+			} catch { return null; }
+		} else if (/^(?:\/|[a-z]:[\\/]|\\\\)/i.test(entry)) paths.push(entry);
+		else return json ? null : undefined;
+	}
+	return paths.length ? paths : undefined;
+}
+
+export function createComposer({ session, getCommands, voiceBtn, renderFooter, getSessionMenu, setMode, appendNotice, shortPath, queueScroll, onPromptSent, onDraftChange }: {
 	session: SessionState;
 	getCommands: () => SlashCommand[];
 	voiceBtn: HTMLElement & { disabled: boolean };
@@ -28,13 +62,23 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	shortPath: (path: string) => string;
 	queueScroll: () => void;
 	onPromptSent: () => void;
+	onDraftChange?: (previous: string, next: string, change: ComposerDraftChange) => void;
 }) {
 	let composerRevision: string | undefined;
+	let initialDraftVersion: number | undefined;
 	let draftSessionId: string | undefined;
 
 	const promptHistory: string[] = [];
 
 	const input = h("vscode-textarea", { class: "input", rows: "1", resize: "none", label: "Message omp", "aria-label": "Message omp", "aria-controls": "composer-completion", "aria-autocomplete": "list", "aria-expanded": "false", "aria-describedby": "composer-shortcut-description", placeholder: "Ask omp…   / commands · @ files & context · ! shell · paste images or files" });
+	const starterDialog = h("dialog", { class: "starter-confirmation", "aria-labelledby": "starter-confirmation-title", "aria-describedby": "starter-confirmation-description", onkeydown: consumeButtonActivation },
+		h("h2", { id: "starter-confirmation-title" }, "Replace draft?"),
+		h("p", { id: "starter-confirmation-description" }, "Replace your current draft with this starter?"),
+		h("div", { class: "dactions" },
+			h("button", { class: "secondary", onclick: () => cancelStarter() }, "Cancel"),
+			h("button", { onclick: () => replaceStarter() }, "Replace"),
+		),
+	);
 	const mentionChips = h("div", { class: "mention-chips hidden", role: "group", "aria-label": "Context and file references" });
 	const attachBtn = h("button", { class: "icon-btn attach", title: "Add context", "aria-label": "Add context", "aria-haspopup": "listbox", "aria-controls": "composer-completion" }, icon("clip"));
 
@@ -42,14 +86,14 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	const stopBtn = h("button", { class: "stop hidden", title: "Interrupt (Esc)", "aria-label": "Stop current turn" }, icon("stop"));
 	const deliveryChooser = createDeliveryChooser({
 		input, sendBtn, session, getContext: () => composerContext, isInterrupted: () => !!interruption,
-		deliveryAvailable, busySendAction, selectAction: action => {
+		deliveryAvailable, busySendAction, sendsCommand: () => isBusyCommand(input.value), selectAction: action => {
 			if (selectedBusySendAction === action) return false;
 			selectedBusySendAction = action;
 			saveDraft();
 			return true;
 		},
 	});
-	const { setBusyChooser, updateBusySend, showDeliveryStatus, bindDeliveryDismissal } = deliveryChooser;
+	const { updateBusySend, showDeliveryStatus, bindDeliveryDismissal } = deliveryChooser;
 
 	const tray = new AttachmentTray(
 		() => updateSendState(),
@@ -58,19 +102,26 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		() => input.focus(),
 		(file, button) => reselect({ kind: "attachment", file }, button),
 	);
-	const inputBox = h("div", { class: "input-box" }, h("div", { class: "draft-context-pills" }, tray.el, mentionChips), input, h("div", { class: "input-actions" }, attachBtn, voiceBtn, h("span", { class: "spacer" }), deliveryChooser.hint, stopBtn, sendBtn, deliveryChooser.toggle));
+	const inputBox = h("div", { class: "input-box", onkeydown: event => {
+		if (event.target === attachBtn || event.target === deliveryChooser.toggle) consumeButtonActivation(event);
+	} }, h("div", { class: "draft-context-pills" }, tray.el, mentionChips), input, h("div", { class: "input-actions" }, attachBtn, voiceBtn, h("span", { class: "spacer" }), deliveryChooser.hint, stopBtn, sendBtn, deliveryChooser.toggle));
+	const attachmentReadStatus = h("div", { class: "attachment-read-status hidden", role: "status", "aria-live": "polite" }, "Reading attachments… Send or queue again when they are ready.");
+	const promptStatus = h("div", { class: "prompt-status sr-only", role: "status", "aria-live": "polite" });
 
 	let composerContext: ComposerContext | undefined;
 	let initialBusySendAction: "steer" | "followUp" = "steer";
 	let selectedBusySendAction: BusySendAction | undefined;
 	let requestSequence = 0;
 	let draftVersion = 0;
+	let historyIndex = -1;
+	let lastDraftText = input.value;
 	let pendingReplacement: { operationId: number; target: ReplacementTarget; button: HTMLElement } | undefined;
-	let pendingPrompt: { requestId: number; context: ComposerContext; text: string; version: number; attachments: number; delivery?: BusySendAction; taskShortcut: boolean } | undefined;
+	let pendingPrompt: { requestId: number; context: ComposerContext; text: string; version: number; attachments: Attachments; delivery?: BusySendAction; taskShortcut: boolean } | undefined;
 	let interruption: { requestId: number; context: ComposerContext } | undefined;
 	let providerFailed = false;
 
 	function busySendAction(): BusySendAction { return selectedBusySendAction ?? initialBusySendAction; }
+	function isBusyCommand(text: string): boolean { return /^\s*[!/$]/.test(text); }
 
 	function isWorking(): boolean { return session.agentBusy || !!session.state?.isStreaming; }
 	function deliveryAvailable(): boolean {
@@ -86,19 +137,60 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	}
 
 	/** Every programmatic edit updates the same draft and composer-derived controls. */
-	function setComposer(text: string): void {
+	function setComposer(text: string, change: "replace" | readonly ComposerEdit[] = "replace"): void {
+		if (pendingStarter && text !== input.value) {
+			pendingStarter = undefined;
+			starterDialog.close();
+		}
+		const previous = input.value;
 		input.value = text;
 		draftVersion++;
 		if (input.wrappedElement) input.wrappedElement.value = text;
+		lastDraftText = text;
+		onDraftChange?.(previous, text, change);
 		autosize();
 		saveDraft();
 	}
 
-	function fillComposer(text: string): void {
-		setComposer(text);
-		input.focus();
-		input.wrappedElement?.setSelectionRange(input.value.length, input.value.length);
+	function replaceComposerRange(start: number, end: number, text: string): void {
+		const draft = input.value;
+		setComposer(draft.slice(0, start) + text + draft.slice(end), [{ start, end, insertedLength: text.length }]);
 	}
+
+	let pendingStarter: { text: string; selectionStart: number; selectionEnd: number; selectionDirection: "forward" | "backward" | "none" } | undefined;
+	function cancelStarter(): void {
+		const starter = pendingStarter;
+		pendingStarter = undefined;
+		starterDialog.close();
+		input.focus();
+		if (starter) input.wrappedElement?.setSelectionRange(starter.selectionStart, starter.selectionEnd, starter.selectionDirection);
+	}
+	function replaceStarter(): void {
+		const starter = pendingStarter;
+		if (!starter) return;
+		pendingStarter = undefined;
+		starterDialog.close();
+		setComposer(starter.text);
+		input.focus();
+		input.wrappedElement?.setSelectionRange(starter.text.length, starter.text.length);
+	}
+
+	function fillComposer(text: string): void {
+		if (input.value === "") {
+			setComposer(text);
+			input.focus();
+			input.wrappedElement?.setSelectionRange(text.length, text.length);
+			return;
+		}
+		const native = input.wrappedElement;
+		pendingStarter = { text, selectionStart: native?.selectionStart ?? 0, selectionEnd: native?.selectionEnd ?? 0, selectionDirection: native?.selectionDirection ?? "none" };
+		starterDialog.showModal();
+		starterDialog.querySelector("vscode-button")?.focus();
+	}
+	starterDialog.addEventListener("cancel", event => {
+		event.preventDefault();
+		cancelStarter();
+	});
 
 	/** Draft references stay editable; the pills project the same text sent to OMP. */
 	function renderMentionChips(): void {
@@ -121,12 +213,14 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 				...display, className: "mchip", title, removeLabel: `Remove @${reference}`,
 				reselect: "path" in first ? button => reselect({ kind: "reference", draft, version, mentions: group }, button) : undefined,
 				remove: () => {
-					let text = draft;
-					for (let i = group.length - 1; i >= 0; i--) {
-						const { start, end } = group[i];
-						text = text.slice(0, start) + text.slice(end + (draft[end] === " " ? 1 : 0));
+					const edits = group.map(({ start, end }) => ({ start, end: end + (draft[end] === " " ? 1 : 0), insertedLength: 0 }));
+					let text = "";
+					let offset = 0;
+					for (const { start, end } of edits) {
+						text += draft.slice(offset, start);
+						offset = end;
 					}
-					setComposer(text);
+					setComposer(text + draft.slice(offset), edits);
 					input.focus();
 				},
 			});
@@ -134,15 +228,18 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	}
 
 	function updateSendState(): void {
+		const reading = tray.readingFiles;
+		attachmentReadStatus.classList.toggle("hidden", !reading);
 		const stopped = session.meta?.status === "stopped";
 		const policyBlocked = !!session.meta?.permissionState && session.meta.permissionState.status !== "ready";
-		sendBtn.disabled = stopped || policyBlocked || !session.connected || !composerContext || composerContext.sessionId !== draftSessionId || !!pendingPrompt || !!interruption || (!input.value.trim() && tray.count === 0);
-		voiceBtn.disabled = stopped || policyBlocked;
+		sendBtn.disabled = reading || stopped || policyBlocked || !session.connected || !composerContext || composerContext.sessionId !== draftSessionId || !!pendingPrompt || !!interruption || (!input.value.trim() && tray.count === 0);
+		voiceBtn.disabled = stopped || policyBlocked || !session.connected;
 		attachBtn.disabled = stopped;
 		updateBusySend();
 	}
 
 	function queueComposer(): void {
+		if (tray.readingFiles || pendingPrompt) return;
 		if (tray.count) { showDeliveryStatus("Background tasks are text-only. Your draft and attachments are retained; remove attachments before queuing."); return; }
 		send(true);
 	}
@@ -161,27 +258,32 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		renderMentionChips();
 	}
 
+	function setPromptStatus(text: string, announceOnly = false): void {
+		promptStatus.classList.toggle("sr-only", !text || announceOnly);
+		promptStatus.textContent = text;
+	}
+
 	function send(taskShortcut = false): void {
 		const text = input.value.trim();
-		if ((!text && tray.count === 0) || session.meta?.status === "stopped" || !session.connected || !composerContext || composerContext.sessionId !== draftSessionId || pendingPrompt || interruption || session.meta?.permissionState?.status !== "ready") { showDeliveryStatus("Message not sent: session, policy or admission state is unavailable. Your draft and attachments are retained."); return; }
-		// Commands retain their existing parser and safety policy; selection only routes busy messages.
-		const delivery = !taskShortcut && isWorking() && !/^[!/$]/.test(text) ? busySendAction() : undefined;
+		if (tray.readingFiles || pendingPrompt) return;
+		if ((!text && tray.count === 0) || session.meta?.status === "stopped" || !session.connected || !composerContext || composerContext.sessionId !== draftSessionId || interruption || session.meta?.permissionState?.status !== "ready") { showDeliveryStatus("Message not sent: session, policy or admission state is unavailable. Your draft and attachments are retained."); return; }
+		const delivery = !taskShortcut && isWorking() && !isBusyCommand(text) ? busySendAction() : undefined;
 		if (delivery && (!deliveryAvailable() || delivery === "task" && tray.count)) {
 			showDeliveryStatus(delivery === "task" && tray.count ? "Background tasks are text-only. Your draft and attachments are retained; remove attachments or select another delivery." : "Selected delivery is unavailable. Your draft and attachments are retained; nothing was sent.");
 			return;
 		}
 		const requestId = ++requestSequence;
-		pendingPrompt = { requestId, context: composerContext, text: input.value, version: draftVersion, attachments: tray.revision, delivery, taskShortcut };
-		const { images, files } = tray.peek();
-		post({ type: "prompt", requestId, context: composerContext, text: taskShortcut ? `/queue ${text}` : text, images, files, ...(delivery ? { delivery } : {}) });
-		pendingReplacement = undefined;
+		const attachments = tray.peek();
+		pendingPrompt = { requestId, context: composerContext, text: input.value, version: draftVersion, attachments, delivery, taskShortcut };
+		post({ type: "prompt", requestId, context: composerContext, text: taskShortcut ? `/queue ${text}` : text, images: attachments.images, files: attachments.files, ...(delivery ? { delivery } : {}) });
 		onPromptSent();
-		setBusyChooser(false, false); completion.hide();
-		showDeliveryStatus("Awaiting message admission. Your draft and attachments are retained until acknowledged."); updateSendState();
+		pendingReplacement = undefined;
+		showDeliveryStatus("");
+		setPromptStatus("Sending…");
+		updateSendState();
+		deliveryChooser.close(); completion.hide();
 		if (delivery) input.focus();
 	}
-
-	let historyIndex = -1;
 	function saveDraft(): void {
 		if (!draftSessionId) return;
 		vscode.setState(writeComposerDraft(vscode.getState(), draftSessionId, { text: input.value, revision: composerRevision, selectedBusySendAction }));
@@ -211,11 +313,10 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 
 	function pickFiles(): boolean {
 		if (attachBtn.disabled) return false;
-		pendingReplacement = undefined;
 		post({ type: "pickFiles" });
 		return true;
 	}
-	const completion = createComposerCompletion({ input, getCommands, setComposer, autosize, pickFiles });
+	const completion = createComposerCompletion({ input, getCommands, replaceComposerRange, autosize, pickFiles, notice: message => appendNotice(message, "warning") });
 
 	function reselect(target: ReplacementTarget, button: HTMLElement): void {
 		if (attachBtn.disabled) return;
@@ -228,16 +329,10 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	function replaceDraftReferences(target: Extract<ReplacementTarget, { kind: "reference" }>, path: string): void {
 		if (target.version !== draftVersion || target.draft !== input.value) return;
 		const displayPath = shortPath(path);
-		let replacement = formatPathMention(displayPath);
-		// Keep an explicit boundary where the original quoted reference abuts other text.
-		if (!/["']/.test(replacement[1]) && target.mentions.some(({ start, end }) =>
-			/["']/.test(target.draft[start + 1]) && /\S/.test(target.draft[end] ?? ""))) {
-			const quote = displayPath.includes('"') ? "'" : '"';
-			replacement = `@${quote}${displayPath}${quote}`;
-		}
-		const [parsed] = findDraftMentions(replacement);
-		if (!parsed || !("path" in parsed) || parsed.path !== displayPath || parsed.end !== replacement.length) {
-			appendNotice("The selected path cannot be written as an inline reference. The draft was not changed.", "warning");
+		const previouslyQuoted = target.mentions.some(({ start }) => /["']/.test(target.draft[start + 1]));
+		const replacement = formatPathMention(displayPath, previouslyQuoted);
+		if (!replacement) {
+			appendNotice("This path cannot be inserted as a mention. Attach it by path instead.", "warning");
 			return;
 		}
 		let text = "";
@@ -259,14 +354,14 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			return position + shift;
 		};
 		const selection = native && [mapPosition(native.selectionStart), mapPosition(native.selectionEnd), native.selectionDirection] as const;
-		setComposer(text);
+		setComposer(text, target.mentions.map(({ start, end }) => ({ start, end, insertedLength: replacement.length })));
 		if (selection) native?.setSelectionRange(...selection);
 	}
 	const help = createComposerHelp(helpMode, getSessionMenu);
 	const el = h("div", { class: "composer" });
 
 	function mount(queueBox: HTMLElement, voiceBar: HTMLElement, widgetBox: HTMLElement, belowWidgetBox: HTMLElement, footer: HTMLElement): void {
-		el.append(help.description, completion.el, queueBox, voiceBar, widgetBox, deliveryChooser.el, deliveryChooser.status, inputBox, belowWidgetBox, footer);
+		el.append(help.description, completion.el, starterDialog, queueBox, voiceBar, widgetBox, deliveryChooser.el, deliveryChooser.status, promptStatus, attachmentReadStatus, inputBox, belowWidgetBox, footer);
 	}
 
 	function connectInput(): void {
@@ -301,6 +396,10 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			}
 			draftVersion++;
 			historyIndex = -1;
+			const previous = lastDraftText;
+			const next = input.value;
+			lastDraftText = next;
+			onDraftChange?.(previous, next, "input");
 			saveDraft();
 			autosize();
 			completion.update();
@@ -309,8 +408,16 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		input.addEventListener("keydown", e => {
 			// Chromium uses the renderer's monotonic time origin for trusted DOM event timestamps.
 			if (e.isTrusted && Number.isFinite(e.timeStamp) && e.timeStamp > 0) finishScaleTiming("composerKeyDispatch", e.timeStamp);
+			if (e.isComposing) return;
 			if (deliveryChooser.dismissOnEscape(e)) return;
 			if (completion.onKeydown(e)) return;
+			if (e.key === "Escape" && closeOpenMenu(e)) {
+				const native = input.wrappedElement;
+				const selection = native && [native.selectionStart, native.selectionEnd, native.selectionDirection] as const;
+				input.focus();
+				if (selection) native.setSelectionRange(...selection);
+				return;
+			}
 			if (e.key === "Tab" && e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && session.meta?.permissionMode && session.meta.status !== "stopped") {
 				// Shift+Tab cycles the permission mode (Tab still moves focus on).
 				e.preventDefault();
@@ -324,11 +431,11 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			if (e.key === "Enter" && (e.altKey || ((e.metaKey || e.ctrlKey) && e.shiftKey)) && !e.isComposing) {
 				// Alt+Enter / Cmd+Shift+Enter: queue instead of sending now.
 				e.preventDefault();
-				queueComposer();
+				if (!e.repeat) queueComposer();
 			} else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
 				e.preventDefault();
-				send();
-			} else if (e.key === "Escape" && (session.agentBusy || session.state?.isStreaming)) {
+				if (!e.repeat) send();
+			} else if (e.key === "Escape" && !e.repeat && (session.agentBusy || session.state?.isStreaming)) {
 				e.preventDefault();
 				requestInterruption();
 			}
@@ -341,47 +448,61 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		});
 		for (const target of [inputBox, transcript]) {
 			target.addEventListener("dragover", e => {
+				const dt = e.dataTransfer;
+				if (!dt) return;
+				// The browser protects payloads during dragover; only declared formats are reliable here.
+				if (!dt.types.some(type => dropTypes.has(type.toLowerCase()))) return;
 				e.preventDefault();
 				inputBox.classList.add("drop");
 			});
 			target.addEventListener("dragleave", () => inputBox.classList.remove("drop"));
 			target.addEventListener("drop", e => {
-				e.preventDefault();
 				inputBox.classList.remove("drop");
 				const dt = e.dataTransfer;
 				if (!dt) return;
 				if (dt.files.length) {
+					e.preventDefault();
 					void tray.addFiles([...dt.files]);
 					return;
 				}
-				// Files dragged from VS Code's explorer arrive as URIs on the remote.
-				const refs: string[] = [];
-				for (const entry of (dt.getData("text/uri-list") || dt.getData("text/plain")).split(/\r?\n/)) {
-					const uri = entry.trim();
-					const prefix = /^(?:file|vscode-remote):\/\/[^/]*/i.exec(uri);
-					if (prefix) {
-						try {
-							const path = decodeURIComponent(uri.slice(prefix[0].length));
-							if (path) refs.push(formatPathMention(shortPath(path)));
-						} catch { /* Ignore malformed URI entries. */ }
-					} else if (/^(?:\/|[a-z]:[\\/]|\\\\)/i.test(uri)) {
-						refs.push(formatPathMention(shortPath(uri)));
-					}
+				const paths = droppedPaths(dt);
+				if (paths === undefined) {
+					// VS Code cancels drop at the webview window. Leave textarea insertion to Chromium.
+					if (dt.types.includes("text/plain") && e.composedPath().includes(input.wrappedElement)) e.stopPropagation();
+					return;
 				}
-				if (refs.length) {
-					setComposer(`${input.value}${input.value && !input.value.endsWith(" ") ? " " : ""}${refs.join(" ")} `);
-					input.focus();
-				}
+				e.preventDefault();
+				const refs = paths?.map(path => formatPathMention(shortPath(path)));
+				if (!refs || refs.some(ref => ref === undefined)) { appendNotice("This path cannot be inserted as a mention. Attach it by path instead.", "warning"); return; }
+				const native = input.wrappedElement;
+				const start = native?.selectionStart ?? input.value.length;
+				const end = native?.selectionEnd ?? start;
+				const before = input.value.slice(0, start);
+				const prefixSpace = before && !/\s$/.test(before) ? " " : "";
+				const text = `${refs.join(" ")} `;
+				replaceComposerRange(start, end, prefixSpace + text);
+				input.focus();
+				const caret = before.length + prefixSpace.length + text.length;
+				input.wrappedElement?.setSelectionRange(caret, caret);
 			});
 		}
-		attachBtn.addEventListener("click", completion.openContext);
+		attachBtn.addEventListener("click", () => completion.openContext(attachBtn));
 		sendBtn.addEventListener("click", () => send());
 		stopBtn.addEventListener("click", requestInterruption);
 		document.addEventListener("keydown", e => {
-			if (deliveryChooser.dismissOnEscape(e)) return;
-			if (e.key === "Escape" && closeOpenMenu(e)) {
-				input.focus();
-			} else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+			if (e.isComposing || e.defaultPrevented) return;
+			if (e.key === "Escape") {
+				if (deliveryChooser.dismissOnEscape(e)) return;
+				if (!closeOpenMenu(e)) return;
+				if (e.composedPath().some(target => target instanceof HTMLElement && target.matches('[role="menu"]'))) {
+					const native = input.wrappedElement;
+					const selection = native && [native.selectionStart, native.selectionEnd, native.selectionDirection] as const;
+					input.focus();
+					if (selection) native.setSelectionRange(...selection);
+				}
+				return;
+			}
+			if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
 				e.preventDefault();
 				openFind();
 			} else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === "KeyT") {
@@ -392,7 +513,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	}
 
 	function helpMode(): string {
-		return !session.connected ? "Connection lost: current remote activity and interruption outcome are unknown." : interruption ? "Interruption requested — awaiting reported outcome." : providerFailed ? "Session connected; provider request failed. Retained partial output is not streaming. Sending a new message is not retrying the failed request." : isWorking() ? `Working. Enter: ${deliveryChooser.labelForAction()}.` : session.meta?.status === "stopped" ? "Session stopped; transcript is read-only." : "Enter sends a new message when ready.";
+		return !session.connected ? "Connection lost: current remote activity and interruption outcome are unknown." : interruption ? "Interruption requested — awaiting reported outcome." : providerFailed ? "Session connected; provider request failed. Retained partial output is not streaming. Sending a new message is not retrying the failed request." : isWorking() ? `Working. Enter: ${deliveryChooser.sendDestination()}.` : session.meta?.status === "stopped" ? "Session stopped; transcript is read-only." : "Enter sends a new message when ready.";
 	}
 
 	function beginSession(sessionId: string): void {
@@ -401,7 +522,10 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			// The host sends admission context before init, including on a restored surface.
 			if (composerContext?.sessionId !== sessionId) composerContext = undefined;
 			pendingReplacement = undefined;
-			pendingPrompt = undefined; interruption = undefined; providerFailed = false; setBusyChooser(false, false);
+			pendingPrompt = undefined; interruption = undefined; providerFailed = false; deliveryChooser.invalidate();
+			setPromptStatus("");
+			pendingStarter = undefined; starterDialog.close();
+			tray.clear();
 		}
 	}
 
@@ -412,6 +536,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			composerRevision = saved?.revision;
 			selectedBusySendAction = saved?.selectedBusySendAction;
 			setComposer(saved?.text ?? "");
+			initialDraftVersion = draftVersion;
 		}
 	}
 
@@ -419,14 +544,28 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		if (revision !== composerRevision) {
 			composerRevision = revision;
 			setComposer(text);
+			// A live host replacement is not a local edit to preserve over a later startup snapshot.
+			if (initialDraftVersion !== undefined) initialDraftVersion = draftVersion;
 		}
+	}
+
+	function restoreSnapshotEditorText(revision: string | undefined, text: string | undefined): void {
+		const keepLocalDraft = initialDraftVersion !== undefined && initialDraftVersion !== draftVersion;
+		initialDraftVersion = undefined;
+		if (!revision || revision === composerRevision) return;
+		if (keepLocalDraft) {
+			// An initial snapshot supplies historical editor state; consume its revision without replacing newer local edits.
+			composerRevision = revision;
+			saveDraft();
+		} else applyEditorText(revision, text ?? "");
 	}
 
 	function onContext(msg: Extract<ToWebview, { type: "composerContext" }>): void {
 		if (!sameValue(composerContext, msg.context)) {
-			if (pendingPrompt) showDeliveryStatus("Session context changed before admission was reconciled. Your draft and attachments are retained; inspect the transcript before resending.");
+			if (pendingPrompt) setPromptStatus("Session context changed before admission was reconciled. Your draft and attachments are retained; inspect the transcript before resending.");
 			pendingReplacement = undefined;
-			pendingPrompt = undefined; interruption = undefined; setBusyChooser(false, false);
+			pendingPrompt = undefined; interruption = undefined; deliveryChooser.invalidate();
+			pendingStarter = undefined; starterDialog.close();
 		}
 		composerContext = msg.context; updateSendState();
 	}
@@ -438,12 +577,12 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		if (msg.accepted) {
 			if (sameValue(pending.context, composerContext)) {
 				if (pending.version === draftVersion && input.value === pending.text) setComposer("");
-				if (pending.attachments === tray.revision) tray.take();
+				tray.acknowledge(pending.attachments);
 			}
 			promptHistory.push(pending.text.trim()); historyIndex = -1;
 			const acknowledged = pending.taskShortcut || pending.delivery === "task" ? "Background task queued." : pending.delivery === "steer" ? "Steering sent to the current turn." : pending.delivery === "followUp" ? "Follow-up queued." : "Message sent.";
-			showDeliveryStatus(`${acknowledged} Admission is not completion.`); queueScroll();
-		} else showDeliveryStatus(msg.message || "Message was not admitted. Your draft and attachments are retained; no alternate delivery was attempted.");
+			setPromptStatus(acknowledged, true); queueScroll();
+		} else setPromptStatus(msg.message || "Message was not admitted. Your draft and attachments are retained; no alternate delivery was attempted.");
 		updateSendState();
 	}
 
@@ -474,7 +613,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	}
 
 	function renderActivity(busy: boolean): void {
-		if ((!busy || !session.connected || providerFailed) && document.activeElement === stopBtn) input.focus();
+		if ((!busy || !session.connected || providerFailed) && document.hasFocus() && document.activeElement === stopBtn) input.focus();
 		stopBtn.classList.toggle("hidden", !busy || !session.connected || providerFailed);
 		stopBtn.disabled = !!interruption;
 	}
@@ -491,11 +630,11 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		if (warnings.lastElementChild!.textContent !== warningText) warnings.lastElementChild!.textContent = warningText;
 	}
 
-	function insertText(text: string): void {
+	function insertText(text: string, focus: boolean): void {
 		const pos = input.wrappedElement?.selectionStart ?? input.value.length;
 		const sep = pos > 0 && !/\s$/.test(input.value.slice(0, pos)) ? "\n" : "";
-		setComposer(`${input.value.slice(0, pos)}${sep}${text}${input.value.slice(pos)}`);
-		input.focus();
+		replaceComposerRange(pos, pos, sep + text);
+		if (focus) input.focus();
 	}
 
 	function attachFiles(msg: Extract<ToWebview, { type: "attachFiles" }>): void {
@@ -517,6 +656,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 
 	return { el, input, help, mount, connectInput, bindDeliveryDismissal, bindInput,
 		fillComposer, setComposer, updateBusySend, updateSendState, beginSession, restoreDraft, applyEditorText,
+		restoreSnapshotEditorText,
 		onContext, onPromptResult, onAbortResult, setDefaultDelivery, onTurnStarted, onProviderStopped, reportInterruption,
 		get interruptRequested() { return !!interruption; }, get providerFailed() { return providerFailed; },
 		renderActivity, renderWarnings, insertText, attachFiles, showFileSuggestions: completion.showFileSuggestions,

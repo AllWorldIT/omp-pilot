@@ -2,23 +2,44 @@
 // SPDX-License-Identifier: MIT
 
 import { h } from "../../dom";
-import type { VscodeButton } from "../../controls";
+import type { VscodeButton, VscodeTextfield } from "../../controls";
 
-export type MenuItem = [string, () => void, string?] | { heading: string } | { wrap: true } | null;
+export type MenuItem = [string | (() => string), () => void, string?] | { heading: string } | { wrap: true } | null;
+
+type OpenMenu = HTMLElement & { refill?: () => void };
 
 export function createPanelMenu(app: HTMLElement) {
-	let menuEl: (HTMLElement & { refill?: () => void }) | null = null;
+	let menuEl: OpenMenu | null = null;
+	let menuCleanup: (() => void) | undefined;
 	let wrapRawRecords = false;
 	function closeMenus(): void {
 		const disclosure = menuEl?.parentElement;
 		if (disclosure instanceof HTMLDetailsElement) disclosure.open = false;
 		menuEl?.remove();
 		menuEl = null;
+		const cleanup = menuCleanup;
+		menuCleanup = undefined;
+		cleanup?.();
+	}
+
+	function setOpenMenu(menu: OpenMenu, onClose?: () => void): void {
+		menuEl = menu;
+		menuCleanup = onClose;
+	}
+
+	/** Elements reflects the button's tabindex and creates the text field's input during its update. */
+	function focusWhenReady(target: VscodeButton | VscodeTextfield, options?: FocusOptions): void {
+		const menu = menuEl;
+		const active = document.activeElement;
+		void target.updateComplete.then(() => {
+			if (menu === menuEl && target.isConnected && !target.disabled && document.hasFocus() && document.activeElement === active) target.focus(options);
+		});
 	}
 
 	function openMenu(anchor: HTMLElement, groups: MenuItem[]): void {
 		closeMenus();
-		const menu = h("div", { class: "menu", role: "menu" });
+		const menu: OpenMenu = h("div", { class: "menu", role: "menu" });
+		const updates: Array<() => void> = [];
 		for (const it of groups) {
 			if (!it) menu.append(h("div", { class: "sep", role: "separator" }));
 			else if ("heading" in it) menu.append(h("p", { class: "menu-group-label" }, it.heading));
@@ -30,28 +51,42 @@ export function createPanelMenu(app: HTMLElement) {
 					toggle.setAttribute("aria-pressed", String(wrapRawRecords));
 				} }, `Wrap lines: ${wrapRawRecords ? "on" : "off"}`);
 				menu.append(toggle);
-			} else menu.append(h("button", { role: "menuitem", onclick: () => (closeMenus(), it[1]()) }, h("span", {}, it[0]), it[2] ? h("span", { class: "kbd" }, it[2]) : ""));
+			} else {
+				const [label, action, shortcut] = it;
+				const text = h("span", {}, typeof label === "function" ? label() : label);
+				if (typeof label === "function") updates.push(() => {
+					const next = label();
+					if (text.textContent !== next) text.textContent = next;
+				});
+				menu.append(h("button", { role: "menuitem", onclick: () => (closeMenus(), action()) }, text, shortcut ? h("span", { class: "kbd" }, shortcut) : ""));
+			}
 		}
+		if (updates.length) menu.refill = () => { for (const update of updates) update(); };
 		const disclosure = anchor.parentElement;
 		if (disclosure instanceof HTMLDetailsElement && disclosure.classList.contains("session-menu")) { disclosure.append(menu); disclosure.open = true; }
 		else document.body.append(menu);
 		const r = anchor.getBoundingClientRect();
 		menu.style.top = `${Math.min(r.bottom + 4, window.innerHeight - menu.offsetHeight - 8)}px`;
 		menu.style.right = `${Math.max(4, window.innerWidth - r.right)}px`;
-		menuEl = menu;
+		setOpenMenu(menu);
 		menuKeys(menu);
-		menu.querySelector<VscodeButton>("vscode-button")?.focus();
+		const first = menu.querySelector<VscodeButton>("vscode-button:not([disabled])");
+		if (first && (document.activeElement === anchor || document.activeElement === document.body)) focusWhenReady(first);
 	}
 
 	/** Arrow keys / Home / End move focus between a menu's buttons. */
 	function menuKeys(menu: HTMLElement): void {
 		menu.addEventListener("keydown", e => {
+			if (e.defaultPrevented || e.isComposing || !["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+			if (e.key !== "ArrowDown" && e.target instanceof HTMLElement && e.target.matches("input, vscode-textfield")) return;
 			const items = [...menu.querySelectorAll<VscodeButton>(":scope > vscode-button, .levels > vscode-button, .plist > vscode-button, .plist > .prow > vscode-button")].filter(button => !button.disabled);
+			if (!items.length) return;
 			const at = items.findIndex(b => b === document.activeElement);
-			const target = e.key === "ArrowDown" ? at + 1 : e.key === "ArrowUp" ? (at < 0 ? items.length - 1 : at - 1) : e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : null;
-			if (target === null || !items.length || ((e.target as HTMLElement).matches("input, vscode-textfield") && e.key !== "ArrowDown")) return;
+			const target = e.key === "ArrowDown" ? at + 1 : e.key === "ArrowUp" ? (at < 0 ? items.length - 1 : at - 1) : e.key === "Home" ? 0 : items.length - 1;
 			e.preventDefault();
-			items[(target + items.length) % items.length].focus();
+			const button = items[(target + items.length) % items.length];
+			if (button.hasAttribute("tabindex")) button.focus();
+			else focusWhenReady(button);
 		});
 	}
 
@@ -64,12 +99,12 @@ export function createPanelMenu(app: HTMLElement) {
 	function closeOnEscape(event: KeyboardEvent): boolean {
 		if (!menuEl) return false;
 		event.preventDefault();
+		event.stopPropagation();
 		closeMenus();
 		return true;
 	}
 
-	return { openMenu, closeMenus, menuKeys, bindDismissal, closeOnEscape,
+	return { openMenu, closeMenus, menuKeys, bindDismissal, closeOnEscape, focusWhenReady, setOpenMenu,
 		refill: () => menuEl?.refill?.(),
-		isOwnedBy: (parent: HTMLElement) => menuEl?.parentElement === parent,
-		setOpenMenu: (menu: HTMLElement & { refill?: () => void }) => { menuEl = menu; } };
+		isOwnedBy: (parent: HTMLElement) => menuEl?.parentElement === parent };
 }

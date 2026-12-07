@@ -29,8 +29,7 @@ interface Style {
 	underline?: boolean;
 }
 
-function apply(style: Style, codes: number[]): Style {
-	const s = { ...style };
+function apply(s: Style, codes: number[]): void {
 	for (let i = 0; i < codes.length; i++) {
 		const c = codes[i];
 		if (c === 0) Object.assign(s, { fg: undefined, bg: undefined, bold: false, dim: false, italic: false, underline: false });
@@ -59,18 +58,17 @@ function apply(style: Style, codes: number[]): Style {
 			i += 4;
 		}
 	}
-	return s;
 }
 
 export function hasAnsi(text: string): boolean {
-	return text.includes("\x1b[");
+	return text.includes("\x1b[") || text.includes("\x1b]") || text.includes("\x9b") || text.includes("\x9d");
 }
 
-/** Renders text with ANSI SGR codes into `target`; other escape sequences are dropped. */
+/** Render supported SGR styling and suppress other CSI and OSC controls. */
 export function renderAnsi(text: string, target: HTMLElement): void {
-	let style: Style = {};
+	const style: Style = {};
 	let last = 0;
-	const re = /\x1b\[([\d;]*)([A-Za-z])/g;
+	const re = /(?:\x1b\[|\x9b)(?:([\d;]*)m|[0-?]*[ -/]*[@-~])|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)/g;
 	const flush = (chunk: string) => {
 		if (!chunk) return;
 		if (!style.fg && !style.bg && !style.bold && !style.dim && !style.italic && !style.underline) {
@@ -90,7 +88,7 @@ export function renderAnsi(text: string, target: HTMLElement): void {
 	for (let m = re.exec(text); m; m = re.exec(text)) {
 		flush(text.slice(last, m.index));
 		last = m.index + m[0].length;
-		if (m[2] === "m") style = apply(style, (m[1] || "0").split(";").map(Number));
+		if (m[1] !== undefined) apply(style, (m[1] || "0").split(";").map(Number));
 	}
-	flush(text.slice(last).replace(/\x1b\][^\x07]*\x07/g, ""));
+	flush(text.slice(last));
 }

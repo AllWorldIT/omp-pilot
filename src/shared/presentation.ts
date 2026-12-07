@@ -11,11 +11,15 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 export function emptyPresentation(): SessionPresentation {
-	return { statuses: {}, widgets: {} };
+	return { statuses: {}, widgets: {}, voicePhase: null };
 }
 
 /** Apply native runtime UI mutations without retaining dialog answers or secrets. */
 export function reducePresentation(current: SessionPresentation, frame: OmpFrame): SessionPresentation {
+	if (frame.type === "live_end" || frame.type === "live_phase") {
+		const phase = frame.type === "live_end" || frame.phase === "error" ? null : typeof frame.phase === "string" && frame.phase ? frame.phase : "listening";
+		return current.voicePhase === phase ? current : { ...current, voicePhase: phase };
+	}
 	if (frame.type !== "extension_ui_request") return current;
 	switch (frame.method) {
 		case "setStatus": {
@@ -74,8 +78,10 @@ function reduceOwner(previous: Record<string, unknown> | undefined, payload: Rec
 	} else {
 		const history = subagentTranscript(previous?.transcript);
 		const incoming = previous ? mergeSubagentTranscript(restarted ? restartSubagentTranscript(history) : history, payload.transcript) : event ? history : subagentTranscript(payload.transcript);
-		transcript = event ? reduceSubagentEvent(incoming, record(nested) ?? {}) : reduceSubagentSnapshot(incoming, incomingProgress ?? {}, placement);
+		transcript = event ? reduceSubagentEvent(incoming, record(nested) ?? {}, placement) : reduceSubagentSnapshot(incoming, incomingProgress ?? {}, placement);
 	}
+	// An entry receipt alone does not establish a header in older evidence.
+	if (previous?.headerPlacement !== undefined) retained.headerPlacement = previous.headerPlacement;
 	if (payload.result && placement && (restarted || previous?.resultPlacement === undefined)) retained.resultPlacement = placement;
 	if (!previous) return { type: "subagent_progress", payload: { ...retained, transcript } };
 	const progress: Record<string, unknown> = restarted ? { ...incomingProgress, status: "running" } : { ...previousProgress, ...incomingProgress };
@@ -173,12 +179,13 @@ export class SubagentPresentationStore {
 		for (const owner of this.owners.values()) {
 			const payload = record(owner.frame.payload)!;
 			const transcriptIndex = typeof payload.transcriptIndex === "number" ? rebase(payload.transcriptIndex) : payload.transcriptIndex;
+			const headerPlacement = rebasePlacement(payload.headerPlacement, rebase);
 			const resultPlacement = rebasePlacement(payload.resultPlacement, rebase);
 			const current = owner.transcript.current;
 			const transcript = rebaseSubagentTranscript(current, rebase);
-			if (transcript === current && transcriptIndex === payload.transcriptIndex && resultPlacement === payload.resultPlacement) continue;
+			if (transcript === current && transcriptIndex === payload.transcriptIndex && headerPlacement === payload.headerPlacement && resultPlacement === payload.resultPlacement) continue;
 			if (transcript !== current) owner.transcript = new SubagentTranscriptStore(transcript, !!this.changed);
-			owner.frame = { ...owner.frame, payload: { ...payload, ...(transcriptIndex !== payload.transcriptIndex ? { transcriptIndex } : {}), ...(resultPlacement !== payload.resultPlacement ? { resultPlacement } : {}), transcript: owner.transcript.current } };
+			owner.frame = { ...owner.frame, payload: { ...payload, ...(transcriptIndex !== payload.transcriptIndex ? { transcriptIndex } : {}), ...(headerPlacement !== payload.headerPlacement ? { headerPlacement } : {}), ...(resultPlacement !== payload.resultPlacement ? { resultPlacement } : {}), transcript: owner.transcript.current } };
 			this.changed?.(owner.frame);
 		}
 	}

@@ -7,7 +7,7 @@
 // the panel or the secondary side bar.
 import * as vscode from "vscode";
 import { sendToHost } from "../shared/launch";
-import type { QueueOp, QueueSubtask, QueueTask, SessionMeta } from "../shared/protocol";
+import type { QueueMove, QueueMoveResult, QueueOp, QueueSubtask, QueueTask, SessionMeta } from "../shared/protocol";
 import { describeOptions, formatDuration, formatStartTime } from "../shared/task-text";
 import type { OmpApi } from "./api";
 import type { SessionManager } from "./sessions";
@@ -139,6 +139,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				const retrying = t.status === "pending" && t.attempts ? `↻ retry ${t.attempts}/${t.options?.retries ?? t.attempts}` : "";
 				item.description = [
 					t.status === "pending" ? "" : t.status,
+					t.interrupted !== undefined ? "held" : "",
 					retrying,
 					t.subtasks.length ? `${subsDone}/${t.subtasks.length}` : "",
 					t.status === "done" || t.status === "failed" ? fmtAgo(t.finishedAt) : t.status === "running" ? fmtAgo(t.startedAt) : "",
@@ -229,19 +230,19 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 		if (!target || target.kind === "queueError" || !dragged.length) return;
 		const tasks = dragged.filter((n): n is Extract<TaskNode, { kind: "task" }> => n.kind === "task");
 		const subs = dragged.filter((n): n is Extract<TaskNode, { kind: "subtask" }> => n.kind === "subtask");
+		let movedAcrossQueues = false;
 		if (tasks.length) {
 			const targetSession = target.kind === "session" ? target.meta.id : target.sessionId;
-			let index = target.kind === "task" ? target.index : target.kind === "subtask" ? Number.POSITIVE_INFINITY : this.sessions.queue(targetSession).tasks.length;
-			for (const t of tasks) {
-				if (t.sessionId === targetSession) {
-					await this.sessions.editQueue(targetSession, [{ op: "move", id: t.task.id, index }]);
-				} else {
-					// Moving across sessions: re-create in the target queue, then drop the original.
-					if (t.task.status === "running") continue;
-					await this.sessions.editQueue(targetSession, [{ op: "add", title: t.task.title, notes: t.task.notes, subtasks: t.task.subtasks.map(s => ({ title: s.title, done: s.done })), options: t.task.options, index }]);
-					await this.sessions.editQueue(t.sessionId, [{ op: "remove", id: t.task.id }]);
+			if (tasks.every(task => task.sessionId === targetSession)) {
+				let index = target.kind === "task" ? target.index : target.kind === "subtask" ? Number.POSITIVE_INFINITY : this.sessions.queue(targetSession).tasks.length;
+				for (const task of tasks) {
+					await this.sessions.editQueue(targetSession, [{ op: "move", id: task.task.id, index }]);
+					if (Number.isFinite(index)) index++;
 				}
-				if (Number.isFinite(index)) index++;
+			} else {
+				const before = target.kind === "task" ? target.task.id : undefined;
+				if (!await this.moveTasks(tasks, targetSession, before)) return;
+				movedAcrossQueues = true;
 			}
 		}
 		for (const s of subs) {
@@ -257,7 +258,70 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				}
 			}
 		}
-		this.refresh();
+		// Consume both owners' published metadata before refreshing the tree. A later
+		// watcher notification for the same move could invalidate the next drag's handles.
+		if (movedAcrossQueues) this.sessions.refresh(true);
+		else this.refresh();
+	}
+
+	private async moveTasks(tasks: Array<Extract<TaskNode, { kind: "task" }>>, destination: string, before?: string): Promise<boolean> {
+		const idsBySession = new Map<string, string[]>();
+		for (const { sessionId, task } of tasks) {
+			if (sessionId === destination) {
+				void vscode.window.showWarningMessage("Select tasks outside the destination queue to move them together. Reorder tasks already there separately.");
+				return false;
+			}
+			const ids = idsBySession.get(sessionId);
+			if (ids) ids.push(task.id);
+			else idsBySession.set(sessionId, [task.id]);
+		}
+		const name = (id: string) => {
+			const title = this.sessions.get(id)?.title;
+			return title ? `“${title}” (${id})` : id;
+		};
+		const sources = [...idsBySession.keys()].map(name).join(", ");
+		const dest = name(destination);
+		const request = async (id: string, move: QueueMove): Promise<QueueMoveResult> => {
+			try { return await this.sessions.moveQueue(id, move); }
+			catch (error) { return { kind: "unknown", message: String(error) }; }
+		};
+		const recover = (message: string) => {
+			const sourceQueues = idsBySession.size === 1 ? "source queue" : "source queues";
+			this.sessions.refresh(true);
+			void vscode.window.showWarningMessage(`${message} Do not repeat the drag. Check the ${sourceQueues} ${sources} and the destination queue ${dest}. Wait for any running copy to settle and review its effects. If you want to keep the source, confirm its copy still exists before deleting the held destination copy. If you want to keep the destination, delete any remaining source copy and confirm it is gone before using Run Now on a held destination copy. If the destination task is no longer held, it may already have run; review its status before taking action.`);
+			return false;
+		};
+		const inspected = new Map<string, Map<string, QueueTask>>();
+		for (const [id, ids] of idsBySession) {
+			const result = await request(id, { op: "inspect", ids });
+			if (result.kind !== "inspected") {
+				const reason = "message" in result ? result.message : "The queue owner did not confirm the source tasks.";
+				void vscode.window.showWarningMessage(`Could not move tasks from ${name(id)} to ${dest}: ${reason}`);
+				return false;
+			}
+			inspected.set(id, new Map(result.tasks.map(task => [task.id, task])));
+		}
+		const snapshots = tasks.map(({ sessionId, task }) => inspected.get(sessionId)!.get(task.id)!);
+		const admitted = await request(destination, { op: "admitHeld", tasks: snapshots, before });
+		if (admitted.kind === "rejected") {
+			void vscode.window.showWarningMessage(`Destination ${dest} rejected the move from ${sources}: ${admitted.message}`);
+			return false;
+		}
+		if (admitted.kind !== "admitted") {
+			return recover(`Destination admission is unconfirmed; source removal was not attempted. ${"message" in admitted ? admitted.message : "Unexpected queue receipt."}`);
+		}
+		for (const [id, ids] of idsBySession) {
+			const sourceTasks = inspected.get(id)!;
+			const result = await request(id, { op: "remove", tasks: ids.map(taskId => sourceTasks.get(taskId)!) });
+			if (result.kind !== "removed" || result.count !== ids.length) {
+				return recover(`Source removal in ${name(id)} could not be confirmed for all tasks; the destination copies were not released. ${"message" in result ? result.message : "Some source tasks may have changed."}`);
+			}
+		}
+		const released = await request(destination, { op: "release", ids: admitted.ids });
+		if (released.kind !== "released") {
+			return recover(`Source removal was confirmed, but the destination release was not confirmed. ${"message" in released ? released.message : "Unexpected queue receipt."}`);
+		}
+		return true;
 	}
 }
 
@@ -364,8 +428,18 @@ export function registerTasks(api: OmpApi): TasksProvider {
 
 	reg("ompPilot.tasks.runNow", async (arg?: unknown) => {
 		if (!isNode(arg) || arg.kind !== "task") return;
-		await sessions.editQueue(arg.sessionId, [{ op: "run", id: arg.task.id }]);
-		await ensureRunning(arg.sessionId);
+		const { sessionId, task } = arg;
+		const expectedInterruption = task.interrupted ?? null;
+		if (expectedInterruption !== null) {
+			const approved = await vscode.window.showWarningMessage(
+				`Run Now will retry “${task.title}” and enable later eligible tasks in this queue.`,
+				{ modal: true, detail: "Review the selected task's earlier effects before continuing. Other interrupted tasks stay blocked." },
+				"Run Now",
+			);
+			if (approved !== "Run Now") return;
+		}
+		await sessions.editQueue(sessionId, [{ op: "run", id: task.id, expectedInterruption }]);
+		await ensureRunning(sessionId);
 	});
 
 	reg("ompPilot.tasks.start", async (arg?: unknown) => {

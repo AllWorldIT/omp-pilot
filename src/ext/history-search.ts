@@ -185,12 +185,12 @@ async function openCandidate(api: OmpApi, c: Candidate): Promise<void> {
 	const meta = c.meta ? api.sessions.get(c.meta.id) : undefined;
 	if (meta) {
 		if (meta.status !== "stopped") {
-			api.openPanel(meta.id);
+			await api.openPanel(meta.id);
 			return;
 		}
 		const choice = await vscode.window.showInformationMessage(`"${meta.title}" is stopped.`, { modal: true, detail: "Resume it to continue the conversation, or just read the transcript." }, "Resume", "View Transcript");
 		if (choice === "Resume") await vscode.commands.executeCommand("ompPilot.resumeSession", meta.id);
-		else if (choice === "View Transcript") api.openPanel(meta.id);
+		else if (choice === "View Transcript") await api.openPanel(meta.id);
 		return;
 	}
 	const cwd = c.head.cwd;

@@ -40,6 +40,8 @@ export interface SessionMeta {
 	/** Earlier omp transcripts of this session (a fresh-context task or /new switched files), oldest first. */
 	ompSessionFiles?: string[];
 	ompSessionId?: string;
+	/** Most recent verified /tree selection; messageId is the unique `${role}:${timestamp}` row key. */
+	activeTreeEntry?: { entryId: string | null; messageId?: string };
 	model?: string;
 	exitCode?: number | null;
 	exitReason?: string;
@@ -109,7 +111,7 @@ export interface QueueTask {
 	createdAt: number;
 	startedAt?: number;
 	finishedAt?: number;
-	/** Final assistant text when the task finished, or the error that stopped it. */
+	/** Final assistant text, error, or recovery instructions for held work. */
 	summary?: string;
 	/** How the host runs this task; absent = session defaults, one attempt, no time limit. */
 	options?: QueueTaskOptions;
@@ -119,11 +121,7 @@ export interface QueueTask {
 	durationMs?: number;
 	/** Model cost (USD) of the current run, subagents and side calls included (src/shared/cost.ts). */
 	cost?: number;
-	/**
-	 * Epoch ms when the host died (crash, reboot) while this task ran: it went back to pending and
-	 * the queue stopped (auto-run off), because interrupted tasks never rerun unattended. Cleared
-	 * when the task runs again.
-	 */
+	/** Epoch ms when an interrupted run or unconfirmed move put this task on dispatch hold. */
 	interrupted?: number;
 }
 
@@ -157,7 +155,8 @@ export type QueueOp =
 	| { op: "updateSubtask"; id: string; subtaskId: string; title?: string; done?: boolean }
 	| { op: "removeSubtask"; id: string; subtaskId: string }
 	| { op: "moveSubtask"; id: string; subtaskId: string; index: number }
-	| { op: "run"; id?: string }
+	/** A replay guard matches the selected task's reviewed marker; null means no marker. */
+	| { op: "run"; id?: string; expectedInterruption?: number | null }
 	| { op: "autoRun"; value: boolean }
 	| { op: "clearDone" }
 	/** Replaces the task's options (normalized; empty clears them). */
@@ -166,8 +165,22 @@ export type QueueOp =
 	| { op: "duplicate"; id: string }
 	/** Every failed task back to pending. */
 	| { op: "retryFailed" }
-	/** Start the queue at this time (epoch ms); null cancels. */
-	| { op: "schedule"; at: number | null };
+	/** Start at this time (epoch ms); null cancels. A replay guard matches the full reviewed set. */
+	| { op: "schedule"; at: number | null; expectedInterruptions?: Array<{ id: string; interrupted: number }> };
+
+/** Private owner operations for a whole-task cross-session drag. */
+export type QueueMove =
+	| { op: "inspect"; ids: string[] }
+	| { op: "admitHeld"; tasks: QueueTask[]; before?: string }
+	| { op: "remove"; tasks: QueueTask[] }
+	| { op: "release"; ids: string[] };
+
+export type QueueMoveResult =
+	| { kind: "inspected"; tasks: QueueTask[] }
+	| { kind: "admitted"; ids: string[] }
+	| { kind: "removed"; count: number }
+	| { kind: "released" }
+	| { kind: "rejected" | "unknown"; message: string };
 
 /** Pilot's private IPC schema, independent of OMP's RPC protocol version. */
 export const HOST_PROTOCOL_VERSION = 7;
@@ -231,6 +244,8 @@ export type HostToClient =
 			commands: unknown[];
 			changes: FileChange[];
 			queue?: TaskQueue | null;
+			queueMoves?: true;
+			queueReplayGuards?: true;
 			review?: ReviewSnapshot;
 	  }
 	| { t: "event"; ev: OmpFrame; transcriptReceipt?: TranscriptReceipt }
@@ -255,6 +270,8 @@ export type HostToClient =
 export interface SessionPresentation {
 	statuses: Record<string, string>;
 	widgets: Record<string, { lines: string[]; placement: "aboveEditor" | "belowEditor" }>;
+	/** Current realtime voice phase; null means inactive, absent on older hosts. */
+	voicePhase?: string | null;
 	title?: string;
 	composerText?: string;
 	/** Stable native UI request ID; prevents old snapshots overwriting a newer editor draft. */
@@ -291,7 +308,8 @@ export type ClientToHost =
 	| { t: "rename"; title: string }
 	/** Persist an extension-generated notice into the session timeline (shown again after reloads). */
 	| { t: "note"; level: "info" | "warning" | "error"; message: string; markdown?: boolean }
-	| { t: "queue"; ops: QueueOp[]; requestId?: string; guard?: DispatchGuard }
+	| { t: "queue"; ops: QueueOp[]; requestId?: string; guard?: DispatchGuard; move?: never }
+	| { t: "queue"; requestId: string; move: QueueMove; ops?: never; guard?: never }
 	/** Request a native mode transition; acknowledgement is published in permissionState. */
 	| { t: "mode"; mode: PermissionMode }
 	| { t: "stop" };
@@ -306,7 +324,13 @@ export interface OmpFrame {
 }
 
 export function stateRoot(): string {
-	return process.env.OMP_PILOT_HOME || path.join(os.homedir(), ".omp", "pilot");
+	const home = process.env.OMP_PILOT_HOME;
+	if (!home) return path.join(os.homedir(), ".omp", "pilot");
+	// On Windows a rooted path without a drive or UNC share still depends on the current drive.
+	if (!path.isAbsolute(home) || (process.platform === "win32" && path.parse(home).root.length === 1)) {
+		throw new Error("OMP_PILOT_HOME must be an absolute path. Set it to the full path of your existing Pilot state directory in every editor, host, and scheduler environment, then restart them. Unset it only to use the default directory.");
+	}
+	return home;
 }
 
 export function sessionsRoot(): string {

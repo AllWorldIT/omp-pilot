@@ -4,11 +4,12 @@
 import { randomBytes } from "node:crypto";
 import { Uri, type Webview } from "vscode";
 
-export function chatPage(webview: Webview, extensionUri: Uri): string {
+export function chatPage(webview: Webview, extensionUri: Uri, version: string): string {
 	const nonce = randomBytes(16).toString("base64");
 	const js = webview.asWebviewUri(Uri.joinPath(extensionUri, "out", "webview.js"));
 	const css = webview.asWebviewUri(Uri.joinPath(extensionUri, "out", "webview.css"));
 	const emptyBanner = webview.asWebviewUri(Uri.joinPath(extensionUri, "docs", "images", "pilot-banner.svg"));
+	const versionAttr = version.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
 	return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -18,7 +19,7 @@ export function chatPage(webview: Webview, extensionUri: Uri): string {
 <link rel="stylesheet" href="${css}">
 <title>OMP Pilot</title>
 </head>
-<body data-empty-banner="${emptyBanner}">
+<body data-empty-banner="${emptyBanner}" data-pilot-version="${versionAttr}">
 <div id="app"></div>
 <script nonce="${nonce}" src="${js}"></script>
 </body>

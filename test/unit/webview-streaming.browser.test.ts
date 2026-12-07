@@ -3,19 +3,25 @@
 
 // Requires Chromium: TEST_FILTER=webview-streaming.browser npm run test:unit (override with CHROMIUM_BIN).
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import * as fs from "node:fs";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type * as Esbuild from "esbuild";
-import { readBrowserResult } from "../browser-result";
+import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 import { rpcFrameNames } from "./event-output-cases";
 import { representativeTranscriptFixture, type TranscriptPresentationFixture } from "../fixtures/transcript-presentation";
 import type { ReadEvidenceSettings, ToolEvidenceSettings } from "../../src/shared/webview";
 
 import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
+
+const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf1sAAAAASUVORK5CYII=";
+const scenarioTimeoutMs = 5_000;
+
 function chromium(): string {
 	if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
 	const names = process.platform === "win32" ? ["chrome.exe", "chromium.exe"] : ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"];
@@ -31,11 +37,13 @@ function chromium(): string {
 	return executable;
 }
 
-async function browserAssertions(invalidNestedTypes: readonly string[]): Promise<void> {
+async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng: string, remoteImageUrl: string, scenarioTimeoutMs: number): Promise<void> {
 	type Data = Record<string, unknown>;
 	const results: { name: string; error?: string }[] = [];
 	const frames = Reflect.get(window, "testFrames") as Map<number, FrameRequestCallback>;
 	const posted = Reflect.get(window, "testPosted") as Data[];
+	const focusBorder = "rgb(88, 166, 255)";
+	document.documentElement.style.setProperty("--vscode-focusBorder", "#58a6ff");
 	let sequence = 0;
 	let conversationId = "";
 	function resetFixture(overrides: Data = {}, drain = true): void {
@@ -82,9 +90,9 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		}
 		throw new Error('Find did not settle');
 	}
-	function event(ev: Data): void {
+	function event(ev: Data, drain = true): void {
 		window.dispatchEvent(new MessageEvent("message", { data: { type: "event", ev } }));
-		flush();
+		if (drain) flush();
 	}
 	function configureEvidence(toolEvidence?: ToolEvidenceSettings, readEvidence?: ReadEvidenceSettings): void {
 		window.dispatchEvent(new MessageEvent("message", { data: { type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {}, toolEvidence, readEvidence } }));
@@ -124,11 +132,16 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		if (label.startsWith("Interrupted") || label === "No final result received") {
 			check(outcome && outcome.checkVisibility(visibility) && !outcome.classList.contains("status-pill"), "Exceptional outcome is visible plain text, not a pill");
 			equal(outcome.textContent, label, "Exceptional outcome explains the warning");
-		} else check(!outcome?.checkVisibility(visibility), "Routine lifecycle states do not show an outcome label");
+		} else if (state === "pending" || state === "running" || state === "partial" || state === "done") {
+			check(!outcome?.checkVisibility(visibility), "Routine lifecycle states do not show an outcome label");
+		}
 	}
 	function copy(scope: ParentNode, expected: string, title = "Copy raw output"): void {
 		const before = posted.length;
 		element<VscodeButton>(`vscode-button[title="${title}"]`, scope).click();
+		checkCopy(before, expected);
+	}
+	function checkCopy(before: number, expected: string): void {
 		equal(posted.length, before + 1, "Copy must reach the host once");
 		equal(posted.at(-1)?.type, "copy", "Copy transport type");
 		equal(posted.at(-1)?.text, expected, "Copied output must be complete");
@@ -167,7 +180,6 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 	});
 
 	const large = `BEGIN ${"all received bytes ".repeat(9_000)} END`;
-	const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf1sAAAAASUVORK5CYII=";
 	// Valid PNG bytes, with trailing data beyond the old output thresholds.
 	const imageData = btoa(atob(tinyPng) + "\0".repeat(150_000));
 	const image = { type: "image", mimeType: "image/png", data: imageData, alt: "Complete received PNG" };
@@ -209,6 +221,180 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			});
 		}
 	}
+
+	for (const focused of [true, false]) {
+		run(`a growing task thinking summary ${focused ? "keeps keyboard activation" : "does not steal focus"}`, async () => {
+			const owned = owner();
+			const messageId = "growing-summary";
+			const row = `${owned.rows}[data-entry-id="message:assistant:${messageId}"]`;
+			const composer = element<VscodeTextarea>(".input");
+			const block = { type: "thinking", thinking: "Review the revised plan", summary: true, duration: 1 };
+			const initial = assistant("", [block]);
+			owned.raw({ type: "message_start", messageId, message: initial });
+			const heading = element('.thinking-summary-heading[tabindex="0"]', element(row));
+			await updated();
+			const target = focused ? heading : composer;
+			target.focus();
+			equal(document.activeElement, target, "The test starts with its intended focus");
+			const second = "Check the omitted validation step.";
+			const expanded = { ...initial, content: [{ ...block, thinking: [block.thinking, second].join("\n") }] };
+			owned.raw({ type: "message_update", messageId, message: expanded, assistantMessageEvent: { type: "thinking_delta", partial: expanded, contentIndex: 0, delta: second } });
+			const summary = element("summary.thinking-summary-heading", element(row));
+			equal(document.activeElement, focused ? summary : composer, "Only focus on the prior duration hint should transfer");
+			if (focused) {
+				await browserStep("Enter");
+				const line = element(".thinking-summary-line", element(row));
+				check(line.checkVisibility() && line.textContent === second, "Enter on the retained focus reveals the second line");
+			}
+		});
+	}
+
+	run("Copy code keeps keyboard focus and the exact code as prose streams after a fence", async () => {
+		const messageId = "closed-fence-copy";
+		const code = ["  first();", "\tsecond();  "].join("\n");
+		const fence = ["```ts", code, "```"].join("\n");
+		const update = (text: string) => {
+			const message = assistant(text);
+			event({ type: "message_update", messageId, message, assistantMessageEvent: { type: "text_delta", partial: message, contentIndex: 0, delta: text } });
+		};
+		const control = () => element<VscodeButton>('.msg.assistant .code-actions [title="Copy code"]');
+		update(fence);
+		await updated();
+		control().focus();
+		equal(document.activeElement, control(), "The closed fence exposes a focusable code action");
+		for (const suffix of ["\n\nFirst streamed paragraph.", "\n\nFirst streamed paragraph. More prose."]) {
+			update(fence + suffix);
+			await updated();
+			equal(document.activeElement, control(), "Appending prose must preserve focus on the code action");
+			const before = posted.length;
+			await browserStep("Enter");
+			checkCopy(before, code);
+		}
+		update(fence + "\n\nFirst streamed paragraph. More prose. Two");
+		update(fence + "\n\nFirst streamed paragraph. More prose. Two quick updates.");
+		await updated();
+		equal(document.activeElement, control(), "Back-to-back snapshots preserve focus without waiting for the first paint");
+		const beforeBurstCopy = posted.length;
+		await browserStep("Enter");
+		checkCopy(beforeBurstCopy, code);
+		const composer = element<VscodeTextarea>(".input");
+		update(fence + "\n\nFirst streamed paragraph. More prose. Two quick updates. Another update.");
+		composer.focus();
+		await updated();
+		equal(document.activeElement, composer, "Code focus restoration must not reclaim focus after the reader moves on");
+		update(fence + "\n\nFirst streamed paragraph. More prose. Two quick updates. Another update. Final update.");
+		await updated();
+		equal(document.activeElement, composer, "An unrelated composer focus must stay in the composer");
+	});
+
+	run("task thinking summaries keep their headline, disclosure and owner through full snapshots and replay", async () => {
+		const owned = owner();
+		const messageId = "streamed-task-summary";
+		const rowSelector = `${owned.rows}[data-entry-id="message:assistant:${messageId}"]`;
+		const headline = "Thinking through <retry> wrappers before the next provider request.";
+		const remainder = "Compare the two backoff paths.";
+		const finalLine = "Keep the retry budget unchanged.";
+		const providerNote = {
+			trace: "opaque-looking-but-readable-trace", sample: "<img src=x>",
+			thinkingSignature: "unreadable-nested-signature", encrypted_content: "unreadable-nested-encrypted-content",
+		};
+		const signature = "unreadable-thinking-signature";
+		const encryptedContent = "unreadable-encrypted-content";
+		const opaqueValues = [signature, encryptedContent, providerNote.thinkingSignature, providerNote.encrypted_content];
+		const block = { type: "thinking", thinking: ["", ` **${headline}**`].join("\r\n"), summary: true };
+		const initial = assistant("", [block]);
+		function checkHeading(row: HTMLElement): void {
+			const card = element(".thinking-summary", row);
+			const head = element(".thinking-summary-heading", card);
+			const prefix = element(".thinking-summary-prefix", head);
+			const title = element(".thinking-summary-headline", head);
+			check(prefix.checkVisibility() && prefix.textContent === "Thinking · " && title.checkVisibility() && title.textContent === headline && !title.querySelector("retry"), "Show the literal provider headline after one Thinking prefix without rendering provider HTML");
+			check(card.textContent?.split(`Thinking · ${headline}`).length === 2 && !card.textContent.includes("Thinking summary"), "The headline must appear once without a standalone title");
+			check(head.innerText.includes(`Task: ${owned.id}`) && row.innerText.split(`Task: ${owned.id}`).length === 2, "Only this task owns the thinking summary");
+		}
+		async function openSummary(row: HTMLElement): Promise<void> {
+			const trigger = element("summary.thinking-summary-heading", row);
+			const disclosure = trigger.closest("details");
+			check(disclosure && !disclosure.open, "Expected one collapsed summary disclosure");
+			const opened = Promise.withResolvers<void>();
+			disclosure.addEventListener("toggle", () => opened.resolve(), { once: true });
+			trigger.click();
+			await opened.promise;
+			flush();
+		}
+		owned.raw({ type: "message_start", messageId, message: initial });
+		const initialRow = element(rowSelector);
+		checkHeading(initialRow);
+		const initialHeading = element("div.thinking-summary-heading", initialRow);
+		initialHeading.style.maxInlineSize = "20ch";
+		const range = document.createRange();
+		range.selectNodeContents(element(".thinking-summary-headline", initialHeading));
+		check(new Set([...range.getClientRects()].map(rect => rect.top)).size > 1, "The full provider headline must wrap at narrow widths");
+		check(!initialRow.querySelector("details, .thinking-summary-line"), "A visual wrap must not create another source line or disclosure");
+		initialHeading.style.removeProperty("max-inline-size");
+		const updatedBlock = { ...block, thinking: [block.thinking, " \t", remainder, ""].join("\r\n"), duration: 0, providerNote, signature, encryptedContent };
+		const updatedMessage = { ...initial, content: [updatedBlock] };
+		owned.raw({ type: "message_update", messageId, message: updatedMessage, assistantMessageEvent: { type: "thinking_delta", partial: updatedMessage, contentIndex: 0, delta: "Discard redundant delta" } });
+		const liveRow = element(rowSelector);
+		checkHeading(liveRow);
+		const copySelector = 'vscode-button[title^="Copy"], button[title^="Copy"]';
+		check(!liveRow.innerText.includes(remainder) && !liveRow.textContent?.includes(providerNote.trace) && !liveRow.querySelector<HTMLElement>(copySelector)?.checkVisibility(), "The streamed remainder, metadata and its copy control must stay out of the collapsed row");
+		const liveHeading = element("summary.thinking-summary-heading", liveRow);
+		check(!liveHeading.hasAttribute("title") && !element(".thinking-summary-duration", liveRow).checkVisibility(), "An expandable summary must keep its duration inside the disclosure rather than exposing a heading hint");
+		await openSummary(liveRow);
+		check(element(".thinking-summary-line", liveRow).checkVisibility() && liveRow.innerText.includes(remainder), "One disclosure must reveal the streamed remainder");
+		const completedBlock = { ...updatedBlock, thinking: [updatedBlock.thinking, finalLine].join("\n") };
+		const complete = { type: "message_end", messageId, message: { ...updatedMessage, content: [completedBlock] } };
+		owned.raw(complete);
+		const completedRow = element(rowSelector);
+		checkHeading(completedRow);
+		check(completedRow.innerText.includes(finalLine) && completedRow.innerText.split(headline).length === 2, "Finalization updates the open remainder without duplicating the headline");
+
+		resetFixture({ conversationId: `${conversationId}-replayed`, subagents: [{ type: "subagent_event", payload: { id: owned.id, event: complete } }] });
+		const restoredRow = element(rowSelector);
+		checkHeading(restoredRow);
+		check(!restoredRow.innerText.includes(remainder) && !restoredRow.innerText.includes(providerNote.trace), "Replayed evidence must start collapsed");
+		await openSummary(restoredRow);
+		const lines = [...restoredRow.querySelectorAll<HTMLElement>(".thinking-summary-line")];
+		check(lines.every(line => line.checkVisibility()), "Replayed text must be visible after only one disclosure");
+		equal(lines.map(line => line.textContent).join("\n"), [remainder, finalLine].join("\n"), "Replayed remainder preserves each nonblank line without repeating the headline");
+		const metadata = element(".thinking-summary-metadata", restoredRow);
+		check(restoredRow.querySelectorAll("summary").length === 1, "Multiline content and metadata share the same disclosure");
+		check(metadata.checkVisibility() && metadata.innerText.includes(providerNote.trace) && metadata.innerText.includes(providerNote.sample) && !metadata.querySelector("img"), "Expanded readable metadata must be available as inert text");
+		const duration = element(".thinking-summary-duration .thinking-summary-fact-value", metadata);
+		check(duration.checkVisibility() && duration.textContent === "0" && opaqueValues.every(value => !restoredRow.textContent?.includes(value)) && !metadata.innerText.includes('"summary"'), "Show the exact zero duration; opaque fields and summary provenance are not evidence");
+		const copyControl = element(copySelector, metadata);
+		check(copyControl.checkVisibility(), "Evidence copy must be available inside the expanded area");
+		const beforeCopy = posted.length;
+		copyControl.click();
+		equal(posted.length, beforeCopy + 1, "Copy sends the evidence once");
+		const copied = posted.at(-1);
+		check(copied?.type === "copy" && typeof copied.text === "string", "Copy must send the readable provider data");
+		const copiedText = copied.text;
+		const copiedMetadata = JSON.parse(copiedText) as Data;
+		const note = copiedMetadata.providerNote as Data | undefined;
+		check(note?.trace === providerNote.trace && note.sample === providerNote.sample && opaqueValues.every(value => !copiedText.includes(value)) && !("summary" in copiedMetadata), "Copied evidence keeps the literal provider note and excludes non-readable fields");
+
+		const search = element<VscodeTextfield>(".find-input");
+		for (const [query, expected, target] of [
+			[headline, "1/1", ".thinking-summary-headline"],
+			[remainder, "1/1", ".thinking-summary-line"],
+			["Thinking", "1/1", ".thinking-summary-headline"],
+			["Thinking ·", "No matches", undefined],
+			[providerNote.trace, "No matches", undefined],
+			[signature, "No matches", undefined],
+		] as const) {
+			window.getSelection()?.removeAllRanges();
+			search.value = query;
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			await settle();
+			equal(element(".find-status").textContent, expected, `Find result for ${query}`);
+			if (target) {
+				const mark = restoredRow.querySelector(`${target} mark.current`);
+				check(mark?.checkVisibility() && mark.textContent === query, `Find must highlight the displayed task summary text: ${query}`);
+			}
+		}
+	});
 
 	run("root stream restart replaces a shorter full snapshot and retracts only provisional tools", () => {
 		const messageId = `restart-${++sequence}`;
@@ -405,10 +591,11 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			send({ type: "tool_execution_update", toolCallId: id, toolName: "bash", partialResult: { content: [{ type: "text", text: "\u001b[31mAB\u001b[0m" }] } });
 			equal(element(".tool-output .out", card(key)), output, "ANSI partial update replaced output node");
 			equal(output.textContent, "AB", "Cumulative ANSI partial appended old bytes");
-			const final = "\u001b[31mABC\u001b[0m";
+			const final = "\u001b[?25l\u001b]0;window title\u0007\u001b[38;2;40;160;80mOK\u001b]2;other title\u001b\\\u001b[0m\u001b[?25h";
 			send({ type: "tool_execution_end", toolCallId: id, toolName: "bash", result: { content: [{ type: "text", text: final }] } });
 			equal(element(".tool-output .out", card(key)), output, "Final ANSI output replaced output node");
-			equal(output.textContent, "ABC", "Final cumulative ANSI output duplicated previous snapshots");
+			equal(output.textContent, "OK", "Terminal controls must not leak into visible output");
+			equal(getComputedStyle(element("span", output)).color, "rgb(40, 160, 80)", "Supported SGR still colors the tool output");
 			copy(element(".tool-output", card(key)), final);
 		});
 
@@ -568,17 +755,38 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		equal(person.dataset.tone, "neutral", "A human prompt does not claim a tool lifecycle");
 	});
 
-	run("truncation is conveyed by the icon tooltip without replacing the error or exit status", () => {
+	run("confirmed truncation is visible while collapsed without replacing the accessible or exit status", () => {
 		const text = "Retained prefix";
 		const meta = { truncation: { direction: "head", truncatedBy: "lines" } };
-		for (const isError of [false, true]) {
+		for (const [isError, exitCode] of [[false, undefined], [true, undefined], [true, 1]] as const) {
 			const tool = { toolCallId: `upstream-partial-${++sequence}`, toolName: "bash" };
-			event({ type: "tool_execution_end", ...tool, isError, result: { content: [{ type: "text", text }], details: { meta, ...(isError ? { exitCode: 1 } : {}) } } });
+			event({ type: "tool_execution_end", ...tool, isError, result: { content: [{ type: "text", text }], details: { meta, ...(exitCode === undefined ? {} : { exitCode }) } } });
 			const current = card(tool.toolCallId);
 			current.open = false;
 			toolStatus(current, isError ? "error" : "warning", isError ? "Error · Truncated" : "Truncated");
-			equal([...current.querySelectorAll(":scope > summary .status-pill")].map(badge => badge.textContent).join(","), isError ? "exit 1" : "", "The collapsed header has no truncation badge and retains any exit status");
+			const outcome = element(":scope > summary .tool-outcome", current);
+			check(outcome.checkVisibility({ opacityProperty: true, visibilityProperty: true }), "Truncation needs readable text before hover or expansion");
+			equal(outcome.textContent, isError && exitCode === undefined ? "Error · Truncated" : "Truncated", "The summary labels truncation and any failure not already conveyed by the exit code");
+			equal([...current.querySelectorAll(":scope > summary .status-pill")].map(badge => badge.textContent).join(","), exitCode === undefined ? "" : `exit ${exitCode}`, "The exit code remains a separate status");
 			equal(element(".tool-output", current).textContent, text, "Partial status preserves received output");
+		}
+	});
+
+	run("an otherwise unlabeled error is distinguishable from the same tool succeeding in monochrome", () => {
+		for (const isError of [false, true]) {
+			const call = { toolCallId: `empty-result-${isError}`, toolName: "unknown_tool" };
+			event({ type: "tool_execution_end", ...call, isError, result: { content: [] } });
+			const current = card(call.toolCallId);
+			current.style.filter = "grayscale(1)";
+			const header = element(":scope > summary", current);
+			toolStatus(current, isError ? "error" : "done", isError ? "Error" : "Completed");
+			equal(element(".card-icon", header).dataset.icon, "tool", "Failure must not replace the tool identity glyph");
+			for (const open of [false, true]) {
+				current.open = open;
+				const outcome = element(".tool-outcome", header);
+				equal(outcome.checkVisibility({ opacityProperty: true, visibilityProperty: true }), isError, "Only this unmatched failure needs an explicit text cue");
+				if (isError) equal(outcome.textContent, "Error", "The failure cue is readable without relying on color");
+			}
 		}
 	});
 
@@ -1292,6 +1500,33 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			transcript.style.flex = flex;
 		}
 	});
+	run("both task result blocks expose distinct pointer-reachable source and code copies", async () => {
+		const toolCallId = "task-source-copy";
+		const firstCode = ["  run();", "\tend();  "].join("\n");
+		const secondCode = ["\tcheck();", "  finish();  "].join("\n");
+		const first = ["```ts", firstCode, "```", "", "First **section**", ""].join("\n");
+		const second = ["```ts", secondCode, "```", "", "Second _section_", "", "- Item with trailing spaces  ", ""].join("\n");
+		event({ type: "tool_execution_end", toolCallId, toolName: "task", result: { content: [first, second].map(text => ({ type: "text", text })) } });
+		const task = card(toolCallId);
+		task.open = true;
+		task.dispatchEvent(new Event("toggle"));
+		flush();
+		await updated();
+		const blocks = [...task.querySelectorAll<HTMLElement>(".tool-output > .content-block")];
+		equal(blocks.length, 2, "Both task output blocks remain separately inspectable");
+		for (const [index, [raw, code]] of [[first, firstCode], [second, secondCode]].entries()) {
+			const actions = [...blocks[index].querySelectorAll<HTMLElement>('[title^="Copy"]')].filter(action => action.title !== "Copy code");
+			equal(actions.length, 1, "Each Markdown block has one exact-source action");
+			check(!actions[0].closest(".code-head"), "The source action stays outside the code header");
+			const beforeSource = posted.length;
+			await pointerClick(actions[0]);
+			checkCopy(beforeSource, raw);
+			const beforeCode = posted.length;
+			await pointerClick(element('.code-head [title="Copy code"]', blocks[index]));
+			checkCopy(beforeCode, code);
+		}
+	});
+
 	run("formatted section copy remains distinct from exact raw ANSI output", () => {
 		const raw = "\u001b[31mraw colored section\u001b[0m";
 		const formatted = "**Readable section**";
@@ -1348,6 +1583,230 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			equal(element('[aria-label="uncommitted.ts"] .edit-patch', preview).textContent, rawPatch, "Unmatched patch must remain");
 		});
 	}
+	run("numbered proposed and final patches show uncounted boundary and interior omissions", async () => {
+		const call = { toolCallId: "omitted-edit-context", toolName: "edit" };
+		const path = "/project/omitted.ts";
+		const diff = ["…", "  9|a", "- 10|b", "+ 10|B", "…", " 40|c", "-41|d", "…"].join("\n");
+		const files = [{ path, diff, firstChangedLine: 10 }];
+		event({ type: "tool_execution_start", ...call, args: { path } });
+		event({ type: "tool_stream_update", ...call, update: { generation: 1, streaming: true, files } });
+		const edit = card(call.toolCallId);
+		edit.open = true;
+		edit.dispatchEvent(new Event("toggle"));
+		const proposal = element<HTMLDetailsElement>(".tool-preview:not(.hidden)", edit);
+		proposal.open = true;
+		proposal.dispatchEvent(new Event("toggle"));
+		flush();
+		function checkGaps(pane: HTMLElement): void {
+			const children = [...pane.children];
+			equal(children.map(row => row.classList.contains("gap") ? "gap" : "line").join(","), "gap,line,line,line,gap,line,line,gap", "Leading, 10-to-40 and trailing omissions stay in their original positions");
+			for (const gap of pane.querySelectorAll(".gap")) equal(gap.textContent, "⋯ Lines omitted", "Numbered patches do not supply a count of omitted lines");
+		}
+		const proposed = element(".proposed-file .diff", proposal);
+		checkGaps(proposed);
+		const line = element(".dl.add", proposed);
+		check(!line.querySelector("button, vscode-button") && !line.title && getComputedStyle(line).cursor !== "pointer", "Proposed lines have no navigation affordance");
+		const before = posted.length;
+		await pointerClick(element(".tx", line));
+		check(!posted.slice(before).some(post => post.type === "openFile"), "Clicking proposed code must not open a live line");
+		event({ type: "tool_execution_end", ...call, result: { content: [], details: { perFileResults: files } } });
+		checkGaps(element(".tool-diffs .diff", edit));
+	});
+
+	function computedEdit(toolCallId: string, file: string, diff: Data, companion?: { toolCallId: string; file: string; diff: Data }): HTMLDetailsElement {
+		const generation = 2;
+		const revision = 1;
+		const edits = [{ toolCallId, file, diff }, ...(companion ? [companion] : [])];
+		resetFixture({ diffGeneration: generation, inlineDiffSources: edits.map(edit => ({ toolCallId: edit.toolCallId, revision, paths: [edit.file] })) });
+		for (const edit of edits) {
+			const call = { toolCallId: edit.toolCallId, toolName: "edit" };
+			event({ type: "tool_execution_start", ...call, args: { path: edit.file } });
+			event({ type: "tool_execution_end", ...call, result: { content: [] } });
+			const current = card(edit.toolCallId);
+			current.open = true;
+			current.dispatchEvent(new Event("toggle"));
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "diffs", toolCallId: edit.toolCallId, revision, generation, diffs: { [edit.file]: edit.diff } } }));
+			flush();
+		}
+		return card(toolCallId);
+	}
+
+	run("the final diff gutter opens new-side lines by Enter and Space, never removed lines", async () => {
+		const toolCallId = "shortened-edit";
+		const path = "/project/shortened.ts";
+		const edit = computedEdit(toolCallId, path, { added: 0, removed: 5, trailing: 0, hunks: [
+			{ oldStart: 1, newStart: 1, skipped: 0, lines: [1, 2, 3].map(o => ({ t: "-", o, s: `Removed head ${o}` })) },
+			{ oldStart: 10, newStart: 7, skipped: 6, lines: [
+				...[7, 8, 9].map(n => ({ t: " ", o: n + 3, n, s: `Live context ${n}` })),
+				{ t: "-", o: 13, s: "Removed tail 13" }, { t: "-", o: 14, s: "Removed tail 14" },
+			] },
+		] });
+		const diff = element(".tool-diffs .diff", edit);
+		equal(element(".gap", diff).textContent, "⋯ 6 unchanged lines", "A computed diff still shows the exact unchanged count");
+		await updated();
+		for (const [key, line] of [["Enter", 8], ["Space", 9]] as const) {
+			const gutter = element<HTMLButtonElement>(`button[aria-label="Open at line ${line}"]`, diff);
+			await tabTo(gutter);
+			checkThemedFocus(gutter, `Diff line ${line}`);
+			const before = posted.length;
+			await browserStep(key);
+			const opens = posted.slice(before).filter(post => post.type === "openFile");
+			check(opens.length === 1 && opens[0].path === path && opens[0].line === line, `${key} must open the selected new-side line ${line}`);
+			checkThemedFocus(gutter, `Diff line ${line} after ${key}`);
+		}
+		const beforeGutterClick = posted.length;
+		await pointerClick(element('button[aria-label="Open at line 7"]', diff));
+		const pointerOpens = posted.slice(beforeGutterClick).filter(post => post.type === "openFile");
+		check(pointerOpens.length === 1 && pointerOpens[0].path === path && pointerOpens[0].line === 7, "The neighboring context gutter opens its new-side line by pointer");
+		const liveCode = element(".dl.ctx .tx", diff);
+		check(getComputedStyle(liveCode).userSelect !== "none", "Keeping navigation in the gutter leaves code selectable");
+		const beforeCodeClick = posted.length;
+		await pointerClick(liveCode);
+		check(!posted.slice(beforeCodeClick).some(post => post.type === "openFile"), "Clicking the code itself must not open the file");
+		for (const removed of [...diff.querySelectorAll<HTMLElement>(".dl.del")].slice(-2)) {
+			const text = element(".tx", removed);
+			check(!removed.querySelector("button, [title], [tabindex]") && !removed.title && getComputedStyle(text).cursor !== "pointer", "Removed tail rows have no navigation affordance");
+			const before = posted.length;
+			await pointerClick(text);
+			check(!posted.slice(before).some(post => post.type === "openFile"), "A removed tail row must not request a live line");
+		}
+		const nativeDiff = element('[title="Open in VS Code\'s diff editor"]', edit);
+		const before = posted.length;
+		await pointerClick(nativeDiff);
+		check(posted.slice(before).some(post => post.type === "openDiff" && post.toolCallId === toolCallId && post.path === path), "Historical Diff remains available for removed lines");
+	});
+
+	for (const key of ["Enter", "Space"] as const) {
+		run(`${key} on Show more focuses the diff and reveals its first new row`, async () => {
+			const toolCallId = `expand-diff-${key}`;
+			const file = "/project/large-edit.ts";
+			const lines = Array.from({ length: 120 }, (_, index) => ({ t: "+", n: index + 1, s: `Added line ${index + 1}` }));
+			const changes = { added: lines.length, removed: 0, trailing: 0, hunks: [{ oldStart: 1, newStart: 1, skipped: 0, lines }] };
+			const companion = "diff-stays-collapsed";
+			const edit = computedEdit(toolCallId, file, changes, key === "Enter" ? { toolCallId: companion, file: "/project/collapsed.ts", diff: changes } : undefined);
+			const diff = element(".tool-diffs .diff", edit);
+			const more = element<VscodeButton>(".show-more", diff);
+			const firstNew = diff.querySelectorAll(".dl").length;
+			check(firstNew > 0 && firstNew < lines.length, "The diff starts with a bounded preview");
+			await updated();
+			const collapsedMax = diff.scrollHeight - diff.clientHeight;
+			more.focus();
+			equal(document.activeElement, more, "Expansion begins from the focused Show more button");
+			await browserStep(key);
+			equal(document.activeElement, diff, "Keyboard expansion keeps focus in the diff pane");
+			const resumed = diff.querySelectorAll(".dl")[firstNew];
+			equal(element(".tx", resumed).textContent, lines[firstNew].s, "The first newly inserted line follows the preview");
+			const conversationPane = conversation();
+			const boundary = resumed.getBoundingClientRect();
+			const pane = diff.getBoundingClientRect();
+			const viewport = conversationPane.getBoundingClientRect();
+			check(boundary.top >= Math.max(pane.top, viewport.top) - 1 && boundary.bottom <= Math.min(pane.bottom, viewport.bottom) + 1, "The first new line is visible inside both the diff and the conversation");
+
+			if (key === "Enter") {
+				const collapsed = element(".tool-diffs .diff", card(companion));
+				element("vscode-button.show-more", collapsed);
+				const collapsedCount = collapsed.querySelectorAll(".dl").length;
+				collapsed.scrollTop = 42;
+				equal(collapsed.scrollTop, 42, "The second preview must scroll without expanding");
+				diff.scrollTop = diff.scrollHeight;
+				const expandedOffset = diff.scrollTop;
+				check(collapsedMax > 0 && expandedOffset > collapsedMax, "The saved expanded offset must exceed the original preview's scroll range");
+				conversationPane.focus({ preventScroll: true });
+				for (let index = 0; index < 60; index++) event({ type: "message_end", messageId: `after-diff-${index}`, message: assistant(`Later result ${index}.`) }, false);
+				const jumpLatest = element<HTMLButtonElement>('.header [aria-label="Jump to latest"]');
+				await nextPaint();
+				check(!jumpLatest.disabled, "Jump to latest must be available after appending the eviction tail");
+				jumpLatest.click();
+				await nextPaint();
+				const scrollport = conversationPane;
+				check(atTail(scrollport), `Jump to latest must resume tail eviction (scrollTop=${scrollport.scrollTop}, scrollHeight=${scrollport.scrollHeight}, focus=${document.activeElement?.outerHTML.slice(0, 100)})`);
+				await observe(`both diffs to leave the mounted transcript (tail=${atTail(scrollport)}, scrollTop=${scrollport.scrollTop}, expanded=${edit.isConnected}, collapsed=${collapsed.isConnected}, focus=${document.activeElement?.outerHTML.slice(0, 100)}, rowKeys=${JSON.stringify([...scrollport.querySelectorAll<HTMLElement>(":scope > [data-row-key]")].map(row => row.dataset.rowKey))})`, () => !edit.isConnected && !collapsed.isConnected);
+				conversationPane.focus({ preventScroll: true });
+				await browserStep("Home");
+				const restored = (id: string) => conversationPane.querySelector<HTMLElement>(`[data-tool-call-id="${id}"] .tool-diffs .diff`);
+				const [expandedPane, collapsedPane] = await observe("both retained diffs to remount", () => {
+					const expanded = restored(toolCallId);
+					const preview = restored(companion);
+					return expanded && preview ? [expanded, preview] as const : undefined;
+				});
+				check(expandedPane !== diff && collapsedPane !== collapsed, "Both remounts must replace the evicted diff DOM");
+				check(!expandedPane.querySelector(".show-more") && expandedPane.querySelectorAll(".dl").length === lines.length, "The expanded diff lost its tail on remount");
+				equal(element(".dl:last-child .tx", expandedPane).textContent, lines.at(-1)?.s, "The last expanded line survives eviction");
+				equal(expandedPane.scrollTop, expandedOffset, "The expanded diff lost its saved offset");
+				check(collapsedPane.querySelector("vscode-button.show-more") && collapsedPane.querySelectorAll(".dl").length === collapsedCount, "Scrolling a collapsed diff must not expand it on remount");
+				equal(collapsedPane.scrollTop, 42, "The still-collapsed diff lost its saved offset");
+				equal(document.activeElement, conversationPane, "Neither diff remount may steal focus from Conversation");
+			}
+		});
+	}
+	run("collapsing inline edits preserves the preview's scroll position through eviction", async () => {
+		const lines = Array.from({ length: 120 }, (_, index) => ({ t: "+", n: index + 1, s: `Collapsed line ${index + 1}` }));
+		const edit = computedEdit("collapsed-scrolled-edit", "/project/collapsed-scrolled.ts", { added: lines.length, removed: 0, trailing: 0, hunks: [{ oldStart: 1, newStart: 1, skipped: 0, lines }] });
+		const transcript = conversation();
+		const pane = element(".tool-diffs .diff", edit);
+		const preview = pane.querySelector<VscodeButton>("vscode-button.show-more");
+		const scrollport = transcript;
+		check(preview && pane.querySelectorAll(".dl").length < lines.length, "The inline diff must begin as a capped preview");
+		await updated();
+		const maximum = pane.scrollHeight - pane.clientHeight;
+		const offset = Math.min(42, maximum);
+		check(offset > 0, "The preview must have a scrollable collapsed range");
+		pane.scrollTop = offset;
+		equal(pane.scrollTop, offset, "The collapsed preview must scroll");
+		const rowCount = pane.querySelectorAll(".dl").length;
+		transcript.focus({ preventScroll: true });
+		for (let index = 0; index < 60; index++) event({ type: "message_end", messageId: `after-collapsed-diff-${index}`, message: assistant(`Later collapsed result ${index}.`) }, false);
+		const jumpLatest = element<HTMLButtonElement>('.header [aria-label="Jump to latest"]');
+		await nextPaint();
+		check(!jumpLatest.disabled, "Jump to latest must be available after appending the eviction tail");
+		jumpLatest.click();
+		await nextPaint();
+		check(atTail(scrollport), `Jump to latest must resume tail eviction (scrollTop=${scrollport.scrollTop}, scrollHeight=${scrollport.scrollHeight}, focus=${document.activeElement?.outerHTML.slice(0, 100)})`);
+		transcript.focus({ preventScroll: true });
+		await browserStep("Home");
+		const restored = await observe(`the collapsed preview to remount at its prior offset (tail=${atTail(scrollport)}, scrollTop=${scrollport.scrollTop}, connected=${edit.isConnected}, focus=${document.activeElement?.outerHTML.slice(0, 100)})`, () => {
+			const replacement = transcript.querySelector<HTMLElement>('[data-tool-call-id="collapsed-scrolled-edit"] .tool-diffs .diff');
+			return replacement?.isConnected ? replacement : undefined;
+		});
+		check(restored !== pane && restored.querySelector("vscode-button.show-more") && restored.querySelectorAll(".dl").length === rowCount,
+			"Scrolling a collapsed preview must not expand it during remount");
+		equal(restored.scrollTop, offset, "The collapsed preview's offset must survive eviction");
+		equal(document.activeElement, transcript, "Remounting a collapsed preview must not steal focus");
+	});
+
+	run("Find reveals the last line of a capped diff without expanding another diff", async () => {
+		const lines = Array.from({ length: 100 }, (_, index) => ({ t: "+", n: index + 1, s: `const value${index} = ${index};` }));
+		const patch = (lines: readonly { t: string; n: number; s: string }[]) => ({ added: lines.length, removed: 0, trailing: 0, hunks: [{ oldStart: 1, newStart: 1, skipped: 0, lines }] });
+		const unrelatedId = "other-capped-edit";
+		const edit = computedEdit("find-capped-edit", "/project/capped.ts", patch(lines), {
+			toolCallId: unrelatedId, file: "/project/sibling.ts", diff: patch(lines.map(line => ({ ...line, s: line.s.replace("value", "other") }))),
+		});
+		const pane = element(".tool-diffs .diff", edit);
+		const unrelated = element(".tool-diffs .diff", card(unrelatedId));
+		for (const preview of [pane, unrelated]) {
+			equal(preview.querySelectorAll(".dl").length, 80, "The computed diff must start capped at 80 lines");
+			check(!preview.querySelector('[aria-label="Open at line 100"]'), "Line 100 must start unmounted");
+		}
+		const search = element<VscodeTextfield>(".find-input");
+		search.value = "value99";
+		try {
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			await settle();
+			equal(element(".find-status").textContent, "1/1", "Find counts the exact hidden code match");
+			const line = element(".dl:has([aria-label=\"Open at line 100\"])", pane);
+			const hit = element(".tx mark.current", line);
+			equal(hit.textContent, "value99", "Find highlights the identifier on line 100");
+			equal(element(".tx", line).textContent, "const value99 = 99;", "Find preserves the rest of the code line");
+			const bounds = hit.getBoundingClientRect();
+			const clip = pane.getBoundingClientRect();
+			check(bounds.height > 0 && bounds.top >= clip.top && bounds.bottom <= clip.bottom, "Find scrolls the active hit into the diff pane");
+			check(!pane.querySelector(".show-more") && unrelated.querySelector("vscode-button.show-more") && unrelated.querySelectorAll(".dl").length === 80, "Find expands only the diff with the selected hit");
+		} finally {
+			element('.find-bar [aria-label="Close find"]').click();
+			search.value = "";
+		}
+	});
+
 	run("same-conversation edit replay replaces existing previews with newer batches without reopening settled cards", () => {
 		const conversationId = `native-preview-reconnect-${++sequence}`;
 		const root = { toolCallId: "root-edit-reconnect", toolName: "edit" };
@@ -1670,7 +2129,7 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		check(element(".sa-ancestry", owned.launch).checkVisibility(), "Explicit parent evidence keeps task details visible on its own");
 		equal(element(".sa-ancestry", owned.launch).textContent, "Parent agent: ExplicitParent · Launch call: nested-launch", "Retain the supplied nested launch relationship");
 	});
-	run("detached running task keeps compact details after its assignment and launch settle", () => {
+	run("detached running task keeps compact details after its assignment and launch settle", async () => {
 		const id = "DetachedAssignment";
 		const assignment = "Verify the detached worker retains its place.";
 		const call = { toolCallId: "detached-assignment", toolName: "task" };
@@ -1698,10 +2157,41 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		element(":scope > summary", start).click();
 		check(start.open && element(".sa-ancestry", start).checkVisibility(), "The compact row still opens to the received launch relationship");
 		check(!element(".sa-task", start).checkVisibility() && !card(call.toolCallId).querySelector(".task-brief-text"), "Only the owned prompt shows the assignment");
+		check([...document.querySelectorAll(".active-task-name")].some(name => name.textContent === id), "The running child appears among background tasks before completion");
 		event({ type: "subagent_lifecycle", payload: { id, status: "completed" } });
 		check(!start.checkVisibility() && prompt.checkVisibility(), "Terminal status suppresses the duplicate details without removing the assignment");
+		const receipt = card(call.toolCallId);
+		receipt.open = true;
+		receipt.dispatchEvent(new Event("toggle"));
+		flush();
+		function historicalReceipt(): HTMLElement {
+			const link = element(`.tool-agent-link[data-agent-target="${id}"]`, receipt);
+			const childStatus = "At launch: status: running";
+			check(link.checkVisibility() && link.textContent?.includes(childStatus), `The receipt must visibly retain the child's historical status; got ${JSON.stringify(link.textContent)} (visible: ${link.checkVisibility()})`);
+			const rows = [...receipt.querySelectorAll<HTMLElement>(".tool-presentation li")].filter(row => row.checkVisibility());
+			const job = rows.find(row => row.textContent?.includes(`jobId: ${id}`));
+			const jobState = `At launch: jobId: ${id} · type: task · state: running`;
+			check(job?.textContent?.includes(jobState), `The receipt must visibly retain the background job's historical state; got ${JSON.stringify(rows.map(row => row.textContent))}`);
+			const labeledRows = rows.map(row => row.textContent ?? "").join("\n");
+			const otherText = `${receipt.innerText}\n${labeledRows}`.split(childStatus).join("").split(jobState).join("");
+			check(!/\b(?:status|state): running\b/i.test(otherText), `The expanded receipt must not present the completed child or job as currently running: ${JSON.stringify(otherText)}`);
+			return link;
+		}
+		historicalReceipt();
 		event({ type: "subagent_progress", payload: { progress } });
 		check(!start.checkVisibility(), "Late running progress must not restore terminal assignment-only details");
+		for (const key of ["Enter", "Space"] as const) {
+			const link = historicalReceipt();
+			await updated();
+			let clicks = 0;
+			link.addEventListener("click", () => clicks++);
+			link.focus({ preventScroll: true });
+			equal(document.activeElement, link, `${key} activation starts on the retained child link`);
+			await browserStep(key);
+			equal(clicks, 1, `${key} produces exactly one link activation`);
+			equal(document.activeElement, prompt, `${key} navigates to the owned assignment`);
+		}
+		check(![...document.querySelectorAll(".active-task-name")].some(name => name.textContent === id), "Late progress must not put a settled child back among active tasks");
 	});
 	run("only a visible initial owned prompt can replace the assignment fallback", () => {
 		const owned = owner();
@@ -2077,6 +2567,77 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			check(follow.ariaPressed === "true" && transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight <= 1, "Follow did not resume at tail");
 		} finally { transcript.removeAttribute("style"); }
 	});
+	run("native Copy preserves every selected row after wheeling past the mounted window", async () => {
+		const transcript = conversation();
+		const marker = (index: number) => `[copy-row:${index}]`;
+		const row = (index: number) => {
+			const found = [...transcript.querySelectorAll<HTMLElement>(":scope > .msg.user[data-row-key]")].find(candidate => candidate.textContent?.includes(marker(index)));
+			check(found, `Missing visible selection row ${index}; mounted keys: ${JSON.stringify([...transcript.querySelectorAll<HTMLElement>(":scope > [data-row-key]")].map(candidate => candidate.dataset.rowKey))}`);
+			return found;
+		};
+		const markers = (text: string) => JSON.stringify(text.match(/\[copy-row:\d+\]/g) ?? []);
+		transcript.style.cssText = "height: 320px; flex: 0 0 320px; inline-size: 390px;";
+		try {
+			resetFixture({ messages: Array.from({ length: 120 }, (_, index) => ({
+				role: "user", messageId: `copy-selection-${index}`, content: `Before ${marker(index)} after.`,
+			})) });
+			const jumpStart = element<HTMLButtonElement>('.header [aria-label="Jump to start"]');
+			check(!jumpStart.disabled, "Jump to start must be available with the transcript rows loaded");
+			jumpStart.click();
+			await nextPaint();
+			check(transcript.scrollTop <= 1, `Jump to start must expose the scrollport top (scrollTop=${transcript.scrollTop}, scrollHeight=${transcript.scrollHeight})`);
+			check(![...transcript.querySelectorAll<HTMLElement>(":scope > [data-row-key]")].some(candidate => candidate.textContent?.includes(marker(119))), "Selecting the first three rows must not mount unvisited history");
+			const selected = [row(0), row(1), row(2)];
+			const neighbor = row(3);
+			const viewport = transcript.getBoundingClientRect();
+			const endpoint = (scope: HTMLElement, end: boolean) => {
+				const text = element(".bubble p", scope).firstChild;
+				check(text instanceof Text, "The native drag needs a text endpoint");
+				const token = marker(end ? 2 : 0);
+				const tokenStart = text.data.indexOf(token);
+				check(tokenStart >= 0, `The visible row text must contain its marker: ${text.data}`);
+				const offset = end ? tokenStart + token.length - 1 : tokenStart;
+				const range = new Range();
+				range.setStart(text, offset);
+				range.setEnd(text, offset + 1);
+				const bounds = range.getBoundingClientRect();
+				const x = end ? bounds.right - bounds.width / 8 : bounds.left + bounds.width / 8;
+				const y = bounds.top + bounds.height / 2;
+				const hit = document.elementFromPoint(x, y);
+				check(bounds.width > 0 && bounds.height > 0 && y > viewport.top && y < viewport.bottom && hit === text.parentElement,
+					`Native endpoint missed its text (row=${scope.dataset.rowKey}, token=${token}, rect=${JSON.stringify({ left: bounds.left, top: bounds.top, width: bounds.width, height: bounds.height })}, viewport=${JSON.stringify({ top: viewport.top, bottom: viewport.bottom, scrollTop: transcript.scrollTop })}, hit=${hit?.outerHTML.slice(0, 100) ?? "none"})`);
+				return { x, y };
+			};
+			const expected = JSON.stringify([marker(0), marker(1), marker(2)]);
+			const from = endpoint(selected[0], false);
+			const to = endpoint(selected[2], true);
+			document.documentElement.dataset.selectionDrag = JSON.stringify([from, to]);
+			await browserStep("selection-drag");
+			const dragSelection = window.getSelection();
+			const selectionText = dragSelection?.toString() ?? "";
+			const selectionRows = [dragSelection?.anchorNode, dragSelection?.focusNode].map(node =>
+				(node instanceof Element ? node : node?.parentElement)?.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey);
+			const selectedState = selected.map(item => ({ key: item.dataset.rowKey, connected: item.isConnected, top: item.getBoundingClientRect().top }));
+			check(markers(selectionText) === expected, `Native drag did not select the three rows (selected=${JSON.stringify(selectionText)}, rows=${JSON.stringify(selectedState)}, anchors=${JSON.stringify(selectionRows)}, from=${JSON.stringify(from)}, to=${JSON.stringify(to)}, viewport=${JSON.stringify({ top: viewport.top, bottom: viewport.bottom, scrollTop: transcript.scrollTop })}, focus=${document.activeElement?.outerHTML.slice(0, 100)})`);
+			const before = transcript.scrollTop;
+			const wheel = { x: viewport.left + viewport.width / 2, y: viewport.top + viewport.height / 2, deltaY: transcript.scrollHeight };
+			const wheelHit = document.elementFromPoint(wheel.x, wheel.y);
+			check(wheelHit && transcript.contains(wheelHit), `Native wheel must target the scrollport (point=${JSON.stringify(wheel)}, hit=${wheelHit?.outerHTML.slice(0, 100) ?? "none"})`);
+			document.documentElement.dataset.selectionWheel = JSON.stringify(wheel);
+			await browserStep("selection-wheel");
+			await observe(`native wheel to evict the neighboring row (before=${before}, after=${transcript.scrollTop}, neighbor=${neighbor.dataset.rowKey}:${neighbor.isConnected}, selected=${JSON.stringify(selected.map(row => ({ key: row.dataset.rowKey, connected: row.isConnected, top: row.getBoundingClientRect().top })))}, anchors=${JSON.stringify([window.getSelection()?.anchorNode, window.getSelection()?.focusNode].map(node => (node instanceof Element ? node : node?.parentElement)?.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey))})`, () => transcript.scrollTop > before && !neighbor.isConnected);
+			check(selected.every(item => item.isConnected), "Scrolling past overscan evicted part of the native selection");
+			await browserStep("selection-copy");
+			equal(markers(await navigator.clipboard.readText()), expected, "Native Copy must contain each selected row, in transcript order");
+			const selection = window.getSelection();
+			check(selection && !selection.isCollapsed, "Reading the clipboard must not clear the selection");
+			selection.removeAllRanges();
+			await observe("selection clearing alone to resume eviction", () => selected.every(item => !item.isConnected));
+		} finally {
+			window.getSelection()?.removeAllRanges();
+			transcript.removeAttribute("style");
+		}
+	});
 	const historySize = 1_500;
 	const pageSize = 100;
 	const token = (generation: number, row: number) => `regression/${generation}/${row}/0/${row + 1}`;
@@ -2099,11 +2660,21 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 	function pageRequests(generation: number): Data[] {
 		return posted.filter(post => post.type === "requestTranscriptPage" && post.generation === generation);
 	}
-	function replyPage(request: Data, offset: number | null): void {
+	function replyPage(request: Data, offset: number | null, retained: Data = {}): void {
 		const generation = Number(request.generation);
-		const page = offset === null ? null : pagedHistory(generation, offset);
+		const page = offset === null ? null : { ...pagedHistory(generation, offset), ...retained };
 		window.dispatchEvent(new MessageEvent("message", { data: { type: "transcriptPage", generation, requestId: request.requestId, page } }));
 		flush();
+	}
+	function pagedFindReplies(generation: number, reply: (request: Data, offset: number) => void = replyPage): () => void {
+		const replies = new Set<unknown>();
+		return () => {
+			for (const request of pageRequests(generation)) {
+				if (typeof request.before !== "string" || replies.has(request.requestId)) continue;
+				replies.add(request.requestId);
+				reply(request, Number(request.before.split("/")[2]) - pageSize);
+			}
+		};
 	}
 	async function nextPaint(): Promise<void> {
 		const paint = Reflect.get(window, "testPaint") as (callback: FrameRequestCallback) => void;
@@ -2292,21 +2863,143 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			check(transcript.textContent?.includes("Replacement transcript.") && transcript.scrollHeight === replacementHeight, "A pending prefetch page crossed a conversation reset");
 		} finally { transcript.removeAttribute("style"); }
 	});
+	run("Find reveals rendered root and tool Markdown but retains literal peer messages and plain output", async () => {
+		const transcript = conversation();
+		const search = element<VscodeTextfield>(".find-input");
+		const status = element(".find-status");
+		const close = element('.find-bar [aria-label="Close find"]');
+		const latest = element('.header [aria-label="Jump to latest"]');
+		const destination = (name: string) => `https://example.test/hidden-${name}`;
+		const imageSrc = `${remoteImageUrl}?projection-linked-label`;
+		const linkedGuide = destination("linked-label-guide");
+		const markdown = (name: string) => name === "user"
+			? `Open [R&amp;D ![badge](${imageSrc})report](${linkedGuide}).`
+			: `Open **${name} R&amp;D** notes [reference](${destination(name)}).`;
+		const literal = (name: string) => `Inspect **${name} R&amp;D** verbatim.`;
+		const content = (text: string) => [{ type: "text", text }];
+		const tool = (name: string) => `[data-tool-call-id="projection-${name}"]`;
+		const find = async (query: string) => {
+			window.getSelection()?.removeAllRanges();
+			search.value = query;
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			await settle();
+		};
+		const write = (name: string, path: string, text: string) => {
+			const call = { toolCallId: `projection-${name}`, toolName: "write" };
+			event({ type: "tool_execution_start", ...call, args: { path, content: text } });
+			event({ type: "tool_execution_end", ...call, result: { content: [] } });
+		};
+		try {
+			event({ type: "message_end", messageId: "projection-user", message: { role: "user", content: markdown("user") } });
+			const userRow = element<HTMLElement>(".msg.user[data-row-key]", transcript);
+			const userKey = userRow.dataset.rowKey;
+			check(userKey?.startsWith("root:"), `The rendered user row must expose its real root key: ${userKey ?? "missing"}`);
+			const userSelector = `[data-row-key=${JSON.stringify(userKey)}]`;
+			event({ type: "message_end", messageId: "projection-assistant", message: assistant(markdown("assistant")) });
+			const assistantRow = element<HTMLElement>(".msg.assistant[data-row-key]", transcript);
+			const assistantKey = assistantRow.dataset.rowKey;
+			check(assistantKey?.startsWith("root:"), `The rendered assistant row must expose its real root key: ${assistantKey ?? "missing"}`);
+			const assistantSelector = `[data-row-key=${JSON.stringify(assistantKey)}]`;
+			const rendered = [
+				["user", userSelector, ".bubble"], ["assistant", assistantSelector, ".md"],
+				["reply", tool("reply"), ".tool-reply-body"], ["cumulative", tool("cumulative"), ".tool-reply-body"],
+				["eval", tool("eval"), ".tool-eval-output .md"], ["task", tool("task"), ".tool-output .md"],
+			] as const;
+			const plain = [["peer", tool("peer"), ".tool-message-body"], ["stdout", tool("cumulative"), ".tool-output .out"]] as const;
+			const originalRows: HTMLElement[] = [userRow, assistantRow];
+			write("reply", "out://projection", markdown("reply"));
+			originalRows.push(element(".tool-reply-body", transcript));
+			write("peer", "agent://Unavailable", literal("peer"));
+			originalRows.push(element(".tool-message-body", transcript));
+			event({ type: "tool_execution_end", toolCallId: "projection-cumulative", toolName: "bash", result: { content: content(literal("stdout")), details: { replies: [markdown("cumulative")] } } });
+			originalRows.push(element(".tool-reply-body", transcript), element(".tool-output .out", transcript));
+			const cell = markdown("eval");
+			const cells = [{ index: 0, code: "print(1)", status: "complete", output: cell, views: [{ text: cell, view: { kind: "markdown", text: cell } }] }];
+			event({ type: "tool_execution_end", toolCallId: "projection-eval", toolName: "eval", result: { content: content(cell), details: { cells } } });
+			originalRows.push(element(".tool-eval-output .md", transcript));
+			event({ type: "tool_execution_end", toolCallId: "projection-task", toolName: "task", result: { content: content(markdown("task")) } });
+			originalRows.push(element(".tool-output .md", transcript));
+			document.documentElement.dataset.imageRequestPath = new URL(imageSrc).pathname + new URL(imageSrc).search;
+			await browserStep("image-requests");
+			equal(Number(document.documentElement.dataset.imageRequests), 0, "A mounted remote image placeholder must not fetch its source");
+			for (let index = 0; index < 120; index++) event({ type: "message_end", messageId: `after-projection-${index}`, message: assistant(`Later projection fixture row ${index}.`) }, false);
+			await observe("all the projected outputs to leave the mounted transcript", () => originalRows.every(row => !row.isConnected));
+			await find(linkedGuide);
+			equal(status.textContent, "No matches", "Find must exclude a Markdown link destination inside an unmounted image label");
+			check(!transcript.querySelector(userSelector), "Searching a hidden link destination must not mount the user row");
+
+			for (const [name, selector] of rendered) {
+				for (const excluded of [`${name} R&amp;D`, `**${name} R&amp;D**`, destination(name)]) {
+					await find(excluded);
+					equal(status.textContent, "No matches", `Find must exclude Markdown source ${excluded}`);
+					check(!transcript.querySelector(selector), `A source-only query must not mount the ${name} output`);
+				}
+			}
+			for (const [name, selector] of plain) {
+				await find(`${name} R&D`);
+				equal(status.textContent, "No matches", `Find must not decode literal ${name} text`);
+				check(!transcript.querySelector(selector), `A decoded query must not mount literal ${name} output`);
+			}
+
+			const reveal = async (selector: string, body: string, query: string) => {
+				check(!transcript.querySelector(selector), "The output must start unmounted for each reveal");
+				await find(query);
+				equal(status.textContent, "1/1", `Find must locate exactly one ${query}`);
+				const hit = element(`${selector} ${body} mark.current`, transcript);
+				check(hit.checkVisibility() && hit.textContent === query, `Find must reveal the exact ${query} in its owning output`);
+			};
+			const evict = async (selector: string) => {
+				close.click();
+				latest.click();
+				await observe("the recently revealed Find hit to unmount at the tail", () => atTail(transcript) && !transcript.querySelector(selector));
+			};
+			for (const [name, selector, body] of rendered) {
+				const query = name === "user" ? "R&D report" : `${name} R&D`;
+				const matchBody = name === "user" ? `${body} a` : `${body} strong`;
+				await reveal(selector, matchBody, query);
+				if (name === "user") {
+					const mounted = element(selector, transcript);
+					const consent = element<HTMLButtonElement>("button.md-img-load", mounted);
+					const link = element<HTMLAnchorElement>(".bubble a.ext-link", mounted);
+					check(consent.parentElement === link.parentElement && !!(consent.compareDocumentPosition(link) & Node.DOCUMENT_POSITION_FOLLOWING) && !link.contains(consent),
+						"The linked-image consent placeholder must precede, not nest inside, its enclosing link");
+					equal(consent.dataset.src, imageSrc, "The inert placeholder retains its remote source without loading it");
+					equal(link.dataset.url, linkedGuide, "The enclosing link retains its destination");
+					check(!mounted.querySelector(`img[src=${JSON.stringify(imageSrc)}]`), "Find must not load a remote image while revealing its label");
+					await find(linkedGuide);
+					equal(status.textContent, "No matches", "A mounted Markdown link destination remains unsearchable");
+					await find(query);
+					equal(status.textContent, "1/1", "Mounted Find must match the linked image's displayed label");
+					equal([...mounted.querySelectorAll(`${body} mark.find-hit`)].map(hit => hit.textContent).join(""), query, "Mounted highlight covers the linked label in its visible order");
+					await browserStep("image-requests");
+					equal(Number(document.documentElement.dataset.imageRequests), 0, "Searching the mounted placeholder must not fetch the remote image");
+				} else if (name === "assistant") {
+					const mounted = element(selector, transcript);
+					const mountedQuery = `${query} notes`;
+					await find(mountedQuery);
+					equal(status.textContent, "1/1", "Mounted root Find must count a phrase across bold formatting once");
+					equal([...mounted.querySelectorAll(`${body} mark.find-hit`)].map(hit => hit.textContent).join(""), mountedQuery, "Fragment highlights must cover the whole phrase");
+					equal(element(`${body} strong`, mounted).textContent, query, "Find must preserve the bold text and its formatting");
+				}
+				await evict(selector);
+			}
+			for (const [name, selector, body] of plain) {
+				await reveal(selector, body, `**${name} R&amp;D**`);
+				await evict(selector);
+			}
+		} finally {
+			close.click();
+			search.value = "";
+		}
+	});
 	run("Find searches retained evidence beyond the warmed cursor range without mounting it", async () => {
 		const generation = 74;
 		const transcript = element(".transcript");
 		const search = element<VscodeTextfield>(".find-input");
 		const saved = search.value;
-		const replies = new Set<unknown>();
+		const answerPages = pagedFindReplies(generation);
 		const match = marker(43);
 		const fallback = '.find-bar [title="Render earlier messages so their matches can be shown"]';
-		const answerPages = () => {
-			for (const request of pageRequests(generation)) {
-				if (typeof request.before !== "string" || replies.has(request.requestId)) continue;
-				replies.add(request.requestId);
-				replyPage(request, Number(request.before.split("/")[2]) - pageSize);
-			}
-		};
 		transcript.style.cssText = "height: 320px; flex: 0 0 320px; inline-size: 390px;";
 		try {
 			openPagedHistory(generation, historySize - pageSize);
@@ -2330,6 +3023,102 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 		} finally {
 			element('.find-bar [aria-label="Close find"]').click();
 			search.value = saved;
+			transcript.removeAttribute("style");
+		}
+	});
+	run("Find discovers earlier task thinking and rendered snapshot text, but not raw evidence", async () => {
+		const generation = 78;
+		const agent = "EarlierSnapshotWorker";
+		const label = "Engineering notes";
+		const url = "https://example.test/retained-snapshot-destination";
+		const markdown = [`R&amp;D updates [${label}](${url})`, "", "Separate notes"].join("\n");
+		const entry = { id: "snapshot:0", kind: "snapshot", done: true, text: markdown, placement: { transcriptIndex: 43, receipt: 1 } };
+		const headline = "Check whether the provider counted the full retry budget";
+		const remainder = "Compare the recorded attempts";
+		const metadata = "hidden-provider-diagnostic";
+		const signature = "hidden-provider-signature";
+		const thinking = { type: "thinking", thinking: [`**${headline}**`, remainder].join("\n"), summary: true, providerNote: metadata, signature };
+		const thought = { id: "message:assistant:earlier-thinking", kind: "message", done: true, placement: { transcriptIndex: 43, receipt: 2 }, message: { role: "assistant", content: [thinking] } };
+		const subagents = [{ type: "subagent_lifecycle", payload: { id: agent, status: "completed", transcriptIndex: 43, transcript: { entries: [entry, thought] } } }];
+		const answerPages = pagedFindReplies(generation, (request, offset) => replyPage(request, offset, offset === 0 ? { subagents } : undefined));
+		const transcript = element(".transcript");
+		const row = `.task-snapshot-card[data-agent-id="${agent}"]`;
+		const thoughtRow = `.sa-entry[data-agent-id="${agent}"][data-entry-id="${thought.id}"]`;
+		const search = element<VscodeTextfield>(".find-input");
+		const status = element(".find-status");
+		const earlier = element<HTMLButtonElement>('.find-bar [title="Render earlier messages so their matches can be shown"]');
+		const settleSearch = () => observe("Find finishes searching or revealing the earlier snapshot", () => {
+			answerPages();
+			return !earlier.disabled && !/^(Searching|Showing)/.test(status.textContent ?? "");
+		});
+		const find = (query: string) => {
+			window.getSelection()?.removeAllRanges();
+			search.value = query;
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			equal(search.value, query, "Find opened with the requested query");
+			return settleSearch();
+		};
+		transcript.style.cssText = "height: 320px; flex: 0 0 320px; inline-size: 390px;";
+		try {
+			openPagedHistory(generation, historySize - pageSize);
+			check(!transcript.querySelector(row), "The earlier snapshot must start unmounted");
+			check(!transcript.querySelector(thoughtRow), "The earlier task thought must start unmounted");
+			for (const query of [`${headline}...`, "Thinking ·", metadata, signature]) {
+				await find(query);
+				check(status.textContent === "No matches" && !earlier.checkVisibility() && !transcript.querySelector(thoughtRow), `Find must not offer a phantom task summary match for ${query}`);
+			}
+			for (const query of [headline, remainder]) {
+				await find(query);
+				check(status.textContent === "Matches in earlier messages" && earlier.checkVisibility() && !transcript.querySelector(thoughtRow), `Find must discover the exact task summary text while unmounted: ${query}`);
+			}
+			for (const excluded of [url, "R&amp;D", `[${label}]`, `${label} Separate`]) {
+				await find(excluded);
+				check(status.textContent === "No matches" && !earlier.checkVisibility() && !transcript.querySelector(row), `Find offered a phantom earlier snapshot match for ${excluded}`);
+			}
+			for (const query of [label, "R&D"]) {
+				await find(query);
+				check(status.textContent === "Matches in earlier messages" && earlier.checkVisibility() && !transcript.querySelector(row), `Find did not discover ${query} in the unmounted snapshot (status: ${status.textContent}; earlier action: ${earlier.checkVisibility()}; mounted: ${!!transcript.querySelector(row)})`);
+			}
+			for (let i = 0; i < historySize / pageSize && earlier.checkVisibility(); i++) {
+				earlier.click();
+				await settleSearch();
+			}
+			const snapshot = element<HTMLDetailsElement>(row, transcript);
+			const decoded = snapshot.querySelector(".md mark.current");
+			check(snapshot.open && decoded?.checkVisibility() && decoded.textContent === "R&D" && status.textContent === "1/1", "Find did not reveal, expand and highlight the decoded snapshot text exactly once");
+			const source = element<HTMLDetailsElement>(".sa-snapshot-source", snapshot);
+			element("summary", source).click();
+			await observe("the exact snapshot source opens", () => source.open && source.querySelector("pre")?.textContent === markdown);
+			await find(url);
+			equal(status.textContent, "No matches", "Find counted the destination in the open snapshot source");
+			snapshot.open = false;
+			await find(label);
+			const link = snapshot.querySelector(".md a mark.current");
+			check(snapshot.open && source.open && link?.checkVisibility() && link.textContent === label && status.textContent === "1/1", "Find did not expand the mounted snapshot and highlight only the rendered link label with its source open");
+
+			element('.find-bar [aria-label="Close find"]').click();
+			element('.header [aria-label="Jump to latest"]').click();
+			await observe("the loaded snapshot leaves the DOM at the tail", () => atTail(transcript) && !snapshot.isConnected);
+			await find(`${label} Separate`);
+			check(!earlier.checkVisibility() && !transcript.querySelector(row), "A cross-paragraph query must not mount the loaded snapshot");
+			equal(status.textContent, "No matches", "Find must not match across snapshot paragraphs");
+			const inlinePhrase = `updates ${label}`;
+			await find(inlinePhrase);
+			const remounted = element(`${row} .md`, transcript);
+			check(remounted.checkVisibility() && remounted.querySelector("mark.current") && status.textContent === "1/1" && !earlier.checkVisibility(), "Find must remount the loaded snapshot and highlight across its inline link without paging");
+			equal([...remounted.querySelectorAll("mark.find-hit")].map(hit => hit.textContent).join(""), inlinePhrase, "Highlight fragments must cover the full phrase across the link");
+			equal(element("a", remounted).textContent, label, "Find must preserve the link and its visible label");
+
+			await find(headline);
+			const summary = element<HTMLDetailsElement>(`${thoughtRow} details.thinking-summary`, transcript);
+			const headlineMatch = summary.querySelector(".thinking-summary-headline mark.current");
+			check(!summary.open && headlineMatch?.checkVisibility() && headlineMatch.textContent === headline && status.textContent === "1/1", "Find must highlight the earlier task headline once without expanding it");
+			await find(remainder);
+			const lineMatch = summary.querySelector(".thinking-summary-line mark.current");
+			check(summary.open && lineMatch?.checkVisibility() && lineMatch.textContent === remainder && status.textContent === "1/1", "Find must expand the earlier task summary only to highlight the matching remainder");
+		} finally {
+			element('.find-bar [aria-label="Close find"]').click();
+			search.value = "";
 			transcript.removeAttribute("style");
 		}
 	});
@@ -2368,26 +3157,253 @@ async function browserAssertions(invalidNestedTypes: readonly string[]): Promise
 			} finally { transcript.removeAttribute("style"); }
 		});
 	}
+	const localImageUrl = `data:image/png;base64,${tinyPng}`;
+	const conversation = () => element('[role="region"][aria-label="Conversation"]');
+	const zoom = (label: string, scope: ParentNode) => element<HTMLButtonElement>(`button[aria-label=${JSON.stringify(`Zoom image: ${label}`)}]`, scope);
+	async function browserStep(step: "Tab" | "Shift+Tab" | "Enter" | "Space" | "Escape" | "Home" | "pointer-click" | "pointer-away" | "selection-drag" | "selection-wheel" | "selection-copy" | "image-requests"): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		document.addEventListener("test-browser-step", () => resolve(), { once: true });
+		document.documentElement.dataset.browserStep = step;
+		await promise;
+		await nextPaint();
+	}
+	async function pointerClick(target: HTMLElement): Promise<void> {
+		target.scrollIntoView({ block: "nearest", inline: "nearest" });
+		await nextPaint();
+		const { left, top, width, height } = target.getBoundingClientRect();
+		check(width > 0 && height > 0, "The pointer target must be rendered and have a hit area");
+		document.documentElement.dataset.pointerTarget = JSON.stringify([left + width / 2, top + height / 2]);
+		await browserStep("pointer-click");
+	}
+	async function tabTo(control: HTMLElement): Promise<void> {
+		await updated();
+		conversation().focus();
+		equal(document.activeElement, conversation(), "Keyboard traversal starts in Conversation");
+		for (let i = 0; i < 24 && document.activeElement !== control; i++) await browserStep("Tab");
+		equal(document.activeElement, control, `Tab must reach ${control.getAttribute("aria-label") ?? control.textContent}`);
+	}
+	function checkThemedFocus(control: HTMLElement, label: string): void {
+		const { outlineStyle, outlineWidth, outlineColor } = getComputedStyle(control);
+		const focusVisible = control.matches(":focus-visible");
+		check(document.activeElement === control && focusVisible && outlineStyle === "solid" && outlineWidth === "2px" && outlineColor === focusBorder,
+			`${label} must keep the themed keyboard outline; focus=${document.activeElement?.outerHTML.slice(0, 120)} focus-visible=${focusVisible} outline=${outlineStyle} ${outlineWidth} ${outlineColor}`);
+	}
+	async function openPreview(label: string, src: string): Promise<HTMLDialogElement> {
+		await browserStep("Enter");
+		const preview = element<HTMLDialogElement>(`dialog:modal[aria-label=${JSON.stringify(`Image preview: ${label}`)}]`);
+		const close = [...preview.querySelectorAll("button")].find(button => (button.getAttribute("aria-label") ?? button.textContent) === "Close image preview");
+		check(close, "Preview offers a named Close button");
+		equal(document.activeElement, close, "Opening an image focuses its Close button");
+		equal(element<HTMLImageElement>("img", preview).src, src, "Preview displays the selected image");
+		return preview;
+	}
+	async function closePreview(preview: HTMLDialogElement, key: "Enter" | "Escape", focus: HTMLElement): Promise<void> {
+		await browserStep(key);
+		await observe(`preview dismissal and focus on ${focus.getAttribute("aria-label")}`, () => !preview.open && document.activeElement === focus);
+	}
+	for (const [surface, label] of [
+		["draft", "draft.png"], ["sent", "Sent image"], ["received Markdown", "Received screenshot"], ["received structured", "Received image"],
+	] as const) {
+		run(`${surface} image opens by keyboard and restores the original zoom button`, async () => {
+			const block = { type: "image", mimeType: "image/png", data: tinyPng };
+			if (surface === "draft") {
+				event({ type: "message_end", messageId: "draft-image-context", message: assistant("Attach a screenshot") });
+				// Use the second of two identically named attachments to distinguish identity from a name match.
+				const attachment = { name: label, data: tinyPng, mimeType: "image/png" };
+				window.dispatchEvent(new MessageEvent("message", { data: { type: "attachFiles", images: [attachment, { ...attachment }], files: [] } }));
+				flush();
+			} else {
+				const message = surface === "sent"
+					? { role: "user", timestamp: ++sequence, content: [{ type: "text", text: "Here is my screenshot" }, block] }
+					: surface === "received Markdown" ? assistant(`![${label}](${localImageUrl})`) : assistant("", [block]);
+				event({ type: "message_end", messageId: "image-message", message });
+			}
+			const opener = zoom(label, surface === "draft" ? element(".attachments .att-image:nth-child(2)") : conversation());
+			await tabTo(opener);
+			const preview = await openPreview(label, localImageUrl);
+			for (const key of ["Tab", "Shift+Tab"] as const) {
+				await browserStep(key);
+				check(preview.contains(document.activeElement), `${key} escaped the modal into the chat`);
+			}
+			await closePreview(preview, surface === "sent" ? "Enter" : "Escape", opener);
+		});
+	}
+	for (const format of ["Markdown", "structured"] as const) {
+		run(`remote ${format} image is not fetched until consent, then focuses its named zoom action`, async () => {
+			const label = "Remote screenshot";
+			const src = `${remoteImageUrl}?${format}`;
+			const message = format === "Markdown" ? assistant(`![${label}](${src})`) : assistant("", [{ type: "image", url: src, alt: label }]);
+			event({ type: "message_end", messageId: "remote-image", message });
+			const consent = element<HTMLButtonElement>("button.md-img-load", conversation());
+			check(consent.textContent?.includes(src), "Consent discloses the image source");
+			await tabTo(consent);
+			const url = new URL(src);
+			document.documentElement.dataset.imageRequestPath = url.pathname + url.search;
+			await browserStep("image-requests");
+			check(!conversation().querySelector(`img[src=${JSON.stringify(src)}]`), "Remote image is not rendered before consent");
+			equal(Number(document.documentElement.dataset.imageRequests), 0, "Rendering and tabbing to consent must not request the remote image");
+			await browserStep("Enter");
+			const opener = zoom(label, conversation());
+			equal(document.activeElement, opener, "Consent transfers focus to the replacement zoom action");
+			check(!consent.isConnected && !document.querySelector("dialog:modal"), "Consent must load the image without opening the preview");
+			await element<HTMLImageElement>("img", opener).decode();
+			await browserStep("image-requests");
+			check(Number(document.documentElement.dataset.imageRequests) > 0, "The local image server must receive the consented request");
+			await closePreview(await openPreview(label, src), "Escape", opener);
+		});
+	}
+	run("image preview returns focus to Conversation when following new output evicts its opener", async () => {
+		const label = "Earlier screenshot";
+		event({ type: "message_end", messageId: "earlier-image", message: assistant(`![${label}](${localImageUrl})`) });
+		const transcript = conversation();
+		const opener = zoom(label, transcript);
+		await tabTo(opener);
+		const preview = await openPreview(label, localImageUrl);
+		for (let i = 0; i < 60; i++) {
+			event({ type: "message_end", messageId: `later-output-${i}`, message: assistant(`Later output ${i}`) }, false);
+		}
+		await observe("the original zoom button to leave the mounted transcript", () => !opener.isConnected);
+		await closePreview(preview, "Escape", transcript);
+		await browserStep("Home");
+		check(zoom(label, transcript).checkVisibility(), "The original image is still available in retained conversation history");
+	});
+
+	run("marked narration becomes visible reply text and is copied before the final answer on live and reopened turns", () => {
+		const messageId = "narrated-answer";
+		const narration = "I’ll compare the two revisions.";
+		const final = "The revisions agree.";
+		const privateThought = { type: "thinking", thinking: "Private reasoning must stay private", thinkingSignature: "private-signature" };
+		const draft = { type: "thinking", thinking: narration, thinkingSignature: "narration-signature" };
+		const initial = assistant("", [privateThought, draft]);
+		event({ type: "message_start", messageId, message: initial });
+		const turn = () => element(".transcript > .msg.assistant");
+		check(!turn().innerText.includes(narration), "Unmarked draft reasoning stays out of the visible reply");
+		const marked = { ...initial, content: [privateThought, { ...draft, narration: true }] };
+		event({ type: "message_update", messageId, message: marked, assistantMessageEvent: { type: "thinking_end", partial: marked, contentIndex: 1, content: narration } });
+		equal(turn().innerText.split(narration).length, 2, "The marker makes narration visible exactly once before completion");
+		const message = { ...initial, messageId, content: [...marked.content, { type: "text", text: final }] };
+		event({ type: "message_end", messageId, message });
+		function checkReply(): void {
+			const rendered = turn().innerText;
+			check(rendered.split(narration).length === 2 && rendered.indexOf(narration) < rendered.indexOf(final), "Narration is shown once before the final prose");
+			check(!rendered.includes(privateThought.thinking), "Private reasoning stays out of the visible reply");
+			copy(turn(), [narration, final].join("\n\n"), "Copy response");
+		}
+		checkReply();
+		resetFixture({ conversationId: `${conversationId}-reopened`, messages: [message] });
+		checkReply();
+	});
+
+	run("a wide sent GFM table scrolls to the last column without panning Conversation", () => {
+		const viewport = conversation();
+		viewport.style.inlineSize = "300px";
+		try {
+			const columns = Array.from({ length: 40 }, (_, index) => `Column ${index + 1}`);
+			const cells = columns.map((_, index) => index === columns.length - 1 ? "Last cell" : "A long value");
+			const markdown = [columns, columns.map(() => "---"), cells].map(row => `| ${row.join(" | ")} |`).join("\n");
+			event({ type: "message_end", messageId: "wide-sent-table", message: { role: "user", timestamp: ++sequence, content: markdown } });
+			const table = element<HTMLTableElement>(".msg.user .bubble table", viewport);
+			const last = element("td:last-child", table);
+			check(table.scrollWidth > table.clientWidth && last.getBoundingClientRect().right > table.getBoundingClientRect().right, "The last column starts beyond the table viewport");
+			table.scrollLeft = table.scrollWidth;
+			equal(last.textContent, "Last cell", "The last column keeps its original content");
+			check(table.scrollLeft > 0 && last.getBoundingClientRect().right <= table.getBoundingClientRect().right + 1, "The last column becomes reachable by scrolling only the table");
+			viewport.scrollLeft = viewport.scrollWidth;
+			check(viewport.scrollLeft === 0 && viewport.scrollWidth === viewport.clientWidth, "Conversation must not pan horizontally");
+		} finally { viewport.style.removeProperty("inline-size"); }
+	});
+
+	run("adjacent turns expose speaker cues in reading order without adding Find matches", async () => {
+		const human = "Would you check the notes I sent as a user?";
+		const reply = "I checked both revisions.";
+		const other = "Try a separate pass.";
+		event({ type: "message_end", messageId: "speaker-user", message: { role: "user", timestamp: ++sequence, content: human } });
+		event({ type: "message_end", messageId: "speaker-assistant", message: assistant(reply) });
+		event({ type: "message_end", messageId: "speaker-agent", message: { role: "user", attribution: "agent", timestamp: ++sequence, content: other } });
+		for (const [selector, name, text] of [[".user:not(.agent-authored)", /^User\b/i, human], [".assistant", /^Assistant\b/i, reply], [".agent-authored", /^Agent\b/i, other]] as const) {
+			const turn = element(`.transcript > .msg${selector}`);
+			const prose = element("p", turn);
+			const cue = [...turn.querySelectorAll<HTMLElement>(".sr-only")].find(candidate => name.test(candidate.textContent?.trim() ?? ""));
+			check(cue && !cue.closest('[hidden], [aria-hidden="true"]') && cue.checkVisibility(), `Reading order includes the speaker before ${text}`);
+			check((cue.compareDocumentPosition(prose) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 && prose.textContent === text, "Speaker precedes the prose in DOM reading order");
+			check(cue.tabIndex < 0 && cue.getBoundingClientRect().width <= 1, "Speaker text does not add a tab stop or change the turn layout");
+		}
+		const search = element<VscodeTextfield>(".find-input");
+		search.value = "user";
+		try {
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			await settle();
+			equal(element(".find-status").textContent, "1/1", "Only the prose occurrence of user counts, not the speaker cue");
+			equal(element(".msg.user p mark.current").textContent, "user", "Find highlights the prose occurrence");
+		} finally {
+			element('.find-bar [aria-label="Close find"]').click();
+			search.value = "";
+		}
+	});
+
+	run("Markdown prose links have a resting non-color cue and still open on Enter", async () => {
+		const url = "https://example.test/engineering-notes";
+		event({ type: "message_end", messageId: "resting-link", message: assistant(`Read the [engineering notes](${url}) before continuing.`) });
+		const link = element(".msg.assistant .md a");
+		equal(link.textContent, "engineering notes", "The fixture uses an ordinary phrase as its link text");
+		await browserStep("pointer-away");
+		check(!link.matches(":hover, :focus") && getComputedStyle(link).textDecorationLine.includes("underline"), "Prose links must be underlined at rest without relying on hue");
+		await tabTo(link);
+		checkThemedFocus(link, "Markdown prose link");
+		const before = posted.length;
+		await browserStep("Enter");
+		check(posted.slice(before).some(post => post.type === "openLink" && post.url === url), "The underlined phrase opens the exact HTTPS destination on Enter");
+		checkThemedFocus(link, "Markdown prose link after Enter");
+	});
+
 	run("production streaming renderer has no uncaught browser errors", () => {
 		const errors = Reflect.get(window, "testErrors") as string[];
 		equal(errors.length, 0, errors.join("; "));
 	});
-	await updated();
+	const progress = document.documentElement.dataset;
+	progress.browserScenarioTotal = String(cases.length);
+	progress.browserScenariosCompleted = "0";
+	class ScenarioTimeout extends Error {}
+	async function withWatchdog(name: string, work: () => void | Promise<void>): Promise<void> {
+		progress.browserScenario = name;
+		let timer: number | undefined;
+		try {
+			const { promise: deadline, reject } = Promise.withResolvers<never>();
+			// These scenarios await real Chromium input and paint events, so the wall-clock guard is intentional.
+			timer = window.setTimeout(() => {
+				const input = progress.browserStep ? `; pending native input: ${progress.browserStep}` : "";
+				reject(new ScenarioTimeout(`Timed out after ${scenarioTimeoutMs}ms in ${name} (${progress.browserScenariosCompleted}/${cases.length} scenarios completed${input})`));
+			}, scenarioTimeoutMs);
+			await Promise.race([deadline, Promise.resolve().then(work)]);
+		} finally {
+			window.clearTimeout(timer);
+		}
+	}
+	await withWatchdog("browser fixture setup", updated);
+	delete progress.browserScenario;
 	for (const { name, scenario } of cases) {
 		try {
-			// Cases share the production runtime, not an accumulated scroll position.
-			conversationId = `streaming-scenario-${++sequence}`;
-			window.getSelection()?.removeAllRanges();
-			document.querySelector<HTMLElement>('.find-bar:not(.hidden) [aria-label="Close find"]')?.click();
-			element<VscodeTextfield>(".find-input").value = "";
-			resetFixture();
-			configureEvidence();
-			await scenario();
-			await updated();
+			await withWatchdog(name, async () => {
+				// Cases share the production runtime, not an accumulated scroll position.
+				conversationId = `streaming-scenario-${++sequence}`;
+				window.getSelection()?.removeAllRanges();
+				document.querySelector<HTMLElement>('.find-bar:not(.hidden) [aria-label="Close find"]')?.click();
+				element<VscodeTextfield>(".find-input").value = "";
+				resetFixture();
+				configureEvidence();
+				await scenario();
+				await updated();
+			});
 			results.push({ name });
 		} catch (error) {
 			results.push({ name, error: error instanceof Error ? error.stack : String(error) });
+			// The timed-out work may still be awaiting CDP or a browser event. Do not start another fixture on the same page.
+			if (error instanceof ScenarioTimeout) break;
+		} finally {
+			document.querySelector<HTMLDialogElement>("dialog.lightbox:modal")?.close();
 		}
+		progress.browserScenariosCompleted = String(results.length);
+		delete progress.browserScenario;
 	}
 	document.getElementById("test-result")!.textContent = JSON.stringify(results);
 	document.querySelector(".transcript")?.replaceChildren();
@@ -2430,7 +3446,7 @@ function visualFixture(fixture: TranscriptPresentationFixture): void {
 	document.getElementById("test-result")?.remove();
 }
 
-test("production streaming and nested RpcAgentEvent browser coverage", async t => {
+test("production streaming and nested RpcAgentEvent browser coverage", { timeout: 120_000 }, async t => {
 	const executable = chromium();
 	const dir = process.env.PRESENTATION_BROWSER_DIR ? path.resolve(process.env.PRESENTATION_BROWSER_DIR) : fs.mkdtempSync(path.join(os.tmpdir(), "omp-streaming-browser-"));
 	fs.mkdirSync(dir, { recursive: true });
@@ -2438,8 +3454,26 @@ test("production streaming and nested RpcAgentEvent browser coverage", async t =
 	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
 	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
 	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
+	const imageRequests = new Map<string, number>();
+	const imagePath = "/pilot-image.png";
+	const png = Buffer.from(tinyPng, "base64");
+	const imageServer = createServer((request, response) => {
+		const route = request.url ?? "";
+		if (!route.startsWith(`${imagePath}?`)) { response.writeHead(404).end(); return; }
+		imageRequests.set(route, (imageRequests.get(route) ?? 0) + 1);
+		response.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "max-age=60" }).end(png);
+	}).listen(0, "127.0.0.1");
+	t.after(() => {
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		imageServer.close(error => error ? reject(error) : resolve());
+		return promise;
+	});
+	await once(imageServer, "listening");
+	const address = imageServer.address();
+	assert.ok(address && typeof address !== "string");
+	const remoteImageUrl = `http://127.0.0.1:${address.port}${imagePath}`;
 	fs.writeFileSync(path.join(dir, "assertions.js"), [
-		`(${browserAssertions.toString()})(${JSON.stringify(rpcFrameNames)})`,
+		`(${browserAssertions.toString()})(${JSON.stringify(rpcFrameNames)}, ${JSON.stringify(tinyPng)}, ${JSON.stringify(remoteImageUrl)}, ${scenarioTimeoutMs})`,
 		".catch(error => {",
 		'  document.getElementById("test-result").textContent = JSON.stringify([{ name: "browser fixture setup", error: error.stack ?? String(error) }]);',
 		"});",
@@ -2468,7 +3502,58 @@ test("production streaming and nested RpcAgentEvent browser coverage", async t =
 	const file = path.join(dir, "index.html");
 	fs.writeFileSync(file, html);
 	if (process.env.PRESENTATION_BROWSER_DIR) fs.writeFileSync(path.join(dir, "visual.html"), html.replace('src="assertions.js"', 'src="visual.js"'));
-	const resultText = await readBrowserResult(executable, pathToFileURL(file).href, path.join(dir, "profile"), "#test-result");
+	const page = pathToFileURL(file).href;
+	const profile = fs.mkdtempSync(path.join(os.tmpdir(), "omp-streaming-profile-"));
+	t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+	const steps: BrowserStep[] = ([
+		["Tab", "Tab", "Tab", 9, 0], ["Shift+Tab", "Tab", "Tab", 9, 8], ["Enter", "Enter", "Enter", 13, 0],
+		["Space", " ", "Space", 32, 0], ["Escape", "Escape", "Escape", 27, 0], ["Home", "Home", "Home", 36, 0],
+	] as const).map(([step, key, code, windowsVirtualKeyCode, modifiers]) => [step, "Input.dispatchKeyEvent", {
+		type: key === "Enter" || key === " " ? "keyDown" : "rawKeyDown", key, code, windowsVirtualKeyCode, modifiers,
+		...(key === "Enter" || key === " " ? { text: key === "Enter" ? "\r" : " ", unmodifiedText: key === "Enter" ? "\r" : " " } : {}),
+	}]);
+	steps.push(["pointer-click", async request => {
+		const point = await request("Runtime.evaluate", { expression: "document.documentElement.dataset.pointerTarget", returnByValue: true });
+		assert.ok(typeof point === "string");
+		const [x, y] = JSON.parse(point) as [number, number];
+		await request("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+		await request("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+	}]);
+	steps.push(["pointer-away", "Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 }]);
+	steps.push(["selection-drag", async request => {
+		const coordinates = await request("Runtime.evaluate", { expression: "document.documentElement.dataset.selectionDrag", returnByValue: true });
+		assert.ok(typeof coordinates === "string");
+		const [from, to] = JSON.parse(coordinates) as [{ x: number; y: number }, { x: number; y: number }];
+		await request("Input.dispatchMouseEvent", { type: "mouseMoved", ...from });
+		await request("Input.dispatchMouseEvent", { type: "mousePressed", ...from, button: "left", buttons: 1, clickCount: 1 });
+		await request("Input.dispatchMouseEvent", { type: "mouseMoved", ...to, button: "left", buttons: 1 });
+		await request("Input.dispatchMouseEvent", { type: "mouseReleased", ...to, button: "left", clickCount: 1 });
+	}]);
+	steps.push(["selection-wheel", async request => {
+		const coordinates = await request("Runtime.evaluate", { expression: "document.documentElement.dataset.selectionWheel", returnByValue: true });
+		assert.ok(typeof coordinates === "string");
+		const wheel = JSON.parse(coordinates) as { x: number; y: number; deltaY: number };
+		await request("Input.dispatchMouseEvent", { type: "mouseWheel", ...wheel, deltaX: 0 });
+	}]);
+	steps.push(["selection-copy", async request => {
+		const origin = await request("Runtime.evaluate", { expression: "location.origin", returnByValue: true });
+		assert.equal(origin, "file://", "The native clipboard test runs on its isolated file origin");
+		await request("Browser.grantPermissions", { origin, permissions: ["clipboardReadWrite"] });
+		const key = { key: "c", code: "KeyC", windowsVirtualKeyCode: 67, modifiers: process.platform === "darwin" ? 4 : 2 };
+		await request("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key, commands: ["Copy"] });
+		await request("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+	}]);
+	steps.push(["image-requests", async request => {
+		const route = await request("Runtime.evaluate", { expression: "document.documentElement.dataset.imageRequestPath", returnByValue: true });
+		assert.ok(typeof route === "string");
+		await request("Runtime.evaluate", { expression: `document.documentElement.dataset.imageRequests = ${imageRequests.get(route) ?? 0}` });
+	}]);
+	const controller = new AbortController();
+	const result = readBrowserResult(executable, page, profile, "#test-result", { timeout: 110_000 });
+	const driving = driveBrowser(page, profile, steps, controller.signal).catch(error => {
+		if (!controller.signal.aborted) throw error;
+	});
+	const [resultText] = await Promise.all([result.finally(() => controller.abort()), driving]);
 	const results = JSON.parse(resultText) as { name: string; error?: string }[];
 	assert.ok(results.length > 0, "Browser must report runnable named cases");
 	for (const result of results) await t.test(result.name, () => assert.equal(result.error, undefined, result.error));

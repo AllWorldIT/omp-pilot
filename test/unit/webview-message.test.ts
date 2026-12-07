@@ -10,6 +10,12 @@ test("webview boundary accepts supported commands, positions and native mode val
 	for (const message of [{ type: "ready" }, { type: "prompt", text: "hello" }, { type: "openFile", path: "/work/a.ts", line: 2, column: 3 }, { type: "command", name: "undoTurn" }, { type: "setMode", mode: "plan" }, { type: "uiResponse", res: { id: "dialog", confirmed: false } }, { type: "uiResponse", res: { id: "ask", answers: [{ id: "question", selectedOptions: ["First"], customInput: "" }] } }]) assert.deepEqual(parseFromWebview(message), message);
 });
 
+test("chat focus reports cannot supply a session, visibility flag or other payload", () => {
+	assert.deepEqual(parseFromWebview({ type: "chatFocused" }), { type: "chatFocused" });
+	assert.equal(parseFromWebview({ type: "chatFocused", sessionId: "another-chat" }), undefined);
+	assert.equal(parseFromWebview({ type: "chatFocused", visible: true }), undefined);
+});
+
 test("Prewalk menu messages accept only explicit arm and disarm actions", () => {
 	for (const action of ["arm", "disarm"]) {
 		const message = { type: "prewalk", action };
@@ -142,4 +148,10 @@ test("webview attachments require canonical base64, bounded decoded size, safe n
 test("board boundary rejects unsafe batch patches and validates all actions", () => {
 	for (const message of [{ type: "concurrency", max: 64 }, { type: "concurrency" }, { type: "apply", updates: [{ id: "session", patch: { lane: "todo", group: null, priority: "high", rank: -1.5 } }] }, { type: "moveLane", id: "todo", delta: -1 }, { type: "setColor", ids: ["session"], color: null }]) assert.deepEqual(parseFromBoard(message), message);
 	for (const message of [{ type: "concurrency", max: 65 }, { type: "concurrency", max: Infinity }, { type: "concurrency", max: -1 }, { type: "concurrency", max: 1.5 }, { type: "stop", ids: [] }, { type: "stop", ids: ["same", "same"] }, { type: "stop", ids: ["__proto__"] }, { type: "setPriority", ids: ["session"], priority: "highest" }, { type: "addLane", name: " " }, { type: "moveLane", id: "todo", delta: 2 }, { type: "apply", updates: [{ id: "session", patch: { rank: NaN } }] }, { type: "apply", updates: [{ id: "session", patch: { archived: true } }] }, { type: "apply", updates: [{ id: "session", patch: {} }] }, { type: "apply", updates: [{ id: "session", patch: { rank: 1 } }, { id: "session", patch: { rank: 2 } }] }]) assert.equal(parseFromBoard(message), undefined);
+});
+
+test("queue moves have one nonmoving anchor and capacity steps cannot also set an absolute limit", () => {
+	const move = { type: "reorderQueued", ids: ["a", "b"] };
+	for (const message of [{ ...move, beforeId: "c" }, { ...move, afterId: "c" }, { type: "concurrency", delta: -1 }, { type: "concurrency", delta: 1 }]) assert.deepEqual(parseFromBoard(message), message);
+	for (const message of [move, { ...move, beforeId: "a" }, { ...move, beforeId: null }, { ...move, afterId: "__proto__" }, { ...move, beforeId: "c", afterId: "d" }, { type: "concurrency", delta: 1, max: 4 }, { type: "concurrency", delta: 0 }]) assert.equal(parseFromBoard(message), undefined);
 });

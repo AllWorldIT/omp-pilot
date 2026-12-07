@@ -7,10 +7,14 @@ import { runtimeBackgroundJob } from "./host-events";
 
 export const TRANSCRIPT_PAGE_SIZE = 100;
 
+// A legacy header with a known root boundary starts that slot in insertion order.
+// This cursor order is not a recorded receipt and must never become headerPlacement.
+const legacyHeaderOrder = -1;
 const unplacedReceipt = Number.MAX_SAFE_INTEGER;
-type Position = readonly [boundary: number, receipt: number, serial: number];
+type Position = readonly [boundary: number, order: number, serial: number];
 type Evidence = { kind: "root"; index: number; value: unknown }
 	| { kind: "child"; owner: Owner; entry?: SubagentEntry }
+	| { kind: "child-header"; owner: Owner }
 	| { kind: "runtime"; frame: OmpFrame; order: number };
 type Node = { position: Position; priority: number; value: Evidence; left?: Node; right?: Node };
 type Payload = Record<string, unknown>;
@@ -21,8 +25,10 @@ type Owner = {
 	boundary: number;
 	entries: Map<SubagentEntry, Node>;
 	unfinished: Set<SubagentEntry>;
+	header?: Node;
 	marker: Node | undefined;
 };
+type ChildPage = { entries: SubagentEntry[]; result: boolean; header: boolean; active?: true };
 
 function record(value: unknown): Payload | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Payload : undefined;
@@ -50,9 +56,10 @@ function cursorParts(token: string): string[] | undefined {
 }
 
 function cursorPosition(parts: string[]): Position | undefined {
-	const [, , boundary, receipt, serial] = parts;
-	if (!boundary || !receipt || !serial) return;
-	const a = coordinate(Number(boundary)), b = coordinate(Number(receipt)), c = coordinate(Number(serial));
+	const [, , boundary, order, serial] = parts;
+	if (!boundary || !order || !serial) return;
+	const rawOrder = Number(order);
+	const a = coordinate(Number(boundary)), b = rawOrder === legacyHeaderOrder ? legacyHeaderOrder : coordinate(rawOrder), c = coordinate(Number(serial));
 	if (a !== undefined && b !== undefined && c !== undefined) return [a, b, c];
 }
 
@@ -188,9 +195,9 @@ export class TranscriptPageIndex {
 		this.active.clear();
 	}
 
-	private put(previous: Node | undefined, value: Evidence, position: SubagentPlacement | undefined, boundary: number, receipt = unplacedReceipt): Node {
+	private put(previous: Node | undefined, value: Evidence, position: SubagentPlacement | undefined, boundary: number, fallbackOrder = unplacedReceipt): Node {
 		const index = position?.transcriptIndex ?? boundary;
-		const order = position?.receipt ?? receipt;
+		const order = position?.receipt ?? fallbackOrder;
 		if (previous && previous.position[0] === index && previous.position[1] === order) {
 			previous.value = value;
 			return previous;
@@ -269,8 +276,12 @@ export class TranscriptPageIndex {
 		const payload = record(frame.payload);
 		if (typeof payload?.id !== "string") return;
 		const transcript = (record(payload.transcript) ?? { entries: [] }) as unknown as SubagentTranscript;
-		const owner = this.owners.get(payload.id) ?? { frame, payload, transcript, boundary: this.rootCount, entries: new Map(), unfinished: new Set(), marker: undefined };
-		const boundary = coordinate(payload.transcriptIndex) ?? owner.boundary;
+		const owner: Owner = this.owners.get(payload.id) ?? { frame, payload, transcript, boundary: this.rootCount, entries: new Map(), unfinished: new Set(), marker: undefined };
+		const reportedBoundary = coordinate(payload.transcriptIndex);
+		const headerChanged = !owner.header || payload.headerPlacement !== owner.payload.headerPlacement ||
+			owner.header.position[1] === legacyHeaderOrder && reportedBoundary !== owner.header.position[0];
+		const header = headerChanged ? placement(payload.headerPlacement) : undefined;
+		const boundary = reportedBoundary ?? header?.transcriptIndex ?? owner.header?.position[0] ?? owner.boundary;
 		if (boundary !== owner.boundary) for (const [entry, node] of owner.entries) {
 			if (!childPlacement(entry)) owner.entries.set(entry, this.put(node, node.value, undefined, boundary, 0));
 		}
@@ -278,6 +289,14 @@ export class TranscriptPageIndex {
 		owner.payload = payload;
 		owner.transcript = transcript;
 		owner.boundary = boundary;
+		// Index the header before entries so a first event sharing its receipt follows it.
+		if (headerChanged) {
+			if (header || reportedBoundary !== undefined) owner.header = this.put(owner.header, { kind: "child-header", owner }, header, boundary, legacyHeaderOrder);
+			else if (owner.header) {
+				this.drop(owner.header);
+				owner.header = undefined;
+			}
+		}
 		this.owners.set(payload.id, owner);
 		const status = record(payload.progress)?.status ?? payload.status;
 		if (payload.registryInactive !== true && (status === "pending" || status === "running")) this.active.add(owner);
@@ -286,7 +305,7 @@ export class TranscriptPageIndex {
 	}
 
 	private updateChildMarker(owner: Owner): void {
-		if (owner.payload.result === undefined && owner.entries.size) {
+		if (owner.payload.result === undefined && (owner.entries.size || owner.header)) {
 			if (owner.marker) this.drop(owner.marker);
 			owner.marker = undefined;
 			return;
@@ -348,10 +367,19 @@ export class TranscriptPageIndex {
 		this.updateChildMarker(owner);
 	}
 
-	private childFrame(owner: Owner, entries: SubagentEntry[], result: boolean, active: boolean): OmpFrame {
+	private childFrame(owner: Owner, { entries, result, header, active }: ChildPage): OmpFrame {
 		const { result: final, resultPlacement, transcript: _transcript, ...payload } = owner.payload;
 		const { entries: _entries, activity: _activity, ...metadata } = owner.transcript;
-		return { ...owner.frame, payload: { ...payload, ...(result && final !== undefined ? { result: final, resultPlacement } : {}), transcript: { ...metadata, ...(active ? {} : { activeMessage: undefined }), entries } } };
+		// A title retains its own reader anchor even when a different page supplies its result.
+		return {
+			...owner.frame,
+			payload: {
+				...payload,
+				...(owner.header ? { headerInPage: header, headerAnchor: this.token(owner.header) } : {}),
+				...(result && final !== undefined ? { result: final, resultPlacement } : {}),
+				transcript: { ...metadata, ...(active ? {} : { activeMessage: undefined }), entries },
+			},
+		};
 	}
 
 	private token(node: Node | undefined): string | null {
@@ -385,14 +413,15 @@ export class TranscriptPageIndex {
 		const last = rows.at(-1);
 		const roots: Array<Extract<Evidence, { kind: "root" }>> = [];
 		const runtime: Array<{ position: Position; frame: OmpFrame; order: number }> = [];
-		const children = new Map<Owner, { entries: SubagentEntry[]; result: boolean }>();
+		const children = new Map<Owner, ChildPage>();
 		for (const { position, value } of rows) {
 			if (value.kind === "root") roots.push(value);
 			else if (value.kind === "runtime") runtime.push({ position, frame: value.frame, order: value.order });
 			else {
 				let child = children.get(value.owner);
-				if (!child) children.set(value.owner, child = { entries: [], result: false });
-				if (value.entry) child.entries.push(value.entry);
+				if (!child) children.set(value.owner, child = { entries: [], result: false, header: false });
+				if (value.kind === "child-header") child.header = true;
+				else if (value.entry) child.entries.push(value.entry);
 				else child.result = true;
 			}
 		}
@@ -407,10 +436,10 @@ export class TranscriptPageIndex {
 			anchor: this.token(first),
 			...(roots.some((row, index) => row.index !== offset + index) ? { messageIndices: roots.map(row => row.index) } : {}),
 			messages: roots.map(row => row.value),
-			subagents: Array.from(children, ([owner, child]) => this.childFrame(owner, child.entries, child.result, false)),
+			subagents: Array.from(children, ([owner, child]) => this.childFrame(owner, child)),
 			runtimeEvents: runtime.map(row => row.frame),
 			...(runtime.length ? { runtimePlacements: runtime.map(({ position }) => ({ transcriptIndex: position[0], receipt: position[1] })) } : {}),
-			...(!oldest && includeActive && this.active.size ? { activeSubagents: Array.from(this.active, owner => this.childFrame(owner, [...owner.unfinished], false, true)) } : {}),
+			...(!oldest && includeActive && this.active.size ? { activeSubagents: Array.from(this.active, owner => this.childFrame(owner, { entries: [...owner.unfinished], result: false, header: false, active: true })) } : {}),
 		};
 	}
 }

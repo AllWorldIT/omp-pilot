@@ -6,10 +6,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
-import { type LaunchOptions, canConnect, findOmp, launchHost, readHostVersion, readMeta, sendToHost } from "../shared/launch";
+import { type LaunchOptions, canConnect, findOmp, hostAlive, launchHost, readHostVersion, readMeta, sendToHost } from "../shared/launch";
 import { type OmpPaths, ompPathsForArgs } from "../shared/omp-paths";
-import { type FileChange, type QueueOp, type SessionMeta, type TaskQueue, sessionDir, sessionsRoot } from "../shared/protocol";
-import { applyQueueOps, queueSummary, readQueueFile, writeQueueFile } from "../shared/queue";
+import { type FileChange, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta, type TaskQueue, sessionDir, sessionsRoot } from "../shared/protocol";
+import { applyQueueOps, readQueueFile, writeQueueFile } from "../shared/queue";
+import { assertSessionRemovalSafe } from "../shared/session-removal";
+import { STOPPED_QUEUE_BUSY, moveStoppedQueue, queueFilePath, withStoppedQueue, writeStoppedQueueSummary } from "../shared/stopped-queue";
+import { HostConnection, type OpenHostConnection } from "../shared/host-conn";
 import { isRecord, listTranscripts, parseHead, parseTranscriptLine, readTranscriptStart } from "../shared/transcript-files";
 import { plain } from "./plain";
 import { type SessionScope, isSessionScope, withinAny } from "./session-scope";
@@ -79,11 +82,12 @@ export class SessionManager implements vscode.Disposable {
 
 	constructor(private readonly hostScript: string, private readonly startupTraceClient: () => string | undefined) {
 		this.version = readHostVersion(hostScript);
-		fs.mkdirSync(sessionsRoot(), { recursive: true, mode: 0o700 });
+		const root = sessionsRoot();
+		fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 		this.refresh();
 		this.timer = setInterval(() => this.refresh(), 1000);
 		try {
-			this.watcher = fs.watch(sessionsRoot(), { recursive: true }, () => this.scheduleRefresh());
+			this.watcher = fs.watch(root, { recursive: true }, () => this.scheduleRefresh());
 		} catch {
 			/* polling still covers it */
 		}
@@ -98,10 +102,11 @@ export class SessionManager implements vscode.Disposable {
 	}
 
 	refresh(force = false): void {
+		const root = sessionsRoot();
 		const next = new Map<string, SessionMeta>();
 		let entries: string[] = [];
 		try {
-			entries = fs.readdirSync(sessionsRoot());
+			entries = fs.readdirSync(root);
 		} catch {
 			/* no sessions yet */
 		}
@@ -222,7 +227,7 @@ export class SessionManager implements vscode.Disposable {
 	}
 
 	queue(id: string): TaskQueue {
-		return readQueueFile(path.join(sessionDir(id), "queue.json"));
+		return readQueueFile(queueFilePath(id));
 	}
 
 	/**
@@ -230,25 +235,57 @@ export class SessionManager implements vscode.Disposable {
 	 * disk — the host picks the file up when the session is resumed.
 	 */
 	async editQueue(id: string, ops: QueueOp[]): Promise<void> {
-		const meta = this.get(id);
-		if (!meta) return;
-		if (meta.status !== "stopped" && (await sendToHost(meta, { t: "queue", ops }))) return;
-		const file = path.join(sessionDir(id), "queue.json");
-		const next = applyQueueOps(readQueueFile(file), ops);
-		writeQueueFile(file, next);
-		const metaFile = path.join(sessionDir(id), "meta.json");
-		try {
-			const onDisk = JSON.parse(fs.readFileSync(metaFile, "utf8")) as SessionMeta;
-			const tmp = `${metaFile}.ext.tmp`;
-			fs.writeFileSync(tmp, JSON.stringify({ ...onDisk, queue: queueSummary(next), updatedAt: Date.now() }, null, 1));
-			fs.renameSync(tmp, metaFile);
-		} catch {
-			/* meta unreadable: the tree still re-reads queue.json */
+		const meta = readMeta(id);
+		if (!meta) throw new Error("The queue no longer exists.");
+		if (meta.status !== "stopped") {
+			const guarded = ops.some(op => (op.op === "run" && op.expectedInterruption !== undefined)
+				|| (op.op === "schedule" && op.expectedInterruptions !== undefined));
+			if (guarded) {
+				const { conn, snapshot } = await HostConnection.open(meta.socket, "omp-pilot-tasks");
+				try {
+					if (snapshot.queueReplayGuards !== true) throw new Error("This host cannot check which tasks you approved. The queue was not changed. Use Upgrade Session Host, or stop and resume the session when idle, then retry.");
+					const result = await conn.editQueue(ops);
+					if (result.success !== true) throw new Error(String(result.error ?? "The session host did not acknowledge the queue edit."));
+				} finally { conn.close(); }
+				return;
+			}
+			if (!(await sendToHost(meta, { t: "queue", ops }))) throw new Error("Could not send the queue edit to its running host; no disk edit was made.");
+			return;
 		}
+		const edited = withStoppedQueue(id, (stopped, file) => {
+			const next = applyQueueOps(readQueueFile(file), ops);
+			writeQueueFile(file, next);
+			try { writeStoppedQueueSummary(stopped, next); }
+			catch { /* queue.json is authoritative */ }
+			return true;
+		});
+		if (!edited) throw new Error(STOPPED_QUEUE_BUSY);
 		this.refresh();
 	}
+	/** Executes one cross-session move action at the queue owner and acknowledges durable saves. */
+	async moveQueue(id: string, move: QueueMove): Promise<QueueMoveResult> {
+		const meta = readMeta(id);
+		if (!meta) return { kind: "rejected", message: "The queue no longer exists." };
+		if (meta.status !== "stopped") {
+			if (!hostAlive(meta)) return { kind: "unknown", message: "The destination host could not be reached; its queue was not modified." };
+			let opened: OpenHostConnection;
+			try { opened = await HostConnection.open(meta.socket, "omp-pilot-tasks"); }
+			catch (error) { return { kind: "unknown", message: `Could not connect to the queue owner: ${String(error)}` }; }
+			try {
+				if (opened.snapshot.queueMoves !== true) return { kind: "rejected", message: "This running host does not support safe task moves; update and restart it first." };
+				return await opened.conn.moveQueue(move);
+			} finally { opened.conn.close(); }
+		}
+		return moveStoppedQueue(id, move);
+	}
 
-	remove(id: string): void {
+	assertRemovalSafe(id: string, checkout?: string): Promise<void> {
+		return assertSessionRemovalSafe(id, vscode.workspace.getConfiguration("ompPilot").get<string[]>("extraArgs") ?? [], checkout);
+	}
+
+	async remove(id: string): Promise<void> {
+		await this.assertRemovalSafe(id);
+		if (readMeta(id)?.status !== "stopped") throw new Error("The session is no longer stopped. Its Pilot record was not removed.");
 		fs.rmSync(sessionDir(id), { recursive: true, force: true });
 		this.removeEmitter.fire(id);
 		this.refresh();

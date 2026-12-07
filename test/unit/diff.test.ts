@@ -172,15 +172,27 @@ describe("parseOmpDiff", () => {
 		);
 	});
 
-	test("padded numbers and separator rows start new hunks", () => {
-		const d = parseOmpDiff("  9|a\n- 10|b\n+ 10|B\n…\n 40|c\n-41|d");
+	test("padded numbers across a separator are an uncounted omission", () => {
+		const d = parseOmpDiff(["  9|a", "- 10|b", "+ 10|B", "…", " 40|c", "-41|d"].join("\n"));
 		assert.equal(d.hunks.length, 2);
 		assert.equal(d.hunks[0].skipped, 0);
 		assert.equal(d.hunks[0].oldStart, 9);
-		assert.equal(d.hunks[1].skipped, 1);
+		assert.equal(d.hunks[1].skipped, null);
 		assert.equal(d.hunks[1].newStart, 40);
 		assert.equal(d.removed, 2);
 		assert.equal(d.added, 1);
+	});
+
+	test("leading and trailing ellipses mark uncounted boundary omissions", () => {
+		const d = parseOmpDiff(["…", " 9|…", "+10|new", "…", ""].join("\n"));
+		assert.equal(d.hunks[0].skipped, null);
+		assert.equal(d.hunks[0].lines[0].s, "…");
+		assert.equal(d.trailing, null);
+	});
+
+	test("a removed tail has no live coordinates, but adjacent context does", () => {
+		const d = parseOmpDiff([" 4|last live line", "-5|removed tail", "-6|another removed line"].join("\n"));
+		assert.deepEqual(d.hunks[0].lines.map(({ o, n }) => [o, n]), [[4, 4], [5, undefined], [6, undefined]]);
 	});
 
 	test("empty diff", () => {

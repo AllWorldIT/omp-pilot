@@ -16,6 +16,7 @@ import { prepareResume } from "../shared/omp-paths";
 import { configuredOmpPaths, listOmpHistory } from "./sessions";
 import { pickPermissionMode } from "./permissions";
 import { sessionPermissionMode, setSessionPermissionMode } from "../shared/launch";
+import { plain } from "./plain";
 
 export interface CommandContext {
 	readonly client: HostClient | undefined;
@@ -106,6 +107,19 @@ function need(ctx: CommandContext): HostClient | undefined {
 	return ctx.client?.connected ? ctx.client : undefined;
 }
 
+/** Approval covers the native storage preference and every possible upload destination. */
+export async function confirmSessionShare(destination: "configured" | "gist", title?: string): Promise<boolean> {
+	const action = "Publish with OMP";
+	const recipient = destination === "gist"
+		? "OMP will try to upload the encrypted snapshot to a secret GitHub Gist."
+		: "Depending on your OMP share settings, OMP uploads the encrypted snapshot to its configured share server or tries a secret GitHub Gist.";
+	return await vscode.window.showWarningMessage(
+		title === undefined ? "Publish this conversation outside this machine?" : plain(`Publish "${title}" outside this machine?`),
+		{ modal: true, detail: `${recipient} If Gist creation fails or is unavailable, OMP can upload it to its configured share server without asking again. The snapshot can include conversation text, tool output and code. Anyone with the resulting link may be able to read it; secret redaction is not a guarantee.` },
+		action,
+	) === action;
+}
+
 /**
  * Handles composer input the extension owns: `/local-command …` and `!shell command`.
  * Returns false when the text should go to omp as a normal prompt.
@@ -142,14 +156,6 @@ export async function handleComposerInput(text: string, ctx: CommandContext, run
 		await navigateTree(ctx);
 		return true;
 	}
-	if (name === "share") {
-		const publish = await vscode.window.showWarningMessage(
-			"Publish this conversation outside this machine?",
-			{ modal: true, detail: "OMP's native /share uploads a session snapshot using your OMP share settings. Conversation text, tool output and code may be included. Anyone with the resulting link may be able to read it; secret redaction is not a guarantee." },
-			"Publish with OMP",
-		);
-		return publish !== "Publish with OMP";
-	}
 	if (name === "goal") {
 		await goal(ctx, args);
 		return true;
@@ -176,7 +182,8 @@ export async function handleComposerInput(text: string, ctx: CommandContext, run
 async function navigateTree(ctx: CommandContext): Promise<void> {
 	const client = need(ctx);
 	if (!client) return;
-	const res = await client.rpc({ type: "get_tree" });
+	const guard = { sessionId: ctx.meta?.ompSessionId, sessionFile: ctx.meta?.ompSessionFile };
+	const res = await client.rpc({ type: "get_tree" }, 60_000, guard);
 	if (fail(ctx, res)) return;
 	const data = rec(res.data);
 	const items: Array<vscode.QuickPickItem & { entryId: string }> = [];
@@ -206,11 +213,12 @@ async function navigateTree(ctx: CommandContext): Promise<void> {
 		{ label: "Navigate without a summary", summarize: false },
 		{ label: "Summarize the branch being left", summarize: true },
 	], { placeHolder: "Preserve context from the branch being left?" });
-	if (!mode) return;
-	const result = await client.rpc({ type: "navigate_tree", entryId: target.entryId, summarize: mode.summarize }, 10 * 60_000);
+	if (!mode || ctx.client !== client) return;
+	const result = await client.rpc({ type: "navigate_tree", entryId: target.entryId, summarize: mode.summarize }, 10 * 60_000, guard);
 	if (fail(ctx, result)) return;
 	const navigation = rec(result.data);
-	if (!navigation?.cancelled && !navigation?.aborted && typeof navigation?.editorText === "string") ctx.insertText(navigation.editorText);
+	// A confirmed assistant selection does not return a draft. The host verifies the leaf separately.
+	if (ctx.client === client && navigation?.cancelled === false && !navigation.aborted && typeof navigation.editorText === "string") ctx.insertText(navigation.editorText);
 }
 
 async function goal(ctx: CommandContext, args: string): Promise<void> {
@@ -535,7 +543,7 @@ function helpText(): string {
 		"| `/` | omp + extension commands |",
 		"| `@` or Add context (paperclip) | choose a context type; **@File…** opens searchable file attachments |",
 		"| `@path` | complete a file reference inline |",
-		"| `@selection` `@file` `@problems` `@git` `@terminal` | attach editor selection, active file, diagnostics, uncommitted diff or terminal output when sending |",
+		"| `@selection` `@file` `@problems` `@git` `@terminal` | attach editor selection, active file, session-folder errors and warnings, uncommitted diff or terminal output when sending |",
 		"| `/p:<name>` | insert a prompt snippet (`ompPilot.chat.snippets`, `.omp/prompts/*.md`; `{{selection}}`, `{{file}}` filled in) |",
 		"| `!command` | run a shell command in the session (output goes to context) |",
 		"| paste or drop a file | attach from the clipboard or desktop |",

@@ -6,7 +6,7 @@ import { sameReceived } from "../../../shared/tool-result";
 import { projectFormQuestions } from "../session/form-dialog";
 import { renderQuestionSummary } from "./question-summary-view";
 import { supportedLinkKind } from "../../../shared/link-kind";
-import { h, rec, str } from "../../dom";
+import { consumeButtonActivation, h, rec, str } from "../../dom";
 import type { VscodeButton } from "../../controls";
 import { fileLink } from "../../links";
 import { updateOwnedText } from "./received-text";
@@ -34,6 +34,8 @@ export interface TaskAssignment {
 	getTarget: () => HTMLElement | undefined;
 	text: string;
 }
+
+type OriginalAgentTarget = (id: string) => TaskAssignment["getTarget"] | undefined;
 const signatures = new WeakMap<HTMLElement, { view: Presentation | undefined; status: string; toolName: string; fileLinks: boolean }>();
 
 function records(value: unknown): Record<string, unknown>[] {
@@ -184,7 +186,9 @@ function taskPresentation(args: Record<string, unknown>, details: Record<string,
 	for (const id of targets.keys()) if (!agents.has(id)) agents.set(id, {});
 	const rows: PresentationRow[] = [];
 	for (const [id, agent] of agents) {
-		const summary = fields(agent, ["agent", "status", "description", "currentTool", "exitCode", "durationMs", "requests", "tokens"]);
+		const status = fields(agent, ["status"]);
+		const summary = [fields(agent, ["agent"]), status && `At launch: ${status}`,
+			fields(agent, ["description", "currentTool", "exitCode", "durationMs", "requests", "tokens"])].filter(Boolean).join(" · ");
 		rows.push({ agentId: id, agentTarget: targets.get(id), text: summary ? `${id} · ${summary}` : id });
 	}
 	if (!agents.size) {
@@ -193,7 +197,7 @@ function taskPresentation(args: Record<string, unknown>, details: Record<string,
 			if (text) rows.push({ text });
 		}
 	}
-	rows.push(...taskBriefs(args, assignments), ...metadata(details, ["totalDurationMs"]), ...background(details));
+	rows.push(...taskBriefs(args, assignments), ...metadata(details, ["totalDurationMs"]), ...background(details).map(row => ({ ...row, text: `At launch: ${row.text}` })));
 	return { title: "Agents", rows };
 }
 
@@ -330,12 +334,12 @@ export function toolPresentationSearchText(name: string, args: Record<string, un
 	return text;
 }
 
-function agentLink(id: string, label: string, ownedTarget?: TaskAssignment["getTarget"]): VscodeButton {
-	return h("button", { type: "button", class: "tool-agent-link", "data-agent-target": id, title: `Show original agent ${id}`, onclick: () => {
-		// Resolve the destination at activation: the original row may now be hidden.
-		const owner = `[data-agent-id="${CSS.escape(id)}"]`;
-		const target = ownedTarget ? ownedTarget() : document.querySelector<HTMLElement>(`.subagent${owner}:not([hidden])`)
-			?? document.querySelector<HTMLElement>(`[data-task-assignment-prompt]${owner}`);
+const agentTargets = new WeakMap<VscodeButton, TaskAssignment["getTarget"]>();
+
+function agentLink(id: string, label: string, getTarget: TaskAssignment["getTarget"]): VscodeButton {
+	const button = h("button", { type: "button", class: "tool-agent-link", "data-agent-target": id, title: `Show original agent ${id}`, onkeydown: consumeButtonActivation, onclick: () => {
+		// Resolve on activation, after the destination may have been virtualized or hidden.
+		const target = agentTargets.get(button)?.();
 		if (!target?.isConnected) return;
 		if (target instanceof HTMLDetailsElement) target.open = true;
 		for (let parent = target.parentElement; parent; parent = parent.parentElement) if (parent instanceof HTMLDetailsElement) parent.open = true;
@@ -343,10 +347,12 @@ function agentLink(id: string, label: string, ownedTarget?: TaskAssignment["getT
 		const focus = target instanceof HTMLDetailsElement ? target.querySelector("summary") : target;
 		focus?.focus({ preventScroll: true });
 	} }, label);
+	agentTargets.set(button, getTarget);
+	return button;
 }
 
 const lastWaitRows = new WeakMap<HTMLElement, WaitRow[]>();
-function renderWaitRows(host: HTMLElement, rows: WaitRow[]): void {
+function renderWaitRows(host: HTMLElement, rows: WaitRow[], originalAgentTarget: OriginalAgentTarget | undefined): void {
 	const previous = lastWaitRows.get(host);
 	lastWaitRows.set(host, rows);
 	const existing = host.querySelector<HTMLUListElement>(".wait-rows");
@@ -356,22 +362,27 @@ function renderWaitRows(host: HTMLElement, rows: WaitRow[]): void {
 	for (const [index, row] of rows.entries()) {
 		const before = previous?.[index];
 		const current = list.children[index];
-		if (!current || before?.id !== row.id || before.agentId !== row.agentId) {
+		if (!current || before?.id !== row.id) {
 			const item = h("li", { class: "wait-row" },
-				h("div", { class: "wait-row-head" }, row.agentId ? agentLink(row.agentId, row.id) : h("strong", {}, row.id),
+				h("div", { class: "wait-row-head" }, h("strong", { class: "no-link" }, row.id),
 					h("span", { class: "wait-kind" }), h("span", { class: "wait-state" })),
 				h("div", { class: "wait-row-detail" }, h("span", { class: "wait-label no-link" })));
 			if (current) current.replaceWith(item);
 			else list.append(item);
 		}
 		const item = list.children[index];
+		const name = item.querySelector<HTMLElement>(".wait-row-head > :first-child")!;
+		const target = row.agentId ? originalAgentTarget?.(row.agentId) : undefined;
+		if (row.agentId && target) {
+			if (name.dataset.agentTarget === row.agentId) agentTargets.set(name as VscodeButton, target);
+			else name.replaceWith(agentLink(row.agentId, row.id, target));
+		} else if (name.dataset.agentTarget !== undefined) name.replaceWith(h("strong", { class: "no-link" }, row.id));
 		const kind = item.querySelector<HTMLElement>(".wait-kind")!;
 		const state = item.querySelector<HTMLElement>(".wait-state")!;
 		const label = item.querySelector<HTMLElement>(".wait-label")!;
 		updateOwnedText(kind, row.kind);
 		updateOwnedText(state, row.state);
 		updateOwnedText(label, row.label);
-		if (label.title !== row.label) label.title = row.label;
 		const detail = label.parentElement!;
 		const log = detail.querySelector<HTMLElement>(".ext-link");
 		if (log?.dataset.url !== row.log) {
@@ -383,11 +394,50 @@ function renderWaitRows(host: HTMLElement, rows: WaitRow[]): void {
 	while (list.children.length > rows.length) list.lastElementChild?.remove();
 }
 
+function samePresentationRow(before: PresentationRow | undefined, row: PresentationRow): boolean {
+	return before?.text === row.text && before.path === row.path && before.line === row.line && before.column === row.column && before.agentId === row.agentId && before.agentTarget === row.agentTarget && before.brief === row.brief;
+}
+
+function presentationItem(row: PresentationRow, fileLinks: boolean): HTMLLIElement {
+	const content = row.agentId && row.agentTarget ? agentLink(row.agentId, row.text, row.agentTarget)
+		: row.path && fileLinks ? fileLink(row.path, row.text, row.line) : h("span", {}, row.text);
+	if (row.column !== undefined) content.dataset.col = String(row.column);
+	return h("li", {}, content, row.brief === undefined ? null : h("pre", { class: "task-brief-text" }, row.brief));
+}
+
+function renderTaskPresentation(host: HTMLElement, view: Presentation, status: string, previous: readonly PresentationRow[]): void {
+	const root = host.querySelector<HTMLElement>(":scope > [data-tool-family=task]");
+	const title = root?.querySelector<HTMLElement>(".tool-presentation-title") ?? h("div", { class: "tool-presentation-title" });
+	const list = root?.querySelector<HTMLUListElement>("ul") ?? h("ul");
+	if (!root) host.replaceChildren(h("div", { class: "tool-presentation no-link", "data-tool-family": "task" }, title, list));
+	updateOwnedText(title, `${view.title} · ${status}`);
+	list.hidden = !view.rows.length;
+	const items = Array.from(list.children);
+	const agents = new Map<string, Element>();
+	for (const [index, row] of previous.entries()) {
+		if (row.agentId && row.agentTarget) agents.set(row.agentId, items[index]);
+	}
+	const focused = document.activeElement;
+	for (const [index, row] of view.rows.entries()) {
+		const owned = row.agentId && row.agentTarget ? agents.get(row.agentId) : undefined;
+		const item = owned ?? (samePresentationRow(previous[index], row) ? items[index] : undefined) ?? presentationItem(row, false);
+		if (owned && row.agentTarget) {
+			const button = owned.firstElementChild as VscodeButton;
+			agentTargets.set(button, row.agentTarget);
+			updateOwnedText(button, row.text);
+		}
+		const current = list.children[index];
+		if (item !== current) list.insertBefore(item, current ?? null);
+	}
+	while (list.children.length > view.rows.length) list.lastElementChild?.remove();
+	if (focused instanceof HTMLElement && document.activeElement !== focused && list.contains(focused)) focused.focus({ preventScroll: true });
+}
+
 /** Render rich evidence and return the safe, short header preview for an HTML ask. */
-export function renderToolPresentation(host: HTMLElement, toolName: string, args: Record<string, unknown>, result: { content?: unknown; details?: Record<string, unknown> } | undefined, status: string, fileLinks = true, assignments: readonly TaskAssignment[] = []): string | undefined {
+export function renderToolPresentation(host: HTMLElement, toolName: string, args: Record<string, unknown>, result: { content?: unknown; details?: Record<string, unknown> } | undefined, status: string, fileLinks = true, assignments: readonly TaskAssignment[] = [], originalAgentTarget?: OriginalAgentTarget): string | undefined {
 	if (toolName === "wait") {
 		signatures.delete(host);
-		renderWaitRows(host, waitRows(result?.details));
+		renderWaitRows(host, waitRows(result?.details), originalAgentTarget);
 		return;
 	}
 	lastWaitRows.delete(host);
@@ -395,10 +445,7 @@ export function renderToolPresentation(host: HTMLElement, toolName: string, args
 	const firstQuestion = toolName === "ask" && typeof args.html === "string" ? view?.questions?.find(question => question.prompt || question.heading || question.choices.length) : undefined;
 	const askBrief = (firstQuestion?.prompt || firstQuestion?.heading || firstQuestion?.choices[0])?.replace(/\s+/g, " ").slice(0, 180);
 	const previous = signatures.get(host);
-	if (previous?.toolName === toolName && previous.fileLinks === fileLinks && previous.status === status && previous.view?.title === view?.title && sameReceived(previous.view?.questions, view?.questions) && previous.view?.rows.length === view?.rows.length && view?.rows.every((row, index) => {
-		const before = previous.view?.rows[index];
-		return before?.text === row.text && before.path === row.path && before.line === row.line && before.column === row.column && before.agentId === row.agentId && before.agentTarget === row.agentTarget && before.brief === row.brief;
-	})) return askBrief;
+	if (previous?.toolName === toolName && previous.fileLinks === fileLinks && previous.status === status && previous.view?.title === view?.title && sameReceived(previous.view?.questions, view?.questions) && previous.view?.rows.length === view?.rows.length && view?.rows.every((row, index) => samePresentationRow(previous.view?.rows[index], row))) return askBrief;
 	signatures.set(host, { view, status, toolName, fileLinks });
 	if (!view) { host.replaceChildren(); return; }
 	if (toolName === "ask") {
@@ -406,10 +453,10 @@ export function renderToolPresentation(host: HTMLElement, toolName: string, args
 		host.replaceChildren(h("div", { class: "tool-presentation no-link", "data-tool-family": "ask" }, summary, ...view.rows.map(row => h("p", {}, row.text))));
 		return askBrief;
 	}
-	const rows = view.rows.map(row => {
-		const content = row.agentId && (toolName !== "task" || row.agentTarget) ? agentLink(row.agentId, row.text, row.agentTarget) : row.path && fileLinks ? fileLink(row.path, row.text, row.line) : h("span", {}, row.text);
-		if (row.column !== undefined) content.dataset.col = String(row.column);
-		return h("li", {}, content, row.brief === undefined ? null : h("pre", { class: "task-brief-text" }, row.brief));
-	});
-	host.replaceChildren(h("div", { class: toolName === "task" ? "tool-presentation no-link" : "tool-presentation", "data-tool-family": toolName }, h("div", { class: "tool-presentation-title" }, `${view.title} · ${status}`), rows.length ? h("ul", {}, ...rows) : null));
+	if (toolName === "task") {
+		renderTaskPresentation(host, view, status, previous?.toolName === "task" ? previous.view?.rows ?? [] : []);
+		return askBrief;
+	}
+	const rows = view.rows.map(row => presentationItem(row, fileLinks));
+	host.replaceChildren(h("div", { class: "tool-presentation", "data-tool-family": toolName }, h("div", { class: "tool-presentation-title" }, `${view.title} · ${status}`), rows.length ? h("ul", {}, ...rows) : null));
 }

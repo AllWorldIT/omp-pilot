@@ -13,7 +13,7 @@ import type * as Esbuild from "esbuild";
 import type { VscodeButton } from "@vscode-elements/elements";
 import type { renderToolPresentation } from "../../src/webview/components/transcript/tool-presentations";
 import type { renderReadView } from "../../src/webview/components/transcript/read-view";
-import { readBrowserResult } from "../browser-result";
+import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 
 function chromium(): string {
 	if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
@@ -28,10 +28,16 @@ function chromium(): string {
 	return executable;
 }
 
-function browserAssertions(scenario: string): void {
+async function browserAssertions(scenario: string): Promise<void> {
 	const result = document.getElementById("test-result")!;
 	try {
 		function check(condition: unknown, message: string): asserts condition { if (!condition) throw new Error(message); }
+		function browserStep(step: string): Promise<void> {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			document.addEventListener("test-browser-step", () => resolve(), { once: true });
+			document.documentElement.dataset.browserStep = step;
+			return promise;
+		}
 		const render = Reflect.get(window, "renderToolPresentation") as typeof renderToolPresentation;
 		const sent = Reflect.get(window, "testSent") as Record<string, unknown>[];
 		const host = document.getElementById("host")!;
@@ -135,7 +141,7 @@ function browserAssertions(scenario: string): void {
 				check(!host.querySelector(".tool-agent-link") && text().includes(assignment), "Unrelated same-ID row hid the supplied brief or became a target");
 				render(host, "task", args, result, "running", true, owned);
 				check(!text().includes(assignment), "A matching owned child duplicated the task brief");
-				contains("status: running"); host.querySelector<VscodeButton>(".tool-agent-link")!.click();
+				contains("At launch: status: running"); host.querySelector<VscodeButton>(".tool-agent-link")!.click();
 				check(original.open && !wrong.open, "Task link guessed ancestry or missed stable original ID");
 				render(host, "task", args, { details: { progress: [{ id, status: "running" }], results: [{ id, agent: "scout", exitCode: 1, output: "full failure fallback", durationMs: 50 }] } }, "error", true, owned);
 				contains("exitCode: 1"); check(!text().includes("status: running") && !text().includes("full failure fallback"), "Final task retained stale progress or duplicated result");
@@ -162,23 +168,63 @@ function browserAssertions(scenario: string): void {
 				break;
 			}
 			case "wait": {
-				const original = document.createElement("details"); original.className = "subagent"; original.dataset.agentId = "Original"; document.body.append(original);
+				const prefix = "Validate the retained background job output and confirm the original result ".repeat(2);
+				const original = document.createElement("details");
+				const title = document.createElement("summary");
+				title.textContent = "Original task";
+				original.append(title);
+				function originalTarget(id: string): (() => HTMLElement) | undefined {
+					if (id !== "Original") return;
+					return () => {
+						document.body.append(original);
+						return original;
+					};
+				}
 				const details = { op: "wait", interrupted: true, jobs: [
 					{ id: "collision", type: "task", agentUrlId: "Original", status: "cancelled", label: "task result", resultText: "raw result only" },
-					{ id: "shell", type: "bash", status: "failed", exitCode: 2, label: "make test-long", intent: "Run long tests", meta: { truncation: { artifactId: "17" } } },
+					{ id: "shell", type: "bash", status: "failed", exitCode: 2, label: "make test-long", intent: `${prefix}for Linux`, stage: "Linking Linux artifacts", meta: { truncation: { artifactId: "17" } } },
+					{ id: "second", type: "bash", status: "completed", intent: `${prefix}for Windows`, stage: "Signing Windows binaries" },
 					{ id: "reference", type: "bash", label: "echo local://other.log" },
 				], agents: [{ id: "Idle", live: false, activity: "accepted" }] };
-				render(host, "wait", {}, { details }, "done");
-				contains("Cancelled"); contains("Failed · exit 2"); contains("No active turn"); contains("Run long tests");
+				render(host, "wait", {}, { details }, "done", true, [], originalTarget);
+				contains("Cancelled"); contains("Failed · exit 2"); contains("No active turn");
+				const disclosure = host.closest("details")!;
+				const summary = disclosure.querySelector("summary")!;
+				summary.focus();
+				await browserStep("Enter");
+				check(disclosure.open, "Enter did not expand the narrow wait card");
+				const target = host.querySelector<VscodeButton>('[data-agent-target="Original"]');
+				check(target && !original.isConnected, "The known agent should link without requiring mounted DOM");
+				check(!host.querySelector('[data-agent-target="Idle"], [data-agent-target="shell"]') && !text().includes("raw result only"), "Wait rows invented a navigation target or copied full output");
+				await target.updateComplete;
+				const state = () => `active=${document.activeElement?.outerHTML.slice(0, 180)}, wait open=${disclosure.open}, original mounted=${original.isConnected}, original open=${original.open}, target tabindex=${target.getAttribute("tabindex")}, target bounds=${JSON.stringify(target.getBoundingClientRect())}`;
+				await browserStep("Tab");
+				check(document.activeElement === target, `Tab did not reach the original-agent button: ${state()}`);
+				await browserStep("Enter");
+				check(original.open && document.activeElement === title, `Enter did not reveal the original through its ownership callback: ${state()}`);
+				const labels = host.querySelectorAll<HTMLElement>(".wait-label");
+				for (const [label, end] of [[labels[1], "for Linux · Linking Linux artifacts"], [labels[2], "for Windows · Signing Windows binaries"]] as const) {
+					const source = label.firstChild;
+					check(source instanceof Text && source.data.endsWith(end), `Missing the distinguishing intent suffix and stage: ${end}`);
+					const suffix = new Range();
+					suffix.setStart(source, source.length - end.length);
+					suffix.setEnd(source, source.length);
+					const bounds = label.getBoundingClientRect();
+					const lines = [...suffix.getClientRects()];
+					check(label.checkVisibility() && label.scrollWidth <= label.clientWidth + 1 && lines.length > 0 && lines.every(line => line.left >= bounds.left - 1 && line.right <= bounds.right + 1 && line.bottom <= bounds.bottom + 1), `Expanded wait row clipped ${end}: width=${label.clientWidth}/${label.scrollWidth}, bounds=${JSON.stringify(bounds)}, suffix=${JSON.stringify(lines)}`);
+				}
 				const logs = host.querySelectorAll<HTMLElement>(".ext-link");
 				check(logs.length === 1 && logs[0].textContent === "Open log", "A command label alone must not create an Open log action");
-				logs[0].focus();
-				render(host, "wait", {}, { details: { ...details, jobs: details.jobs.map(job => ({ ...job, durationMs: 5000 })) } }, "done");
+				const logBox = logs[0].getBoundingClientRect();
+				const waitBox = disclosure.getBoundingClientRect();
+				check(logs[0].checkVisibility() && logBox.width + 1 >= logs[0].scrollWidth && logBox.right <= waitBox.right, `Open log was clipped by long intents: log=${JSON.stringify(logBox)}, wait=${JSON.stringify(waitBox)}`);
+				target.focus();
+				await browserStep("Tab");
+				check(document.activeElement === logs[0], "Tab did not reach Open log in the expanded wait card");
+				render(host, "wait", {}, { details: { ...details, jobs: details.jobs.map(job => ({ ...job, durationMs: 5000 })) } }, "done", true, [], originalTarget);
 				check(document.activeElement === logs[0], "Updating reported job time lost focus on its log");
-				logs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+				await browserStep("Enter");
 				check(sent.at(-1)?.type === "openLink" && sent.at(-1)?.url === "local://17.log", "Open log did not route the reported output spill");
-				const target = host.querySelector<VscodeButton>('[data-agent-target="Original"]'); check(target, "agentUrlId was ignored"); target.click();
-				check(original.open && !host.querySelector('[data-agent-target="shell"]') && !text().includes("raw result only"), "Wait link duplicated agents or full output");
 				break;
 			}
 			case "todo": {
@@ -254,13 +300,24 @@ test("tool presentations render verified upstream metadata in the browser", asyn
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
 	await build({ stdin: { contents: ['import "./src/webview/controls";', 'import { renderToolPresentation } from "./src/webview/components/transcript/tool-presentations";', 'import { renderReadView } from "./src/webview/components/transcript/read-view";', 'import { installLinkHandler, linkify } from "./src/webview/links";', 'installLinkHandler(); Reflect.set(window, "renderToolPresentation", renderToolPresentation); Reflect.set(window, "renderReadView", renderReadView); Reflect.set(window, "linkify", linkify);'].join("\n"), resolveDir: process.cwd(), loader: "ts" }, outfile: path.join(dir, "presentations.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
+	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
 	for (const scenario of ["read", "grep", "glob", "find", "diagnostics", "locations", "task", "task-brief", "wait", "todo", "ask", "eval", "bash", "stable-dom", "hostile-and-unknown"]) {
 		await t.test(`renderToolPresentation.${scenario}: visible metadata, safe controls and owner fallback separation`, async () => {
 			// External scripts preserve literal </script> in hostile-content fixtures.
 			fs.writeFileSync(path.join(dir, `${scenario}.js`), `(${browserAssertions.toString()})(${JSON.stringify(scenario)});`);
-			const html = ["<!doctype html>", '<meta charset="utf-8">', '<div id="host"></div><pre id="test-result">PENDING</pre>', "<script>", "window.addEventListener('error',event=>{document.getElementById('test-result').textContent='FAIL: '+event.message});", "window.testSent=[];window.acquireVsCodeApi=()=>({postMessage(message){window.testSent.push(message)},getState(){},setState(){}});", "</script>", '<script src="presentations.js"></script>', `<script src="${scenario}.js"></script>`, ""].join("\n");
+			const host = scenario === "wait" ? '<details class="tool" style="width:220px"><summary>Wait</summary><div id="host"></div></details>' : '<div id="host"></div>';
+			const html = ["<!doctype html>", '<meta charset="utf-8">', ...(scenario === "wait" ? ['<link rel="stylesheet" href="webview.css">'] : []), host, '<pre id="test-result">PENDING</pre>', "<script>", "window.addEventListener('error',event=>{document.getElementById('test-result').textContent='FAIL: '+event.message});", "window.testSent=[];window.acquireVsCodeApi=()=>({postMessage(message){window.testSent.push(message)},getState(){},setState(){}});", "</script>", '<script src="presentations.js"></script>', `<script src="${scenario}.js"></script>`, ""].join("\n");
 			const file = path.join(dir, `${scenario}.html`); fs.writeFileSync(file, html);
-			const result = await readBrowserResult(executable, pathToFileURL(file).href, path.join(dir, scenario), "#test-result");
+			const page = pathToFileURL(file).href;
+			const profile = path.join(dir, scenario);
+			const controller = new AbortController();
+			const browserResult = readBrowserResult(executable, page, profile, "#test-result");
+			const steps: BrowserStep[] = [
+				["Enter", "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r", unmodifiedText: "\r" }],
+				["Tab", "Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 }],
+			];
+			const driving = scenario === "wait" ? driveBrowser(page, profile, steps, controller.signal).catch(error => { if (!controller.signal.aborted) throw error; }) : undefined;
+			const [result] = await Promise.all([browserResult.finally(() => controller.abort()), driving]);
 			assert.equal(result, "PASS", result);
 		});
 	}

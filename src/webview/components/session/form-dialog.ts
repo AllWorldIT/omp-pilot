@@ -12,13 +12,14 @@ type AnswerData = Record<string, Answer>;
 type Control = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
 type TextControl = HTMLInputElement | HTMLTextAreaElement;
 type TextField = { kind: "text"; name: string; label: string; control: TextControl };
-type SelectField = { kind: "select"; name: string; label: string; control: HTMLSelectElement };
+type SelectField = { kind: "select"; name: string; label: string; control: HTMLSelectElement; multiple: boolean };
 type ChoiceOption = { control: HTMLInputElement; label: string; required: boolean; row: HTMLElement };
 type ChoiceField = {
 	kind: "choice";
 	name: string;
 	label: string;
 	type: "checkbox" | "radio";
+	multiple: boolean;
 	group: string;
 	options: ChoiceOption[];
 	other?: { choice: HTMLInputElement; text: HTMLInputElement };
@@ -82,19 +83,27 @@ function parseSource(html: string): { root: DocumentFragment | Element; elements
 	return visit(root, 1, true) ? { root, elements } : undefined;
 }
 
+function sourceConcealed(element: Element): boolean {
+	return element.hasAttribute("hidden") || element.getAttribute("aria-hidden")?.trim().toLowerCase() === "true";
+}
+
 function sourceVisible(element: Element): boolean {
 	for (let node: Element | null = element; node; node = node.parentElement) {
-		if (node.hasAttribute("hidden") || node.getAttribute("aria-hidden")?.trim().toLowerCase() === "true") return false;
+		if (sourceConcealed(node)) return false;
 	}
 	return true;
 }
 
-function labelText(element: Element): string {
+function sourceDisabled(element: Element): boolean {
+	return element.matches(":disabled") || element.closest("[inert]") !== null;
+}
+
+function labelText(element: Element, suppressedLabels?: ReadonlySet<Element>): string {
 	let text = "";
 	function visit(node: Node): void {
 		for (const child of node.childNodes) {
 			if (child instanceof Text) text += child.data;
-			else if (child instanceof Element && child.namespaceURI === HTML_NAMESPACE && contextTag(child.localName) && sourceVisible(child)) {
+			else if (child instanceof Element && !suppressedLabels?.has(child) && child.namespaceURI === HTML_NAMESPACE && contextTag(child.localName) && sourceVisible(child)) {
 				if (child.localName === "br") text += " ";
 				else visit(child);
 			}
@@ -104,11 +113,28 @@ function labelText(element: Element): string {
 	return text.replace(/\s+/g, " ").trim();
 }
 
-function sourceLabels(elements: Element[]): { labels: Map<Element, string>; used: Set<Element> } {
+function sourceLabels(elements: Element[]): { labels: Map<Element, string>; used: Set<Element>; concealedChoices: Map<string, Set<string>> } {
 	const labelable = elements.filter(element => {
 		const type = sourceControlType(element);
 		return type && type !== "hidden" && sourceVisible(element) && element.getAttribute("name");
 	});
+	const concealedControls = elements.filter(element => sourceControlType(element) && !sourceVisible(element));
+	const concealedIds = new Set(concealedControls.flatMap(element => element.id ? [element.id] : []));
+	const concealedLabels = new Set<Element>(concealedControls.flatMap(element => {
+		const label = element.closest("label");
+		return label ? [label] : [];
+	}));
+	const concealedChoices = new Map<string, Set<string>>();
+	for (const control of concealedControls) {
+		const type = sourceControlType(control);
+		const name = control.getAttribute("name");
+		if ((type !== "radio" && type !== "checkbox") || !name) continue;
+		const label = control.closest("label") ?? elements.find(element => element.localName === "label" && element.getAttribute("for") === control.id);
+		const text = (label ? labelText(label) : "") || control.getAttribute("aria-label")?.trim() || control.getAttribute("title")?.trim() || control.getAttribute("value") || name;
+		let choices = concealedChoices.get(name);
+		if (!choices) concealedChoices.set(name, choices = new Set());
+		choices.add(text);
+	}
 	const controlsById = new Map<string, Element>();
 	for (const element of labelable) {
 		if (element.id && !controlsById.has(element.id)) controlsById.set(element.id, element);
@@ -119,6 +145,7 @@ function sourceLabels(elements: Element[]): { labels: Map<Element, string>; used
 	for (const element of elements) {
 		if (element.localName !== "label" || !sourceVisible(element)) continue;
 		const id = element.getAttribute("for");
+		if (id !== null && concealedIds.has(id)) { used.add(element); continue; }
 		const text = labelText(element);
 		if (id !== null) {
 			const control = controlsById.get(id);
@@ -126,7 +153,10 @@ function sourceLabels(elements: Element[]): { labels: Map<Element, string>; used
 				labels.set(control, text);
 				used.add(element);
 			}
-		} else wrapping.set(element, text);
+		} else {
+			wrapping.set(element, text);
+			if (concealedLabels.has(element)) used.add(element);
+		}
 	}
 	for (const control of labelable) {
 		const label = control.closest("label");
@@ -136,18 +166,18 @@ function sourceLabels(elements: Element[]): { labels: Map<Element, string>; used
 			used.add(label);
 		}
 	}
-	return { labels, used };
+	return { labels, used, concealedChoices };
 }
 /** Reuse the dialog's inert parser and label association to retain only safe display text. */
 export function projectFormQuestions(html: string, answers?: ReadonlyMap<string, { question: string; answer: string }>): QuestionSummary[] {
 	const parsed = parseSource(html);
 	if (!parsed) return [];
-	const { labels } = sourceLabels(parsed.elements);
+	const { labels, used, concealedChoices } = sourceLabels(parsed.elements);
 	const context = Array.from(parsed.root.querySelectorAll("h1, h2, h3, h4, h5, h6, p"))
 		.filter(element => element.namespaceURI === HTML_NAMESPACE && contextTag(element.localName) && sourceVisible(element))
-		.map(labelText).filter(Boolean);
+		.map(element => labelText(element, used)).filter(Boolean);
 	const questions: QuestionSummary[] = [];
-	const groups = new Map<Element | string, QuestionSummary & { name: string; choices: string[]; choice: boolean; allowsOther: boolean }>();
+	const groups = new Map<Element | string, QuestionSummary & { name: string; choices: string[]; choice: boolean; allowsOther: boolean; concealedChoices: Set<string> }>();
 	const privateNames = new Set<string>();
 	for (const control of parsed.elements) {
 		const visible = sourceVisible(control);
@@ -155,7 +185,7 @@ export function projectFormQuestions(html: string, answers?: ReadonlyMap<string,
 		const name = control.getAttribute("name");
 		if (!type || !name) continue;
 		if (!visible || type === "hidden" || type === "password") {
-			privateNames.add(name);
+			if (type !== "radio" && type !== "checkbox") privateNames.add(name);
 			continue;
 		}
 		const choice = type === "radio" || type === "checkbox";
@@ -165,7 +195,7 @@ export function projectFormQuestions(html: string, answers?: ReadonlyMap<string,
 		let group = groups.get(key);
 		if (!group) {
 			const legend = fieldset?.querySelector("legend");
-			group = { name, heading: legend && sourceVisible(legend) ? labelText(legend) : "", prompt: choice ? "" : label, choices: [], choice: choice || type === "select", allowsOther: choice };
+			group = { name, heading: legend && sourceVisible(legend) ? labelText(legend, used) : "", prompt: choice ? "" : label, choices: [], choice: choice || type === "select", allowsOther: choice, concealedChoices: new Set(concealedChoices.get(name)) };
 			groups.set(key, group);
 		}
 		if (choice) {
@@ -173,17 +203,19 @@ export function projectFormQuestions(html: string, answers?: ReadonlyMap<string,
 			else group.allowsOther = false;
 		} else if (type === "select") {
 			for (const option of control.querySelectorAll("option")) {
-				if (!sourceVisible(option)) continue;
 				const text = labelText(option);
+				if (!sourceVisible(option)) { if (text) group.concealedChoices.add(text); continue; }
 				if (text) group.choices.push(text);
 			}
 		}
 	}
 	const fieldPrompts = new Set<string>();
-	for (const { name, heading, prompt: fieldPrompt, choices, choice, allowsOther } of groups.values()) {
+	for (const { name, heading, prompt: fieldPrompt, choices, choice, allowsOther, concealedChoices } of groups.values()) {
 		const submitted = privateNames.has(name) ? undefined : answers?.get(name);
-		const answer = submitted?.answer && (!choice || isDisplayChoiceAnswer(submitted.answer, choices, allowsOther)) ? submitted.answer : undefined;
-		const question = heading || fieldPrompt ? fieldPrompt : submitted?.question !== name ? submitted?.question : undefined;
+		const answer = submitted?.answer && (!choice || isDisplayChoiceAnswer(submitted.answer, choices, allowsOther, concealedChoices)) ? submitted.answer : undefined;
+		// The native result can name a field using concealed source text. Only reuse a prompt we projected locally.
+		const reportedQuestion = submitted?.question;
+		const question = fieldPrompt || (!heading && reportedQuestion && (context.includes(reportedQuestion) || choices.includes(reportedQuestion)) ? reportedQuestion : undefined);
 		if (heading) fieldPrompts.add(heading);
 		if (question) fieldPrompts.add(question);
 		if (question || heading || choices.length || answer) questions.push({ heading, prompt: question || "", choices, answer });
@@ -193,11 +225,11 @@ export function projectFormQuestions(html: string, answers?: ReadonlyMap<string,
 	return questions;
 }
 
-/** The native answer uses labels joined by ", ", or "Other: …" for a custom choice. */
-function isDisplayChoiceAnswer(answer: string, choices: readonly string[], allowsOther: boolean): boolean {
+function isDisplayChoiceAnswer(answer: string, choices: readonly string[], allowsOther: boolean, concealedChoices: ReadonlySet<string>): boolean {
 	const starts = new Set([0]);
 	for (const start of starts) {
-		if (allowsOther && choices.length > 1 && answer.startsWith("Other: ", start)) return true;
+		// A concealed option can collide with free-text answers, so only accept Other when none exist.
+		if (allowsOther && choices.length > 1 && concealedChoices.size === 0 && answer.startsWith("Other: ", start)) return true;
 		for (const label of choices) {
 			if (!answer.startsWith(label, start)) continue;
 			const end = start + label.length;
@@ -238,7 +270,8 @@ function safePattern(pattern: string): boolean {
 }
 
 function makeText(source: Element, type: string, name: string, label: string, id: string): TextField {
-	const attrs = { id, required: source.hasAttribute("required"), disabled: source.hasAttribute("disabled"), readonly: source.hasAttribute("readonly"), autocomplete: "off", placeholder: source.getAttribute("placeholder") ?? undefined };
+	const disabled = sourceDisabled(source);
+	const attrs = { id, required: !disabled && source.hasAttribute("required"), disabled, readonly: source.hasAttribute("readonly"), autocomplete: "off", placeholder: source.getAttribute("placeholder") ?? undefined };
 	const control = source.localName === "textarea"
 		? h("textarea", { ...attrs, rows: String(intAttr(source, "rows", 12, 1) ?? 4) })
 		: h("input", { ...attrs, type });
@@ -265,14 +298,16 @@ function makeText(source: Element, type: string, name: string, label: string, id
 	return { kind: "text", name, label, control };
 }
 
-function makeSelect(source: Element, name: string, label: string, id: string): SelectField {
-	const control = h("select", { id, multiple: source.hasAttribute("multiple"), disabled: source.hasAttribute("disabled"), required: source.hasAttribute("required") });
+function makeSelect(source: Element, options: NodeListOf<HTMLOptionElement>, name: string, label: string, id: string): SelectField {
+	const disabled = sourceDisabled(source);
+	const control = h("select", { id, multiple: source.hasAttribute("multiple"), disabled, required: !disabled && source.hasAttribute("required") });
 	let firstEnabled = -1;
 	let firstSelected = -1;
 	let firstMarked = -1;
-	for (const option of source.querySelectorAll("option")) {
+	for (const option of options) {
+		if (!sourceVisible(option)) continue;
 		const text = labelText(option);
-		const disabled = option.hasAttribute("disabled") || option.closest("optgroup[disabled]") !== null;
+		const disabled = sourceDisabled(option);
 		const selected = option.hasAttribute("selected");
 		const index = control.options.length;
 		const item = h("option", { value: option.getAttribute("value") ?? text, disabled }, text);
@@ -283,7 +318,8 @@ function makeSelect(source: Element, name: string, label: string, id: string): S
 		if (selected && firstMarked < 0) firstMarked = index;
 	}
 	if (!control.multiple) control.selectedIndex = firstMarked < 0 ? firstEnabled : firstSelected >= 0 ? firstSelected : firstMarked;
-	return { kind: "select", name, label, control };
+	if (options.length && !control.options.length) control.disabled = true;
+	return { kind: "select", name, label, control, multiple: control.multiple && options.length > 1 };
 }
 
 function choiceRow(control: HTMLInputElement, label: string): HTMLElement {
@@ -313,21 +349,25 @@ function formContents(html: string, body: HTMLElement): { fields: Field[]; defau
 	const fields: Field[] = [];
 	const defaults = new Map<string, string>();
 	const groups = new Map<string, ChoiceField>();
+	const checkboxCounts = new Map<string, number>();
 	const names = new Set<string>();
 	const prefix = `pilot-form-${++nextFormId}`;
 	let nextId = 0;
 	let overLimit = false;
 
-	function drawControl(source: Element, parent: HTMLElement): void {
+	function drawControl(source: Element, parent: HTMLElement, concealed: boolean): void {
 		const name = source.getAttribute("name") ?? "";
 		if (!name) return;
 		const type = sourceControlType(source);
 		if (!type) return;
+		// Concealment must not change the wire format of a checkbox group.
+		if (type === "checkbox") checkboxCounts.set(name, (checkboxCounts.get(name) ?? 0) + 1);
+		if (concealed && type !== "hidden") return;
 		const choice = type === "checkbox" || type === "radio";
 		names.add(name);
 		if (!boundedString(name, 512, 1) || names.size > WEBVIEW_LIMITS.items) { overLimit = true; return; }
 		if (type === "hidden") {
-			if (!source.matches(":disabled")) defaults.set(name, source.getAttribute("value") ?? "");
+			if (!sourceDisabled(source)) defaults.set(name, source.getAttribute("value") ?? "");
 			return;
 		}
 		const label = labels.get(source) || source.getAttribute("aria-label")?.trim() || source.getAttribute("title")?.trim();
@@ -337,40 +377,45 @@ function formContents(html: string, body: HTMLElement): { fields: Field[]; defau
 			const key = `${type}\0${name}`;
 			let field = groups.get(key);
 			if (!field) {
-				field = { kind: "choice", type, name, label: nameLabel, group: `${id}-group`, options: [] };
+				field = { kind: "choice", type, name, label: nameLabel, group: `${id}-group`, options: [], multiple: false };
 				groups.set(key, field);
 				fields.push(field);
 			}
 			const value = source.getAttribute("value");
 			const optionLabel = label || value || name;
-			const control = h("input", { type, id, name: field.group, value: value ?? "on", disabled: source.hasAttribute("disabled") });
+			const control = h("input", { type, id, name: field.group, value: value ?? "on", disabled: sourceDisabled(source) });
 			const row = choiceRow(control, optionLabel);
 			field.options.push({ control, label: optionLabel, required: source.hasAttribute("required"), row });
 			if (field.options.length > WEBVIEW_LIMITS.items) overLimit = true;
 			// OMP starts a radio on the first enabled checked option in document order.
-			if (source.hasAttribute("checked") && (type === "checkbox" || (!source.matches(":disabled") && !field.options.some(option => option.control.checked)))) control.checked = true;
+			if (source.hasAttribute("checked") && (type === "checkbox" || (!sourceDisabled(source) && !field.options.some(option => option.control.checked)))) control.checked = true;
 			parent.append(row);
 			return;
 		}
 		const fieldLabel = label || nameLabel;
-		if (type === "select" && source.querySelectorAll("option").length > WEBVIEW_LIMITS.items) { overLimit = true; return; }
-		const field = type === "select" ? makeSelect(source, name, fieldLabel, id) : makeText(source, type, name, fieldLabel, id);
+		let field: TextField | SelectField;
+		if (type === "select") {
+			const options = source.querySelectorAll("option");
+			if (options.length > WEBVIEW_LIMITS.items) { overLimit = true; return; }
+			field = makeSelect(source, options, name, fieldLabel, id);
+		} else field = makeText(source, type, name, fieldLabel, id);
 		fields.push(field);
 		const requirement = field.control.required ? h("span", { class: "dform-required", "aria-hidden": "true" }, " (required)") : null;
 		parent.append(h("div", { class: "dform-field" }, h("div", {}, h("label", { for: id }, fieldLabel), requirement), field.control));
 	}
 
-	function draw(parent: HTMLElement, source: Node, controlsOnly = false): void {
+	function draw(parent: HTMLElement, source: Node, controlsOnly = false, concealed = false): void {
 		for (const node of source.childNodes) {
 			if (node instanceof Text) {
-				if (!controlsOnly) parent.append(node.data);
+				if (!controlsOnly && !concealed) parent.append(node.data);
 				continue;
 			}
 			if (!(node instanceof Element) || node.namespaceURI !== HTML_NAMESPACE) continue;
-			if (Object.hasOwn(CONTROL_TAGS, node.localName)) { drawControl(node, parent); continue; }
+			const hide = concealed || sourceConcealed(node);
+			if (Object.hasOwn(CONTROL_TAGS, node.localName)) { drawControl(node, parent, hide); continue; }
 			const tag = contextTag(node.localName);
 			if (!tag) continue;
-			if (controlsOnly || used.has(node)) { draw(parent, node, true); continue; }
+			if (hide || controlsOnly || used.has(node)) { draw(parent, node, true, hide); continue; }
 			const element = h(tag);
 			if (element instanceof HTMLFieldSetElement) element.disabled = node.hasAttribute("disabled");
 			if (element instanceof HTMLTableCellElement) {
@@ -384,9 +429,10 @@ function formContents(html: string, body: HTMLElement): { fields: Field[]; defau
 		}
 	}
 
-	draw(body, parsed.root);
+	draw(body, parsed.root, false, parsed.root instanceof Element && !sourceVisible(parsed.root));
 	if (overLimit || (!fields.length && !defaults.size && !body.textContent?.trim())) return;
 	for (const group of groups.values()) {
+		group.multiple = group.type === "checkbox" && (checkboxCounts.get(group.name) ?? 0) > 1;
 		addOther(group);
 		const requirement = group.options.find(option => option.required && !option.control.matches(":disabled"));
 		if (!requirement) continue;
@@ -410,9 +456,9 @@ function firstControl(field: Field): Control | undefined {
 
 function readAnswer(field: Field): { value?: Answer; error?: string; invalid?: Control } {
 	if (field.kind === "choice") {
-		const multi = field.type === "checkbox" && field.options.length > 1;
+		const multi = field.multiple;
 		const control = firstControl(field);
-		if (!control) return multi ? { value: [] } : {};
+		if (!control) return {};
 		const values = field.options.filter(option => option.control.checked && !option.control.matches(":disabled")).map(option => option.control.value);
 		const other = field.other?.choice.checked && !field.other.choice.matches(":disabled") ? field.other.text : undefined;
 		const typed = other?.value.trim();
@@ -427,7 +473,7 @@ function readAnswer(field: Field): { value?: Answer; error?: string; invalid?: C
 		if (control.matches(":disabled")) return {};
 		const values = Array.from(field.control.selectedOptions).filter(option => !option.disabled).map(option => option.value);
 		if (field.control.required && (!values.length || field.control.validity.valueMissing)) return { error: "Choose an option.", invalid: control };
-		return { value: field.control.multiple && field.control.options.length > 1 ? values : values[0] };
+		return { value: field.multiple ? values : values[0] };
 	}
 	const control = field.control;
 	if (control.matches(":disabled")) return {};

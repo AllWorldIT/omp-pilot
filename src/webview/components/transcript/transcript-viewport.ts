@@ -1,7 +1,7 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
-import { h, icon } from "../../dom";
+import { consumeButtonActivation, h, icon } from "../../dom";
 import { createSpinner, workingSpinner, type Spinner } from "../../spinner";
 import { createTranscriptRows } from "./transcript-rows";
 
@@ -18,21 +18,26 @@ const STARTERS: Array<{ title: string; detail: string; prompt: string }> = [
 	{ title: "Plan a feature", detail: "Questions first, then a step-by-step plan", prompt: "Plan this feature before writing any code. Ask me clarifying questions first, then propose a step-by-step plan: " },
 ];
 
-export function createTranscriptViewport(bannerUrl: string, fillComposer: (text: string) => void) {
+export function createTranscriptViewport(bannerUrl: string, version: string | undefined, fillComposer: (text: string) => void) {
 	const transcript = h("div", { class: "transcript", role: "region", "aria-label": "Conversation", tabindex: "0" });
 	const starters = h(
 		"div",
-		{ class: "starters" },
+		{ class: "starters", onkeydown: consumeButtonActivation },
 		...STARTERS.map(s => h("button", { class: "starter", onclick: () => fillComposer(s.prompt) }, h("span", { class: "starter-title" }, s.title), h("span", { class: "starter-detail" }, s.detail))),
 	);
-	const banner = bannerUrl ? h("img", { class: "empty-banner", src: bannerUrl, width: "1160", height: "240", alt: "Put OMP in the pilot seat!", hidden: true }) : undefined;
+	const banner = bannerUrl ? h(
+		"div",
+		{ class: "empty-banner-art", hidden: true },
+		h("img", { class: "empty-banner", src: bannerUrl, width: "1160", height: "240", alt: "Put OMP in the pilot seat!" }),
+		version && h("span", { class: "empty-banner-version" }, `v${version}`),
+	) : undefined;
 	const emptyState = h(
 		"div",
 		{ class: "empty" },
 		banner,
 		h("div", { class: "empty-title" }, "What should omp do?"),
 		starters,
-		h("div", { class: "empty-hints" }, "Runs in the background on this machine — close the laptop, come back later.", h("br"), "/ commands · @ files & context (@selection @file @problems @git @terminal) · ! shell · paste images & files"),
+		h("div", { class: "empty-hints" }, "Close the editor and reconnect later. Work continues on an awake workspace host: your computer locally, the server over SSH.", h("br"), "/ commands · @ files & context (@selection @file @problems @git @terminal) · ! shell · paste images & files"),
 	);
 	const transcriptHeading = h("h2", { class: "sr-only transcript-heading" }, "Conversation");
 	const activityItems = h("div", { class: "compaction-progress" });
@@ -61,7 +66,8 @@ export function createTranscriptViewport(bannerUrl: string, fillComposer: (text:
 	const start = h("div", { class: "transcript-marker", "aria-hidden": "true" });
 	const end = h("div", { class: "transcript-marker", "aria-hidden": "true" });
 	let onPromotion: (() => void) | undefined;
-	const rows = createTranscriptRows(transcript, start, end, queueScroll, () => stickToBottom, () => setFollowing(false), () => onPromotion?.());
+	let onMount: ((row: HTMLElement) => void) | undefined;
+	const rows = createTranscriptRows(transcript, start, end, queueScroll, () => stickToBottom, () => setFollowing(false), () => onPromotion?.(), row => onMount?.(row));
 
 	function setFollowing(following: boolean): void {
 		if (stickToBottom === following) return;
@@ -77,7 +83,7 @@ export function createTranscriptViewport(bannerUrl: string, fillComposer: (text:
 			if (delta) onScroll(delta);
 		});
 		transcript.addEventListener("keydown", event => {
-			if (event.target === transcript && !event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "Home" || event.key === "End")) {
+			if (navigationReady && rows.size > 0 && event.target === transcript && !event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "Home" || event.key === "End")) {
 				event.preventDefault();
 				jump(event.key === "Home" ? "start" : "latest");
 			} else rows.onKey(event);
@@ -184,7 +190,11 @@ export function createTranscriptViewport(bannerUrl: string, fillComposer: (text:
 	}
 
 	function updateEmpty(): void {
-		emptyState.classList.toggle("hidden", rows.size > 0);
+		if (rows.size > 0) emptyState.classList.add("hidden");
+		else if (emptyState.classList.contains("hidden")) {
+			emptyState.classList.remove("hidden");
+			transcript.scrollTop = 0;
+		}
 		if (!emptyState.isConnected) transcript.prepend(emptyState);
 		updateJumpButtons();
 	}
@@ -199,6 +209,7 @@ export function createTranscriptViewport(bannerUrl: string, fillComposer: (text:
 		rows.clear();
 		pendingCompactions.clear();
 		transcript.replaceChildren(transcriptHeading, emptyState, start, end);
+		transcript.scrollTop = 0;
 	}
 
 	return { el: transcript, rows, followButton, setStartersHidden: (hidden: boolean) => {
@@ -208,6 +219,7 @@ export function createTranscriptViewport(bannerUrl: string, fillComposer: (text:
 		jumpStart, jumpLatest,
 		setNavigationReady(ready: boolean) { navigationReady = ready; updateJumpButtons(); },
 		onRowPromotion: (callback: () => void) => { onPromotion = callback; },
+		onRowMount: (callback: (row: HTMLElement) => void) => { onMount = callback; },
 		bindScrolling, followNewConversation, noteNavigation, queueScroll, updateEmpty, resetRows, renderActivity,
 		finishCompaction, reconcileCompaction, renderReady,
 		mount: () => transcript.prepend(transcriptHeading, emptyState, start, end) };

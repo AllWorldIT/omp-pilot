@@ -8,8 +8,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readOrgFile, schedulingOrder } from "../shared/organize";
-import { type OmpFrame, type QueueOp, type QueueTask, type SessionMeta, type TaskQueue, stateRoot } from "../shared/protocol";
-import { applyQueueOps, nextPending, queueSummary, readQueueFile, retryDelay, settleInterrupted, taskPrompt, writeQueueFile } from "../shared/queue";
+import { type OmpFrame, type QueueMove, type QueueMoveResult, type QueueOp, type QueueTask, type SessionMeta, type TaskQueue, stateRoot } from "../shared/protocol";
+import { type QueueMovePlan, applyQueueOps, isInterruptedRun, nextPending, planQueueMove, queueSummary, readQueueFile, retryDelay, settleInterrupted, taskPrompt, writeQueueFile } from "../shared/queue";
 import { type AcquireResult, leaveWaiting, releaseSlot, slotsDir, tryAcquireSlot } from "../shared/scheduler";
 
 export interface QueueRunnerHost {
@@ -134,9 +134,9 @@ export class QueueRunner {
 		return this.failure;
 	}
 
-	/** A queued task waits as interrupted (a host died while it ran): no crashed turn may be continued behind its back. */
+	/** A previous run's unconfirmed effects need review; a pending move isn't a failed run. */
 	get hasInterrupted(): boolean {
-		return this.queue.tasks.some(t => t.status === "pending" && t.interrupted !== undefined);
+		return this.queue.tasks.some(isInterruptedRun);
 	}
 
 	/** Prompt id of the task currently driving omp. */
@@ -146,6 +146,26 @@ export class QueueRunner {
 
 	/** Returns success only after the edited queue has been persisted. */
 	apply(ops: QueueOp[], requireAdmission = false): boolean {
+		if (!this.recoverQueue()) return false;
+		const next = applyQueueOps(this.queue, ops);
+		if (requireAdmission && next.tasks.length < this.queue.tasks.length + ops.filter(op => op.op === "add").length && ops.every(op => op.op === "add")) throw new Error("Task queue could not admit every task. Check its capacity and task titles; nothing was added.");
+		return this.commitEdit(next);
+	}
+
+	moveQueue(move: QueueMove): QueueMoveResult {
+		if (!this.recoverQueue()) return { kind: "rejected", message: this.failure ?? "Cannot read the task queue." };
+		let plan: QueueMovePlan;
+		try { plan = planQueueMove(this.queue, move); }
+		catch (error) {
+			this.host.log("queue move planning failed", String(error));
+			return { kind: "rejected", message: "The task move request could not be planned; it did not change the queue." };
+		}
+		const { result, next } = plan;
+		if (next && !this.commitEdit(next)) return { kind: "unknown", message: this.failure ?? "Could not durably save the task queue." };
+		return result;
+	}
+
+	private recoverQueue(): boolean {
 		if (this.recoveryUnreadable) {
 			try {
 				this.queue = readQueueFile(this.file);
@@ -157,8 +177,10 @@ export class QueueRunner {
 				return false;
 			}
 		}
-		const next = applyQueueOps(this.queue, ops);
-		if (requireAdmission && next.tasks.length < this.queue.tasks.length + ops.filter(op => op.op === "add").length && ops.every(op => op.op === "add")) throw new Error("Task queue could not admit every task. Check its capacity and task titles; nothing was added.");
+		return true;
+	}
+
+	private commitEdit(next: TaskQueue): boolean {
 		if (!this.save(undefined, next)) return false;
 		this.blocked = false;
 		this.failure = undefined;

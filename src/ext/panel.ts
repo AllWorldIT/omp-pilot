@@ -11,6 +11,7 @@ import { INLINE_DIFF_TEXT_LIMIT, inlineDiffTexts } from "../shared/diff";
 import { parseModels, resolveModelSelector } from "../shared/models";
 import { archivedTranscriptPath, locateTranscript } from "../shared/omp-paths";
 import { planCommandProblem } from "../shared/native-policy";
+import { isNativeSharePrompt } from "../shared/native-share";
 import { PLAN_PROMPT_PREFIX, permissionModeInArgs, permissionModeOf } from "../shared/permissions";
 import type { ChatTranscriptPage, FileChange, HostToClient, OmpFrame, SessionMeta, TaskQueue } from "../shared/protocol";
 import { DIALOG_METHODS, EMPTY_BLOB, blobPath, sessionDir } from "../shared/protocol";
@@ -29,8 +30,8 @@ import { LifecycleLog } from "./lifecycle-log";
 import { boundedString, integer, messageId, messageRecord, parseFromWebview, WEBVIEW_LIMITS } from "../shared/webview-message";
 import { prepareDirtyContext } from "./dirty-context";
 import { Checkpoints } from "./checkpoints";
-import { type CommandContext, LOCAL_COMMANDS, handleComposerInput, runSessionAction } from "./commands";
-import { readLauncherSettings, setSessionPermissionMode } from "../shared/launch";
+import { type CommandContext, LOCAL_COMMANDS, confirmSessionShare, handleComposerInput, runSessionAction } from "./commands";
+import { readLauncherSettings, readRawMeta, setSessionPermissionMode } from "../shared/launch";
 import { parseTaskInput } from "./tasks";
 import { chatSymbolInfo, openChatSymbol } from "./bridge";
 import { type SnapshotProvider, openFile, openTextDiff, openToolDiff } from "./diff";
@@ -151,20 +152,41 @@ function rec(v: unknown): Record<string, unknown> | undefined {
 }
 
 /** Disk is only a source for an explicitly stopped, read-only session. */
-async function readTranscript(file: string | undefined): Promise<unknown[]> {
-	if (!file) return [];
-	const messages: unknown[] = [];
-	const read = (candidate: string) => scanLines(candidate, 0, line => {
-		const entry = parseTranscriptLine(line);
-		if (entry?.type === "message" && entry.message) messages.push(entry.message);
-	});
+async function readTranscript(file: string | undefined): Promise<unknown[] | undefined> {
+	if (!file) return;
+	const read = async (candidate: string): Promise<unknown[]> => {
+		const messages: unknown[] = [];
+		await scanLines(candidate, 0, line => {
+			const entry = parseTranscriptLine(line);
+			if (!entry) return;
+			let message: Record<string, unknown> | undefined;
+			if (entry.type === "message") {
+				message = rec(entry.message);
+				if (message?.role === "custom" && message.display === false) return;
+			} else {
+				const timestamp = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : undefined;
+				if (entry.type === "compaction" && typeof entry.summary === "string") {
+					message = { role: "compactionSummary", summary: entry.summary, tokensBefore: entry.tokensBefore, timestamp };
+				} else if (entry.type === "branch_summary" && typeof entry.summary === "string") {
+					message = { role: "branchSummary", summary: entry.summary, fromId: entry.fromId, timestamp };
+				} else if (entry.type === "custom_message" && entry.customType === "skill-prompt" && entry.display === true &&
+					(typeof entry.content === "string" || Array.isArray(entry.content))) {
+					message = { role: "custom", customType: entry.customType, content: entry.content, display: true, details: entry.details, attribution: entry.attribution, timestamp };
+				}
+			}
+			if (message) {
+				if (typeof entry.id === "string") message.pilotTreeEntryId = entry.id;
+				messages.push(message);
+			}
+		});
+		return messages;
+	};
 	try {
-		await read(file);
+		return await read(file);
 	} catch {
 		const archived = archivedTranscriptPath(file);
-		if (!messages.length && archived) await read(archived).catch(() => {});
+		if (archived) return read(archived).catch(() => undefined);
 	}
-	return messages;
 }
 
 const INLINE_FILES = 12;
@@ -173,6 +195,7 @@ const WEBVIEW_EVENT_BATCH = 512;
 type DiffRequest = Extract<FromWebview, { type: "requestDiff" }>;
 type TranscriptPageRequest = Extract<FromWebview, { type: "requestTranscriptPage" }>;
 type EditText = { path: string; oldText: string; newText: string };
+type ComposerAction = Extract<ToWebview, { type: "insertText" | "focusComposer" }>;
 
 function mergeCommands(server: SlashCommand[], snippets: PromptSnippet[]): SlashCommand[] {
 	const available = server.filter(c => c.name.toLowerCase() !== "export");
@@ -186,6 +209,8 @@ export class ChatPanel implements vscode.Disposable {
 	private readonly dialogSurface: DialogSurface;
 	private readonly subs: vscode.Disposable[] = [];
 	private webviewReady = false;
+	private composerBound = false;
+	private deferredComposerActions: ComposerAction[] | undefined;
 	private followOutputId: string | undefined;
 	private get snapshot(): Extract<HostToClient, { t: "snapshot" }> | undefined { return this.connection.mirror.current; }
 	private state: SlimState | null = null;
@@ -208,10 +233,11 @@ export class ChatPanel implements vscode.Disposable {
 	private diffRevision = 0;
 	private authoritativeTranscript = false;
 	private stoppedRestore: object | undefined;
+	private stoppedMeta: SessionMeta | undefined;
 	private stoppedTranscript: TranscriptPageIndex | undefined;
 	private transcriptGeneration = 0;
 	private scaleGeneration = 0;
-	private scaleConversation: string | undefined;
+	private transcriptConversation: string | undefined;
 	private hostTranscriptGeneration: number | undefined;
 	private transcriptAnchor: string | undefined;
 	private pendingTranscriptHead: object | undefined;
@@ -222,6 +248,10 @@ export class ChatPanel implements vscode.Disposable {
 	private resetGeneration = 0;
 	private composerGeneration = 0;
 	private modelOptionsGeneration = 0;
+	private publishedModelOptions:
+		| { request: number; ready: true; model: SlimState["model"]; levels: string[] }
+		| { request: number; ready: false }
+		| undefined;
 	private modelChangeGeneration = 0;
 	private modelChange: Promise<void> = Promise.resolve();
 	private modelStateGeneration = 0;
@@ -254,6 +284,8 @@ export class ChatPanel implements vscode.Disposable {
 	};
 	private readonly disposeEmitter = new vscode.EventEmitter<void>();
 	readonly onDidDispose = this.disposeEmitter.event;
+	private readonly focusEmitter = new vscode.EventEmitter<void>();
+	readonly onDidFocus = this.focusEmitter.event;
 	private readonly checkpoints: Checkpoints;
 
 	constructor(
@@ -300,7 +332,7 @@ export class ChatPanel implements vscode.Disposable {
 				else this.afterReset.push(msg);
 			},
 		});
-		surface.webview.html = chatPage(surface.webview, extensionUri);
+		surface.webview.html = chatPage(surface.webview, extensionUri, sessions.version);
 		this.subs.push(
 			surface.webview.onDidReceiveMessage((raw: unknown) => {
 				try {
@@ -339,13 +371,7 @@ export class ChatPanel implements vscode.Disposable {
 		this.lastStatus = this.meta?.status;
 		const unregister = this.connection.dialogs.register(this.dialogSurface);
 		this.lastClient = this.client;
-		this.subs.push({ dispose: unregister }, connection.onMessage(message => this.onHostMessage(message)), connection.onConnection(connected => {
-			this.cancelFilePicker();
-			this.composerGeneration++;
-			this.postComposerContext();
-			this.post({ type: "connection", connected });
-			if (connected && this.webviewReady) this.refreshSettingDefaults();
-		}));
+		this.subs.push({ dispose: unregister }, connection.onMessage(message => this.onHostMessage(message)), connection.onConnection(connected => this.onConnectionChanged(connected)));
 	}
 
 	private starredModels(): string[] {
@@ -353,38 +379,59 @@ export class ChatPanel implements vscode.Disposable {
 		return Array.isArray(v) ? v.filter((k): k is string => typeof k === "string") : [];
 	}
 
+	private postModelsFailure(message?: string, request = ++this.modelOptionsGeneration): undefined {
+		this.publishedModelOptions = { request, ready: false };
+		this.post({ type: "modelsUnavailable", reason: "failed" });
+		if (message) this.post({ type: "error", message });
+		return undefined;
+	}
+
 	private async postModels(selection?: { provider: string; id: string }, changeGeneration = this.modelChangeGeneration): Promise<string[] | undefined> {
 		const client = this.client;
-		if (!client) return;
+		if (!client?.connected) return this.postModelsFailure();
 		const generation = this.resetGeneration;
 		const modelGeneration = this.modelStateGeneration;
 		const request = ++this.modelOptionsGeneration;
 		const model = this.state?.model;
 		const [models, levels, state] = await Promise.all([client.rpc({ type: "get_available_models" }), client.rpc({ type: "get_available_thinking_levels" }), client.rpc({ type: "get_state" })]);
 		// Ordinary option refreshes must not cancel the selected model's compatibility check.
-		if (this.disposed || this.client !== client || this.resetGeneration !== generation || this.modelChangeGeneration !== changeGeneration || (!selection && (this.modelOptionsGeneration !== request || this.modelStateGeneration !== modelGeneration))) return;
+		const latestRequest = this.modelOptionsGeneration === request;
+		if (this.disposed || this.client !== client || this.resetGeneration !== generation || this.modelChangeGeneration !== changeGeneration || (!selection && !latestRequest)) return;
+		if (!selection && this.modelStateGeneration !== modelGeneration) return this.postModelsFailure(undefined, request);
+		const latestModel = this.state?.model;
+		const published = this.publishedModelOptions;
+		const newerOutcome = published && published.request > request ? published : undefined;
+		if (selection && newerOutcome?.ready && newerOutcome.model?.provider === selection.provider && newerOutcome.model.id === selection.id && latestModel?.provider === selection.provider && latestModel.id === selection.id) {
+			// Use the latest options for the compatibility check without replacing the open picker.
+			return newerOutcome.levels;
+		}
 		const current = rec(state.data);
 		const selected = rec(current?.model);
 		const expected = selection ?? model;
 		if (!models.success || !levels.success || !state.success) {
-			this.post({ type: "models", models: [], levels: [], starred: this.starredModels() });
-			this.post({ type: "error", message: String(models.error ?? levels.error ?? state.error ?? "Could not refresh model thinking options.") });
+			// A more recent refresh owns the picker status; a compatibility failure only ends this check.
+			if (latestRequest) this.postModelsFailure(String(models.error ?? levels.error ?? state.error ?? "Could not refresh model thinking options."), request);
 			return;
 		}
 		if (expected && (selected?.provider !== expected.provider || selected?.id !== expected.id)) {
-			if (selection) this.post({ type: "error", message: "Model changed before its thinking options could be refreshed." });
+			if (latestRequest) this.postModelsFailure(selection ? "Model changed before its thinking options could be refreshed." : undefined, request);
 			return;
 		}
-		const latestModel = this.state?.model;
-		if (latestModel && latestModel !== model && (latestModel.provider !== selected?.provider || latestModel.id !== selected?.id)) return;
+		if (latestModel && latestModel !== model && (latestModel.provider !== selected?.provider || latestModel.id !== selected?.id)) {
+			if (latestRequest) this.postModelsFailure(undefined, request);
+			return;
+		}
+		const lv = rec(levels.data)?.levels;
+		const available = Array.isArray(lv) ? lv.filter((level): level is string => typeof level === "string" && THINKING_LEVELS.some(known => known === level)) : [];
+		// A settled newer refresh owns the picker even if it failed; this result can still check compatibility.
+		if (newerOutcome) return available;
 		const list = rec(models.data)?.models;
 		const catalogueModel = Array.isArray(list) ? list.map(rec).find(model => model?.provider === selected?.provider && model?.id === selected?.id) : undefined;
 		if (current) {
 			this.state = { ...this.state, ...(selected && typeof selected.provider === "string" && typeof selected.id === "string" ? { model: { provider: selected.provider, id: selected.id, name: typeof selected.name === "string" ? selected.name : undefined, reasoning: typeof selected.reasoning === "boolean" ? selected.reasoning : undefined, contextWindow: typeof selected.contextWindow === "number" ? selected.contextWindow : undefined, thinkingDefaultLevel: modelDefaultThinkingLevel(catalogueModel) } } : {}), effectiveThinkingLevel: typeof current.effectiveThinkingLevel === "string" ? current.effectiveThinkingLevel : typeof current.thinkingLevel === "string" ? current.thinkingLevel : undefined, resolvedThinkingLevel: typeof current.resolvedThinkingLevel === "string" ? current.resolvedThinkingLevel : undefined };
 			this.post({ type: "state", state: this.state });
 		}
-		const lv = rec(levels.data)?.levels;
-		const available = Array.isArray(lv) ? lv.filter((level): level is string => typeof level === "string" && THINKING_LEVELS.some(known => known === level)) : [];
+		this.publishedModelOptions = { request, ready: true, model: this.state?.model, levels: available };
 		this.post({
 			type: "models",
 			models: (Array.isArray(list) ? list : []).flatMap((raw): ModelOption[] => {
@@ -446,7 +493,7 @@ export class ChatPanel implements vscode.Disposable {
 	}
 
 	reveal(): void {
-		this.surface.reveal();
+		if (!this.disposed) this.surface.reveal();
 	}
 
 	followOutput(): void {
@@ -530,6 +577,11 @@ export class ChatPanel implements vscode.Disposable {
 			if (m.type !== "event" && events) break;
 			this.outbox[this.outboxIndex++] = undefined;
 			if (m.type === "followOutput" && m.id !== this.followOutputId) continue;
+			if ((m.type === "insertText" || m.type === "focusComposer") && !this.composerBound) {
+				m.requireFocus = true;
+				(this.deferredComposerActions ??= []).push(m);
+				continue;
+			}
 			if (m.type !== "event") {
 				let summary: string | undefined;
 				switch (m.type) {
@@ -543,6 +595,13 @@ export class ChatPanel implements vscode.Disposable {
 						break;
 				}
 				post(m, summary);
+				if (m.type === "bootstrap" || m.type === "init") {
+					// These messages bind the session and restore its draft before any explicit action.
+					this.composerBound = true;
+					const actions = this.deferredComposerActions;
+					this.deferredComposerActions = undefined;
+					if (actions) for (const action of actions) post(action);
+				}
 				continue;
 			}
 			const ev = slimFrame(m.ev);
@@ -577,6 +636,44 @@ export class ChatPanel implements vscode.Disposable {
 		this.post({ type: "bootstrap", meta, connected: meta.status !== "stopped" && !!this.client?.connected, home: os.homedir(), commands: mergeCommands(this.serverCommands, this.snippets) });
 	}
 
+	private publishStopped(meta: SessionMeta): void {
+		const previous = this.stoppedMeta;
+		this.stoppedMeta = meta;
+		if (previous?.pid === meta.pid && previous.socket === meta.socket) return;
+		this.pendingTranscriptHead = undefined;
+		this.authoritativeTranscript = false;
+		if (this.deferredComposerActions) this.deferredComposerActions = this.deferredComposerActions.filter(action => action.type !== "insertText");
+		let write = this.outboxIndex;
+		for (let read = write; read < this.outbox.length; read++) {
+			const message = this.outbox[read];
+			if (message?.type !== "insertText") this.outbox[write++] = message;
+		}
+		this.outbox.length = write;
+		this.post({ type: "meta", meta });
+	}
+
+	private onConnectionChanged(connected: boolean): void {
+		if (this.disposed) return;
+		this.cancelFilePicker();
+		this.composerGeneration++;
+		this.postComposerContext();
+		if (!connected) {
+			const meta = this.meta;
+			if (meta?.status === "stopped") {
+				// The transport detaches in the Sessions listener registered before this panel's.
+				this.onSessionsChanged();
+				return;
+			}
+			if (!this.stoppedMeta && meta && this.client) {
+				// The host persists its terminal status before closing. Do not infer a stop from socket failure.
+				const recorded = readRawMeta(this.sessionId);
+				if (recorded?.status === "stopped" && recorded.pid === meta.pid && recorded.socket === this.client.socketPath) this.publishStopped(recorded);
+			}
+		}
+		this.post({ type: "connection", connected });
+		if (connected && this.webviewReady) this.refreshSettingDefaults();
+	}
+
 	private onSessionsChanged(): void {
 		if (this.disposed) return;
 		const meta = this.meta;
@@ -588,12 +685,11 @@ export class ChatPanel implements vscode.Disposable {
 		const transportChanged = this.lastClient !== client;
 		this.lastClient = client;
 		if (meta.status === "stopped" && previous !== "stopped") {
+			this.publishStopped(meta);
 			this.post({ type: "connection", connected: false });
-			this.post({ type: "meta", meta });
-			this.pendingTranscriptHead = undefined;
-			this.authoritativeTranscript = false;
 			this.restoreStopped(meta);
 		} else if (meta.status !== "stopped" && (previous === "stopped" || transportChanged)) {
+			this.stoppedMeta = undefined;
 			this.cancelFilePicker();
 			this.composerGeneration++;
 			this.stoppedRestore = undefined;
@@ -605,7 +701,7 @@ export class ChatPanel implements vscode.Disposable {
 			this.bootstrap(meta);
 		} else if (previous === undefined) {
 			this.bootstrap(meta);
-		} else if (meta.status === "starting" && !this.snapshot) {
+		} else if (meta.status === "starting" && !this.stoppedMeta && !this.snapshot) {
 			this.post({ type: "meta", meta });
 		}
 	}
@@ -830,7 +926,13 @@ export class ChatPanel implements vscode.Disposable {
 	// ---------- host -> webview ----------
 	private onHostMessage(m: HostToClient): void {
 		if (this.disposed) return;
+		if ((m.t === "meta" || m.t === "snapshot") && m.meta.status === "stopped") {
+			this.publishStopped(m.meta);
+			if (m.t === "meta") return;
+		}
 		if (m.t === "snapshot") {
+			// A successor can reuse the socket before the debounced Sessions index observes the stop.
+			if (this.stoppedMeta && m.meta.status !== "stopped" && (m.meta.pid !== this.stoppedMeta.pid || m.meta.socket !== this.stoppedMeta.socket)) this.stoppedMeta = undefined;
 			this.stoppedRestore = undefined;
 			this.stoppedTranscript = undefined;
 			this.pendingTranscriptHead = undefined;
@@ -939,8 +1041,8 @@ export class ChatPanel implements vscode.Disposable {
 	}
 
 	private bindTranscript(page: ChatTranscriptPage | undefined, fromHost: boolean, conversation: string): ChatTranscriptPage | undefined {
-		if (conversation !== this.scaleConversation) {
-			this.scaleConversation = conversation;
+		if (conversation !== this.transcriptConversation) {
+			this.transcriptConversation = conversation;
 			this.scaleGeneration++;
 		}
 		this.transcriptGeneration++;
@@ -998,15 +1100,21 @@ export class ChatPanel implements vscode.Disposable {
 				queueError = `Task queue unavailable; automatic dispatch is blocked: ${error instanceof Error ? error.message : String(error)}`;
 			}
 			const startedAt = this.connection.scale?.startTiming();
-			const index = new TranscriptPageIndex(`recorded:${encodeURIComponent(current.ompSessionId ?? this.sessionId)}`);
-			index.rebuildRoot(messages);
-			for (const frame of frames) index.replaceSubagent({ ...frame, payload: { ...rec(frame.payload), registryInactive: true } });
-			const retained = !messages.length && !frames.length ? this.snapshot?.transcriptPage : undefined;
-			this.stoppedTranscript = retained ? undefined : index;
-			const page = retained ? { ...retained, activeSubagents: undefined, supportsOldest: undefined } : index.page(0, null, this.transcriptAnchor) ?? undefined;
+			const retained = messages === undefined ? this.snapshot?.transcriptPage : undefined;
+			let page: ChatTranscriptPage;
+			if (retained) {
+				this.stoppedTranscript = undefined;
+				page = { ...retained, before: null, after: null, anchor: null, activeSubagents: undefined, supportsOldest: undefined };
+			} else {
+				const index = new TranscriptPageIndex(`recorded:${encodeURIComponent(current.ompSessionId ?? this.sessionId)}`);
+				index.rebuildRoot(messages ?? []);
+				for (const frame of frames) index.replaceSubagent({ ...frame, payload: { ...rec(frame.payload), registryInactive: true } });
+				this.stoppedTranscript = index;
+				page = index.page(0, null, this.transcriptAnchor);
+			}
 			this.connection.scale?.finishTiming("stoppedIndex", startedAt);
 			this.transcriptAnchor = undefined;
-			this.sendInit(current, [], this.sessions.changes(this.sessionId), queue, [], undefined, page);
+			this.sendInit(current, [], this.sessions.changes(this.sessionId), queue, [], undefined, page, retained ? true : undefined);
 			this.stoppedRestore = undefined;
 			if (queueError && queueError !== current.queueError) this.post({ type: "error", message: queueError });
 		}).catch(error => {
@@ -1016,7 +1124,7 @@ export class ChatPanel implements vscode.Disposable {
 		});
 	}
 
-	private sendInit(meta: SessionMeta, messages: unknown[], changes: readonly FileChange[], queue: TaskQueue | null, subagents: OmpFrame[], snap?: NonNullable<ChatPanel["snapshot"]>, transcriptPage?: ChatTranscriptPage): void {
+	private sendInit(meta: SessionMeta, messages: unknown[], changes: readonly FileChange[], queue: TaskQueue | null, subagents: OmpFrame[], snap?: NonNullable<ChatPanel["snapshot"]>, transcriptPage?: ChatTranscriptPage, transcriptExcerpt?: true): void {
 		const start = performance.now();
 		this.state = (snap?.state as SlimState) ?? null;
 		this.serverCommands = (snap?.commands as SlashCommand[]) ?? [];
@@ -1037,6 +1145,7 @@ export class ChatPanel implements vscode.Disposable {
 			subagents: page ? [] : subagents,
 			runtimeEvents: page ? undefined : snap?.runtimeEvents ?? [],
 			transcriptPage: page,
+			transcriptExcerpt,
 			conversationId,
 			state: this.state,
 			commands: mergeCommands(this.serverCommands, this.snippets),
@@ -1055,25 +1164,31 @@ export class ChatPanel implements vscode.Disposable {
 		if (this.settingDefaultsCwd !== meta.cwd) this.refreshSettingDefaults();
 	}
 
-	/** Send a prompt as if typed in the composer (used by editor integrations). */
+	/** Submit an editor action once, independently of webview readiness. */
 	async sendPrompt(text: string): Promise<void> {
 		this.reveal();
-		await this.onWebviewMessage({ type: "prompt", text });
+		await this.submitPrompt({ type: "prompt", text }, message => { void vscode.window.showErrorMessage(message); });
+	}
+
+	private postComposerAction(action: ComposerAction): void {
+		if (this.disposed || (action.type === "insertText" && (this.stoppedMeta || this.meta?.status === "stopped"))) return;
+		if (!this.composerBound) action.requireFocus = true;
+		if (this.webviewReady) this.post(action);
+		else (this.deferredComposerActions ??= []).push(action);
 	}
 
 	insertText(text: string): void {
-		this.post({ type: "insertText", text });
+		this.postComposerAction({ type: "insertText", text });
 	}
 
 	focusComposer(): void {
-		this.post({ type: "focusComposer" });
+		this.postComposerAction({ type: "focusComposer" });
 	}
 
-	private resolveCandidate(candidate: string): string | undefined {
+	private candidatePath(candidate: string): string {
 		const cwd = this.meta?.cwd ?? os.homedir();
 		const expanded = candidate.startsWith("~/") ? path.join(os.homedir(), candidate.slice(2)) : candidate;
-		const abs = path.resolve(cwd, expanded);
-		return fs.existsSync(abs) ? abs : undefined;
+		return path.resolve(cwd, expanded);
 	}
 
 	/** Writes pasted/dropped files next to the session; returns prompt lines describing every attachment. */
@@ -1131,7 +1246,7 @@ export class ChatPanel implements vscode.Disposable {
 		return { state, meta };
 	}
 
-	private async submitPrompt(m: Extract<FromWebview, { type: "prompt" }>): Promise<void> {
+	private async submitPrompt(m: Extract<FromWebview, { type: "prompt" }>, reportFailure?: (message: string) => void): Promise<void> {
 		try {
 			this.assertComposerContext(m.context);
 			const context = m.context ?? { sessionId: this.sessionId, generation: this.composerGeneration };
@@ -1174,14 +1289,15 @@ export class ChatPanel implements vscode.Disposable {
 				else if (!attached && await handleComposerInput(text, commandContext, name => this.runCommand(name, commandContext))) {
 					if (commandError) throw new Error(commandError);
 				} else {
-					if (!client?.connected) throw new Error("Session is not running. Resume it first.");
+					if (this.stoppedMeta || this.meta?.status === "stopped") throw new Error("Session is stopped. Resume it first.");
+					if (!client?.connected) throw new Error("Session is not connected. Wait for the chat to connect before trying again.");
 					const cwd = this.meta?.cwd;
 					const dirtyContext = cwd ? await prepareDirtyContext(cwd) : "";
 					const expansion = await expandContextMentions(text, cwd);
 					for (const u of expansion.unavailable) this.post({ type: "notice", level: "warning", text: `@${u.kind}: ${u.reason}` });
 					let message = expansion.text;
 					if (dirtyContext) message += `${message ? "\n\n" : ""}${dirtyContext}`;
-					const { state, meta } = await this.deliveryState(context, client, m.delivery !== undefined);
+					let { state, meta } = await this.deliveryState(context, client, m.delivery !== undefined);
 					const type = m.delivery === "interrupt" ? "abort_and_prompt" : "prompt";
 					if (meta.permissionMode === "plan") {
 						const problem = planCommandProblem({ type, message });
@@ -1189,6 +1305,13 @@ export class ChatPanel implements vscode.Disposable {
 					}
 					if (files.length) message += `${message ? "\n\n" : ""}Attached files (read them with your read tool):\n${this.storeAttachments(files).map(file => `- ${file}`).join("\n")}`;
 					if (!message.trim() && images.length) message = images.length === 1 ? "(see attached image)" : "(see attached images)";
+					if (type === "prompt" && isNativeSharePrompt(message)) {
+						if (!(await confirmSessionShare("configured"))) throw new Error("Session sharing cancelled.");
+						const current = await this.deliveryState(context, client, m.delivery !== undefined);
+						if (current.meta.ompSessionId !== meta.ompSessionId || current.meta.ompSessionFile !== meta.ompSessionFile) throw new Error("The active OMP conversation changed. Choose again on the current conversation.");
+						if (current.meta.permissionMode === "plan") throw new Error("Session sharing is unavailable in Plan mode.");
+						({ state, meta } = current);
+					}
 					const behavior = m.delivery ?? (vscode.workspace.getConfiguration("ompPilot").get<string>("sendWhileBusy") === "followUp" ? "followUp" : "steer");
 					const result = await client.rpc({ type, message, ...(images.length ? { images: images.map(image => ({ type: "image", data: image.data, mimeType: image.mimeType })) } : {}), ...(type === "prompt" && state.isStreaming ? { streamingBehavior: behavior } : {}) }, 60_000, { sessionId: meta.ompSessionId, sessionFile: meta.ompSessionFile, ...(m.delivery ? { busy: true } : {}) });
 					if (!result.success) throw new Error(String(result.error ?? "OMP rejected the prompt."));
@@ -1199,6 +1322,7 @@ export class ChatPanel implements vscode.Disposable {
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			if (m.requestId !== undefined) this.post({ type: "promptResult", requestId: m.requestId, accepted: false, message });
+			else if (reportFailure) reportFailure(message);
 			else this.post({ type: "error", message });
 		}
 	}
@@ -1249,8 +1373,10 @@ export class ChatPanel implements vscode.Disposable {
 			if (!current() || !picked?.length || operationId !== undefined && picked.length !== 1) return;
 			const images: ImageAttachment[] = [];
 			const files: (FileAttachment & { path: string })[] = [];
+			let rejected: string[] | undefined;
 			for (const uri of picked) {
-				const name = path.basename(uri.fsPath);
+				const filePath = uri.fsPath;
+				const name = path.basename(filePath);
 				const mimeType = IMAGE_MIME[path.extname(name).toLowerCase()];
 				const stat = await vscode.workspace.fs.stat(uri);
 				if (!current()) return;
@@ -1259,12 +1385,17 @@ export class ChatPanel implements vscode.Disposable {
 					if (!current()) return;
 					images.push({ data: Buffer.from(bytes).toString("base64"), mimeType, name });
 				} else {
-					if (operationId !== undefined && (!boundedString(uri.fsPath, WEBVIEW_LIMITS.path, 1) || /[\r\n]/.test(uri.fsPath))) throw new Error("The selected path cannot be used in the composer.");
-					files.push({ name, path: uri.fsPath, size: stat.size });
+					if (!boundedString(filePath, WEBVIEW_LIMITS.path, 1) || /[\r\n]/.test(filePath)) {
+						if (operationId !== undefined) throw new Error("The selected path cannot be used in the composer.");
+						(rejected ??= []).push(JSON.stringify(filePath));
+						continue;
+					}
+					files.push({ name, path: filePath, size: stat.size });
 				}
 			}
 			if (target !== "reference") for (const file of files) this.pickedAttachments.add(file.path);
-			result = { images, files };
+			if (images.length || files.length) result = { images, files };
+			if (rejected) this.post({ type: "notice", level: "warning", text: `Files not attached because their paths are unsupported: ${rejected.join(", ")}.` });
 		} catch (error) {
 			if (current()) throw error;
 		} finally {
@@ -1313,6 +1444,7 @@ export class ChatPanel implements vscode.Disposable {
 				return;
 			case "ready": {
 				this.webviewReady = true;
+				this.composerBound = false;
 				// A reloaded webview cannot acknowledge deliveries to the previous instance.
 				this.pendingEventBatch = undefined;
 				this.scheduleFlush(0);
@@ -1326,17 +1458,21 @@ export class ChatPanel implements vscode.Disposable {
 				if (this.lifecycle.debugEnabled) void this.postDiagnostic({ type: "eventDiagnostics", enabled: true });
 				this.lifecycle.write("webview-ready");
 				this.connection.dialogs.refresh();
-				const meta = this.meta;
+				const current = this.meta;
+				const meta = this.stoppedMeta ?? current;
 				if (!meta) return;
 				this.bootstrap(meta);
 				const snap = this.snapshot;
-				if (meta.status === "stopped") this.restoreStopped(meta);
-				else if (snap) {
+				if (current?.status === "stopped") this.restoreStopped(current);
+				else if (meta.status !== "stopped" && snap) {
 					this.authoritativeTranscript = snap.meta.status !== "starting";
 					this.sendSnapshot(snap, true);
 				}
 				return;
 			}
+			case "chatFocused":
+				this.focusEmitter.fire();
+				return;
 			case "requestTranscriptPage":
 				this.relayTranscriptPage(m);
 				return;
@@ -1367,8 +1503,7 @@ export class ChatPanel implements vscode.Disposable {
 				return;
 			}
 			case "openFile": {
-				const abs = this.resolveCandidate(m.path) ?? path.resolve(this.meta?.cwd ?? "", m.path);
-				await openFile(abs, m.line, m.column, this.surface.viewColumn);
+				await openFile(this.candidatePath(m.path), m.line, m.column, this.surface.viewColumn);
 				return;
 			}
 			case "openLink":
@@ -1400,9 +1535,9 @@ export class ChatPanel implements vscode.Disposable {
 				return;
 			case "resolvePaths": {
 				const resolved: Record<string, string> = {};
-				for (const c of m.candidates.slice(0, 500)) {
-					const abs = this.resolveCandidate(c);
-					if (abs) resolved[c] = abs;
+				for (const candidate of m.candidates) {
+					const abs = this.candidatePath(candidate);
+					if (fs.existsSync(abs)) resolved[candidate] = abs;
 				}
 				this.post({ type: "pathsResolved", reqId: m.reqId, resolved });
 				return;
@@ -1416,27 +1551,43 @@ export class ChatPanel implements vscode.Disposable {
 				this.post({ type: "fileSuggestions", reqId: m.reqId, files });
 				return;
 			}
-			case "getModels":
-				await this.modelChange;
+			case "getModels": {
+				if (!client?.connected) {
+					this.postModelsFailure();
+					return;
+				}
+				const binding = this.resetGeneration;
+				const change = this.modelChange;
+				await change;
+				if (this.disposed || this.client !== client || this.resetGeneration !== binding || this.modelChange !== change) return;
 				await this.postModels();
 				return;
+			}
 			case "setModel": {
 				const generation = ++this.modelChangeGeneration;
 				const binding = this.resetGeneration;
 				++this.modelOptionsGeneration;
-				this.post({ type: "models", models: [], levels: [], starred: this.starredModels() });
+				this.post({ type: "modelsUnavailable", reason: "invalidated" });
+				const currentBinding = () => !this.disposed && this.client === client && this.resetGeneration === binding;
 				const change = async () => {
-					if (!client || this.disposed || this.client !== client || this.resetGeneration !== binding) return;
+					if (!currentBinding()) return;
+					if (!client?.connected) {
+						if (this.modelChangeGeneration === generation) this.postModelsFailure();
+						return;
+					}
 					const res = await client.rpc({ type: "set_model", provider: m.provider, modelId: m.id });
-					if (!res.success) { this.post({ type: "error", message: String(res.error) }); return; }
-					if (this.disposed || this.client !== client || this.resetGeneration !== binding || this.modelChangeGeneration !== generation) return;
+					if (!currentBinding() || this.modelChangeGeneration !== generation) return;
+					if (!res.success) {
+						this.postModelsFailure(String(res.error ?? "Could not change the model."));
+						return;
+					}
 					const levels = await this.postModels(m, generation);
 					if (!levels || this.modelChangeGeneration !== generation) return;
 					const configured = this.state?.thinkingLevel;
 					if (!configured || configured === "off" || configured === "auto" || levels.includes(configured)) return;
 					const reset = await client.rpc({ type: "set_thinking_level", level: "auto" });
 					if (!reset.success) { this.post({ type: "error", message: String(reset.error) }); return; }
-					if (this.disposed || this.client !== client || this.resetGeneration !== binding || this.modelChangeGeneration !== generation || this.state?.model?.provider !== m.provider || this.state.model.id !== m.id) return;
+					if (!currentBinding() || this.modelChangeGeneration !== generation || this.state?.model?.provider !== m.provider || this.state.model.id !== m.id) return;
 					this.state = { ...this.state, thinkingLevel: "auto", effectiveThinkingLevel: undefined, resolvedThinkingLevel: undefined };
 					this.post({ type: "state", state: this.state });
 					await this.postModels(m, generation);
@@ -1467,9 +1618,22 @@ export class ChatPanel implements vscode.Disposable {
 				if (!res.success) this.post({ type: "error", message: String(res.error) });
 				return;
 			}
-			case "removeQueued":
-				await client?.rpc({ type: "remove_queued_message", message: m.text, queue: m.queue });
+			case "removeQueued": {
+				const meta = this.meta;
+				if (!client?.connected || this.stoppedMeta || meta?.status === "stopped") {
+					this.post({ type: "notice", level: "warning", text: "Not connected to the session. No removal request was sent; the queued message may still be delivered." });
+					return;
+				}
+				const conversation = this.transcriptConversation;
+				const result = await client.rpc({ type: "remove_queued_message", message: m.text, queue: m.queue }, 60_000, { sessionId: meta?.ompSessionId, sessionFile: meta?.ompSessionFile });
+				if (this.disposed || this.transcriptConversation !== conversation) return;
+				const removed = result.success ? rec(result.data)?.removed : undefined;
+				if (removed !== true) this.post({
+					type: "notice", level: "warning",
+					text: removed === false ? "The message was no longer pending and could not be removed. It may already have been delivered." : "Could not confirm removal of the queued message. It may still be delivered. The removal was not retried.",
+				});
 				return;
+			}
 			case "rewindTo":
 			case "forkFrom": {
 				const entryId = await this.findUserEntry(m.text);
@@ -1557,7 +1721,7 @@ export class ChatPanel implements vscode.Disposable {
 				await vscode.commands.executeCommand("ompPilot.stopSession", this.sessionId);
 				return;
 			case "resumeSession":
-				await vscode.commands.executeCommand("ompPilot.resumeSession", this.sessionId);
+				await vscode.commands.executeCommand("ompPilot.resumeSession", this.sessionId, true);
 				return;
 			case "rename":
 				await vscode.commands.executeCommand("ompPilot.renameSession", this.sessionId);
@@ -1618,6 +1782,7 @@ export class ChatPanel implements vscode.Disposable {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.webviewReady = false;
+		this.deferredComposerActions = undefined;
 		this.cancelFilePicker();
 		this.stoppedRestore = undefined;
 		this.pendingTranscriptHead = undefined;
@@ -1637,6 +1802,7 @@ export class ChatPanel implements vscode.Disposable {
 			// Remove controller registries before any physical surface release can throw.
 			this.disposeEmitter.fire();
 			this.disposeEmitter.dispose();
+			this.focusEmitter.dispose();
 			if (releaseSurface) this.surface.release();
 		}
 	}

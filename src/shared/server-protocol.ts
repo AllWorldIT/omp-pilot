@@ -177,10 +177,6 @@ export function randomPipeName(prefix: string): string {
 	return `\\\\.\\pipe\\${prefix}-${crypto.randomBytes(16).toString("hex")}`;
 }
 
-function rootTag(): string {
-	return crypto.createHash("sha256").update(stateRoot()).digest("hex").slice(0, 16);
-}
-
 /** `<root>/server.pipe`: the pipe the running Windows server listens on (it writes it once listening, removes it on exit). */
 export function serverPipeFile(): string {
 	return path.join(stateRoot(), "server.pipe");
@@ -190,20 +186,23 @@ const SERVER_PIPE = /^\\\\\.\\pipe\\omp-pilot-[0-9a-f]{32}$/;
 
 /** Where the server listens: the fixed Unix socket, or a fresh random pipe on Windows (recordServerPipe once listening). */
 export function serverListenPath(): string {
+	const root = stateRoot();
 	if (process.platform === "win32") return randomPipeName("omp-pilot");
 	// server.sock keeps a fixed name: renamed, a running server would hide from the next version
 	// during an upgrade (its pid file still blocks a second one).
-	const preferred = path.join(stateRoot(), "server.sock");
+	const preferred = path.join(root, "server.sock");
 	// sun_path is ~104 bytes: deep state dirs fall back to a private tmp dir (like session hosts).
 	if (Buffer.byteLength(preferred) < 100) return preferred;
-	return path.join(privateSocketDir(), `server-${rootTag()}.sock`);
+	const tag = crypto.createHash("sha256").update(root).digest("hex").slice(0, 16);
+	return path.join(privateSocketDir(), `server-${tag}.sock`);
 }
 
 /** Where clients find the server: its Unix socket, or the pipe the Windows server recorded (undefined: none recorded, so none runs). */
 export function serverSocketPath(): string | undefined {
 	if (process.platform !== "win32") return serverListenPath();
+	const file = serverPipeFile();
 	try {
-		const name = fs.readFileSync(serverPipeFile(), "utf8").trim();
+		const name = fs.readFileSync(file, "utf8").trim();
 		return SERVER_PIPE.test(name) ? name : undefined;
 	} catch {
 		return undefined;

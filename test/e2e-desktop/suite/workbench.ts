@@ -14,15 +14,118 @@ interface Reply {
 		sessionId?: string;
 		frameTree?: { childFrames?: { frame: { id: string; url: string } }[] };
 		executionContextId?: number;
+		backendNodeId?: number;
+		model?: { content: number[] };
 	};
 	error?: { message: string };
 }
 
+class RequestTimeoutError extends Error {}
+
 interface ChatFrame {
+	frameId: string;
+	webviewName: string;
 	evaluate(body: string): Promise<unknown>;
 	detach?(): Promise<void>;
 }
 
+interface PointerPoint { x: number; y: number }
+
+interface InterceptedDragData {
+	items: { mimeType: string; data: string }[];
+	dragOperationsMask: number;
+}
+
+interface ChatPointer {
+	point: PointerPoint;
+	viewport: [number, number];
+}
+
+const describeElement = `(el) => el && ({ tag: el.localName, id: el.id, class: el.getAttribute('class'),
+	name: el.getAttribute('name'), label: el.getAttribute('aria-label') })`;
+
+const iframeContentBox = `(iframe) => {
+	const rect = iframe.getBoundingClientRect();
+	const css = getComputedStyle(iframe);
+	const left = parseFloat(css.borderLeftWidth) + parseFloat(css.paddingLeft);
+	const top = parseFloat(css.borderTopWidth) + parseFloat(css.paddingTop);
+	const right = parseFloat(css.borderRightWidth) + parseFloat(css.paddingRight);
+	const bottom = parseFloat(css.borderBottomWidth) + parseFloat(css.paddingBottom);
+	return { x: rect.left + left, y: rect.top + top, width: rect.width - left - right, height: rect.height - top - bottom };
+}`;
+
+const chatControlHit = `(control) => {
+	if (!control) return { matches: false, issue: 'control missing' };
+	const nativeInput = control.matches('vscode-textarea');
+	const field = nativeInput ? control.shadowRoot?.querySelector('textarea') : control;
+	if (!field) return { matches: false, issue: 'native textarea missing' };
+	if (!field.checkVisibility() || field.matches(':disabled') || control.matches(':disabled')) {
+		return { matches: false, issue: 'target is hidden or disabled' };
+	}
+	const rect = field.getBoundingClientRect();
+	const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+	const docHit = doc.elementFromPoint(x, y);
+	const shadowHit = nativeInput ? control.shadowRoot.elementFromPoint(x, y) : null;
+	const box = (${iframeContentBox})(frame);
+	const point = { x: box.x + x, y: box.y + y };
+	const frameHit = document.elementFromPoint(point.x, point.y);
+	const matches = rect.width > 0 && rect.height > 0 && frameHit === frame &&
+		(nativeInput ? docHit === control && shadowHit === field : control.contains(docHit));
+	const hover = doc.defaultView.__pilotClickProbe?.hover;
+	return { matches, hovered: hover?.includes(field) ?? false, nativeInput, pointer: { point, viewport: [innerWidth, innerHeight] },
+		localPoint: { x, y }, fieldRect: rect.toJSON(), docHit: describe(docHit), shadowHit: describe(shadowHit),
+		activeFrameHit: describe(frameHit) };
+}`;
+
+const workbenchWebviewHit = `(iframe, pointer) => {
+	const box = (${iframeContentBox})(iframe);
+	const point = pointer ? { x: box.x + pointer.point.x, y: box.y + pointer.point.y } :
+		{ x: box.x + box.width / 2, y: box.y + box.height / 2 };
+	const visible = iframe.checkVisibility({ visibilityProperty: true }) && box.width > 0 && box.height > 0;
+	const hit = document.elementFromPoint(point.x, point.y);
+	const viewportMatches = !!pointer && Math.abs(box.width - pointer.viewport[0]) <= 1 &&
+		Math.abs(box.height - pointer.viewport[1]) <= 1;
+	return { point, visible, box, viewportMatches, workbenchHasFocus: document.hasFocus(), active: describe(document.activeElement),
+		hit: describe(hit), hitIntendedIframe: hit === iframe, matches: visible && viewportMatches && hit === iframe };
+}`;
+
+const startClickProbe = `
+	const view = doc.defaultView;
+	view.__pilotClickProbe?.stop();
+	const controller = new view.AbortController();
+	view.__pilotClickTimeline = undefined;
+	const probe = { events: [], hover: null, dispatchPoint: null, stop: () => {
+		controller.abort();
+		view.__pilotClickTimeline = { events: probe.events, dispatchPoint: probe.dispatchPoint };
+		delete view.__pilotClickProbe;
+	} };
+	view.__pilotClickProbe = probe;
+	for (const type of ['pointerover', 'pointermove', 'pointerdown', 'pointerup', 'click', 'focus', 'blur']) {
+		view.addEventListener(type, event => {
+			if (!event.isTrusted) return;
+			const path = event.composedPath();
+			if (type === 'pointermove' || type === 'pointerover') probe.hover = path;
+			if (probe.events.length === 24) probe.events.shift();
+			probe.events.push({ type, at: event.timeStamp, point: 'clientX' in event ? [event.clientX, event.clientY] : undefined,
+				target: path[0] === view ? 'window' : describe(path[0]), documentHasFocus: doc.hasFocus(),
+				active: describe(doc.activeElement), shadowActive: describe(doc.activeElement?.shadowRoot?.activeElement) });
+		}, { capture: true, passive: true, signal: controller.signal });
+	}
+`;
+
+
+const stopClickProbe = `
+	const view = doc?.defaultView;
+	view?.__pilotClickProbe?.stop();
+	const pointerTimeline = view?.__pilotClickTimeline;
+	if (view) delete view.__pilotClickTimeline;
+`;
+
+interface DragObservation {
+	selection: string;
+	events: { type: string; trusted: boolean; onField: boolean; canceled: boolean; target: string; text?: string }[];
+
+}
 interface LiveSubtaskPhase {
 	ingress: string[];
 	applied: string[];
@@ -105,7 +208,7 @@ export class Workbench {
 		};
 		const timer = setTimeout(() => {
 			cleanup();
-			reject(new Error(`Timed out: ${method}`));
+			reject(new RequestTimeoutError(`Timed out: ${method}`));
 		}, 3000);
 		this.ws.addEventListener("message", receive);
 		this.ws.send(JSON.stringify({ id, method, params, sessionId }));
@@ -164,19 +267,39 @@ export class Workbench {
 
 	/** Give the chat the available sidebar height without changing its webview layout. */
 	async withRoomForSidebarChat(run: () => Promise<void>): Promise<void> {
-		const selector = '.part.sidebar .pane-header[aria-expanded="true"]';
+		const togglePane = async (label: string, expanded: boolean): Promise<boolean> => {
+			const selector = `.part.sidebar .pane-header[aria-expanded="${expanded}"] h3.title`;
+			const expression = `(() => {
+				const title = ${this.nativeControl(selector, label)};
+				if (!title) return false;
+				title.click(); return true;
+			})()`;
+			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
+			return result?.result?.value === true;
+		};
 		const collapsed: string[] = [];
 		try {
 			for (const label of ["Sessions", "Tasks"]) {
-				const result = await this.request("Runtime.evaluate", { expression: `!!(${this.nativeControl(selector, label)})`, returnByValue: true });
-				if (!result?.result?.value) continue;
-				await this.useNativeControl(selector, label);
-				collapsed.push(label);
+				if (await togglePane(label, true)) collapsed.push(label);
 			}
 			await run();
 		} finally {
-			for (const label of collapsed) await this.useNativeControl('.part.sidebar .pane-header[aria-expanded="false"]', label);
+			// Closing Chat can expand its neighbors. Restore only panes still collapsed.
+			for (const label of collapsed) await togglePane(label, false);
 		}
+	}
+
+	async waitForSessionUnread(title: string, unread: boolean): Promise<void> {
+		const expression = `(() => {
+			const labels = document.querySelectorAll('.customview-tree [role="tree"][aria-label="Sessions"] [role="treeitem"] .label-name');
+			const label = [...labels].find(label => label.checkVisibility() && label.textContent === ${JSON.stringify(title)});
+			const row = label?.closest('[role="treeitem"]');
+			return !!row && !!row.querySelector('.label-description')?.textContent.includes('● new') === ${unread};
+		})()`;
+		await waitFor(`Sessions marks “${title}” as ${unread ? "unread" : "read"}`, async () => {
+			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
+			return result?.result?.value === true;
+		}, 7_000);
 	}
 
 	async waitForNativeListSettled(selector: string): Promise<void> {
@@ -293,6 +416,100 @@ export class Workbench {
 		await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: action, buttons: 0, clickCount: 1, modifiers });
 	}
 
+	/** Start the real tree drag, then route its intercepted payload through Chromium. */
+	async dragNativeRow(selector: string, from: string, to: string): Promise<void> {
+		const drag = `Native drag “${from}” → “${to}”`;
+		const evaluate = async <T>(expression: string): Promise<T | undefined> => {
+			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
+			return result?.result?.value as T | undefined;
+		};
+		const pointFor = (label: string, source: boolean) => `(() => {
+			const label = ${this.nativeControl(selector, label)};
+			const iconLabel = label?.closest('.custom-view-tree-node-item-resourceLabel');
+			const row = iconLabel?.closest('[role="treeitem"]');
+			if (!row) return;
+			// Inline actions can clip the name on hover; the leading icon stays exposed.
+			const r = iconLabel.getBoundingClientRect();
+			const x = r.left + Math.min(r.width / 2, 8), y = r.top + r.height / 2;
+			const hit = document.elementFromPoint(x, y);
+			if (!iconLabel.contains(hit) || hit.closest('.actions')) return;
+			if (!${source}) return { x, y };
+			if (!row.draggable) return;
+			// Cross Chromium's drag threshold without moving into another row.
+			const moveX = [x + 12, x - 12].find(candidate => row.contains(document.elementFromPoint(candidate, y)));
+			if (moveX !== undefined) return { x, y, moveX };
+		})()`;
+		const sourceExpression = pointFor(from, true);
+		const start = await waitFor(`${drag}: hit-testable draggable source after hover`, async () => {
+			const point = await evaluate<PointerPoint>(sourceExpression);
+			if (!point) return;
+			await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
+			const hovered = await evaluate<PointerPoint & { moveX: number }>(sourceExpression);
+			if (hovered?.x === point.x && hovered.y === point.y) return hovered;
+		}, 7_000);
+		const activation = { x: start.moveX, y: start.y };
+		const targetExpression = pointFor(to, false);
+		let intercepted: InterceptedDragData | undefined;
+		const receive = (event: MessageEvent) => {
+			const message = JSON.parse(String(event.data)) as { method?: string; params?: { data: InterceptedDragData } };
+			if (message.method === "Input.dragIntercepted") intercepted = message.params?.data;
+		};
+		this.ws.addEventListener("message", receive);
+		let phase = "enabling interception";
+		let pressed = false;
+		let dropped = false;
+		let release = activation;
+		let failure: Error | undefined;
+		try {
+			await this.request("Input.setInterceptDrags", { enabled: true });
+			phase = "starting the source gesture";
+			pressed = true;
+			await this.request("Input.dispatchMouseEvent", { type: "mousePressed", x: start.x, y: start.y, button: "left", buttons: 1, clickCount: 1 });
+			await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...activation, button: "left", buttons: 1 });
+			phase = "waiting for Chromium to intercept the drag";
+			const data = await waitFor("Input.dragIntercepted", () => intercepted, 7_000);
+
+			phase = "negotiating the destination";
+			let entered = false;
+			const mimeTypes = data.items.map(item => item.mimeType).join(", ");
+			const target = `(${this.nativeControl(selector, to)})?.closest('[role="treeitem"].drop-target')`;
+			release = await waitFor(`Monaco to accept the destination (drag MIME types: ${mimeTypes || "none"})`, async () => {
+				// A refresh or drag auto-scroll can move the target while the gesture is active.
+				const point = await evaluate<PointerPoint>(targetExpression);
+				if (!point) return;
+				if (!entered) {
+					await this.request("Input.dispatchDragEvent", { type: "dragEnter", ...point, data });
+					entered = true;
+				}
+				await this.request("Input.dispatchDragEvent", { type: "dragOver", ...point, data });
+				if (await evaluate<boolean>(`${target}?.contains(document.elementFromPoint(${point.x}, ${point.y})) === true`)) return point;
+			}, 7_000);
+			phase = "dispatching the accepted drop";
+			await this.request("Input.dispatchDragEvent", { type: "drop", ...release, data });
+			dropped = true;
+		} catch (error) {
+			failure = new Error(`${drag}: ${phase}: ${String(error)}`, { cause: error });
+		} finally {
+			this.ws.removeEventListener("message", receive);
+			const cleanupErrors: unknown[] = [];
+			const cleanup = (method: string, params: Record<string, unknown>) => this.request(method, params).catch((error: unknown) => {
+				cleanupErrors.push(error);
+			});
+			if (intercepted && !dropped) {
+				await cleanup("Input.dispatchDragEvent", { type: "dragCancel", ...activation, data: intercepted });
+			}
+			if (pressed) {
+				await cleanup("Input.dispatchMouseEvent", { type: "mouseReleased", ...release, button: "left", buttons: 0, clickCount: 1 });
+			}
+			await cleanup("Input.setInterceptDrags", { enabled: false });
+			if (cleanupErrors.length) {
+				const errors = failure ? [failure, ...cleanupErrors] : cleanupErrors;
+				throw new AggregateError(errors, `${drag}: cleanup failed: ${errors.map(String).join("; ")}`);
+			}
+		}
+		if (failure) throw failure;
+	}
+
 	async activateNativeControlWithKeyboard(selector: string): Promise<void> {
 		const expression = `(() => {
 			const element = ${this.nativeControl(selector)};
@@ -369,8 +586,43 @@ export class Workbench {
 		}
 		const result = await this.request("Runtime.evaluate", {
 			expression: `({
-				focused: document.activeElement?.outerHTML.slice(0, 400),
-				pickers: [...document.querySelectorAll('.quick-input-widget input')].filter(input => input.checkVisibility()).map(input => input.placeholder),
+				window: { title: document.title, focused: document.hasFocus(), visibility: document.visibilityState },
+				editorGroups: [...document.querySelectorAll('.part.editor .editor-group-container')].map(group => {
+					const tab = group.querySelector('.tabs-container .tab.active');
+					return {
+						class: group.className,
+						active: group.classList.contains('active'),
+						focused: document.activeElement?.closest('.editor-group-container') === group,
+						tab: tab && { label: (tab.getAttribute('aria-label') ?? tab.textContent.trim()).slice(0, 120), class: tab.className },
+					};
+				}),
+				focusedEditorGroup: (() => {
+					const group = document.activeElement?.closest('.editor-group-container');
+					if (!group) return;
+					const tab = group.querySelector('.tabs-container .tab.active');
+					return { class: group.className, tab: tab && { label: (tab.getAttribute('aria-label') ?? tab.textContent.trim()).slice(0, 120), class: tab.className } };
+				})(),
+				activeWebview: (() => {
+					const frame = document.activeElement?.matches('iframe.webview') ? document.activeElement : undefined;
+					if (!frame) return;
+					const group = frame.closest('.editor-group-container');
+					const tab = group?.querySelector('.tabs-container .tab.active');
+					return { name: frame.name, title: frame.title.slice(0, 120), groupClass: group?.className,
+						tab: tab && (tab.getAttribute('aria-label') ?? tab.textContent.trim()).slice(0, 120) };
+				})(),
+				focused: (() => {
+					const el = document.activeElement;
+					return el && { tag: el.localName, id: el.id, class: el.getAttribute('class'), label: el.getAttribute('aria-label'), placeholder: el.getAttribute('placeholder') };
+				})(),
+				pickers: [...document.querySelectorAll('.quick-input-widget')].filter(widget => widget.checkVisibility()).slice(0, 5).map(widget => ({
+					title: widget.querySelector('.quick-input-title')?.textContent.slice(0, 120),
+					placeholder: widget.querySelector('input')?.placeholder.slice(0, 120),
+					items: [...widget.querySelectorAll('.quick-input-list .monaco-list-row')].slice(0, 8).map(row => ({
+						label: row.querySelector('.label-name')?.textContent.trim().slice(0, 120), focused: row.classList.contains('focused'),
+					})),
+				})),
+				dialogs: [...document.querySelectorAll('.monaco-dialog-box')].filter(el => el.checkVisibility()).map(el => el.innerText),
+				selectedSessionsRows: [...document.querySelectorAll('.customview-tree [role="tree"][aria-label="Sessions"] [role="treeitem"][aria-selected="true"]')].filter(row => row.checkVisibility()).map(row => row.innerText),
 				notifications: [...document.querySelectorAll('.notification-toast-container .notification-list-item-message')].filter(item => item.checkVisibility()).map(item => item.textContent),
 				sidebar: [...document.querySelectorAll('.part.sidebar .pane-header')].map(header => header.innerText.trim()),
 				webviews: [...document.querySelectorAll('iframe.webview')].map(frame => [frame.title, frame.checkVisibility()]),
@@ -378,6 +630,23 @@ export class Workbench {
 			returnByValue: true,
 		});
 		return { workbench: result?.result?.value, chatView };
+	}
+
+	async focusedNativeDiff(): Promise<{ title: string; original: string; modified: string } | undefined> {
+		const result = await this.request("Runtime.evaluate", {
+			expression: `(() => {
+				if (!document.hasFocus()) return;
+				const diff = document.activeElement?.closest('.monaco-diff-editor');
+				if (!diff?.checkVisibility()) return;
+				const group = diff.closest('.part.editor .editor-group-container');
+				const title = group?.querySelector('.tabs-container .tab.active .label-name')?.textContent;
+				const original = diff.querySelector('.editor.original [data-uri]')?.getAttribute('data-uri');
+				const modified = diff.querySelector('.editor.modified [data-uri]')?.getAttribute('data-uri');
+				if (title && original && modified) return { title, original, modified };
+			})()`,
+			returnByValue: true,
+		});
+		return result?.result?.value as { title: string; original: string; modified: string } | undefined;
 	}
 
 	async pressPilotShortcut(key: "e" | "k" | "o" | "p"): Promise<void> {
@@ -394,6 +663,62 @@ export class Workbench {
 		for (const type of ["rawKeyDown", "keyUp"]) {
 			await this.request("Input.dispatchKeyEvent", { type, key, code: `Key${letter}`, windowsVirtualKeyCode: letter.charCodeAt(0), modifiers });
 		}
+	}
+
+	async insertText(text: string): Promise<void> {
+		await this.request("Input.insertText", { text });
+	}
+
+	async waitForComposerFocus(label?: string): Promise<void> {
+		const what = `composer owns workbench keyboard focus${label ? ` (${label})` : ""}`;
+		try {
+			await this.waitForChat(what, `
+				const input = doc.querySelector('vscode-textarea.input');
+				const field = input?.shadowRoot?.querySelector('textarea');
+				if (!field || !doc.hasFocus() || doc.activeElement !== input || input.shadowRoot.activeElement !== field) return false;
+				${stopClickProbe}
+				return true;
+			`);
+		} catch (cause) {
+			const context = await this.composerFocusContext().catch((error: unknown) => ({ inspectionError: String(error) }));
+			throw new Error(`${String(cause)}; composer focus: ${JSON.stringify(context)}`, { cause });
+		}
+	}
+
+	private async composerFocusContext(): Promise<unknown> {
+		const chats = new Map<string, unknown>();
+		const pointers = new Map<string, ChatPointer>();
+		await this.findChatFrame(async chat => {
+			try {
+				const state = await chat.evaluate(`
+					const describe = ${describeElement};
+					const title = doc?.querySelector('.header > .title');
+					const input = doc?.querySelector('vscode-textarea.input');
+					const shadow = input?.shadowRoot;
+					const field = shadow?.querySelector('textarea');
+					${stopClickProbe}
+					return { title: title?.textContent, cwd: title?.getAttribute('title'), titleMatches: ${this.chatTitleMatch()},
+						activeFrameVisible: frame?.checkVisibility() ?? false, documentHidden: doc?.hidden ?? null,
+						documentHasFocus: doc?.hasFocus() ?? false, documentActive: describe(doc?.activeElement),
+						documentActiveIsComposer: !!input && doc.activeElement === input,
+						nativeControl: (${chatControlHit})(input), pointerTimeline };
+				`) as { nativeControl: { pointer?: ChatPointer } };
+				chats.set(chat.webviewName, state);
+				if (state.nativeControl.pointer) pointers.set(chat.webviewName, state.nativeControl.pointer);
+			} catch (error) {
+				chats.set(chat.webviewName, { inspectionError: String(error) });
+			}
+			return false;
+		}, false, true);
+		const outer = await this.request("Runtime.evaluate", { expression: `(() => {
+			const describe = ${describeElement};
+			const pointers = new Map(${JSON.stringify([...pointers])});
+			return { active: describe(document.activeElement), iframes: [...document.querySelectorAll('iframe.webview')].map(iframe => ({
+				name: iframe.name, title: iframe.title, active: document.activeElement === iframe,
+				...(${workbenchWebviewHit})(iframe, pointers.get(iframe.name))
+			})) };
+		})()`, returnByValue: true });
+		return { expected: this.chatTarget ?? null, workbench: outer?.result?.value, chats: Object.fromEntries(chats) };
 	}
 
 	async clearDraft(): Promise<void> {
@@ -463,8 +788,10 @@ export class Workbench {
 		`);
 	}
 
-	async waitForNotification(text: string): Promise<void> {
-		const expression = `[...document.querySelectorAll('.notification-toast-container .notification-list-item-message')].some(item => item.checkVisibility() && item.textContent === ${JSON.stringify(text)})`;
+	async waitForNotification(text: string, match: "exact" | "contains" = "exact"): Promise<void> {
+		const expected = JSON.stringify(text);
+		const matches = match === "exact" ? `item.textContent === ${expected}` : `item.textContent.includes(${expected})`;
+		const expression = `[...document.querySelectorAll('.notification-toast-container .notification-list-item-message')].some(item => item.checkVisibility() && ${matches})`;
 		await waitFor(`notification: ${text}`, async () => {
 			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
 			return result?.result?.value === true;
@@ -524,8 +851,7 @@ export class Workbench {
 			const result = await this.request("Runtime.evaluate", { expression: picker, returnByValue: true });
 			return result?.result?.value === true;
 		}, 7_000).catch(async (error: unknown) => {
-			const result = await this.request("Runtime.evaluate", { expression: "[...document.querySelectorAll('.quick-input-widget input')].filter(input => input.checkVisibility()).map(input => input.placeholder)", returnByValue: true });
-			throw new Error(`${String(error)}; visible picker placeholders: ${JSON.stringify(result?.result?.value)}`, { cause: error });
+			throw new Error(`${String(error)}; workbench: ${JSON.stringify(await this.nativeContext())}`, { cause: error });
 		});
 		await this.request("Input.insertText", { text: label });
 		if (acceptWithPointer) {
@@ -541,7 +867,8 @@ export class Workbench {
 			const rows = [...(widget?.querySelectorAll('.quick-input-list .monaco-list-row') ?? [])];
 			const target = rows.findIndex(row => row.querySelector('.label-name')?.textContent.trim() === ${JSON.stringify(label)});
 			const focused = rows.findIndex(row => row.classList.contains('focused'));
-			if (target < 0 || focused < 0) return;
+			// With an exact match but no focused row, ArrowDown starts keyboard navigation.
+			if (target < 0) return;
 			return Math.sign(target - focused);
 		})()`;
 		await waitFor(`focused quick input option “${label}”`, async () => {
@@ -885,6 +1212,7 @@ export class Workbench {
 			const pills = {};
 			const results = [];
 			let launchBox, launchState, toolBox, toolFrame;
+			let providerSummary;
 			let outputFailure = 'missing result row';
 			let themedColor = getComputedStyle(transcript).color;
 			const recordPill = (kind, pill, layoutFailure) => {
@@ -924,6 +1252,17 @@ export class Workbench {
 					const open = heading?.parentElement.open;
 					const placed = pillCount === 1 && !open && label && badge && badge.left >= label.right && badge.top < label.bottom && badge.bottom > label.top;
 					recordPill('thinking', pill, placed ? undefined : { pillCount, open, label, badge });
+				}
+				if (row.dataset.entryId === 'message:assistant:provider-thinking') {
+					const heading = row.querySelector('div.thinking-summary > div.thinking-summary-heading');
+					const prefix = heading?.querySelector('.thinking-summary-prefix');
+					const headline = heading?.querySelector('.thinking-summary-headline');
+					const pill = heading?.querySelector('.task-name-pill');
+					providerSummary = heading?.checkVisibility() && headline?.checkVisibility() && pill?.checkVisibility()
+						&& prefix?.textContent === 'Thinking · ' && headline.textContent === 'Checking the output.'
+						&& pillCount === 1 && pill.textContent === 'Task: ' + id
+						&& heading.title === 'Reported duration: 0' && heading.tabIndex === 0
+						&& !row.querySelector('details, summary, .card-icon');
 				}
 				const advisor = row.querySelector('.advisor-card > summary');
 				if (advisor) recordPill('advisor', advisor.querySelector('.task-name-pill'));
@@ -966,6 +1305,7 @@ export class Workbench {
 			if (order.join(',') !== 'message,notice,tool') failures.order = order;
 			if (!launchBox) failures.launch = launchState ?? 'missing';
 			if (!toolBox) failures.tool = 'missing';
+			if (!providerSummary) failures.providerSummary = 'missing prefixed static task summary with its inline badge and zero-duration hint';
 			if (launchBox && toolBox && (Math.abs(launchBox.left - toolBox.left) >= 1 || Math.abs(launchBox.right - toolBox.right) >= 1)) {
 				failures.cardAlignment = { launch: [launchBox.left, launchBox.right], tool: [toolBox.left, toolBox.right] };
 			}
@@ -1018,7 +1358,7 @@ export class Workbench {
 			});
 			const sibling = ${JSON.stringify(siblingDescription ?? null)};
 			const matches = !preview.checkVisibility() && !summary.querySelector('.active-task-timers') && tasks.length === ${expectedRows}
-				&& (!${running} || hasTask(id, 'Check desktop task rows', 'Checking task attribution'))
+				&& (!${running} || hasTask(id, 'Check desktop task rows', 'Checking the output.'))
 				&& (!sibling || hasTask(siblingName, sibling));
 			summary.click();
 			return matches;
@@ -1096,23 +1436,31 @@ export class Workbench {
 		`);
 	}
 
-	waitForStaticThinkingSummary(): Promise<void> {
-		return this.waitForTranscriptRows("root Thinking summaries show their formatted lines without disclosures or duplicate Markdown", `
-			const expected = [['Checking the live tool...', 'Comparing its status...'], ['Reading tool output...']];
+	waitForRetainedThinkingSummaries(): Promise<void> {
+		return this.waitForTranscriptRows("retained provider headlines preserve punctuation and disclose only subsequent lines", `
+			const expected = [['Checking the live tool……', 'Comparing its status…'], ['Reading tool output.']];
 			const cards = [];
 			if (!(yield* scan(row => {
-				if (!row.matches('.msg.assistant')) return;
-				for (const card of row.querySelectorAll('div.thinking:has(> .thinking-summary-heading)')) {
-					const heading = card.querySelector(':scope > div.thinking-summary-heading');
-					const title = heading?.querySelector(':scope > .thinking-summary-title');
-					const icon = heading?.querySelector(':scope > .card-icon[data-icon="thought"][data-tone="neutral"]');
-					const lines = [...card.querySelectorAll(':scope > div.thinking-summary-lines > span.thinking-summary-line')];
+				if (!row.matches('.msg.assistant:not(.sa-entry)')) return;
+				for (const card of row.querySelectorAll('.thinking-summary')) {
 					const labels = expected[cards.length];
-					cards.push(title?.checkVisibility() && title.textContent === 'Thinking summary' && icon?.checkVisibility()
-						&& !card.matches('[role=button], [tabindex], [aria-expanded]')
-						&& !card.querySelector('details, summary, button, a, [role=button], [tabindex], [aria-expanded], .md, .task-name-pill')
-						&& lines.length === labels?.length
-						&& lines.every((line, offset) => line.checkVisibility() && line.textContent === labels[offset]));
+					const heading = card.querySelector(':scope > .thinking-summary-heading');
+					const lines = [...card.querySelectorAll('.thinking-summary-line')];
+					let valid = labels && heading?.checkVisibility() && heading.textContent === 'Thinking · ' + labels[0]
+						&& !card.querySelector('.card-icon, .md, .task-name-pill, button, a, [role=button], [tabindex], [aria-expanded]')
+						&& lines.length === labels.length - 1;
+					if (valid && lines.length) {
+						valid = card.matches('details') && !card.open && heading.matches('summary')
+							&& card.querySelectorAll('summary').length === 1 && lines.every(line => !line.checkVisibility());
+						if (valid) {
+							heading.click();
+							valid = card.open && lines.every((line, index) => line.checkVisibility() && line.textContent === labels[index + 1]);
+							heading.click();
+						}
+					} else if (valid) {
+						valid = card.matches('div') && heading.matches('div') && !card.querySelector('summary, details');
+					}
+					cards.push(valid);
 				}
 			}))) return false;
 			return cards.length === expected.length && cards.every(Boolean);
@@ -1674,8 +2022,17 @@ export class Workbench {
 		}
 	}
 
-	waitForWebview(what: string, body: string, matchTitle = false): Promise<void> {
-		return this.waitForChat(what, body, matchTitle);
+	async waitForWebview(what: string, body: string, matchTitle = false): Promise<void> {
+		try { await this.waitForChat(what, body, matchTitle); }
+		catch (error) {
+			const chat = await this.findChat("return true;", matchTitle);
+			try {
+				const observed = await chat?.evaluate(`return { title: doc.title, header: doc.querySelector('.header')?.innerText,
+					banner: doc.querySelector('.banner')?.innerText, composerDisabled: doc.querySelector('.input')?.disabled, focused: doc.hasFocus(),
+					viewport: [doc.documentElement.clientWidth, doc.documentElement.clientHeight] };`);
+				throw new Error(`${String(error)}; visible webview: ${JSON.stringify(observed)}`, { cause: error });
+			} finally { await chat?.detach?.(); }
+		}
 	}
 
 	async activateWebviewLink(selector: string, label: string): Promise<void> {
@@ -1685,7 +2042,213 @@ export class Workbench {
 			link.focus();
 			return doc.activeElement === link && doc.hasFocus();
 		`);
-		await this.pressQuickInputKey("Enter");
+		await this.pressActivationKey("Enter");
+	}
+
+	async pressActivationKey(key: "Enter" | "Space", observeClose?: () => Promise<void>): Promise<void> {
+		const text = key === "Enter" ? "\r" : " ";
+		const event = { key: key === "Enter" ? key : " ", code: key, windowsVirtualKeyCode: key === "Enter" ? 13 : 32 };
+		const down = this.request("Input.dispatchKeyEvent", { ...event, type: "keyDown", text, unmodifiedText: text });
+		const release = () => this.request("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+		if (observeClose) {
+			// Closing the webview can lose either key ACK. Only the matching answer
+			// and closed tab prove success; explicit dispatch errors must still fail.
+			const allowMissingAck = (error: unknown) => {
+				if (!(error instanceof RequestTimeoutError)) throw error;
+			};
+			await Promise.all([down.catch(allowMissingAck), release().catch(allowMissingAck), observeClose()]);
+			return;
+		}
+		await down;
+		await release();
+	}
+
+	private async chatPointerOrigin(frameId: string): Promise<PointerPoint | undefined> {
+		// Mouse events sent to the workbench need the outer webview's content origin.
+		const owner = await this.request("DOM.getFrameOwner", { frameId });
+		const box = await this.request("DOM.getBoxModel", { backendNodeId: owner?.backendNodeId });
+		const quad = box?.model?.content;
+		if (quad) return { x: quad[0]!, y: quad[1]! };
+	}
+
+	async activateChatControl(selector: string, label: string): Promise<void> {
+		const geometry = (prepare: boolean) => `
+			const describe = ${describeElement};
+			const control = [...doc.querySelectorAll(${JSON.stringify(selector)})].find(el =>
+				el.textContent === ${JSON.stringify(label)} || el.getAttribute('aria-label') === ${JSON.stringify(label)});
+			${prepare ? "control?.scrollIntoView({ block: 'nearest', inline: 'nearest' });" : ""}
+			const hit = (${chatControlHit})(control);
+			${prepare ? `if (hit.matches) { ${startClickProbe} }` : ""}
+			return hit;
+		`;
+		type ControlHit = { matches: boolean; hovered?: boolean; nativeInput?: boolean; pointer?: ChatPointer };
+		const observed = new Map<string, unknown>();
+		let intendedWebview: string | undefined;
+		const mapPoint = async (chat: ChatFrame, pointer: ChatPointer) => {
+			const result = await this.request("Runtime.evaluate", { expression: `(() => {
+				const describe = ${describeElement};
+				const iframe = [...document.querySelectorAll('iframe.webview')].find(el => el.name === ${JSON.stringify(chat.webviewName)});
+				return iframe ? (${workbenchWebviewHit})(iframe, ${JSON.stringify(pointer)}) : null;
+			})()`, returnByValue: true });
+			return result?.result?.value as { matches: boolean; point: PointerPoint } | null | undefined;
+		};
+		const stopTrace = (chat: ChatFrame) => chat.evaluate(`${stopClickProbe} return pointerTimeline;`)
+			.catch((error: unknown) => ({ inspectionError: String(error) }));
+		const { chat, point, nativeInput } = await waitFor(`trusted hover on visible webview control “${label}”`, async () => {
+			let initial!: ControlHit & { pointer: ChatPointer };
+			const chat = await this.findChatFrame(async candidate => {
+				if (intendedWebview !== undefined && candidate.webviewName !== intendedWebview) return false;
+				const local = await candidate.evaluate(geometry(true)) as ControlHit | false;
+				if (!local || !local.matches || !local.pointer) {
+					if (!observed.has(candidate.webviewName)) observed.set(candidate.webviewName, { local });
+					return false;
+				}
+				intendedWebview = candidate.webviewName;
+				initial = { ...local, pointer: local.pointer };
+				return true;
+			}, true);
+			if (!chat) return;
+			const evidence: { initial: ControlHit; originalDispatchPoint?: PointerPoint; outer?: unknown; hovered?: unknown; final?: unknown; pointerTimeline?: unknown } = { initial };
+			observed.set(chat.webviewName, evidence);
+			let ready = false;
+			try {
+				const outer = await mapPoint(chat, initial.pointer);
+				if (!outer?.matches) return;
+				evidence.outer = outer;
+				evidence.originalDispatchPoint = outer.point;
+				await chat.evaluate(`doc.defaultView.__pilotClickProbe.dispatchPoint = ${JSON.stringify(outer.point)};`);
+				await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...outer.point });
+				const hovered = await chat.evaluate(geometry(false)) as ControlHit | false;
+				evidence.hovered = hovered;
+				if (!hovered || !hovered.matches || !hovered.hovered || !hovered.pointer) return;
+				// Confirm the actual hover still maps to the click point after any layout change.
+				const final = await mapPoint(chat, hovered.pointer);
+				evidence.final = final;
+				if (!final?.matches || final.point.x !== outer.point.x || final.point.y !== outer.point.y) return;
+				ready = true;
+				return { chat, point: outer.point, nativeInput: initial.nativeInput };
+			} finally {
+				if (!ready) {
+					evidence.pointerTimeline = await stopTrace(chat);
+					await chat.detach?.();
+				}
+			}
+		}, 10_000).catch((cause: unknown) => {
+			throw new Error(`${String(cause)}; target=${JSON.stringify(this.chatTarget ?? null)}, pointer checks=${JSON.stringify(Object.fromEntries(observed))}`, { cause });
+		});
+		try {
+			await this.request("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", buttons: 1, clickCount: 1 });
+			await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", buttons: 0, clickCount: 1 });
+			if (!nativeInput) await stopTrace(chat);
+		} catch (cause) {
+			const timeline = await stopTrace(chat);
+			throw new Error(`${String(cause)}; pointer=${JSON.stringify(point)}, timeline=${JSON.stringify(timeline)}`, { cause });
+		} finally { await chat.detach?.(); }
+	}
+
+	/** Select rendered prose with the pointer and let Chromium drag that selection onto a blank draft line. */
+	async dragAssistantProseToDraftLine(text: string, line: number): Promise<DragObservation> {
+		const chat = await waitFor("chat for the pointer drag", () => this.findChat("return !!doc.querySelector('vscode-textarea.input');"), 5_000);
+		try {
+			const geometry = `
+				const prose = [...doc.querySelectorAll('.transcript .msg.assistant .md p')].find(el =>
+					el.textContent === ${JSON.stringify(text)} && el.checkVisibility());
+				const node = prose?.firstChild;
+				if (node?.nodeType !== 3 || node.data !== ${JSON.stringify(text)}) return 'assistant prose is not a visible text node';
+				const input = doc.querySelector('vscode-textarea.input');
+				const field = input?.shadowRoot?.querySelector('textarea');
+				if (!field || field.disabled || field.value.split('\\n')[${line}] !== '') return 'the native textarea has no such blank line';
+				prose.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+				const range = doc.createRange();
+				range.setStart(node, 0);
+				range.setEnd(node, 1);
+				const first = range.getBoundingClientRect();
+				range.setEnd(node, node.length);
+				range.setStart(node, node.length - 1);
+				const last = range.getBoundingClientRect();
+				if (first.top !== last.top) return 'assistant prose wraps across lines';
+				const left = first.left + first.width * 0.25;
+				const right = last.right - last.width * 0.25;
+				const y = first.top + first.height / 2;
+				if (!prose.contains(doc.elementFromPoint(left, y)) || !prose.contains(doc.elementFromPoint(right, y)))
+					return 'assistant prose endpoints are obscured';
+				// A blank line has exactly one caret position, regardless of the font or text width.
+				const bounds = field.getBoundingClientRect();
+				const lineHeight = parseFloat(doc.defaultView.getComputedStyle(field).lineHeight);
+				const tx = bounds.left + Math.min(20, bounds.width / 2);
+				const ty = bounds.top + (${line} + 0.5) * lineHeight - field.scrollTop;
+				if (!Number.isFinite(ty) || doc.elementFromPoint(tx, ty) !== input || input.shadowRoot.elementFromPoint(tx, ty) !== field)
+					return 'the blank line is outside the visible native textarea';
+				const origin = frame.getBoundingClientRect();
+				return { left: { x: origin.left + left, y: origin.top + y }, right: { x: origin.left + right, y: origin.top + y },
+					from: { x: origin.left + (left + right) / 2, y: origin.top + y }, to: { x: origin.left + tx, y: origin.top + ty } };
+			`;
+			const origin = await this.chatPointerOrigin(chat.frameId);
+			if (!origin) throw new Error("Could not locate the chat webview in the workbench for the drag");
+			let geometryIssue: string | undefined;
+			const points = await waitFor("unobscured pointer selection and drop points", async () => {
+				const result = await chat.evaluate(geometry) as Record<"left" | "right" | "from" | "to", PointerPoint> | string;
+				if (typeof result === "string") { geometryIssue = result; return; }
+				return result;
+			}, 5_000).catch((cause: unknown) => { throw new Error(`Could not locate the drag endpoints: ${geometryIssue ?? String(cause)}`, { cause }); });
+			for (const point of Object.values(points)) { point.x += origin.x; point.y += origin.y; }
+			const { left, right, from, to } = points;
+			await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...left });
+			await this.request("Input.dispatchMouseEvent", { type: "mousePressed", ...left, button: "left", buttons: 1, clickCount: 1 });
+			try {
+				await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...right, button: "left", buttons: 1 });
+			} finally {
+				await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...right, button: "left", buttons: 0, clickCount: 1 });
+			}
+			let selected: unknown;
+			await waitFor(`pointer to select ${JSON.stringify(text)}`, async () => {
+				selected = await chat.evaluate("return doc.getSelection()?.toString();");
+				return selected === text;
+			}, 3_000).catch((cause: unknown) => {
+				throw new Error(`${String(cause)}; selection=${JSON.stringify(selected)}, pointer=${JSON.stringify({ left, right })}`, { cause });
+			});
+			await chat.evaluate(`
+				const field = doc.querySelector('vscode-textarea.input').shadowRoot.querySelector('textarea');
+				const controller = new doc.defaultView.AbortController();
+				const events = [];
+				doc.defaultView.__pilotDragProbe = { controller, events };
+				for (const type of ['dragstart', 'dragenter', 'dragover', 'drop', 'beforeinput', 'input']) {
+					doc.addEventListener(type, event => events.push({ type, trusted: event.isTrusted,
+						onField: event.composedPath().includes(field), canceled: event.defaultPrevented, target: event.target?.localName,
+						...(type === 'dragstart' ? { text: event.dataTransfer?.getData('text/plain') } : {}) }),
+						{ capture: true, signal: controller.signal });
+				}
+			`);
+			const observe = async () => await chat.evaluate(`
+				return { selection: doc.getSelection()?.toString() ?? '', events: doc.defaultView.__pilotDragProbe.events };
+			`) as DragObservation;
+			await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...from });
+			await this.request("Input.dispatchMouseEvent", { type: "mousePressed", ...from, button: "left", buttons: 1, clickCount: 1 });
+			let pointer = from;
+			let released = false;
+			try {
+				for (const fraction of [0.2, 0.6, 1]) {
+					pointer = { x: from.x + (to.x - from.x) * fraction, y: from.y + (to.y - from.y) * fraction };
+					await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...pointer, button: "left", buttons: 1 });
+				}
+				await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...to, button: "left", buttons: 0, clickCount: 1 });
+				released = true;
+				const observation = await waitFor("trusted drop and input on the native textarea", async () => {
+					const current = await observe();
+					return current.events.some(event => event.type === "drop" && event.trusted && event.onField)
+						&& current.events.some(event => event.type === "input" && event.trusted && event.onField) ? current : undefined;
+				}, 3_000);
+				if (!observation.events.some(event => event.type === "dragstart" && event.trusted && event.text === text))
+					throw new Error(`Chromium did not start a trusted drag with the selected prose: ${JSON.stringify(observation)}`);
+				return observation;
+			} catch (cause) {
+				const observation = await observe().catch(() => undefined);
+				throw new Error(`${String(cause)}; drag=${JSON.stringify({ selection: selected, from, to, pointer, observation })}`, { cause });
+			} finally {
+				if (!released) await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...pointer, button: "left", buttons: 0, clickCount: 1 }).catch(() => {});
+				await chat.evaluate(`doc.defaultView.__pilotDragProbe.controller.abort(); delete doc.defaultView.__pilotDragProbe;`);
+			}
+		} finally { await chat.detach?.(); }
 	}
 
 	private async waitForChat(what: string, body: string, matchTitle = true): Promise<void> {
@@ -1697,14 +2260,27 @@ export class Workbench {
 		}, 10_000);
 	}
 
+	private chatTitleMatch(): string {
+		if (typeof this.chatTarget === "string") return `title?.textContent === ${JSON.stringify(this.chatTarget)}`;
+		if (typeof this.chatTarget === "object") return `title?.getAttribute('title') === ${JSON.stringify(this.chatTarget.cwd)}`;
+		return "true";
+	}
+
 	private async findChat(body: string, matchTitle = true): Promise<ChatFrame | undefined> {
+		return this.findChatFrame(async chat => await chat.evaluate(body) === true, matchTitle);
+	}
+
+	private async findChatFrame(accept: (chat: ChatFrame) => Promise<boolean>, matchTitle: boolean, inspectAll = false): Promise<ChatFrame | undefined> {
+		const visibilityGuard = `if (!frame?.checkVisibility() || !doc || doc.hidden) return false;`;
+		const titleGuard = matchTitle && this.chatTarget !== undefined ? `{
+			const title = doc.querySelector('.header > .title');
+			if (!(${this.chatTitleMatch()})) return false;
+		}` : "";
 		const evaluate = async (body: string, sessionId?: string, contextId?: number): Promise<unknown> => {
 			const expression = `(async () => {
 				const frame = document.querySelector('#active-frame');
 				const doc = frame?.contentDocument;
-				if (!frame?.checkVisibility() || !doc || doc.hidden) return false;
-				if (${matchTitle && typeof this.chatTarget === "string"} && doc.querySelector('.header > .title')?.textContent !== ${JSON.stringify(this.chatTarget)}) return false;
-				if (${matchTitle && typeof this.chatTarget === "object"} && doc.querySelector('.header > .title')?.getAttribute('title') !== ${JSON.stringify(typeof this.chatTarget === "object" ? this.chatTarget.cwd : undefined)}) return false;
+				${inspectAll ? "" : visibilityGuard + titleGuard}
 				${body}
 			})()`;
 			const result = await this.request("Runtime.evaluate", { expression, contextId, awaitPromise: true, returnByValue: true }, sessionId);
@@ -1712,28 +2288,43 @@ export class Workbench {
 		};
 		// The outer VS Code webview frame is cross-origin to the workbench. Evaluate there;
 		// its same-origin active frame contains the extension's rendered DOM.
-		const { targetInfos = [] } = await this.request("Target.getTargets", {}) ?? {};
+		// A retained, hidden view can still report visible content in its own document.
+		const [targets, visible] = await Promise.all([
+			this.request("Target.getTargets", {}),
+			this.request("Runtime.evaluate", { expression: `Array.from(document.querySelectorAll('iframe.webview'))${inspectAll ? "" : `.filter(frame =>
+				frame.checkVisibility({ visibilityProperty: true }) && frame.getBoundingClientRect().width && frame.getBoundingClientRect().height)`}.map(frame => frame.name)`, returnByValue: true }),
+		]);
+		const { targetInfos = [] } = targets ?? {};
+		const names = new Set(visible?.result?.value as string[]);
+		const webviewName = (url: string) => {
+			if (!url.startsWith("vscode-webview://")) return;
+			const name = new URL(url).searchParams.get("id") ?? "";
+			if (names.has(name)) return name;
+		};
 		for (const target of targetInfos) {
-			if (target.type !== "iframe" || !target.url.startsWith("vscode-webview://")) continue;
+			if (target.type !== "iframe") continue;
+			const name = webviewName(target.url);
+			if (name === undefined) continue;
 			const { sessionId } = await this.request("Target.attachToTarget", { targetId: target.targetId, flatten: true }) ?? {};
 			if (!sessionId) continue;
-			const inTarget = (body: string) => evaluate(body, sessionId);
-			const detach = async () => { await this.request("Target.detachFromTarget", { sessionId }); };
+			const chat: ChatFrame = { frameId: target.targetId, webviewName: name, evaluate: body => evaluate(body, sessionId),
+				detach: async () => { await this.request("Target.detachFromTarget", { sessionId }); } };
 			let found = false;
 			try {
-				found = await inTarget(body) === true;
-				if (found) return { evaluate: inTarget, detach };
+				found = await accept(chat);
+				if (found) return chat;
 			} finally {
-				if (!found) await detach();
+				if (!found) await chat.detach?.();
 			}
 		}
 		const { frameTree } = await this.request("Page.getFrameTree", {}) ?? {};
 		for (const { frame } of frameTree?.childFrames ?? []) {
-			if (!frame.url.startsWith("vscode-webview://") || targetInfos.some(target => target.targetId === frame.id)) continue;
+			const name = webviewName(frame.url);
+			if (name === undefined || targetInfos.some(target => target.targetId === frame.id)) continue;
 			const { executionContextId } = await this.request("Page.createIsolatedWorld", { frameId: frame.id, worldName: "pilot-desktop-test" }) ?? {};
 			if (executionContextId === undefined) continue;
-			const inFrame = (body: string) => evaluate(body, undefined, executionContextId);
-			if (await inFrame(body) === true) return { evaluate: inFrame };
+			const chat: ChatFrame = { frameId: frame.id, webviewName: name, evaluate: body => evaluate(body, undefined, executionContextId) };
+			if (await accept(chat)) return chat;
 		}
 	}
 

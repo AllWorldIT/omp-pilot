@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import { createRequire } from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import type * as Esbuild from "esbuild";
@@ -22,11 +24,16 @@ async function harness() {
 		ThemeIcon: class {}, ThemeColor: class {},
 		DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
 		LogLevel: { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 },
-		workspace: { getConfiguration: () => ({ get: (name: string) => name === "sendWhileBusy" ? "followUp" : name === "path" ? process.execPath : undefined }) },
+		workspace: {
+			getConfiguration: () => ({ get: (name: string) => name === "sendWhileBusy" ? "followUp" : name === "path" ? process.execPath : undefined }),
+			fs: { stat: async () => ({ size: 1 }), readFile: async () => Uint8Array.of(105) },
+		},
 		window: { showQuickPick: async (_items: unknown[]) => undefined as unknown },
+		pickedFiles: [] as { fsPath: string }[],
 		discovery,
 		readFlags,
 		parseConfigList,
+		readRawMeta: (id: string) => id === indexedMeta.id ? indexedMeta : undefined,
 	};
 	Reflect.set(globalThis, "busySendVscode", api);
 	bundle ??= (async () => {
@@ -40,17 +47,21 @@ async function harness() {
 					'export const readFlags = api.readFlags;',
 					'export const parseConfigList = api.parseConfigList;',
 					'export const newSessionLaunch = () => ({ ompArgs: api.discovery.args });',
+					'export const readRawMeta = api.readRawMeta;',
 					'export const readLauncherSettings = () => api.discovery.launcher;',
 					'export const setSessionPermissionMode = async () => true;',
 					'export const runOmp = async (_omp, args) => { api.discovery.calls.push(args); return args[0] === "config" ? api.discovery.config : api.discovery.models; };',
 				].join("\n") }));
 				builder.onResolve({ filter: /^vscode$/ }, () => ({ path: "vscode", namespace: "busy-send" }));
+				builder.onResolve({ filter: /^\.\/file-picker$/ }, () => ({ path: "file-picker", namespace: "busy-send-picker" }));
+				builder.onLoad({ filter: /.*/, namespace: "busy-send-picker" }, () => ({ loader: "js", contents: 'export const pickSessionFiles = async () => Reflect.get(globalThis, "busySendVscode").pickedFiles;' }));
 				builder.onLoad({ filter: /.*/, namespace: "busy-send" }, () => ({ loader: "js", contents: [
 					'const api = Reflect.get(globalThis, "busySendVscode");',
 					'export const workspace = api.workspace;',
 					'export const window = api.window;',
 					'export const LogLevel = api.LogLevel;',
 					'export class EventEmitter { event() { return { dispose() {} }; } fire() {} dispose() {} }',
+					'export class CancellationTokenSource { token = { isCancellationRequested: false }; cancel() { this.token.isCancellationRequested = true; } dispose() {} }',
 					...["commands", "env", "Uri", "RelativePattern", "ThemeIcon", "ThemeColor", "TreeItem", "TreeItemCollapsibleState", "ViewColumn", "StatusBarAlignment", "QuickPickItemKind", "DiagnosticSeverity", "ConfigurationTarget", "ProgressLocation", "languages", "Position", "Range", "SymbolKind", "Location", "MarkdownString", "SymbolInformation", "DocumentSymbol", "Disposable", "TreeItemCheckboxState", "DataTransferItem", "FileType", "TabInputText"].map(name => `export const ${name} = api[${JSON.stringify(name)}];`),
 				].join("\n") }));
 			} }],
@@ -203,28 +214,85 @@ test("the stopped panel serves explicit oldest history in the webview generation
 	assert.deepEqual(reply.page.messages, messages.slice(0, TRANSCRIPT_PAGE_SIZE));
 });
 
-test("a cached stopped page does not advertise explicit oldest without a recording", { timeout: 3000 }, async () => {
+test("a cached stopped page is excerpt-only and clears stale reader cursors", { timeout: 3000 }, async () => {
 	const h = await harness();
 	const stopped: SessionMeta = { ...h.meta, status: "stopped", ompSessionFile: undefined };
 	const host = new TranscriptPageIndex("host");
 	host.rebuildRoot(Array.from({ length: TRANSCRIPT_PAGE_SIZE + 1 }, (_, i) => `root ${i}`));
 	const cached = host.page(0, null);
-	const init = Promise.withResolvers<ChatTranscriptPage | undefined>();
+	const init = Promise.withResolvers<{ page?: ChatTranscriptPage; excerpt?: true }>();
 	Object.assign(h.panel, {
 		webviewReady: true,
 		connection: { mirror: { current: { transcriptPage: cached } } },
 		sessions: { get: () => stopped, queue: () => null, changes: () => [] },
-		sendInit(...args: unknown[]) { init.resolve(args.at(-1) as ChatTranscriptPage | undefined); },
+		sendInit(...args: unknown[]) { init.resolve({ page: args.at(-2) as ChatTranscriptPage | undefined, excerpt: args.at(-1) as true | undefined }); },
 		post(message: ToWebview) { if (message.type === "error") init.reject(new Error(message.message)); },
 	});
 	const restore: unknown = Reflect.get(h.panel, "restoreStopped");
 	assert.ok(typeof restore === "function");
 	Reflect.apply(restore, h.panel, [stopped]);
 
-	const page = await init.promise;
-	assert.ok(page);
-	assert.deepEqual(page.messages, cached.messages);
-	assert.equal(page.supportsOldest, undefined);
+	const result = await init.promise;
+	assert.ok(result.page);
+	assert.deepEqual(result.page.messages, cached.messages);
+	assert.equal(result.excerpt, true);
+	assert.equal(result.page.before, null);
+	assert.equal(result.page.after, null);
+	assert.equal(result.page.anchor, null);
+	assert.equal(result.page.supportsOldest, undefined);
+});
+
+test("a stopped JSONL transcript restores visible summaries and skill prompts in journal order", { timeout: 3000 }, async t => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-pilot-stopped-transcript-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "native.jsonl");
+	const timestamp = "2026-01-02T03:04:05.000Z";
+	const entries = [
+		{ type: "session", id: "native", cwd: dir, timestamp },
+		{ type: "message", id: "tree-user", parentId: null, timestamp, message: { role: "user", timestamp: Date.parse(timestamp), content: "Old request" } },
+		{ type: "compaction", id: "compact", parentId: "tree-user", timestamp, summary: "Saved compaction summary", tokensBefore: 12 },
+		{ type: "branch_summary", id: "branch", parentId: "compact", fromId: "tree-user", timestamp, summary: "Saved branch summary" },
+		{ type: "custom_message", id: "hidden", parentId: "branch", timestamp, customType: "private-note", content: "Hidden custom message", display: false },
+		{ type: "custom_message", id: "skill", parentId: "branch", timestamp, customType: "skill-prompt", content: "Visible skill prompt", display: true },
+		...Array.from({ length: TRANSCRIPT_PAGE_SIZE }, (_, index) => ({
+			type: "message", id: `tail-${index}`, parentId: "branch", timestamp,
+			message: { role: "user", timestamp: Date.parse(timestamp) + index + 1, content: `Tail message ${index}` },
+		})),
+	];
+	fs.writeFileSync(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const h = await harness();
+	const stopped: SessionMeta = { ...h.meta, status: "stopped", ompSessionFile: file, ompSessionId: "native" };
+	const initialized = Promise.withResolvers<{ page?: ChatTranscriptPage; excerpt?: true }>();
+	const bindTranscript: unknown = Reflect.get(h.panel, "bindTranscript");
+	assert.ok(typeof bindTranscript === "function");
+	Object.assign(h.panel, {
+		webviewReady: true, transcriptGeneration: 0,
+		connection: { mirror: { current: undefined } },
+		sessions: { get: () => stopped, queue: () => null, changes: () => [] },
+		sendInit(...args: unknown[]) {
+			const page = Reflect.apply(bindTranscript, h.panel, [args.at(-2), false, stopped.ompSessionId]) as ChatTranscriptPage | undefined;
+			initialized.resolve({ page, excerpt: args.at(-1) as true | undefined });
+		},
+		post(message: ToWebview) {
+			h.posts.push(message);
+			if (message.type === "error") initialized.reject(new Error(message.message));
+		},
+	});
+	const restore: unknown = Reflect.get(h.panel, "restoreStopped");
+	assert.ok(typeof restore === "function");
+	Reflect.apply(restore, h.panel, [stopped]);
+	const initial = await initialized.promise;
+	assert.ok(initial.page);
+	assert.equal(initial.excerpt, undefined);
+	assert.ok(initial.page.before);
+	await h.send({ type: "requestTranscriptPage", generation: initial.page.generation, requestId: 71, before: initial.page.before });
+	const reply = h.posts.at(-1);
+	assert.ok(reply?.type === "transcriptPage" && reply.page);
+	assert.deepEqual(reply.page.messages.map(message => (message as Record<string, unknown>).role), ["user", "compactionSummary", "branchSummary", "custom"]);
+	assert.deepEqual(reply.page.messages.slice(1).map(message => (message as Record<string, unknown>).pilotTreeEntryId), ["compact", "branch", "skill"]);
+	assert.equal(JSON.stringify(reply.page.messages).includes("Hidden custom message"), false);
+	assert.equal(reply.page.messages.filter(message => (message as Record<string, unknown>).summary === "Saved compaction summary").length, 1);
+	assert.equal(reply.page.messages.filter(message => (message as Record<string, unknown>).summary === "Saved branch summary").length, 1);
 });
 
 test("panel discovers only the default role suffix when task and slow share its model", async () => {
@@ -388,6 +456,42 @@ test("starring a model during compatibility discovery still resets unsupported t
 	assert.deepEqual(options.starred, ["new/limited"]);
 });
 
+for (const [selectionSucceeds, refreshSucceeds] of [[false, true], [true, true], [true, false]]) {
+	test(`an obsolete compatibility ${selectionSucceeds ? "result" : "failure"} cannot replace a newer model refresh ${refreshSucceeds ? "result" : "failure"}`, async () => {
+		const h = await harness();
+		h.state.thinkingLevel = "max";
+		const model = { provider: "new", id: "limited" };
+		const discovering = Promise.withResolvers<void>();
+		const selection = Promise.withResolvers<OmpFrame>();
+		let initial = true;
+		h.setRpc(command => {
+			if (command.type === "get_available_thinking_levels" && initial) {
+				initial = false;
+				discovering.resolve();
+				return selection.promise;
+			}
+			if (!refreshSucceeds && !initial && command.type === "get_available_models") return { type: "response", success: false, error: "Provider unavailable" };
+			return { type: "response", success: true, data: command.type === "get_state" ? { model } : command.type === "get_available_models" ? { models: [model] } : { levels: ["low"] } };
+		});
+		const change = h.send({ type: "setModel", ...model });
+		await discovering.promise;
+		await h.send({ type: "starModel", ...model });
+		const beforeSelection = h.posts.slice();
+		selection.resolve(selectionSucceeds ? { type: "response", success: true, data: { levels: [refreshSucceeds ? "max" : "low"] } } : { type: "response", success: false, error: "Thinking levels could not be loaded" });
+		await change;
+		assert.deepEqual(h.calls.filter(call => call.command.type === "set_thinking_level").map(call => call.command.level), ["auto"]);
+		if (!refreshSucceeds) {
+			assert.ok(beforeSelection.some(message => message.type === "modelsUnavailable" && message.reason === "failed"));
+			assert.deepEqual(h.posts, beforeSelection, "An older compatibility result must not publish model options or state after a failed refresh");
+			return;
+		}
+		const options = h.posts.at(-1);
+		assert.ok(options?.type === "models");
+		assert.deepEqual(options.levels, ["low"]);
+		assert.deepEqual(options.starred, ["new/limited"]);
+	});
+}
+
 test("failed model thinking reset reports the error without claiming auto", async () => {
 	const h = await harness();
 	h.state.thinkingLevel = "max";
@@ -417,6 +521,85 @@ test("stale model option response cannot replace the newly selected model levels
 	assert.ok(h.posts.filter(message => message.type === "models").every(message => !message.levels.includes("max")));
 });
 
+test("model catalogue failure settles separately from a successful empty catalogue and can recover", async () => {
+	const h = await harness();
+	let catalogue: OmpFrame = { type: "response", success: true, data: { models: [] } };
+	h.setRpc(command => command.type === "get_available_models" ? catalogue : { type: "response", success: true, data: {} });
+	await h.send({ type: "getModels" });
+	const empty = h.posts.at(-1);
+	assert.ok(empty?.type === "models");
+	assert.deepEqual(empty.models, []);
+
+	catalogue = { type: "response", success: false, error: "Provider unavailable" };
+	h.posts.length = 0;
+	await h.send({ type: "getModels" });
+	assert.deepEqual(h.posts, [{ type: "modelsUnavailable", reason: "failed" }, { type: "error", message: "Provider unavailable" }]);
+
+	catalogue = { type: "response", success: true, data: { models: [{ provider: "test", id: "available" }] } };
+	await h.send({ type: "getModels" });
+	const loaded = h.posts.at(-1);
+	assert.ok(loaded?.type === "models");
+	assert.deepEqual(loaded.models.map(({ provider, id }) => [provider, id]), [["test", "available"]]);
+});
+
+test("an offline model request settles even if a model change is outstanding", async () => {
+	const h = await harness();
+	const pending = Promise.withResolvers<OmpFrame>();
+	h.setRpc(() => pending.promise);
+	const change = h.send({ type: "setModel", provider: "test", id: "available" });
+	await Promise.resolve();
+	assert.deepEqual(h.posts, [{ type: "modelsUnavailable", reason: "invalidated" }]);
+
+	h.client.connected = false;
+	const offline = h.send({ type: "getModels" });
+	try {
+		await Promise.resolve();
+		assert.deepEqual(h.posts.at(-1), { type: "modelsUnavailable", reason: "failed" });
+		assert.deepEqual(h.calls.map(call => call.command.type), ["set_model"]);
+	} finally {
+		pending.resolve({ type: "response", success: false, error: "Connection closed" });
+		await Promise.all([change, offline]);
+	}
+});
+
+test("removing a pending prompt while offline sends nothing", async () => {
+	const h = await harness();
+	h.client.connected = false;
+	await h.send({ type: "removeQueued", text: "continue", queue: "followUp" });
+	assert.deepEqual(h.calls, []);
+	const warning = h.posts[0];
+	assert.ok(warning?.type === "notice" && warning.level === "warning");
+	assert.match(warning.text, /No removal request was sent/);
+});
+
+test("a lost queue-removal acknowledgement warns of delivery without retrying", async () => {
+	const h = await harness();
+	const response = Promise.withResolvers<OmpFrame>();
+	h.setRpc(() => response.promise);
+	const remove = h.send({ type: "removeQueued", text: "continue", queue: "steering" });
+	h.client.connected = false;
+	response.resolve({ type: "response", success: false, error: "Connection to session host closed" });
+	await remove;
+	assert.deepEqual(h.calls, [{ command: { type: "remove_queued_message", message: "continue", queue: "steering" }, guard: { sessionId: "native", sessionFile: "/session.jsonl" } }]);
+	assert.equal(h.posts.length, 1);
+	const warning = h.posts[0];
+	assert.ok(warning?.type === "notice" && warning.level === "warning");
+	assert.match(warning.text, /Could not confirm removal.*may still be delivered/);
+});
+
+test("queue removal distinguishes a removed message from one that is no longer pending", async () => {
+	const h = await harness();
+	h.setAdmission({ type: "response", success: true, data: { removed: false } });
+	await h.send({ type: "removeQueued", text: "already adopted", queue: "steering" });
+	const warning = h.posts[0];
+	assert.ok(warning?.type === "notice" && warning.level === "warning");
+	assert.match(warning.text, /no longer pending/);
+
+	h.setAdmission({ type: "response", success: true, data: { removed: true } });
+	await h.send({ type: "removeQueued", text: "still pending", queue: "followUp" });
+	assert.deepEqual(h.posts, [warning], "Only authoritative queue events should change the displayed queue.");
+});
+
 for (const [delivery, expectedType, behavior] of [["steer", "prompt", "steer"], ["followUp", "prompt", "followUp"], ["interrupt", "abort_and_prompt", undefined]] as const) {
 	test(`${delivery} sends one correlated native admission with the image payload intact`, async () => {
 		const h = await harness();
@@ -428,6 +611,41 @@ for (const [delivery, expectedType, behavior] of [["steer", "prompt", "steer"], 
 		assert.equal(h.posts.some(message => message.type === "event"), false, "admission is not completion evidence");
 	});
 }
+
+test("a mixed file pick warns about an unsupported path and sends only the valid picks", async t => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilot-picked-files-"));
+	const previousHome = process.env.OMP_PILOT_HOME;
+	process.env.OMP_PILOT_HOME = path.join(root, "state");
+	t.after(() => {
+		if (previousHome === undefined) delete process.env.OMP_PILOT_HOME;
+		else process.env.OMP_PILOT_HOME = previousHome;
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+	const h = await harness();
+	Object.assign(h.panel, { webviewReady: true, composerBound: true });
+	h.state.isStreaming = false;
+	const validPath = path.join(root, "report.txt");
+	const invalidPath = path.join(root, "skip\nreport.txt");
+	h.api.pickedFiles = [validPath, invalidPath, path.join(root, "snapshot.png")].map(fsPath => ({ fsPath }));
+
+	await h.send({ type: "pickFiles" });
+	assert.ok(h.posts.some(message => message.type === "notice" && message.level === "warning" && message.text.includes("skip\\nreport.txt")));
+	assert.ok(!h.posts.some(message => message.type === "insertText"));
+	assert.equal(h.calls.length, 0, "picking files should not send the draft");
+	const staged = h.posts.find(message => message.type === "attachFiles");
+	assert.deepEqual(staged?.files, [{ name: "report.txt", path: validPath, size: 1 }]);
+	assert.deepEqual(staged?.images, [{ data: "aQ==", mimeType: "image/png", name: "snapshot.png" }]);
+
+	const prompt = parseFromWebview({ type: "prompt", text: "Review this report.", files: staged?.files, images: staged?.images, requestId: 7, context });
+	assert.ok(prompt, "the staged files should pass the send payload validator");
+	await h.send(prompt);
+	assert.deepEqual(h.calls.at(-1)?.command, {
+		type: "prompt",
+		message: ["Review this report.", "", "Attached files (read them with your read tool):", `- ${validPath} (1 KB)`].join("\n"),
+		images: [{ type: "image", data: "aQ==", mimeType: "image/png" }],
+	});
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 7, accepted: true });
+});
 
 test("implicit prompts use configured follow-up delivery and explicit actions do not mutate configuration", async () => {
 	const h = await harness();

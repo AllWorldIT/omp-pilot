@@ -6,7 +6,7 @@ import { finishScaleTiming, getScaleWork, startScaleTiming } from "../../../shar
 import { editPreviewBatch, effectiveTool, mergeEditPreview, type EffectiveTool, type SubagentPlacement } from "../../../shared/subagent-transcript";
 import { mergeToolResult, sameReceived as sameValue, type DiagnosticHistory } from "../../../shared/tool-result";
 import { equivalentEvalOutput, outputAvailability, projectEvalOutput, projectWaitOutput, waitPollIdentity, type OutputAvailability, type WaitOutputPart } from "../../../shared/transcript-presentation";
-import { renderFileDiff } from "./diffview";
+import { diffSearchText, renderFileDiff } from "./diffview";
 import { numberedEditDiff, proposedFiles, rawEditDiff, renderProposedFiles } from "./edit-preview";
 import { cardIcon, copyButton, h, icon, post, rec, setCardIconState, str, type CardIconTone } from "../../dom";
 import { languageFor } from "../../highlight";
@@ -21,7 +21,7 @@ import type { FileChange, OmpFrame, RunningTool } from "../../../shared/protocol
 import type { SubagentIngestion } from "../../subagent-ingestion";
 import { retainedPlacement } from "../../subagent-placement";
 import { contentText, receivedDataText, setStatusPill, updateOwnedText } from "./received-text";
-import { renderMarkdownInto, updateEvidence, updatePriorDiagnostics, renderContentInto, outputBlock } from "./content-blocks";
+import { appendContentSearchText, markdownSearchText, renderMarkdownInto, updateEvidence, updatePriorDiagnostics, renderContentInto, outputBlock } from "./content-blocks";
 import type { TranscriptRowSink } from "./transcript-rows";
 
 const TOOL_ICONS: Readonly<Record<string, string>> = {
@@ -56,13 +56,10 @@ function genericPreviewContent(preview: unknown): unknown {
 	return rec(preview)?.content ?? [{ type: "text", text: receivedDataText(preview) }];
 }
 
-function appendContentSearchText(text: string[], content: unknown): void {
-	if (typeof content === "string") { text.push(content); return; }
-	if (!Array.isArray(content)) return;
-	for (const raw of content) {
-		const block = rec(raw);
-		if (block?.type === "text") text.push(str(block.text));
-	}
+function appendDiffSearchText(parts: string[], diff: FileDiff | undefined, patch: string | undefined): void {
+	const numbered = diff ?? (patch ? numberedEditDiff(patch) : undefined);
+	if (numbered) parts.push(diffSearchText(numbered));
+	else if (patch) parts.push(patch);
 }
 
 function resultDiagnostics(details: Record<string, unknown> | undefined): string[] {
@@ -163,6 +160,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		findDelivery: (id: string, envelope: string) => HTMLElement | undefined;
 		configureEvidence: (showRaw: boolean) => void;
 		taskAssignments: (scopedCallId: string) => readonly TaskAssignment[];
+		originalAgentTarget: (id: string) => (() => HTMLElement | undefined) | undefined;
 	};
 	getSink: () => TranscriptRowSink;
 	queueScroll: () => void;
@@ -176,6 +174,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 
 	const cards = new Map<string, ToolCard>();
 	const views = new Map<string, ToolCardView>();
+	const mountedWaitCards = new Set<ToolCard>();
 	const cardsByContainer = new WeakMap<HTMLElement, ToolCard>();
 	const assistantCalls = new Map<string, string>();
 	const detached = new Map<string, SubagentPlacement | undefined>();
@@ -340,6 +339,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		inViewport.delete(card);
 		pendingCards.delete(card.id);
 		clockCards.delete(card);
+		mountedWaitCards.delete(card);
 		views.delete(card.id);
 		cardsByContainer.delete(view.container);
 		writePreviews.delete(card);
@@ -359,10 +359,9 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 
 	const requestedDiffs = new WeakMap<ToolCard, number>();
 	const writePreviews = new WeakMap<ToolCard, { path: string; text: string; diff?: FileDiff }>();
-	type FileRow = { path: string; sourcePath?: string; op?: FileChange["files"][number]["op"]; diff?: FileDiff; omp?: string; line?: number };
-	const renderedDiffRows = new WeakMap<HTMLElement, { row: FileRow; el: HTMLElement }[]>();
+	type FileRow = { path: string; sourcePath?: string; op?: FileChange["files"][number]["op"]; diff?: FileDiff; omp?: string; line?: number; proposed?: true };
+	const renderedDiffRows = new WeakMap<HTMLElement, { row: FileRow; el: HTMLElement; final: boolean }[]>();
 
-	const displayPath = (file: string) => /^(?:[A-Za-z]:[\\/]|\\\\)/.test(file) ? file : absPath(file);
 	const noReplacedPaths: ReadonlySet<string> = new Set();
 	const hasFileDiff = ({ omp, diff }: FileRow): boolean => !!omp || (diff?.hunks.some(hunk => hunk.lines.length > 0) ?? false);
 	function replacedDiffPaths(rows: readonly FileRow[]): ReadonlySet<string> {
@@ -378,7 +377,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 
 	function previewContentFor(card: ToolCard, rows: readonly FileRow[], successful: boolean, replaced: ReadonlySet<string>, includeRaw = true) {
 		const batch = editPreviewBatch(card.name, card.preview);
-		if (batch) return { files: proposedFiles(batch.files, replaced, displayPath) };
+		if (batch) return { files: proposedFiles(batch.files, replaced, absPath) };
 		if (card.preview !== undefined && !(successful && rows.some(hasFileDiff))) {
 			const generic = includeRaw ? genericPreviewContent(card.preview) : rec(card.preview)?.content ?? (typeof card.preview === "string" ? card.preview : undefined);
 			return { generic };
@@ -392,7 +391,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		const files = new Map<string, FileRow>();
 		const capturedOperations = new Map(changesByTool.get(card.id)?.files.map(file => [file.path, file.op] as const));
 		for (const file of source?.paths ?? []) {
-			const path = displayPath(file);
+			const path = absPath(file);
 			const diff = computed && Object.hasOwn(computed, file) ? computed[file] : undefined;
 			files.set(path, { path, sourcePath: file, op: capturedOperations.get(file), diff, line: diff?.hunks[0]?.lines.find(line => line.t !== " ")?.n });
 		}
@@ -406,7 +405,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			if (!result || typeof result.diff !== "string" || !result.diff) continue;
 			const paths = !result.path && entries.length === 1 ? editPaths(card.args) : [];
 			const filename = str(result.path) || (paths.length === 1 ? paths[0] : "");
-			const path = filename ? displayPath(filename) : "";
+			const path = filename ? absPath(filename) : "";
 			const captured = files.get(path);
 			const received = { path, sourcePath: captured?.sourcePath, op: captured?.op, omp: result.diff, line: typeof result.firstChangedLine === "number" ? result.firstChangedLine : undefined };
 			if (captured?.omp) additionalEvidence.push(received);
@@ -415,14 +414,14 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		if (!files.size && card.name === "write" && card.status !== "done" && typeof card.args.content === "string" && card.args.content.length <= INLINE_DIFF_TEXT_LIMIT) {
 			const file = editPaths(card.args)[0];
 			if (file) {
-				const path = displayPath(file);
+				const path = absPath(file);
 				const text = card.args.content;
 				let preview = original && writePreviews.get(original);
 				if (preview?.path !== path || preview.text !== text) {
 					preview = visible ? { path, text, diff: inlineDiffTexts("", text) } : undefined;
 					if (original && preview) writePreviews.set(original, preview);
 				}
-				files.set(path, { path, diff: preview?.diff });
+				files.set(path, { path, diff: preview?.diff, proposed: true });
 			}
 		}
 		return [...files.values(), ...additionalEvidence];
@@ -449,19 +448,23 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			requestDiff(source);
 		}
 		const previous = renderedDiffRows.get(host) ?? [];
-		let changed = rows.length !== previous.length;
+		const final = !!original.result && !original.missingFinalResult;
+		let changed = rows.length !== previous.length || previous.some(item => item.final !== final);
 		const next = rows.map((row, index) => {
 			const old = previous[index];
-			if (old && sameValue(old.row, row)) return old;
+			if (old && old.final === final && sameValue(old.row, row)) return old;
 			const { path, diff: computedDiff, omp } = row;
 			const diff = computedDiff ?? (omp ? numberedEditDiff(omp) : undefined);
 			const el = h("div", { class: "file-block" }, fileHeader(card.id, row, diff));
-			if (diff) el.append(renderFileDiff(diff, { onLine: path ? n => post({ type: "openFile", path, line: n }) : undefined, language: languageFor(path), onExpand: onDiffRowsChanged }));
+			if (diff) el.append(renderFileDiff(diff, {
+				onLine: path && final && !row.proposed ? line => post({ type: "openFile", path, line }) : undefined,
+				language: languageFor(path), onExpand: onDiffRowsChanged,
+			}));
 			else if (omp) el.append(rawEditDiff(omp));
 			if (old) old.el.replaceWith(el);
 			else host.append(el);
 			changed = true;
-			return { row, el };
+			return { row, el, final };
 		});
 		for (let i = rows.length; i < previous.length; i++) previous[i].el.remove();
 		if (changed) {
@@ -519,13 +522,13 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 				const [header, ...lines] = section.split(/\r?\n/);
 				const match = /^\[(.+?)\]$/.exec(header);
 				if (!match || !lines.some(line => /^\d+:/.test(line)) || !lines.every(line => line === "…" || /^\d+:/.test(line))) return true;
-				const path = displayPath(match[1]);
+				const path = absPath(match[1]);
 				// Prefer the literal path: a tagless filename can itself end in #text.
 				if (replaced.has(path)) return false;
 				if (rows.some(row => row.path === path)) return true;
 				const tag = /#[a-z0-9]+$/i.exec(match[1]);
 				if (!tag) return true;
-				const taggedPath = displayPath(match[1].slice(0, tag.index));
+				const taggedPath = absPath(match[1].slice(0, tag.index));
 				return !replaced.has(taggedPath);
 			});
 			if (remaining.length === sections.length) projected?.push(value);
@@ -723,13 +726,18 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		return name === "read" ? read : tools?.[name];
 	}
 
-	function projectCard(original: ToolCard): ToolCard {
+	function projectCard(original: ToolCard): ToolCard & { resultContentMode: "markdown" | "text" } {
 		const result = original.result ?? original.partial;
 		const write = projectedWrite(original);
 		const name = effectiveCardName(original, write);
 		const dispatch = original.normalized ? original.dispatch : write?.dispatch;
 		const deviceDispatch = !!dispatch || original.normalized && original.transportName !== original.name || /^xd:\/\//.test(str(rec(original.transportArgs)?.path ?? original.args.path));
-		return { ...original, name, dispatch, deviceDispatch, args: rec(write ? write.args : original.args) ?? original.args, result: result ? { ...result, details: rec(write ? write.details : result.details) } : undefined };
+		return {
+			...original, name, dispatch, deviceDispatch,
+			args: rec(write ? write.args : original.args) ?? original.args,
+			result: result ? { ...result, details: rec(write ? write.details : result.details) } : undefined,
+			resultContentMode: name === "task" ? "markdown" : "text",
+		};
 	}
 
 	function projectDirectPayload(card: ToolCard, target: DirectWriteTarget | undefined, terminal: boolean) {
@@ -752,6 +760,9 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		let rich = card.body.querySelector<HTMLElement>(":scope > .tool-rich");
 		if (!rich) { rich = h("div", { class: "tool-rich" }); card.body.prepend(rich); }
 		const isRead = card.name === "read";
+		const isWait = card.name === "wait";
+		if (isWait) mountedWaitCards.add(original);
+		else mountedWaitCards.delete(original);
 		const meta = card.el.querySelector<HTMLElement>(".tmeta")!;
 		let readAction = meta.querySelector<HTMLElement>(".read-action");
 		if (isRead && !readAction) {
@@ -766,7 +777,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		card.el.classList.toggle("task-launch", card.name === "task");
 		rich.classList.toggle("no-link", isRead);
 		const askBrief = isRead ? undefined : renderToolPresentation(rich, card.name, card.args, card.result, interrupted ? "interrupted" : card.status, !deviceDispatch,
-			card.name === "task" ? getSubagents().taskAssignments(card.id) : undefined);
+			card.name === "task" ? getSubagents().taskAssignments(card.id) : undefined, isWait ? getSubagents().originalAgentTarget : undefined);
 		if (renderOutbound(card.body, projectDirectPayload(card, directTarget, !!original.result), card.acceptedReplies)) onDiffRowsChanged();
 		let history = card.body.querySelector<HTMLDetailsElement>(":scope > .tool-output-history");
 		if ((original.priorOutputs?.length || original.priorDiagnostics?.length) && !history) {
@@ -788,7 +799,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		const failed = card.status === "error" || card.result?.isError === true;
 		const missing = card.status === "done" && (!original.result || card.missingFinalResult);
 		const nativePreview = !!editPreviewBatch(card.name, card.preview);
-		const waitState = card.name === "wait" ? waitSummary(details, interrupted ? "interrupted" : failed ? "error" : missing ? "missing" : card.status) : undefined;
+		const waitState = isWait ? waitSummary(details, interrupted ? "interrupted" : failed ? "error" : missing ? "missing" : card.status) : undefined;
 		const state = interrupted ? "interrupted" : failed ? "error" : card.previewOnly && nativePreview ? "preview" : missing ? "missing" : card.previewOnly ? "preview"
 			: partial ? "partial" : read?.failures ? "failedTargets"
 			: timedOut ? "timeout" : card.name === "find" && details?.coverage === "partial" ? "partialCoverage"
@@ -804,8 +815,13 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		}
 		setCardIconState(view.statusEl, tone, truncated && state !== "truncated" ? `${waitState ?? label} · Truncated` : waitState ?? label);
 		const outcome = meta.querySelector<HTMLElement>(".tool-outcome")!;
-		outcome.hidden = waitState !== undefined || state !== "interrupted" && state !== "missing" && !(card.name === "edit" && (state === "preview" || state === "error" || state === "done"));
-		outcome.textContent = outcome.hidden ? "" : label;
+		const exitCode = details?.exitCode;
+		const hasFailureLabel = !!read || typeof exitCode === "number" && exitCode !== 0;
+		const showOutcome = waitState === undefined && (state === "done" || state === "preview" ? card.name === "edit"
+			: state === "error" ? card.name === "edit" || !hasFailureLabel : state !== "running" && state !== "pending" && state !== "failedTargets");
+		const outcomeText = showOutcome ? truncated && state !== "truncated" ? `${label} · Truncated` : label : truncated ? "Truncated" : "";
+		outcome.hidden = !outcomeText;
+		updateOwnedText(outcome, outcomeText);
 		card.durEl.hidden = card.startedAt === undefined;
 		card.durEl.textContent = card.startedAt === undefined ? "" : formatToolDuration((card.endedAt ?? Date.now()) - card.startedAt);
 		card.el.querySelector<HTMLElement>(".tname")!.textContent = !read ? card.name : state === "error" ? "Read failed" : card.status === "running" ? "Reading" : "Read";
@@ -824,7 +840,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		let inputs = card.body.querySelector<HTMLDetailsElement>(":scope > .tool-input");
 		if (!inputs) {
 			inputs = h("details", { class: "tool-input" }, h("summary"), h("pre", { class: "args" }));
-			card.body.append(h("div", { class: "tool-diffs" }), h("details", { class: "tool-preview" }, h("summary", {}, "Preview (not committed)"), h("div", { class: "preview-content" })), h("div", { class: "tool-output" }), inputs, h("details", { class: "tool-structured" }, h("summary", {}, "Raw result evidence"), h("pre", { class: "out" })));
+			card.body.append(h("div", { class: "tool-diffs" }), h("details", { class: "tool-preview hidden" }, h("summary", {}, "Preview (not committed)"), h("div", { class: "preview-content" })), h("div", { class: "tool-output" }), inputs, h("details", { class: "tool-structured" }, h("summary", {}, "Raw result evidence"), h("pre", { class: "out" })));
 		}
 		const argsLabel = card.name === "task" ? "Complete task arguments" : "Complete arguments";
 		const argsSummary = inputs.querySelector("summary")!;
@@ -888,7 +904,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			: card.name === "wait" ? withoutEmptyWaitText(content) : content;
 		const contentProjected = displayedContent !== content;
 		output.classList.toggle("hidden", equivalent || canonicalWait);
-		renderContentInto(output, !showOriginal || equivalent || canonicalWait ? undefined : displayedContent, card.name === "task", card.status === "error");
+		renderContentInto(output, !showOriginal || equivalent || canonicalWait ? undefined : displayedContent, card.resultContentMode, card.status === "error");
 		if (!originalOutput && content === undefined && (card.status === "done" || card.status === "error") && !output.childElementCount) output.append(h("div", { class: "dim small" }, "(no output received)"));
 		if (originalOutput) originalOutput.classList.toggle("hidden", !showOriginal || content === undefined);
 		const structured = card.body.querySelector<HTMLDetailsElement>(":scope > .tool-structured")!;
@@ -912,7 +928,6 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		const availabilityText = availabilityLabels(availability, showRaw).join("\n");
 		if (availabilityNote.textContent !== availabilityText) availabilityNote.textContent = availabilityText;
 		availabilityNote.classList.toggle("hidden", !availabilityText);
-		const exitCode = details?.exitCode;
 		const exitLabel = typeof exitCode === "number" ? `exit ${exitCode}` : "";
 		if (card.badges.textContent !== exitLabel) card.badges.replaceChildren(
 			...(exitLabel ? [h("span", { class: `status-pill ${exitCode === 0 ? "success" : "error"}` }, exitLabel)] : []),
@@ -1249,7 +1264,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			for (const part of parts) {
 				if (part.kind === "text") { text.push(str(part.source.output).slice(part.start, part.end)); continue; }
 				const view = rec(part.entry.view)!;
-				if (view.kind === "markdown") text.push(str(view.text));
+				if (view.kind === "markdown") text.push(markdownSearchText(str(view.text)));
 				else if (view.kind === "table") {
 					for (const col of Array.isArray(view.columns) ? view.columns : []) text.push(str(rec(col)?.head));
 					for (const row of Array.isArray(view.rows) ? view.rows : []) if (Array.isArray(row)) for (const value of row) text.push(str(value));
@@ -1261,7 +1276,9 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			const owned = wait.deliveries.get(part);
 			text.push(owned ? `Delivered output → ${owned.id}` : str(part.source.text).slice(part.start, part.end));
 		}
-		if (!read?.useOriginalDisclosure && !wait && !(cells && equivalentEvalOutput(content, details))) appendContentSearchText(text, displayedContent);
+		if (!read?.useOriginalDisclosure && !wait && !(cells && equivalentEvalOutput(content, details))) {
+			appendContentSearchText(text, displayedContent, card.resultContentMode);
+		}
 		const diagnostics = resultDiagnostics(details);
 		if (diagnostics.length) {
 			const displayed = contentText(displayedContent);
@@ -1275,12 +1292,16 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		}
 		for (const row of rows) {
 			if (row.path) text.push(shortPath(row.path));
-			if (row.omp) text.push(row.omp);
-			else if (row.diff) for (const hunk of row.diff.hunks) for (const line of hunk.lines) text.push(line.s);
+			appendDiffSearchText(text, row.diff, row.omp);
 		}
 		const { files: proposed, generic } = previewContentFor(card, rows, successful, replaced, false);
-		if (proposed) for (const file of proposed) text.push(file.path, file.rename, file.diff, file.error);
-		else if (generic !== undefined) appendContentSearchText(text, generic);
+		if (proposed) {
+			for (const file of proposed) {
+				text.push(file.path, file.rename);
+				appendDiffSearchText(text, undefined, file.diff);
+				text.push(file.error);
+			}
+		} else if (generic !== undefined) appendContentSearchText(text, generic);
 		return text;
 	}
 	function applyToolResult(m: Record<string, unknown>, live: boolean, older = false): void {
@@ -1482,6 +1503,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		pendingCards.clear();
 		afterCardRenderCallbacks.length = 0;
 		clockCards.clear();
+		mountedWaitCards.clear();
 		cards.clear();
 		views.clear();
 		assistantCalls.clear();
@@ -1518,6 +1540,13 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		scheduleCard(card);
 	}
 
+	function refreshWaitAgentLinks(): void {
+		for (const card of mountedWaitCards) {
+			views.get(card.id)!.renderInputs = undefined;
+			scheduleCard(card);
+		}
+	}
+
 	function scaleStats() {
 		return {
 			cards: cards.size, mountedCards: views.size, invocationIndex: assistantCalls.size + detached.size,
@@ -1528,7 +1557,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 	}
 
 	return { getCard, mountCardView, mountAssistantCall, retainAssistantCalls, ownsAssistantCall, unmountWithin, scheduleCard, applyToolResult, restoreRunning, configure, updateDiff, onToolEvent, settlePreviewCards, preserveSnapshotExecutions, retractAssistantPreview, toggleAllCards, tick, clear, afterCardRenders, earlierSearchText, visibleSearchText, refreshTaskLaunch,
-		scaleStats,
+		refreshWaitAgentLinks, scaleStats,
 		markDetached, isDetached: (id: string) => detached.has(id), hasCard: (id: string) => cards.has(id),
 		hasAttachedCard: (id: string) => assistantCalls.has(id) || getSink().has(standaloneKey(id)) };
 }

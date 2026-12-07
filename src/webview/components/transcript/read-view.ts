@@ -172,6 +172,12 @@ function artifactReferences(details: Record<string, unknown>, availability: Outp
 	});
 }
 
+function isArtifactUri(ref: string): boolean {
+	// Captures name a session artifact or a local spill, never a remote URL or a raw id.
+	return supportedLinkKind(ref) === "native" && (/^artifact:\/\/[\w-]+$/i.test(ref) ||
+		/^local:\/\/[\w-][\w.-]*(?:\/[\w-][\w.-]*)*$/i.test(ref));
+}
+
 interface ReadViewInput {
 	args: Record<string, unknown>;
 	details?: Record<string, unknown>;
@@ -320,7 +326,11 @@ export function renderReadView(host: HTMLElement, action: HTMLElement, input: Re
 	const diagnostics = notes.length ? h("ul", { class: "read-notes" }, ...notes.map(note => h("li", {}, note))) : undefined;
 	const source = result || structuralView || facts ? h("section", { class: "read-source", "aria-label": label || "Read source" }, facts ? h("div", { class: "dim" }, facts) : undefined, result, structuralView, notices) : undefined;
 	const additional = mapped?.additional.trim() ? outputSection("Unattributed read output", mapped.additional) : undefined;
-	const artifactSections = artifacts.map(({ id, label }) => h("section", { class: "read-source read-artifact", "aria-label": label }, h("div", { class: "read-target" }, label, copyButton(() => id, "Copy artifact reference")), h("code", {}, id)));
+	const artifactSections = artifacts.map(({ id, label }) => {
+		const reference = h("code", {}, id);
+		const link = fileLinks && isArtifactUri(id) ? h("a", { class: "ext-link", role: "link", tabindex: "0", "data-url": id, "aria-label": `Open ${label.toLowerCase()}: ${id}` }, reference) : reference;
+		return h("section", { class: "read-source read-artifact", "aria-label": label }, h("div", { class: "read-target" }, label, copyButton(() => id, "Copy artifact reference")), link);
+	});
 	host.replaceChildren(...[targets, source, ...artifactSections, diagnostics, additional].filter(el => el !== undefined));
 	const view = { action, input, summary, failures, useOriginalDisclosure, combinedFallback, fallbackLabel };
 	rendered.set(host, view);

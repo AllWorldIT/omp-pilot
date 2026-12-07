@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
+import { readMeta } from "../shared/launch";
 import { EMPTY_BLOB, type FileChange, type FileChangeEntry, type SessionMeta, blobPath, sessionDir } from "../shared/protocol";
 import type { OmpApi } from "./api";
 import {
@@ -46,6 +47,7 @@ const EDIT_START_TIMEOUT_MS = 60_000;
 const HINT_MS = 15_000;
 const FILE_DIAGNOSTICS_CAP = 40;
 const WORKSPACE_ERRORS_CAP = 50;
+const FIX_FAILED_COMMAND = "ompPilot.fixLastFailedCommand";
 const FAILED_COMMAND_CONTEXT = "ompPilot.hasFailedCommand";
 
 export function registerEditorPlus(api: OmpApi): void {
@@ -353,25 +355,27 @@ export function registerEditorPlus(api: OmpApi): void {
 
 	// ---------- failed terminal commands ----------
 	interface Failure {
+		id: number;
 		sessionId: string;
 		terminal: vscode.Terminal;
 		commandLine: string;
 		cwd: string;
 		exitCode: number;
-		output: string;
+		output: Promise<string>;
 	}
 	const captures = new Map<vscode.TerminalShellExecution, { output: CappedOutput; done: Promise<void> }>();
 	const failures = new Map<vscode.Terminal, Failure>();
-	let lastFailure: Failure | undefined;
+	let nextFailureId = 0;
+	let hintedFailure: Failure | undefined;
 	const hint = vscode.window.createStatusBarItem("ompPilot.fixFailedCommand", vscode.StatusBarAlignment.Left, 48);
 	hint.name = "omp Failed Command";
 	hint.text = "$(lightbulb) omp: fix failed command?";
-	hint.command = "ompPilot.fixLastFailedCommand";
 	let hintTimer: NodeJS.Timeout | undefined;
 	context.subscriptions.push(hint, { dispose: () => clearTimeout(hintTimer) });
 
 	function hideHint(): void {
 		clearTimeout(hintTimer);
+		hintedFailure = undefined;
 		hint.hide();
 	}
 
@@ -387,6 +391,19 @@ export function registerEditorPlus(api: OmpApi): void {
 			.sort((a, b) => b.cwd.length - a.cwd.length)[0];
 	}
 
+	function liveFailureSession(failure: Failure): SessionMeta | undefined {
+		if (!vscode.window.terminals.includes(failure.terminal)) {
+			void vscode.window.showInformationMessage("Nothing was sent: the terminal that ran the failed command has closed.");
+			return undefined;
+		}
+		const meta = readMeta(failure.sessionId);
+		if (!meta || meta.status === "stopped") {
+			void vscode.window.showInformationMessage("Nothing was sent: the omp session recorded for this failed command is no longer running.");
+			return undefined;
+		}
+		return meta;
+	}
+
 	context.subscriptions.push(
 		vscode.window.onDidStartTerminalShellExecution(e => {
 			const output = new CappedOutput();
@@ -395,63 +412,92 @@ export function registerEditorPlus(api: OmpApi): void {
 			})().catch(() => undefined);
 			captures.set(e.execution, { output, done });
 		}),
-		vscode.window.onDidEndTerminalShellExecution(async e => {
+		vscode.window.onDidEndTerminalShellExecution(e => {
 			const capture = captures.get(e.execution);
 			captures.delete(e.execution);
-			if (!isFailure(e.exitCode)) {
-				if (lastFailure?.terminal === e.terminal) hideHint();
+			if (hintedFailure?.terminal === e.terminal) hideHint();
+			if (!isFailure(e.exitCode)) return;
+			const cwdUri = e.execution.cwd ?? e.terminal.shellIntegration?.cwd;
+			const meta = cwdUri?.scheme === "file" ? sessionAt(cwdUri.fsPath) : undefined;
+			if (!cwdUri || !meta) {
+				if (failures.delete(e.terminal)) setHasFailure();
 				return;
 			}
-			const cwdUri = e.execution.cwd ?? e.terminal.shellIntegration?.cwd;
-			if (cwdUri?.scheme !== "file") return;
-			const meta = sessionAt(cwdUri.fsPath);
-			if (!meta) return;
-			// The output stream can trail the end event slightly.
-			if (capture) await Promise.race([capture.done, sleep(500)]);
 			const failure: Failure = {
+				id: ++nextFailureId,
 				sessionId: meta.id,
 				terminal: e.terminal,
 				commandLine: e.execution.commandLine.value,
 				cwd: cwdUri.fsPath,
 				exitCode: e.exitCode,
-				output: capture?.output.text() ?? "",
+				// The output stream can trail the end event. Record the failure in event order.
+				output: capture ? Promise.race([capture.done, sleep(500)]).then(() => capture.output.text()) : Promise.resolve(""),
 			};
 			failures.set(e.terminal, failure);
-			lastFailure = failure;
 			setHasFailure();
 			if (!vscode.workspace.getConfiguration("ompPilot").get<boolean>("terminalHints", true)) return;
+			hintedFailure = failure;
+			hint.command = { command: FIX_FAILED_COMMAND, title: "Fix Failed Command with omp", arguments: [failure.id] };
 			hint.tooltip = `\`${excerpt(failure.commandLine, 60)}\` exited with ${failure.exitCode}. Send it to "${meta.title}".`;
 			hint.show();
 			clearTimeout(hintTimer);
-			hintTimer = setTimeout(() => hint.hide(), HINT_MS);
+			hintTimer = setTimeout(hideHint, HINT_MS);
 		}),
 		vscode.window.onDidCloseTerminal(t => {
-			failures.delete(t);
-			if (lastFailure?.terminal === t) {
-				lastFailure = undefined;
-				hideHint();
-			}
-			setHasFailure();
+			if (hintedFailure?.terminal === t) hideHint();
+			if (failures.delete(t)) setHasFailure();
 		}),
 	);
 
-	reg("ompPilot.fixLastFailedCommand", async (arg?: unknown) => {
-		const terminal = [...failures.keys()].find(t => t === arg) ?? vscode.window.activeTerminal;
-		const failure = (terminal && failures.get(terminal)) ?? lastFailure;
-		if (!failure) {
-			void vscode.window.showInformationMessage("No failed command recorded yet. omp watches commands that fail in a terminal inside a running session's folder (needs VS Code shell integration).");
+	reg(FIX_FAILED_COMMAND, async (...args) => {
+		const [arg] = args;
+		let failure: Failure | undefined;
+		if (typeof arg === "number") {
+			for (const captured of failures.values()) {
+				if (captured.id === arg) {
+					failure = captured;
+					break;
+				}
+			}
+			if (!failure) {
+				void vscode.window.showInformationMessage("Nothing was sent: the failed command shown in the hint is no longer available.");
+				return;
+			}
+		} else {
+			// Use the clicked terminal when VS Code passes one, even if another terminal is active.
+			const terminal = args.length === 0 ? vscode.window.activeTerminal : vscode.window.terminals.find(t => t === arg);
+			failure = terminal && failures.get(terminal);
+			if (!failure) {
+				const message = !terminal ? "Nothing was sent: no terminal is available for this action."
+					: failures.size > 0 ? "No failed command was recorded for this terminal. Nothing was sent."
+						: "No failed command recorded yet. omp watches commands that fail in a terminal inside a running session's folder (needs VS Code shell integration).";
+				void vscode.window.showInformationMessage(message);
+				return;
+			}
+		}
+		if (hintedFailure === failure) hideHint();
+		const output = await failure.output;
+		if (!liveFailureSession(failure)) return;
+		let panel: ChatPanel | undefined;
+		try {
+			panel = await api.openPanel(failure.sessionId);
+		} catch (error) {
+			void vscode.window.showErrorMessage(plain(`Nothing was sent: could not open the recorded omp chat: ${String(error)}`));
 			return;
 		}
-		hideHint();
-		const panel = await panelFor(failure.cwd);
-		if (!panel) return;
-		const cwd = panel.meta?.cwd;
+		const meta = liveFailureSession(failure);
+		if (!meta) return;
+		if (!panel) {
+			void vscode.window.showInformationMessage("Nothing was sent: the recorded omp chat is unavailable.");
+			return;
+		}
+		const cwd = isWithin(failure.cwd, meta.cwd) ? displayPath(failure.cwd, meta.cwd) : failure.cwd;
 		await panel.sendPrompt(
 			failedCommandPrompt({
 				commandLine: failure.commandLine || "(command line not reported by the shell)",
-				cwd: cwd && isWithin(failure.cwd, cwd) ? (displayPath(failure.cwd, cwd) === "." ? "the session folder" : displayPath(failure.cwd, cwd)) : failure.cwd,
+				cwd: cwd === "." ? "the session folder" : cwd,
 				exitCode: failure.exitCode,
-				output: failure.output,
+				output,
 			}),
 		);
 	});

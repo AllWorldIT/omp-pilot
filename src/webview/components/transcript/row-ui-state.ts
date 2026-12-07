@@ -1,10 +1,12 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
+import { isDiffExpanded, restoreDiffExpansion } from "./diffview";
+
 interface PanePosition {
 	readonly top: number;
 	readonly left: number;
-	readonly diffRows?: number;
+	readonly expanded: boolean;
 }
 
 /** DOM-free UI values for one stable transcript row. */
@@ -107,12 +109,17 @@ export function captureRowUiState(row: HTMLElement, previous?: RowUiState): RowU
 			if (!pending?.disclosures.has(id)) disclosures.set(id, element.open);
 			continue;
 		}
+		if (pending?.positions.has(id)) continue;
+		const expanded = isDiffExpanded(element);
+		const saved = positions.get(id);
 		const top = element.scrollTop;
 		const left = element.scrollLeft;
-		if (top || left) {
-			const diffRows = element.matches(".diff") && !element.querySelector(":scope > button.show-more") ? element.childElementCount : undefined;
-			positions.set(id, { top, left, diffRows });
-		} else if (positions.has(id) && !pending?.positions.has(id) && readyPane(element)) positions.delete(id);
+		if (!top && !left && (expanded || saved) && !readyPane(element)) {
+			if (expanded && !saved?.expanded) positions.set(id, { top: saved?.top ?? 0, left: saved?.left ?? 0, expanded });
+			continue;
+		}
+		if (top || left || expanded) positions.set(id, { top, left, expanded });
+		else if (saved) positions.delete(id);
 	}
 	return disclosures.size || positions.size ? { disclosures, positions } : undefined;
 }
@@ -132,11 +139,8 @@ function applyAvailable(row: HTMLElement, disclosures: Map<string, boolean>, pos
 		const position = positions.get(id);
 		if (!position || !readyPane(element)) continue;
 		positions.delete(id);
+		if (position.expanded) restoreDiffExpansion(element);
 		if (element.scrollTop || element.scrollLeft) continue;
-		// Restore enough of an expanded diff to make its saved scroll position reachable.
-		if (position.diffRows !== undefined && position.diffRows >= element.childElementCount) {
-			element.querySelector<HTMLButtonElement>(":scope > button.show-more")?.click();
-		}
 		if (position.top) element.scrollTop = position.top;
 		if (position.left) element.scrollLeft = position.left;
 	}

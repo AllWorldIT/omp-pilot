@@ -9,9 +9,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { readBrowserResult } from "../browser-result";
+import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 import type * as Esbuild from "esbuild";
-import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
+import type { VscodeButton, VscodeRadio, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
+import type { ChatTranscriptPage, UiRequest } from "../../src/shared/protocol";
 import type { ToolEvidenceSettings } from "../../src/shared/webview";
 import type { createSpinner as createSpinnerType, Spinner } from "../../src/webview/spinner";
 
@@ -32,18 +33,24 @@ function chromium(): string {
 
 /** Run DOM checks against the real webview and its controls in Chromium. */
 async function browserAssertions(createSpinner: typeof createSpinnerType): Promise<void> {
-	const results: Array<{ name: string; error?: string }> = [];
+	function browserStep(step: string): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		document.addEventListener("test-browser-step", () => resolve(), { once: true });
+		document.documentElement.dataset.browserStep = step;
+		return promise;
+	}
 	const frames = Reflect.get(window, "testFrames") as Map<number, FrameRequestCallback>;
 	const posts = Reflect.get(window, "testPosts") as Array<Record<string, unknown>>;
 	const errors = Reflect.get(window, "testErrors") as string[];
+	const results: Array<{ name: string; error?: string }> = [];
 	const bannerSelector = ".transcript img.empty-banner";
 	const bannerVisible = () => document.querySelector(bannerSelector)?.checkVisibility() === true;
 	const bannerVisibleAtBoot = bannerVisible();
 	function check(condition: unknown, message: string): asserts condition {
 		if (!condition) throw new Error(message);
 	}
-	function element<T extends HTMLElement = HTMLElement>(selector: string): T {
-		const found = document.querySelector<T>(selector);
+	function element<T extends HTMLElement = HTMLElement>(selector: string, root: ParentNode = document): T {
+		const found = root.querySelector<T>(selector);
 		check(found, `Missing ${selector}`);
 		return found;
 	}
@@ -51,6 +58,12 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	function includes(selector: string, expected: string): void {
 		check(text(selector).includes(expected), `${selector} must contain ${JSON.stringify(expected)}; got ${JSON.stringify(text(selector))}`);
 	}
+	function assertStatus(activity: string, label: string, announcement: string): void {
+		const status = element(`.footer [data-activity="${activity}"]`);
+		check(status.checkVisibility() && status.textContent === label, `Expected visible status ${label}`);
+		check(text(globalAnnouncementSelector) === announcement, `Expected announcement ${announcement}`);
+	}
+	const globalAnnouncementSelector = '#app > [role="status"][aria-live="polite"].sr-only';
 	function assertDivider(rule: HTMLElement, label: string, width: string, lineStyle: string, color: string): void {
 		check(rule.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && rule.innerText === label &&
 			rule.getAttribute("role") === "separator" && rule.getAttribute("aria-label") === label, `Expected a visible separator labelled ${label}`);
@@ -65,14 +78,16 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 				parseFloat(style.width) > 0, `${label} ${side}: expected ${width} ${lineStyle} ${expectedColor}, got ${style.borderTop}`);
 		}
 	}
+	const coldStatus = text(".footer [data-activity]");
+	const coldAnnouncement = text(globalAnnouncementSelector);
 	async function updated(): Promise<void> {
 		await Promise.all([...document.querySelectorAll<VscodeButton | VscodeTextarea | VscodeTextfield>("vscode-button, vscode-textarea, vscode-textfield")].map(control => control.updateComplete));
 		await Promise.resolve();
 	}
-	function flush(): void {
-		while (frames.size) {
-			const callbacks = [...frames.values()];
-			frames.clear();
+	function flush(pending = frames): void {
+		while (pending.size) {
+			const callbacks = [...pending.values()];
+			pending.clear();
 			for (const callback of callbacks) callback(0);
 		}
 	}
@@ -110,13 +125,266 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	const contextColor = "color-mix(in srgb, var(--vscode-charts-orange) 50%, transparent)";
 	function assertReadyDivider(): void {
 		const rule = element(readyDivider);
-		assertDivider(rule, "Ready", "2px", "solid", "color-mix(in srgb, var(--vscode-testing-iconPassed) 50%, transparent)");
+		const lineColor = getComputedStyle(rule).getPropertyValue("--divider-color").trim();
+		assertDivider(rule, "Ready", "2px", "solid", lineColor);
 		check(rule === element(".transcript").lastElementChild && document.querySelectorAll(readyDivider).length === 1, "Ready must be the sole Ready divider at the transcript tail");
+	}
+	const vscodeThemes = [
+		{ name: "Light 2026", className: "vscode-light", colors: { foreground: "#202020", input: "#202020", editor: "#202020", editorBg: "#FFFFFF", sidebarBg: "#FAFAFD", widgetBg: "#FAFAFD", widgetFg: "#202020", inputBg: "#FFFFFF", menuBg: "#FAFAFD", menuFg: "#202020", selectedFg: "#202020", selectedBg: "#0069CC1A", orange: "#d18616", success: "#73c991", warning: "#BF8803", border: "#E4E5E6" } },
+		{ name: "Dark 2026", className: "vscode-dark", colors: { foreground: "#bfbfbf", input: "#BBBEBF", editor: "#BBBEBF", editorBg: "#121314", sidebarBg: "#191A1B", widgetBg: "#202122", widgetFg: "#bfbfbf", inputBg: "#191A1B", menuBg: "#202122", menuFg: "#bfbfbf", selectedFg: "#bfbfbf", selectedBg: "#3994BC26", orange: "#CD861A", success: "#73c991", warning: "#E5BA7D", border: "#2A2B2C" } },
+		{ name: "High Contrast Light", className: "vscode-high-contrast-light", colors: { foreground: "#292929", input: "#292929", editor: "#292929", editorBg: "#FFFFFF", sidebarBg: "#FFFFFF", widgetBg: "#FFFFFF", widgetFg: "#292929", inputBg: "#FFFFFF", menuBg: "#FFFFFF", menuFg: "#292929", selectedFg: "#292929", selectedBg: "#0F4A851A", orange: "#d18616", success: "#007100", warning: "#895503", border: "#0F4A85" } },
+		{ name: "High Contrast Dark", className: "vscode-high-contrast", colors: { foreground: "#FFFFFF", input: "#FFFFFF", editor: "#FFFFFF", editorBg: "#000000", sidebarBg: "#000000", widgetBg: "#0C141F", widgetFg: "#FFFFFF", inputBg: "#000000", menuBg: "#000000", menuFg: "#FFFFFF", selectedFg: "#FFFFFF", selectedBg: "#000000", orange: "#CD861A", success: "#73c991", warning: "#FFD370", border: "#6FC3DF" } },
+	] as const;
+	function applyTheme(doc: Document, theme: typeof vscodeThemes[number]): void {
+		doc.body.className = theme.className;
+		const style = doc.documentElement.style;
+		for (const [name, value] of Object.entries({
+			"--vscode-foreground": theme.colors.foreground, "--vscode-input-foreground": theme.colors.input,
+			"--vscode-editor-foreground": theme.colors.editor, "--vscode-editor-background": theme.colors.editorBg,
+			"--vscode-sideBar-background": theme.colors.sidebarBg, "--vscode-editorWidget-background": theme.colors.widgetBg,
+			"--vscode-editorWidget-foreground": theme.colors.widgetFg, "--vscode-input-background": theme.colors.inputBg,
+			"--vscode-menu-background": theme.colors.menuBg, "--vscode-menu-foreground": theme.colors.menuFg,
+			"--vscode-charts-orange": theme.colors.orange,
+			"--vscode-editorWarning-foreground": theme.colors.warning, "--vscode-testing-iconPassed": theme.colors.success,
+			"--vscode-menu-selectionBackground": theme.colors.selectedBg, "--vscode-menu-selectionForeground": theme.colors.selectedFg,
+			"--vscode-panel-border": theme.colors.border,
+		})) style.setProperty(name, value);
+		if (theme.className.startsWith("vscode-high-contrast")) style.setProperty("--vscode-contrastBorder", theme.colors.border);
+		else style.removeProperty("--vscode-contrastBorder");
+	}
+	function rgb(value: string): [number, number, number, number] {
+		const mixed = /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)\)$/.exec(value);
+		if (mixed) return [Number(mixed[1]) * 255, Number(mixed[2]) * 255, Number(mixed[3]) * 255, 1];
+		const match = value.match(/^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/);
+		check(match, `Expected a rendered RGB color, got ${value}`);
+		return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? 1 : Number(match[4])];
+	}
+	function effectiveBackground(node: HTMLElement): [number, number, number] {
+		const ancestors: HTMLElement[] = [];
+		for (let current: HTMLElement | null = node; current; current = current.parentElement) ancestors.push(current);
+		let result: [number, number, number, number] = [255, 255, 255, 1];
+		for (const ancestor of ancestors.reverse()) {
+			const color = rgb(getComputedStyle(ancestor).backgroundColor);
+			result = [0, 1, 2].map(index => color[index] * color[3] + result[index] * (1 - color[3])) as [number, number, number, number];
+		}
+		return result.slice(0, 3) as [number, number, number];
+	}
+	function contrast(node: HTMLElement, surface?: HTMLElement): number {
+		const foreground = rgb(getComputedStyle(node).color).slice(0, 3);
+		let background = effectiveBackground(node);
+		if (surface) {
+			const color = rgb(getComputedStyle(surface).backgroundColor);
+			background = [0, 1, 2].map(index => color[index] * color[3] + background[index] * (1 - color[3])) as [number, number, number];
+		}
+		const luminance = (color: number[]) => color.map(channel => channel / 255).map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index]!, 0);
+		const values = [luminance(foreground), luminance(background)].sort((a, b) => b - a);
+		return (values[0]! + 0.05) / (values[1]! + 0.05);
 	}
 	const cases: Array<{ name: string; body: () => void | Promise<void>; initialize: boolean }> = [];
 	function run(name: string, body: () => void | Promise<void>, initialize = true): void { cases.push({ name, body, initialize }); }
 	const complete = `BEGIN ${"complete output ".repeat(12_000)} END`;
 
+	function createChatFrame(): { frame: HTMLIFrameElement; loaded: Promise<void> } {
+		const frame = document.createElement("iframe");
+		frame.srcdoc = [
+			"<!doctype html>",
+			'<link rel="stylesheet" href="webview.css">',
+			'<body data-empty-banner="pilot-banner.svg" data-pilot-version="1.2.3">',
+			'<div id="app"></div>',
+			`<script>${element<HTMLScriptElement>("script:not([src])").textContent}</script>`,
+			'<script src="webview.js"></script>',
+			"</body>",
+		].join("\n");
+		const { promise: loaded, resolve: onLoad } = Promise.withResolvers<void>();
+		frame.addEventListener("load", () => onLoad(), { once: true });
+		return { frame, loaded };
+	}
+	async function shortChat(body: (doc: Document, sendToChat: typeof send, chatPosts: typeof posts) => void | Promise<void>, height = 340): Promise<void> {
+		const { frame, loaded } = createChatFrame();
+		frame.width = "320";
+		frame.height = String(height);
+		frame.style.border = "0";
+		// Keep the panel inside the outer viewport for real hit testing.
+		frame.style.position = "fixed";
+		frame.style.inset = "0 auto auto 0";
+		document.body.append(frame);
+		try {
+			await loaded;
+			const chatWindow = frame.contentWindow!;
+			const chatFrames = Reflect.get(chatWindow, "testFrames") as typeof frames;
+			const chatPosts = Reflect.get(chatWindow, "testPosts") as typeof posts;
+			const chatErrors = Reflect.get(chatWindow, "testErrors") as typeof errors;
+			const theme = chatWindow.document.documentElement.style;
+			theme.setProperty("--vscode-font-family", "system-ui, sans-serif");
+			theme.setProperty("--vscode-font-size", "13px");
+			function sendToChat(data: Record<string, unknown>): void {
+				chatWindow.dispatchEvent(new MessageEvent("message", { data }));
+				flush(chatFrames);
+			}
+			sendToChat({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber } });
+			sendToChat({
+				type: "init", meta: { ...meta, id: currentId }, conversationId: currentId, state: baseState,
+				commands: [], messages: [], inflight: null, runningTools: [], pendingUi: [],
+				presentation: { statuses: {}, widgets: {} }, subagents: [], changes: [], diffGeneration: 0,
+				inlineDiffSources: [], connected: true, home: "/home/test", queue: null,
+			});
+			await element<VscodeTextarea>(".input", chatWindow.document).updateComplete;
+			await body(chatWindow.document, sendToChat, chatPosts);
+			check(chatErrors.length === 0, `Short panel production errors: ${chatErrors.join("; ")}`);
+		} finally {
+			frame.remove();
+		}
+	}
+	function isHit(node: HTMLElement, bounds = node.getBoundingClientRect()): boolean {
+		return bounds.width > 0 && bounds.height > 0 && node.contains(node.ownerDocument.elementFromPoint(
+			bounds.left + bounds.width / 2, bounds.top + bounds.height / 2,
+		));
+	}
+	function boxDetails(node: HTMLElement): string {
+		const { left, top, width, height } = node.getBoundingClientRect();
+		const hit = node.ownerDocument.elementFromPoint(left + width / 2, top + height / 2);
+		return `${node.localName}.${node.className} rect=[${left}, ${top}, ${width}, ${height}] center=${hit?.localName ?? "none"}.${hit?.getAttribute("class") ?? ""}`;
+	}
+	function readEnding(scrollport: HTMLElement, content: HTMLElement, ending: string): void {
+		const walker = content.ownerDocument.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+		let node = walker.nextNode();
+		while (node && !node.textContent?.includes(ending)) node = walker.nextNode();
+		check(node?.textContent, `Missing text ending: ${ending}`);
+		const offset = node.textContent.indexOf(ending);
+		const range = content.ownerDocument.createRange();
+		range.setStart(node, offset);
+		range.setEnd(node, offset + ending.length);
+		const clip = scrollport.getBoundingClientRect();
+		scrollport.scrollTop += range.getBoundingClientRect().top - clip.top - 8;
+		const lines = [...range.getClientRects()];
+		check(lines.length > 0 && lines.every(line => line.left >= clip.left && line.right <= clip.right &&
+			line.top >= clip.top && line.bottom <= clip.bottom && isHit(content, line)), `Vertical scrolling did not reveal the full ending: ${ending}`);
+	}
+	function pauseShortTranscript(doc: Document, sendToChat: typeof send): HTMLElement {
+		const history = Array.from({ length: 28 }, (_, i) => `Retained conversation paragraph ${i + 1}.`).join("\n\n");
+		sendToChat({ type: "event", ev: { type: "message_end", messageId: "short-panel-history", message: { role: "assistant", content: [{ type: "text", text: history }] } } });
+		element('button[aria-label="Follow output"][aria-pressed="true"]', doc).click();
+		const transcript = element(".transcript", doc);
+		transcript.scrollTop = 42;
+		transcript.dispatchEvent(new Event("scroll"));
+		check(transcript.scrollTop > 0, "The short panel fixture did not have scrollable history");
+		return transcript;
+	}
+	run("Find Next and Previous reveal unobscured hits in a short narrow editor split", () => shortChat(async (doc, sendToChat) => {
+		const chatWindow = doc.defaultView!;
+		const chatFrames = Reflect.get(chatWindow, "testFrames") as typeof frames;
+		const renderFrame = Reflect.get(chatWindow, "testNativeRequestAnimationFrame") as typeof requestAnimationFrame;
+		const history = Array.from({ length: 28 }, (_, i) => i === 6 || i === 14 || i === 22 ? `Milestone ${i}` : `Retained paragraph ${i}`).join("\n\n");
+		sendToChat({ type: "event", ev: { type: "message_end", messageId: "short-find-history", message: { role: "assistant", content: history } } });
+		const transcript = element(".transcript", doc);
+		const field = element<VscodeTextfield>(".find-input", doc);
+		field.value = "Milestone";
+		doc.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }));
+		for (let i = 0; i < 10 && !doc.querySelector("mark.current"); i++) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			renderFrame(() => resolve());
+			await promise;
+			flush(chatFrames);
+		}
+		check(transcript.scrollHeight > transcript.clientHeight, "The short split must retain vertical transcript scrolling");
+		const initial = element<HTMLElement>("mark.current", doc).parentElement?.textContent;
+		for (const action of ["Next match", "Previous match"]) {
+			const button = element<VscodeButton>(`[aria-label="${action}"]`, doc);
+			await button.updateComplete;
+			button.click();
+			const { promise, resolve } = Promise.withResolvers<void>();
+			renderFrame(() => resolve());
+			await promise;
+			flush(chatFrames);
+			const hit = element("mark.current", doc);
+			const mark = hit.getBoundingClientRect();
+			const scrollport = transcript.getBoundingClientRect();
+			check(mark.top >= scrollport.top && mark.bottom <= scrollport.bottom && isHit(hit, mark), `${action} left the current hit clipped or covered by Find`);
+			check((hit.parentElement?.textContent === initial) === (action === "Previous match"), `${action} did not navigate to the intended hit`);
+		}
+	}, 300), false);
+
+
+	// This case initializes its own iframe, leaving the main webview cold for the next case.
+	run("expanded inline Questions and concurrent confirm preserve readable transcript and a multiline draft in a short split", () => shortChat(async (doc, sendToChat, chatPosts) => {
+		const transcript = pauseShortTranscript(doc, sendToChat);
+		sendToChat({ type: "meta", meta: { ...meta, id: currentId, status: "working", permissionMode: "auto", permissionState: { status: "ready" } } });
+		sendToChat({ type: "state", state: { ...baseState, isStreaming: true } });
+		sendToChat({ type: "event", ev: { type: "agent_start" } });
+		const input = element<VscodeTextarea>(".input", doc);
+		const unsent = Array.from({ length: 14 }, (_, i) => `Keep draft line ${i + 1} intact.`).join("\n");
+		input.wrappedElement.value = unsent;
+		input.wrappedElement.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true }));
+		await input.updateComplete;
+		const ask = {
+			type: "extension_ui_request",
+			id: "short-split-review", method: "ask", title: "Accept this configuration?", questions: [{
+				id: "scope", question: "Review the reported configuration and compare it with retained conversation before approving.",
+				options: Array.from({ length: 10 }, (_, index) => ({ label: `Scope ${index + 1}`, description: "Review current changes and keep the exact text of every retained response visible while the questions remain open.".repeat(3) })),
+			}],
+		} satisfies UiRequest;
+		const confirmation = {
+			type: "extension_ui_request",
+			id: "short-split-confirm", method: "confirm", title: "Approve the reviewed result?",
+			message: "The confirmation request is concurrent with Questions. Keep its controls reachable while reviewing the real conversation. ".repeat(12),
+		} satisfies UiRequest;
+		sendToChat({ type: "dialogs", requests: [ask, confirmation] });
+		const toggle = element<VscodeButton>(".question-toggle", doc);
+		toggle.click();
+		const askDialog = element(`[data-request-id="${ask.id}"]`, doc);
+		const confirmDialog = element(`[data-request-id="${confirmation.id}"]`, doc);
+		const questionScrollport = element(".question-panel", doc);
+		const dialogScrollport = element(".dialogs", doc);
+		check(toggle.getAttribute("aria-expanded") === "true" && askDialog.checkVisibility() && questionScrollport.clientHeight > 0 && questionScrollport.scrollHeight > questionScrollport.clientHeight,
+			"Short Questions did not open an independently scrollable inline ask");
+		check(confirmDialog.checkVisibility() && dialogScrollport.clientHeight > 0 && dialogScrollport.scrollHeight > dialogScrollport.clientHeight,
+			"The concurrent confirm controls did not remain visible in their own scrollport");
+		const stop = element<VscodeButton>(".stop", doc);
+		const delivery = element<VscodeButton>(".busy-send-toggle", doc);
+		await Promise.all([stop.updateComplete, delivery.updateComplete]);
+		check(stop.checkVisibility() && !stop.disabled && delivery.checkVisibility() && !delivery.disabled,
+			"The expanded dialogs did not retain Stop and the policy-ready delivery control for the busy turn");
+		check(input.checkVisibility() && input.value === unsent && input.wrappedElement.clientHeight > 0 && input.wrappedElement.scrollHeight > input.wrappedElement.clientHeight,
+			"The multiline draft was not visible at the short-viewport limit");
+
+		transcript.focus();
+		const history = element(".msg.assistant", doc);
+		readEnding(transcript, history, "Retained conversation paragraph 1.");
+		const first = transcript.scrollTop;
+		readEnding(transcript, history, "Retained conversation paragraph 28.");
+		check(transcript.scrollTop > first && doc.activeElement === transcript && toggle.getAttribute("aria-expanded") === "true" && askDialog.checkVisibility(),
+			"Reading the retained transcript did not keep inline Questions expanded and keyboard focus in Conversation");
+		delivery.scrollIntoView({ block: "nearest" });
+		check(isHit(stop) && isHit(delivery) && isHit(input), "Scrolling the short split did not expose the busy composer controls and draft");
+
+		const choice = element<VscodeRadio>(".question .option:first-child", askDialog);
+		await choice.updateComplete;
+		choice.scrollIntoView({ block: "nearest" });
+		choice.click();
+		await choice.updateComplete;
+		check(isHit(choice) && choice.checked, "The first inline selection was not visible, checked, or pointer-reachable");
+		const answer = element<VscodeButton>(".dactions vscode-button:first-child", askDialog);
+		await answer.updateComplete;
+		answer.scrollIntoView({ block: "nearest" });
+		check(answer.textContent === "Accept answer" && isHit(answer), "Scrolling inline Questions did not expose its answer control");
+		answer.click();
+		const confirmYes = element<VscodeButton>(".dactions vscode-button:first-child", confirmDialog);
+		await confirmYes.updateComplete;
+		confirmYes.scrollIntoView({ block: "nearest" });
+		check(confirmYes.textContent === "Yes" && isHit(confirmYes), "Scrolling concurrent confirmations did not expose their live Yes control");
+		confirmYes.click();
+		const responses = chatPosts.filter(post => post.type === "uiResponse").map(({ res }) => {
+			check(typeof res === "object" && res !== null && "id" in res && typeof res.id === "string", "Invalid posted UI response");
+			return res;
+		});
+		check(responses.length === 2 && JSON.stringify(responses.find(res => res.id === ask.id)) === JSON.stringify({ id: ask.id, answers: [{ id: "scope", selectedOptions: ["Scope 1"] }] }) &&
+			JSON.stringify(responses.find(res => res.id === confirmation.id)) === JSON.stringify({ id: confirmation.id, confirmed: true }),
+			"Answering inline Questions and the concurrent confirm did not send exactly their selected responses");
+		sendToChat({ type: "uiResolved", id: ask.id });
+		sendToChat({ type: "uiResolved", id: confirmation.id });
+		check(input.value === unsent && input.wrappedElement.value === unsent && !chatPosts.some(post => post.type === "prompt"),
+			"Answering or resolving the concurrent requests changed or submitted the multiline draft");
+	}, 500), false);
 	// Run before any initial snapshot so restoration also covers a brand-new webview runtime.
 	run("first snapshot preserves a pause after reopening and restores the saved draft", async () => {
 		const restoredId = currentId;
@@ -153,6 +421,53 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		init([], { meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
 		check(element<VscodeTextarea>(".input").value === "Keep the restored session separate", "Session switching overwrote the restored draft");
 	}, false);
+	run("a wide sent table scrolls to its last column without panning Conversation", () => shortChat((doc, sendToChat) => {
+		const columns = Array.from({ length: 32 }, (_, i) => `Column ${i + 1}`);
+		const tableSource = [
+			`| ${columns.join(" | ")} |`,
+			`| ${columns.map(() => "---").join(" | ")} |`,
+			`| ${columns.map((_, i) => `Result ${i + 1}`).join(" | ")} |`,
+		].join("\n");
+		sendToChat({ type: "event", ev: { type: "message_end", messageId: "sent-table", message: { role: "user", content: [{ type: "text", text: tableSource }] } } });
+		const transcript = element(".transcript", doc);
+		const table = element<HTMLTableElement>(".msg.user table", doc);
+		const last = element("tbody td:last-child", table);
+		const clip = table.getBoundingClientRect();
+		const pageLeft = transcript.scrollLeft;
+		check(last.textContent === "Result 32" && last.getBoundingClientRect().right > clip.right && table.scrollWidth > table.clientWidth,
+			"The sent table did not have a final column beyond its visible width");
+		table.scrollLeft = table.scrollWidth;
+		const lastBounds = last.getBoundingClientRect();
+		check(table.scrollLeft > 0 && lastBounds.left >= clip.left && lastBounds.right <= clip.left + table.clientWidth + 1 && isHit(last, lastBounds),
+			"Scrolling the sent table did not reveal the final column");
+		check(transcript.scrollLeft === pageLeft && transcript.scrollWidth <= transcript.clientWidth + 1,
+			"The sent table widened or panned Conversation");
+	}, 500));
+	run("sent and delivered Markdown links keep their theme color, resting underline and keyboard focus", async () => {
+		const url = "https://example.test/guide";
+		const deliveredUrl = "https://example.test/findings";
+		const id = "WorkerDeliveryLink";
+		init([], { messages: [{ role: "user", content: [{ type: "text", text: `Read the [release guide](${url}) before deploying.` }] }] });
+		event({ type: "subagent_lifecycle", payload: { id, status: "started" } });
+		event({ type: "subagent_progress", payload: { id, progress: { id, status: "completed" }, result: { output: `Read the [review findings](${deliveredUrl}).` } } });
+		const delivered = element(`.task-output-card[data-agent-id="${id}"]`);
+		check(element(".sa-entry-label", delivered).textContent?.includes("Final output"), "The child link did not reach delivered Final output");
+		const links = [
+			[element(".msg.user .ext-link"), "release guide", url],
+			[element(".sa-entry-content .ext-link", delivered), "review findings", deliveredUrl],
+		] as const;
+		for (const [index, [link, label, href]] of links.entries()) {
+			check(link.textContent === label && document.activeElement !== link && !link.matches(":hover") &&
+				getComputedStyle(link).textDecorationLine === "underline" && getComputedStyle(link).color === "rgb(71, 139, 206)",
+				`The ${label} link lacked its resting underline or lost the theme link color`);
+			link.focus();
+			await browserStep("keyboard-enter");
+			check(document.activeElement === link && getComputedStyle(link).outlineColor === "rgb(97, 167, 240)" && getComputedStyle(link).outlineWidth === "2px",
+				`Keyboard activation lost ${label}'s focus or its themed outline`);
+			const opened = posts.filter(post => post.type === "openLink");
+			check(opened.length === index + 1 && opened[index]?.url === href, `Enter did not open the exact ${label} link once`);
+		}
+	});
 	run("a live burst yields to input without letting later output overtake it", () => {
 		const dispatch = (data: Record<string, unknown>) => window.dispatchEvent(new MessageEvent("message", { data }));
 		const notice = (message: string) => ({ type: "notice", message });
@@ -235,9 +550,53 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(row.querySelector(".active-task-elapsed")?.textContent?.trim(), "Pinned row did not show elapsed time");
 		}
 		check(!root.textContent?.includes("Verifying reference URLs") && !links.textContent?.includes("Checking example commands") && !examples.textContent?.includes("Reviewing the documentation"), "Thinking leaked into another task row");
+		const checkActivity = (expected: string): void => {
+			check(root.isConnected && root.querySelector(".active-task-activity")?.textContent === expected, `The same running queue row did not show ${expected}`);
+			check(links.isConnected && examples.isConnected && links.querySelector(".active-task-activity")?.textContent === "Verifying reference URLs" &&
+				examples.querySelector(".active-task-activity")?.textContent === "Checking example commands", "Root activity changed a neighboring row");
+		};
+		event({ type: "message_update", messageId: "thinking", message: { role: "assistant", content: [{ type: "text", text: "I found the reference list." }] } });
+		includes(".transcript > .msg.assistant", "I found the reference list.");
+		checkActivity("Reviewing the documentation");
+		event({ type: "tool_execution_start", toolCallId: "read-links", toolName: "read", args: { path: "links.md" }, intent: "Reading link references" });
+		checkActivity("Reading link references");
+		send({ type: "state", state: { ...baseState, isStreaming: true, isCompacting: true } });
+		event({ type: "auto_compaction_start", reason: "threshold", action: "snapcompact" });
+		checkActivity("Compacting…");
+		event({ type: "auto_compaction_end", aborted: false, willRetry: false });
+		checkActivity("Reading link references");
+		event({ type: "tool_execution_end", toolCallId: "read-links", toolName: "read", result: { content: [{ type: "text", text: "Reference links" }] } });
+		checkActivity("Reviewing the documentation");
 		event({ type: "subagent_lifecycle", payload: { id: "LinksWorker", status: "completed" } });
 		check(!links.isConnected && root.isConnected && examples.isConnected, "One child finishing removed unrelated running tasks");
 	});
+
+	run("expanded running task text can be read by scrolling only the focused task list", () => shortChat((doc, sendToChat) => {
+		const transcript = pauseShortTranscript(doc, sendToChat);
+		const transcriptTop = transcript.scrollTop;
+		const title = `Review ${"documentation".repeat(32)}`;
+		const brief = `Inspect ${"reference".repeat(42)}BriefEnd`;
+		const activity = `Compare ${"destination".repeat(42)}ActivityEnd`;
+		sendToChat({ type: "queue", queue: { tasks: [{ id: "parent", status: "running", title }], autoRun: true } });
+		sendToChat({ type: "event", ev: { type: "subagent_lifecycle", payload: { id: "LinksWorker", status: "started", description: brief } } });
+		sendToChat({ type: "event", ev: { type: "subagent_event", payload: { id: "LinksWorker", event: { type: "tool_execution_start", toolCallId: "check-links", toolName: "read", intent: activity } } } });
+		const bar = element<HTMLDetailsElement>(".active-tasks", doc);
+		const preview = element(".active-task-preview", bar);
+		check(!bar.open && preview.textContent === title && preview.scrollWidth > preview.clientWidth && getComputedStyle(preview).textOverflow === "ellipsis", "The long collapsed task title was not kept compact");
+		const summary = element("summary", bar);
+		summary.focus();
+		check(doc.activeElement === summary, "The running task disclosure could not take keyboard focus");
+		summary.click();
+		const list = element(".active-task-list", bar);
+		list.focus();
+		check(bar.open && doc.activeElement === list && list.tabIndex >= 0 && list.scrollHeight > list.clientHeight, "The open task list did not expose a focusable local scrollport");
+		const child = element(".active-task-list > li:last-child", bar);
+		check(element(".active-task-name", child).textContent === "LinksWorker", "Long activity was attributed to the wrong task");
+		readEnding(list, element(".active-task-brief", child), "BriefEnd");
+		readEnding(list, element(".active-task-activity", child), "ActivityEnd");
+		check(list.scrollTop > 0 && list.scrollWidth <= list.clientWidth + 1, "Expanded task text needed horizontal scrolling");
+		check(transcript.scrollTop === transcriptTop, "Reading long task activity moved the paused transcript");
+	}));
 
 	run("background timers reset only for activity owned by that row", () => {
 		const originalNow = Date.now;
@@ -313,6 +672,16 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(banner.getAttribute("src") === "pilot-banner.svg", "Confirmed empty transcript did not use the SVG banner");
 		check(banner.alt === "Put OMP in the pilot seat!", "Empty chat banner did not have the expected alt text");
 		check(banner.naturalWidth === 1160 && banner.naturalHeight === 240, "Empty chat banner did not have the expected intrinsic size");
+		const version = element(".empty-banner-version");
+		check(version.checkVisibility() && version.textContent === "v1.2.3", "Empty chat did not show the Pilot version");
+		const image = banner.getBoundingClientRect();
+		const label = version.getBoundingClientRect();
+		check(label.left >= image.left + image.width / 2 && label.right < image.right
+			&& label.top >= image.top + image.height / 2 && label.bottom < image.bottom,
+			"Pilot version was not inside the lower-right corner of the banner");
+		const style = getComputedStyle(version);
+		check(style.fontWeight === "700" && style.opacity === "0.9", "Pilot version was not bold at 90% opacity");
+		includes(".empty-hints", "Close the editor and reconnect later. Work continues on an awake workspace host: your computer locally, the server over SSH.");
 		draft("An unsent prompt");
 		await updated();
 		check(element<VscodeTextarea>(".input").value === "An unsent prompt" && bannerVisible(),
@@ -324,8 +693,190 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		init([], { messages: [{ role: "user", content: prompt }] });
 		includes(".transcript .msg.user .bubble", prompt);
 		check(!bannerVisible(), "Restored conversation showed the empty chat banner alongside its prompt");
+		check(!version.checkVisibility(), "Restored conversation still showed the banner version");
 	}, false);
-	run("inline diffs keep native actions before loading and expose remaining rows on demand", () => {
+
+	run("footer and polite announcement distinguish startup, history, live disconnect and intentional stop", () => {
+		check(coldStatus === "Connecting to OMP…" && coldAnnouncement === "Connecting to OMP", "Cold start claimed connection loss before first contact");
+		const starting = { ...meta, id: currentId, status: "starting" };
+		send({ type: "bootstrap", meta: starting, connected: false, home: "/home/test", commands: [] });
+		send({ type: "connection", connected: false });
+		assertStatus("connecting", "Connecting to OMP…", "Connecting to OMP");
+		send({ type: "connection", connected: true });
+		assertStatus("loading", "Loading history…", "Loading history");
+		includes(".banner", "Reading history");
+		send({ type: "connection", connected: false });
+		assertStatus("disconnected", "Connection lost · activity unknown", "Connection lost; current activity is unknown");
+		send({ type: "connection", connected: true });
+		assertStatus("loading", "Loading history…", "Loading history");
+		init();
+		assertStatus("ready", "Ready", "omp is ready");
+		send({ type: "connection", connected: false });
+		assertStatus("disconnected", "Connection lost · activity unknown", "Connection lost; current activity is unknown");
+		includes(".banner", "Connection lost");
+		send({ type: "connection", connected: true });
+		assertStatus("loading", "Loading history…", "Loading history");
+		init();
+		assertStatus("ready", "Ready", "omp is ready");
+		const stopped = { ...meta, id: currentId, status: "stopped" };
+		send({ type: "meta", meta: stopped });
+		assertStatus("stopped", "Stopped", "Session stopped");
+		send({ type: "connection", connected: false });
+		assertStatus("stopped", "Stopped", "Session stopped");
+		includes(".banner", "transcript is read-only");
+	}, false);
+
+	run("assigned input and the focused answer survive the authoritative snapshot", async () => {
+		const request = { id: "pending-confirmation", method: "confirm", title: "Approve?", message: "Review this action" };
+		const inputRequest = { id: "pending-input", method: "input", title: "Project name" };
+		const obsolete = { id: "obsolete-confirmation", method: "confirm", title: "No longer pending" };
+		const idle = { ...meta, id: currentId };
+		const initializing = { status: "initializing", revision: 1 };
+		send({ type: "dialogs", requests: [request, inputRequest, obsolete] });
+		send({ type: "bootstrap", meta: { ...idle, status: "starting", permissionState: initializing }, connected: true, home: "/home/test", commands: [] });
+		assertStatus("needs-input", "Needs input", "omp needs your input");
+		includes(".banner", "Review request");
+		await updated();
+		const no = element<VscodeButton>('[data-request-id="pending-confirmation"] .dactions vscode-button:nth-child(2)');
+		const input = element<VscodeTextfield>('[data-request-id="pending-input"] vscode-textfield');
+		input.wrappedElement.value = "Unsubmitted answer";
+		input.wrappedElement.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true }));
+		no.focus();
+		check(no.textContent === "No" && document.activeElement === no, "Could not focus No before the snapshot");
+		init([], { pendingUi: [request, inputRequest] });
+		await updated();
+		check(document.activeElement === no, "The snapshot replaced the focused No answer");
+		check(element<VscodeTextfield>('[data-request-id="pending-input"] vscode-textfield').wrappedElement.value === "Unsubmitted answer", "The snapshot discarded an unsubmitted answer");
+		check(!document.querySelector('[data-request-id="obsolete-confirmation"]'), "The snapshot kept an obsolete assignment");
+		assertStatus("needs-input", "Needs input", "omp needs your input");
+		send({ type: "uiResolved", id: request.id });
+		send({ type: "uiResolved", id: inputRequest.id });
+		assertStatus("ready", "Ready", "omp is ready");
+		send({ type: "dialogs", requests: [request] });
+		assertStatus("needs-input", "Needs input", "omp needs your input");
+		send({ type: "meta", meta: { ...idle, permissionState: initializing } });
+		send({ type: "dialogs", requests: [] });
+		assertStatus("blocked", "Policy blocked", "Permission policy is not ready; execution is blocked");
+		send({ type: "meta", meta: { ...idle, permissionState: { status: "ready", revision: 1 } } });
+		assertStatus("ready", "Ready", "omp is ready");
+		send({ type: "dialogs", requests: [inputRequest] });
+		await updated();
+		element<VscodeTextfield>('[data-request-id="pending-input"] vscode-textfield').wrappedElement.value = "Private answer from previous session";
+		currentId += "-different-session";
+		init([], { pendingUi: [{ ...inputRequest, title: "Project name in the new session" }] });
+		await updated();
+		includes('[data-request-id="pending-input"] .dtitle', "Project name in the new session");
+		check(element<VscodeTextfield>('[data-request-id="pending-input"] vscode-textfield').wrappedElement.value === "", "A reused request ID carried an answer across sessions");
+	}, false);
+
+	run("an insert delivered before init preserves the unsent draft through startup editor history", async () => {
+		const starting = { ...meta, id: currentId, status: "starting" };
+		send({ type: "bootstrap", meta: starting, connected: true, home: "/home/test", commands: [] });
+		await updated();
+		const input = element<VscodeTextarea>(".input");
+		draft("Local draft");
+		input.wrappedElement.setSelectionRange(input.value.length, input.value.length);
+		send({ type: "insertText", text: "Selected source", requireFocus: true });
+		const presentation = { statuses: {}, widgets: {}, composerRevision: "historical-editor", composerText: "Older editor text" };
+		init([], { presentation });
+		check(input.value === "Local draft\nSelected source", "Historical editor text discarded the draft or duplicated the selection");
+		init([], { presentation });
+		check(input.value === "Local draft\nSelected source", "Another copy of the snapshot replaced the newer local draft");
+		noSubmission();
+		ui("set_editor_text", { id: "live-editor", text: "New live editor text" });
+		check(String(input.value) === "New live editor text", "Startup draft protection masked a new live editor command");
+	}, false);
+
+	run("a reconnect snapshot replaces an earlier host draft when there was no local edit", async () => {
+		send({ type: "bootstrap", meta: { ...meta, id: currentId, status: "starting" }, connected: true, home: "/home/test", commands: [] });
+		await updated();
+		ui("set_editor_text", { id: "live-before-init", text: "Earlier host draft" });
+		check(element<VscodeTextarea>(".input").value === "Earlier host draft", "Live editor text was not applied");
+		send({ type: "connection", connected: false });
+		init([], { presentation: { statuses: {}, widgets: {}, composerRevision: "on-reconnect", composerText: "Newer host draft" } });
+		check(element<VscodeTextarea>(".input").value === "Newer host draft", "Earlier host text was mistaken for a local edit");
+		noSubmission();
+	}, false);
+
+	run("an insert delivered after init extends the restored startup editor text once", async () => {
+		init([], { presentation: { statuses: {}, widgets: {}, composerRevision: "historical-editor", composerText: "Restored editor text" } });
+		await updated();
+		const input = element<VscodeTextarea>(".input");
+		input.wrappedElement.setSelectionRange(input.value.length, input.value.length);
+		send({ type: "insertText", text: "Selected source", requireFocus: true });
+		check(input.value === "Restored editor text\nSelected source", "Insertion did not extend the restored editor text exactly once");
+		noSubmission();
+	}, false);
+
+	run("passive snapshot and confirmation leave external focus alone; actual chat focus is reported", async () => {
+		const source = document.createElement("input");
+		const { frame, loaded } = createChatFrame();
+		document.body.append(source, frame);
+		try {
+			source.focus();
+			await loaded;
+			const chatWindow = frame.contentWindow!;
+			const chatDocument = chatWindow.document;
+			const chatPosts = Reflect.get(chatWindow, "testPosts") as Array<Record<string, unknown>>;
+			const chatFrames = Reflect.get(chatWindow, "testFrames") as Map<number, FrameRequestCallback>;
+			const focusReports = () => chatPosts.filter(message => message.type === "chatFocused").length;
+			const externalFocus = () => document.activeElement === source && !chatDocument.hasFocus();
+			function sendToChat(data: Record<string, unknown>): void {
+				chatWindow.dispatchEvent(new MessageEvent("message", { data }));
+				flush(chatFrames);
+			}
+			check(externalFocus() && focusReports() === 0, "Passive startup claimed focus");
+			const snapshot = {
+				type: "init", meta: { ...meta, id: currentId }, conversationId: currentId, state: baseState,
+				commands: [], messages: [], inflight: null, runningTools: [], pendingUi: [],
+				presentation: { statuses: {}, widgets: {} }, subagents: [], changes: [], diffGeneration: 0,
+				inlineDiffSources: [], connected: true, home: "/home/test", queue: null,
+			};
+			sendToChat(snapshot);
+			const composer = chatDocument.querySelector<VscodeTextarea>(".input");
+			check(composer, "Missing composer in focused chat fixture");
+			await composer.updateComplete;
+			check(externalFocus() && focusReports() === 0, "Late init took focus from the source input");
+			sendToChat({ type: "focusComposer", requireFocus: true });
+			sendToChat({ type: "insertText", text: "Selected source", requireFocus: true });
+			check(composer.value === "Selected source" && externalFocus() && focusReports() === 0, "Deferred composer actions failed to save the selection without disturbing external focus");
+			sendToChat({ type: "dialogs", requests: [{ id: "late-confirmation", method: "confirm", title: "Allow action?" }] });
+			const confirm = chatDocument.querySelector<VscodeButton>('[data-request-id="late-confirmation"] vscode-button');
+			const review = chatDocument.querySelector<VscodeButton>(".review-request");
+			check(confirm && review, "The pending confirmation is not accessible from Review request");
+			await Promise.all([confirm.updateComplete, review.updateComplete]);
+			check(externalFocus() && focusReports() === 0, "Late confirmation took focus from the source input");
+			sendToChat({ type: "focusComposer" });
+			check(chatDocument.activeElement === composer && focusReports() === 1, "Explicit Focus Chat did not focus and report the composer");
+			source.focus();
+			review.focus();
+			review.click();
+			await confirm.updateComplete;
+			check(chatDocument.activeElement === confirm && focusReports() === 2, "Returning to chat did not report focus or allow reviewing the confirmation");
+			sendToChat({ type: "uiResolved", id: "late-confirmation" });
+			sendToChat({ type: "event", ev: { type: "agent_start" } });
+			const stop = chatDocument.querySelector<VscodeButton>(".composer .stop");
+			check(stop && !stop.classList.contains("hidden"), "No active turn to settle while focus is external");
+			await stop.updateComplete;
+			stop.focus();
+			source.focus();
+			sendToChat(snapshot);
+			check(externalFocus() && focusReports() === 2, "Late settlement stole focus trying to restore it from the Stop button");
+			sendToChat({ type: "focusComposer" });
+			composer.wrappedElement.blur();
+			check(chatDocument.hasFocus() && chatDocument.activeElement === chatDocument.body, "Chat did not own focus at the start of confirmation assignment");
+			sendToChat({ type: "dialogs", requests: [{ id: "deferred-confirmation", method: "confirm", title: "Allow deferred action?" }] });
+			const deferred = chatDocument.querySelector<VscodeButton>('[data-request-id="deferred-confirmation"] vscode-button');
+			check(deferred, "Missing deferred confirmation");
+			source.focus();
+			await deferred.updateComplete;
+			check(externalFocus() && focusReports() === 3, "Deferred confirmation focus took over after the source input became active");
+		} finally {
+			frame.remove();
+			source.remove();
+		}
+	});
+	for (const activation of ["keyboard-enter", "restore"] as const) run(`lazy inline diffs keep native actions and expand across a hunk gap (${activation})`, async () => {
 		const toolCallId = "lazy-edit";
 		const file = "/project/large.ts";
 		init([], { diffGeneration: 2, inlineDiffSources: [{ toolCallId, revision: 1, paths: [file] }] });
@@ -333,22 +884,121 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		event({ type: "tool_stream_update", toolCallId, toolName: "edit", update: { delta: "Proposed edit: const value99 = 99;" } });
 		check(text(`[data-tool-call-id="${toolCallId}"] .tool-preview:not(.hidden)`).includes("Proposed edit"), "Running edit lost its preview");
 		event({ type: "tool_execution_end", toolCallId, toolName: "edit", result: { content: [] } });
-		const card = element(`[data-tool-call-id="${toolCallId}"]`);
-		const nativeDiff = card.querySelector<VscodeButton>('vscode-button[title="Open in VS Code\'s diff editor"]');
+		const card = element<HTMLDetailsElement>(`[data-tool-call-id="${toolCallId}"]`);
+		const nativeDiffSelector = 'vscode-button[title="Open in VS Code\'s diff editor"]';
+		const nativeDiff = card.querySelector<VscodeButton>(nativeDiffSelector);
 		check(nativeDiff, "Inline diff demand blocked the native Diff action");
 		nativeDiff.click();
 		check(posts.some(post => post.type === "openDiff" && post.toolCallId === toolCallId && post.path === file), "Native Diff did not address the correct file");
-		const lines = Array.from({ length: 100 }, (_, i) => ({ t: "+", n: i + 1, s: `const value${i} = ${i};` }));
-		const patch = { type: "diffs", toolCallId, revision: 1, diffs: { [file]: { hunks: [{ oldStart: 1, newStart: 1, skipped: 0, lines }], added: 100, removed: 0, trailing: 0 } } };
+		const first = Array.from({ length: 80 }, (_, i) => ({ t: "+", n: i + 1, s: `const value${i} = ${i};` }));
+		const rest = Array.from({ length: 20 }, (_, i) => ({ t: "+", n: i + 101, s: `const value${i + 80} = ${i + 80};` }));
+		const hunks = [{ oldStart: 1, newStart: 1, skipped: 0, lines: first }, { oldStart: 21, newStart: 101, skipped: 20, lines: rest }];
+		const patch = { type: "diffs", toolCallId, revision: 1, diffs: { [file]: { hunks, added: 100, removed: 0, trailing: 0 } } };
 		send({ ...patch, generation: 1 });
 		check(!card.querySelector(".dl"), "A stale diff reply hydrated the current transcript");
 		check(card.querySelector(".tool-preview:not(.hidden)"), "Preview disappeared before the inline diff arrived");
 		send({ ...patch, generation: 2 });
 		check(!card.querySelector(".tool-preview:not(.hidden)") && !card.textContent?.includes("Proposed edit"), "Final inline diff left a duplicate preview");
 		check(card.querySelectorAll(".dl").length === 80 && !card.textContent?.includes("value99"), "Large inline diff exceeded its initial preview");
-		element<VscodeButton>(`[data-tool-call-id="${toolCallId}"] .show-more`).click();
-		check(card.textContent?.includes("value99"), "Expanding the diff did not expose its last line");
+		const pane = element(".diff", card);
+		const more = element<VscodeButton>(".show-more", pane);
+		await more.updateComplete;
+		if (activation === "restore") {
+			// Hydration replaces the file header; hold focus on the mounted action, not the pre-hydration reference.
+			const currentDiff = element<VscodeButton>(nativeDiffSelector, card);
+			await currentDiff.updateComplete;
+			currentDiff.focus();
+			check(document.activeElement === currentDiff, "Could not focus the native Diff action before restoration");
+			more.click();
+			check(document.activeElement === currentDiff, "Programmatic diff expansion stole focus from native Diff");
+		} else {
+			more.focus();
+			check(document.activeElement === more, "Could not focus Show more before native activation");
+			await browserStep(activation);
+			const firstRevealed = element(".gap + .dl", pane);
+			const outline = getComputedStyle(pane);
+			check(document.activeElement === pane && outline.outlineStyle === "solid" && outline.outlineColor === "rgb(97, 167, 240)",
+				"Keyboard expansion did not move visible focus into the diff pane");
+			check(firstRevealed.textContent?.includes("const value80 = 80;"), "Expansion did not reveal the first code line after the hunk gap");
+			const clip = pane.getBoundingClientRect();
+			const boundary = firstRevealed.getBoundingClientRect();
+			check(boundary.top >= clip.top && boundary.bottom <= clip.bottom && isHit(firstRevealed, boundary),
+				"The first newly expanded row is outside the visible diff pane");
+		}
+		check(pane.textContent?.includes("value99") && !more.isConnected, "Expanding the diff did not expose its last line");
 	});
+	run("a numbered partial patch only gains live navigation when its identical final result arrives", () => {
+		const toolCallId = "settled-numbered-edit";
+		const toolName = "edit";
+		const path = "/project/settled.ts";
+		const result = { content: [], details: { diff: [" 15|Existing code", "+16|Appended code"].join("\n") } };
+		event({ type: "tool_execution_start", toolCallId, toolName, args: { path } });
+		event({ type: "tool_execution_update", toolCallId, toolName, partialResult: result });
+		const card = element(`[data-tool-call-id="${toolCallId}"]`);
+		const proposed = element(".tool-diffs .dl.add", card);
+		check(proposed.textContent?.includes("Appended code") && !proposed.querySelector("button, [title], [tabindex]"),
+			"A received partial patch was absent or advertised live navigation");
+		proposed.click();
+		check(!posts.some(post => post.type === "openFile"), "A partial patch opened an unconfirmed live line");
+		event({ type: "tool_execution_end", toolCallId, toolName });
+		const unconfirmed = element(".tool-diffs .dl.add", card);
+		check(unconfirmed.textContent?.includes("Appended code") && !unconfirmed.querySelector("button, [title], [tabindex]"),
+			"A resultless end must retain the partial patch without advertising live navigation");
+		unconfirmed.click();
+		check(!posts.some(post => post.type === "openFile"), "A resultless end made the retained partial line navigable");
+		event({ type: "tool_execution_end", toolCallId, toolName, result });
+		element(".tool-diffs .dl.add button.diff-open-line", card).click();
+		const opened = posts.filter(post => post.type === "openFile");
+		check(opened.length === 1 && opened[0]?.path === path && opened[0]?.line === 16,
+			"The settled patch did not gain exact live navigation when its content stayed the same");
+	});
+	run("an otherwise unlabeled tool failure has a visible cue without color or hover", () => {
+		for (const isError of [false, true]) event({ type: "tool_execution_end", toolCallId: `empty-result-${isError}`, toolName: "custom-tool", isError, result: { content: [] } });
+		const success = element<HTMLDetailsElement>('[data-tool-call-id="empty-result-false"]');
+		const failed = element<HTMLDetailsElement>('[data-tool-call-id="empty-result-true"]');
+		const failedIcon = element(":scope > summary .card-icon", failed);
+		const successIcon = element(":scope > summary .card-icon", success);
+		const failureCue = element(":scope > summary .tool-outcome", failed);
+		const successCue = element(":scope > summary .tool-outcome", success);
+		for (const item of [failedIcon, successIcon, failureCue, successCue]) item.style.color = "#777";
+		check(failedIcon.dataset.icon === successIcon.dataset.icon && failedIcon.getAttribute("aria-label") === "Error",
+			"Adding a visible cue must preserve the tool's identity glyph and accessible error label");
+		check(!failed.matches(":hover") && !success.open && !failed.open, "Tool comparison must start with unhovered, collapsed cards");
+		for (const expanded of [false, true]) {
+			success.open = expanded;
+			failed.open = expanded;
+			check(failureCue.textContent === "Error" && failureCue.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+				failureCue.getBoundingClientRect().width > 0 && !successCue.checkVisibility(),
+				`The ${expanded ? "expanded" : "collapsed"} failure and routine success were indistinguishable without color`);
+		}
+	});
+	run("narrow wait cards show distinct intent endings and retain keyboard access to Open log", () => shortChat(async (doc, sendToChat, chatPosts) => {
+		const shared = "Inspect the rendered workspace changes and confirm the stored output for ";
+		const jobs = ["Alpha", "Beta"].map((suffix, index) => ({ id: `job-${suffix}`, type: "bash", status: "failed",
+			intent: shared + suffix, stage: `Stage ${index + 1}`, meta: { truncation: { artifactId: String(21 + index) } } }));
+		sendToChat({ type: "event", ev: { type: "tool_execution_end", toolCallId: "wrapped-wait", toolName: "wait", result: { content: [], details: { jobs } } } });
+		const transcript = element(".transcript", doc);
+		const card = element<HTMLDetailsElement>('[data-tool-call-id="wrapped-wait"]', doc);
+		card.open = true;
+		for (const [index, suffix] of ["Alpha", "Beta"].entries()) {
+			const row = element(`.wait-row:nth-child(${index + 1})`, card);
+			readEnding(transcript, element(".wait-label", row), `${suffix} · Stage ${index + 1}`);
+			const log = element("a.ext-link", row);
+			log.scrollIntoView({ block: "nearest" });
+			check(log.textContent === "Open log" && isHit(log), "Wrapping the intent made Open log unreachable");
+		}
+		const summary = element(":scope > summary", card);
+		summary.focus();
+		for (const [index, job] of jobs.entries()) {
+			await browserStep("keyboard-tab");
+			const log = element(`.wait-row:nth-child(${index + 1}) a.ext-link`, card);
+			check(doc.activeElement === log, `Tab did not reach Open log for ${job.id}`);
+			await browserStep("keyboard-enter");
+			const opened = chatPosts.filter(post => post.type === "openLink");
+			check(opened.length === index + 1 && opened[index]?.url === `local://${job.meta.truncation.artifactId}.log`,
+				`Enter did not open the exact log URI for ${job.id}`);
+		}
+	}, 480));
 	for (const suffix of ["#CD34", ""]) {
 		run(`edit results deduplicate OMP's ${suffix ? "tagged" : "tagless"} file excerpt`, () => {
 			const toolCallId = "file-edit";
@@ -406,7 +1056,10 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(document.activeElement === close, "End must focus Close session");
 			close.click();
 			check(!document.querySelector(".menu"), "Selecting Close session must dismiss the menu");
-			check(posts.length === 1 && posts[0]?.type === "command" && posts[0]?.name === "closeSession", "Close must request only chat closure, not stop or deletion");
+			// Getting real DOM focus may also report that the chat was focused; it is not a menu action.
+			const actions = posts.filter(post => post.type !== "chatFocused");
+			check(actions.length === 1 && actions[0]?.type === "command" && actions[0]?.name === "closeSession",
+				`Close must request only chat closure, not stop or deletion: ${JSON.stringify(actions)}`);
 		});
 	}
 
@@ -578,7 +1231,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		}
 	});
 	const findEarlierButton = '.find-bar vscode-button[title="Render earlier messages so their matches can be shown"]';
-	async function settleFind(): Promise<void> {
+	async function settleFind(awaitQuery = false): Promise<void> {
 		for (let i = 0; i < 100; i++) {
 			// A browser timer turn lets Find's own timer slices run; completion is checked below.
 			const { promise, resolve } = Promise.withResolvers<void>();
@@ -586,9 +1239,10 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			await promise;
 			flush();
 			const button = element<VscodeButton>(findEarlierButton);
-			if (!/^(Searching|Showing)/.test(text('.find-status')) && (!button.disabled || button.classList.contains('hidden'))) return;
+			const status = text('.find-status');
+			if ((!awaitQuery || status) && !/^(Searching|Showing)/.test(status) && (!button.disabled || button.classList.contains('hidden'))) return;
 		}
-		throw new Error('Find did not settle');
+		throw new Error(`Find did not settle: query=${JSON.stringify(element<VscodeTextfield>(".find-input").value)}, status=${JSON.stringify(text(".find-status"))}`);
 	}
 	async function searchTranscript(query: string): Promise<void> {
 		window.getSelection()?.removeAllRanges();
@@ -597,6 +1251,584 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		flush();
 		await settleFind();
 	}
+	run("stopped Find restores the Conversation or the Session actions trigger without scrolling", async () => {
+		const history = ["[Retained source](https://example.test/source)", ...Array.from({ length: 32 }, (_, i) => `Retained paragraph ${i}`)].join("\n\n");
+		const messages = [{ role: "assistant", messageId: "stopped-find-history", content: history }];
+		init([], { meta: { ...meta, id: currentId, status: "stopped" }, connected: false, messages });
+		await updated();
+		const transcript = element(".transcript");
+		transcript.style.cssText = "height: 200px; flex: 0 0 200px;";
+		const follow = element<HTMLButtonElement>('.header button[aria-label="Follow output"]');
+		follow.click();
+		transcript.scrollTop = 90;
+		transcript.dispatchEvent(new Event("scroll"));
+		flush();
+		const op = (key: string, ctrlKey = false) => new KeyboardEvent("keydown", { key, ctrlKey, bubbles: true, composed: true, cancelable: true });
+		const focused = () => document.activeElement;
+		const menu = element<HTMLDetailsElement>(".session-menu");
+		const trigger = element("summary", menu);
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		field.value = "";
+		try {
+			if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+			check(focused() === document.body, "The keyboard opener must have no focusable control to restore");
+			const top = transcript.scrollTop;
+			check(top > 0, "The stopped fixture must be paused away from the top");
+			document.dispatchEvent(op("f", true));
+			await updated();
+			check(focused() === field, "Ctrl+F did not focus Find in the stopped session");
+			field.dispatchEvent(op("Escape"));
+			flush();
+			check(focused() === transcript && !element(".find-bar").checkVisibility() && Math.abs(transcript.scrollTop - top) <= 1, "Escape did not restore stopped Conversation focus without scrolling");
+			const home = op("Home");
+			transcript.dispatchEvent(home);
+			flush();
+			check(home.defaultPrevented && transcript.scrollTop < top, "Restored stopped Conversation focus did not permit Home navigation");
+			transcript.scrollTop = top;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			trigger.focus({ preventScroll: true });
+			menu.open = true;
+			menu.dispatchEvent(new Event("toggle"));
+			await updated();
+			const find = [...menu.querySelectorAll<VscodeButton>("vscode-button")].find(button => button.querySelector(":scope > span")?.textContent === "Find in conversation");
+			check(find, "Session actions did not expose Find in the stopped session");
+			find.focus({ preventScroll: true });
+			find.click();
+			await updated();
+			check(focused() === field, "Session actions did not focus Find in the stopped session");
+			element<VscodeButton>('.find-bar [aria-label="Close find"]').click();
+			flush();
+			check(focused() === trigger && !element(".find-bar").checkVisibility() && Math.abs(transcript.scrollTop - top) <= 1, "Close did not restore the persistent Session actions trigger without scrolling");
+			const source = element<HTMLAnchorElement>('.transcript a[data-url="https://example.test/source"]');
+			transcript.scrollTop = 0;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			source.focus({ preventScroll: true });
+			check(focused() === source, "The transcript link must be the actual Find opener");
+			document.dispatchEvent(op("f", true));
+			await updated();
+			transcript.scrollTop = 200;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			const offscreenTop = transcript.scrollTop;
+			check(source.isConnected && source.getBoundingClientRect().bottom <= transcript.getBoundingClientRect().top, "Find opener must remain connected but clipped by the transcript scrollport");
+			field.dispatchEvent(op("Escape"));
+			flush();
+			check(focused() === transcript && Math.abs(transcript.scrollTop - offscreenTop) <= 1,
+				"Dismissal tried to restore an offscreen opener instead of focusing Conversation in place");
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+		}
+	}, false);
+	run("stopped Find does not restore focus to a line clipped by its inline diff", async () => {
+		const toolCallId = "stopped-find-diff";
+		const path = "/project/find.ts";
+		const transcript = element(".transcript");
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		const key = (name: string, ctrlKey = false) => new KeyboardEvent("keydown", { key: name, ctrlKey, bubbles: true, composed: true, cancelable: true });
+		const result = { content: [], details: { diff: Array.from({ length: 40 }, (_, i) => `+${i + 1}|Added line ${i + 1}`).join("\n") } };
+		transcript.style.cssText = "height: 280px; flex: 0 0 280px;";
+		try {
+			event({ type: "tool_execution_start", toolCallId, toolName: "edit", args: { path } });
+			event({ type: "tool_execution_end", toolCallId, toolName: "edit", result });
+			send({ type: "meta", meta: { ...meta, id: currentId, status: "stopped" } });
+			const card = element<HTMLDetailsElement>(`[data-tool-call-id="${toolCallId}"]`);
+			if (!card.open) element(":scope > summary", card).click();
+			await updated();
+			flush();
+			const pane = element(".diff", card);
+			pane.style.maxHeight = "80px";
+			const opener = element<HTMLButtonElement>('.diff-open-line[aria-label="Open at line 3"]', pane);
+			const follow = element<HTMLButtonElement>('.header button[aria-label="Follow output"]');
+			if (follow.ariaPressed === "true") follow.click();
+			await updated();
+			// Use the browser's normal focus scrolling to reveal the actual opener first.
+			opener.focus();
+			flush();
+			const focused = () => document.activeElement;
+			check(focused() === opener && isHit(opener), `The initial diff opener is not visible: card open=${card.open}; ${boxDetails(opener)}; ${boxDetails(pane)}; ${boxDetails(transcript)}; offsets=${pane.scrollTop}/${transcript.scrollTop}`);
+			field.value = "";
+			document.dispatchEvent(key("f", true));
+			await updated();
+			pane.scrollTop += opener.getBoundingClientRect().bottom - pane.getBoundingClientRect().top + 2;
+			const innerTop = pane.scrollTop;
+			const outerTop = transcript.scrollTop;
+			const bounds = opener.getBoundingClientRect();
+			check(bounds.bottom <= pane.getBoundingClientRect().top && bounds.top >= transcript.getBoundingClientRect().top && bounds.bottom <= transcript.getBoundingClientRect().bottom && !isHit(opener, bounds),
+				`The diff opener must be clipped by the diff but still geometrically within Conversation: ${boxDetails(opener)}; ${boxDetails(pane)}; ${boxDetails(transcript)}; offsets=${innerTop}/${outerTop}`);
+			field.dispatchEvent(key("Escape"));
+			flush();
+			check(focused() === transcript && isHit(transcript) && Math.abs(transcript.scrollTop - outerTop) <= 1 && pane.scrollTop === innerTop,
+				`Find dismissal restored an invisible diff line or moved a scrollport: active=${focused()?.outerHTML.slice(0, 100)}; offsets=${pane.scrollTop}/${transcript.scrollTop}, expected ${innerTop}/${outerTop}; ${boxDetails(transcript)}`);
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+		}
+	});
+	run("open transcript dates and Find update at midnight and on wake in place", async () => {
+		const realNow = Date.now;
+		const chatWindow: Window = window;
+		const realTimeout = chatWindow.setTimeout;
+		let now = new Date(2026, 10, 30, 23, 58).getTime();
+		const before = now;
+		const dateText = new Date(before).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+		const transcript = element(".transcript");
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		let midnight: (() => void) | undefined;
+		async function typeQuery(value: string): Promise<void> {
+			await field.updateComplete;
+			field.wrappedElement.value = value;
+			field.wrappedElement.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true }));
+			await settleFind(true);
+		}
+		Date.now = () => now;
+		chatWindow.setTimeout = (handler, delay, ...args) => {
+			const id = realTimeout.call(chatWindow, handler, delay, ...args);
+			if (delay === 120_000 && typeof handler === "function") midnight = () => { chatWindow.clearTimeout(id); handler(...args); };
+			return id;
+		};
+		transcript.style.cssText = "height: 200px; flex: 0 0 200px;";
+		try {
+			window.dispatchEvent(new Event("focus"));
+			const follow = element<HTMLButtonElement>('.header button[aria-label="Follow output"]');
+			if (follow.ariaPressed === "true") follow.click();
+			event({ type: "message_end", messageId: "before-midnight", message: { role: "user", timestamp: before, content: "Before midnight" } });
+			event({ type: "message_end", messageId: "rollover-reply", message: { role: "assistant", content: Array.from({ length: 20 }, (_, i) => `Retained answer paragraph ${i}`).join("\n\n") } });
+			await searchTranscript("Today");
+			const heading = element(".day-sep");
+			const message = element('[data-row-key="root:before-midnight"]');
+			check(text(".find-status") === "1/1" && heading.getAttribute("aria-label") === `Today · ${dateText}`, `Expected a visible, named and searchable Today divider: date=${heading.getAttribute("aria-label")}, Find=${text(".find-status")}`);
+			transcript.scrollTop = 25;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			const scroll = transcript.scrollTop;
+			const top = message.getBoundingClientRect().top;
+			now = new Date(2026, 11, 1, 0, 0, 1).getTime();
+			check(midnight, "No calendar rollover was scheduled at local midnight");
+			midnight();
+			flush();
+			await settleFind();
+			check(heading === element(".day-sep") && heading.textContent === `Yesterday · ${dateText}` && heading.getAttribute("aria-label") === heading.textContent, "Midnight did not relabel the existing divider before the next prompt");
+			check(text(".find-status") === "No matches" && message === element('[data-row-key="root:before-midnight"]') && transcript.scrollTop === scroll && Math.abs(message.getBoundingClientRect().top - top) <= 1, "Midnight left a stale Find hit, replaced the message or moved the paused anchor");
+			event({ type: "message_end", messageId: "after-midnight", message: { role: "user", timestamp: now, content: "After midnight" } });
+			await typeQuery("Today");
+			const currentDate = () => transcript.querySelector(".day-sep mark.current");
+			check(text(".find-status") === "1/1" && currentDate()?.closest(".day-sep")?.getAttribute("data-day") === "2026-12-01",
+				`Find did not distinguish the new day from yesterday: query=${field.value}, status=${text(".find-status")}, hit=${currentDate()?.parentElement?.textContent}`);
+			await typeQuery(dateText);
+			const hit = currentDate();
+			const revisitedHeading = hit?.closest(".day-sep");
+			// Find may virtualize the first divider while revealing the second day.
+			check(revisitedHeading && revisitedHeading.getAttribute("data-row-key") === "day:root:before-midnight" && revisitedHeading.getAttribute("data-day") === "2026-11-30" &&
+				revisitedHeading.getAttribute("aria-label") === `Yesterday · ${dateText}` && hit?.textContent === dateText && text(".find-status") === "1/1",
+				`The original calendar date stopped being searchable after midnight: query=${field.value}, expected=${dateText}, status=${text(".find-status")}, hit=${hit?.textContent}, row=${revisitedHeading?.getAttribute("data-row-key")}, date=${revisitedHeading?.getAttribute("aria-label")}, scroll=${transcript.scrollTop}`);
+			const wakeScroll = transcript.scrollTop;
+			now = new Date(2026, 11, 2, 8).getTime();
+			window.dispatchEvent(new Event("focus"));
+			flush();
+			await settleFind();
+			const wakeHit = currentDate();
+			check(wakeHit?.closest(".day-sep") === revisitedHeading && wakeHit.textContent === dateText && revisitedHeading.textContent === dateText &&
+				revisitedHeading.getAttribute("aria-label") === dateText && text(".find-status") === "1/1" && Math.abs(transcript.scrollTop - wakeScroll) <= 1,
+				`Wake did not update the mounted date and preserve its Find hit and position: date=${revisitedHeading.textContent}, status=${text(".find-status")}, scroll=${transcript.scrollTop}, expected ${wakeScroll}`);
+		} finally {
+			Date.now = realNow;
+			chatWindow.setTimeout = realTimeout;
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+			window.dispatchEvent(new Event("focus"));
+		}
+	});
+	run("Jump to Start merges only touching same-day transcript pages without moving a paused prompt", async () => {
+		const generation = 91;
+		const token = (index: number) => `date-pages/${generation}/${index}/0/${index + 1}`;
+		const page = (first: number, last: number): ChatTranscriptPage => ({
+			generation, watermark: 0, offset: first, rootCount: 10, anchor: token(first), supportsOldest: true,
+			before: first > 0 ? token(first) : null, after: last < 9 ? token(last) : null,
+			messages: Array.from({ length: last - first + 1 }, (_, step) => {
+				const index = first + step;
+				const date = index < 5 ? new Date(2026, 10, 30, 12, index) : new Date(2026, 11, 1, 12, index);
+				return { role: "user", messageId: `date-page-${index}`, timestamp: date.getTime(), content: `Dated retained prompt ${index}` };
+			}),
+			subagents: [], runtimeEvents: [],
+		});
+		const transcript = element(".transcript");
+		const start = element<VscodeButton>('[aria-label="Jump to start"]');
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		const november = new Date(2026, 10, 30, 12).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+		const prompt = (index: number) => element(`[data-row-key="root:date-page-${index}"]`);
+		const headings = () => [...transcript.querySelectorAll<HTMLElement>(".day-sep")].map(row => row.getAttribute("data-day")).join(", ");
+		async function request(before: string | null, direction: "older" | "newer" | "oldest", since = 0) {
+			for (let i = 0; i < 10; i++) {
+				await updated();
+				flush();
+				const found = posts.slice(since).find(post => post.type === "requestTranscriptPage" && post.generation === generation && post.before === before && (post.direction ?? "older") === direction);
+				if (found) return found;
+			}
+			throw new Error(`Missing ${direction} transcript request for ${before}`);
+		}
+		const reply = (pending: Record<string, unknown>, loaded: ChatTranscriptPage | null) => send({ type: "transcriptPage", generation, requestId: pending.requestId, page: loaded });
+		transcript.style.cssText = "height: 160px; flex: 0 0 160px;";
+		try {
+			init([], { transcriptPage: page(8, 9) });
+			// An unavailable background request should not prevent loading the opposite side of the gap.
+			reply(await request(token(8), "older"), null);
+			const since = posts.length;
+			const discovery = searchTranscript(november);
+			reply(await request(token(8), "older", since), page(4, 7));
+			await discovery;
+			check(text(".find-status") === "Matches in earlier messages" && !transcript.querySelector('.day-sep[data-day="2026-11-30"]'),
+				"Find did not discover the stable calendar date in an unloaded page without mounting it");
+			element('.find-bar [aria-label="Close find"]').click();
+			start.click();
+			flush();
+			reply(await request(null, "oldest"), page(0, 1));
+			const firstNewer = await request(token(1), "newer");
+			const anchor = prompt(0);
+			const top = anchor.getBoundingClientRect().top;
+			reply(firstNewer, page(2, 3));
+			reply(await request(token(3), "newer"), page(4, 5));
+			const bridge = await request(token(5), "newer");
+			check(headings() === "2026-11-30, 2026-12-01, 2026-12-01", "Contiguous pages duplicated a same-day heading, or merged headings across midnight or an unloaded gap");
+			check(anchor === prompt(0) && Math.abs(anchor.getBoundingClientRect().top - top) <= 1, "Appending same-day pages moved or replaced the paused prompt");
+			reply(bridge, page(6, 8));
+			await updated();
+			flush();
+			check(!transcript.querySelector('[data-row-key="transcript:earlier-gap"]') && headings() === "2026-11-30, 2026-12-01", "Closing the gap did not merge its same-day headings");
+			check(anchor === prompt(0) && Math.abs(anchor.getBoundingClientRect().top - top) <= 1, "Closing the gap moved or replaced the paused prompt");
+			await searchTranscript(november);
+			check(text(".find-status") === "1/1" && text('.day-sep[data-day="2026-11-30"] mark.current') === november,
+				"The joined, loaded range did not highlight the same stable date exactly once");
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+		}
+	}, false);
+	run("Find and the transcript gap announce paging failures only for their own actions", async () => {
+		const generation = 99;
+		const token = (index: number) => `find-feedback/${generation}/${index}/0/${index + 1}`;
+		const needle = "Unloaded archive match";
+		const page = (first: number, last: number): ChatTranscriptPage => ({
+			generation, watermark: 0, rootCount: 10, offset: first, anchor: token(first), supportsOldest: true,
+			before: first ? token(first) : null, after: last < 9 ? token(last) : null,
+			messages: Array.from({ length: last - first + 1 }, (_, step) => ({ role: "user", messageId: `find-feedback-${first + step}`, content: first + step === 4 ? needle : `Retained prompt ${first + step}` })),
+			subagents: [], runtimeEvents: [],
+		});
+		const transcript = element(".transcript");
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		async function reply(before: string | null, direction: "older" | "newer" | "oldest", loaded: ChatTranscriptPage | null, since = 0) {
+			for (let i = 0; i < 10; i++) {
+				await updated();
+				flush();
+				const request = posts.slice(since).find(post => post.type === "requestTranscriptPage" && post.generation === generation && post.before === before && (post.direction ?? "older") === direction);
+				if (!request) continue;
+				send({ type: "transcriptPage", generation, requestId: request.requestId, page: loaded });
+				await updated();
+				flush();
+				return;
+			}
+			throw new Error(`Missing ${direction} transcript request for ${before}`);
+		}
+		transcript.style.cssText = "height: 120px; flex: 0 0 120px;";
+		try {
+			init([], { transcriptPage: page(8, 9) });
+			await reply(token(8), "older", null);
+			element('[aria-label="Jump to start"]').click();
+			await reply(null, "oldest", page(0, 1));
+			await reply(token(1), "newer", null);
+			const gap = element<HTMLButtonElement>('[data-row-key="transcript:earlier-gap"]');
+			const gapLabel = gap.textContent;
+			const globalLabel = text(globalAnnouncementSelector);
+			let since = posts.length;
+			const discovery = searchTranscript(needle);
+			await reply(token(8), "older", page(6, 7), since);
+			await reply(token(6), "older", page(4, 5), since);
+			await discovery;
+			const show = element<VscodeButton>(findEarlierButton);
+			check(show.checkVisibility() && !show.disabled && show.textContent === "Show earlier page", "Find did not offer to show the page before the archive match");
+			since = posts.length;
+			show.click();
+			await reply(token(8), "older", null, since);
+			await settleFind();
+			check(text('.find-status[aria-live="polite"]') === "Unable to show earlier messages. Try again." && !show.disabled && gap.textContent === gapLabel && text(globalAnnouncementSelector) === globalLabel,
+				"A failed Find page did not leave retry feedback solely in Find");
+			element('.find-bar [aria-label="Close find"]').click();
+			transcript.scrollTop = transcript.scrollHeight;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			since = posts.length;
+			gap.click();
+			await reply(token(8), "older", null, since);
+			check(gap.textContent === "Transcript history unavailable. Try again." && text(globalAnnouncementSelector) === "Transcript history is unavailable. Try again.",
+				"A failed gap activation did not report retry feedback on the gap and announce it");
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+		}
+	}, false);
+	run("replacement paging joins retained date ranges only after a page proves overlap", async () => {
+		const original = 97;
+		const replacement = 98;
+		const token = (generation: number, index: number) => `date-replacement/${generation}/${index}/0/${index + 1}`;
+		const date = new Date(2026, 11, 1, 12);
+		const label = date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+		const page = (generation: number, first: number, last: number): ChatTranscriptPage => ({
+			generation, watermark: 0, rootCount: 9, offset: first, anchor: token(generation, first), supportsOldest: true,
+			before: first ? token(generation, first) : null, after: last < 8 ? token(generation, last) : null,
+			messages: Array.from({ length: last - first + 1 }, (_, step) => ({ role: "user", messageId: `replacement-date-${first + step}`, timestamp: date.getTime() + first + step, content: `Replacement date prompt ${first + step}` })),
+			subagents: [], runtimeEvents: [],
+		});
+		const transcript = element(".transcript");
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		const gap = '[data-row-key="transcript:earlier-gap"]';
+		const prompt = (index: number) => element(`[data-row-key="root:replacement-date-${index}"]`);
+		const headings = () => transcript.querySelectorAll('.day-sep[data-day="2026-12-01"]').length;
+		const requested = (generation: number, before: string | null, direction: "older" | "oldest") => posts.find(post => post.type === "requestTranscriptPage" && post.generation === generation && post.before === before && (post.direction ?? "older") === direction);
+		async function request(generation: number, before: string | null, direction: "older" | "oldest", click?: string) {
+			await updated();
+			flush();
+			if (click && !requested(generation, before, direction)) element(click).click();
+			for (let i = 0; i < 10; i++) {
+				const pending = requested(generation, before, direction);
+				if (pending) return pending;
+				await updated();
+				flush();
+			}
+			throw new Error(`Missing ${direction} date request for ${before}`);
+		}
+		const reply = (pending: Record<string, unknown>, loaded: ChatTranscriptPage | null) => send({ type: "transcriptPage", generation: pending.generation, requestId: pending.requestId, page: loaded });
+		transcript.style.cssText = "height: 260px; flex: 0 0 260px;";
+		try {
+			init([], { transcriptPage: page(original, 5, 8) });
+			reply(await request(original, token(original, 5), "older"), null);
+			element('[aria-label="Jump to start"]').click();
+			reply(await request(original, null, "oldest"), page(original, 0, 3));
+			await updated();
+			flush();
+			const anchor = prompt(0);
+			const originalLater = prompt(5);
+			const top = anchor.getBoundingClientRect().top;
+			check(headings() === 2, "Same-day ranges were joined across the original unloaded prompt");
+			init([], { transcriptPage: page(replacement, 5, 8) });
+			const overlapping = await request(replacement, token(replacement, 5), "older", gap);
+			check(headings() === 2, "Changing index generation joined two unproven date ranges");
+			reply(overlapping, page(replacement, 1, 4));
+			reply(await request(replacement, token(replacement, 1), "older", ".transcript > button.earlier-btn"), page(replacement, 0, 0));
+			await updated();
+			flush();
+			check(headings() === 1 && !transcript.querySelector(gap) && prompt(4).isConnected, "Replacement paging reached the retained head but kept a duplicate date boundary");
+			check(prompt(0) === anchor && Math.abs(anchor.getBoundingClientRect().top - top) <= 1 && prompt(5) === originalLater,
+				"Joining replacement history moved the paused anchor or replaced retained prompts");
+			await searchTranscript(label);
+			check(text(".find-status") === "1/1" && text(".day-sep mark.current") === label, "Find counted the joined date boundary more than once");
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+			transcript.removeAttribute("style");
+		}
+	}, false);
+	run("manual earlier paging announces failure, retries at the paused anchor and ignores a superseded reply", async () => {
+		const original = 92;
+		const replacement = 93;
+		const cursor = (generation: number, index: number) => `manual-earlier/${generation}/${index}/0/${index + 1}`;
+		const page = (generation: number, first: number, last: number): ChatTranscriptPage => ({
+			generation, watermark: 0, rootCount: 10, offset: first, anchor: cursor(generation, first),
+			before: first ? cursor(generation, first) : null, after: last < 9 ? cursor(generation, last) : null,
+			messages: Array.from({ length: last - first + 1 }, (_, step) => {
+				const index = first + step;
+				return { role: "user", messageId: `manual-earlier-${generation}-${index}`, timestamp: new Date(2026, 11, 1, generation - 90, index).getTime(), content: `Retained prompt ${generation}:${index}` };
+			}),
+			subagents: [], runtimeEvents: [],
+		});
+		const transcript = element(".transcript");
+		const button = () => element<VscodeButton>(".transcript > .earlier-btn:not([data-row-key])");
+		const status = () => element('.transcript > .earlier-status[role="status"][aria-live="polite"]');
+		const promptSelector = (generation: number, index: number) => `[data-row-key="root:manual-earlier-${generation}-${index}"]`;
+		async function request(generation: number, index: number, since = 0) {
+			for (let i = 0; i < 10; i++) {
+				await updated();
+				flush();
+				const pending = posts.slice(since).find(post => post.type === "requestTranscriptPage" && post.generation === generation && post.before === cursor(generation, index) && !post.direction);
+				if (pending) return pending;
+			}
+			throw new Error(`Missing older request for ${generation}:${index}`);
+		}
+		async function reply(pending: Record<string, unknown>, loaded: ChatTranscriptPage | null): Promise<void> {
+			send({ type: "transcriptPage", generation: pending.generation, requestId: pending.requestId, page: loaded });
+			await updated();
+			flush();
+		}
+		transcript.style.cssText = "height: 160px; flex: 0 0 160px;";
+		try {
+			init([], { transcriptPage: page(original, 6, 9) });
+			await reply(await request(original, 6), null);
+			check(!status().textContent && !button().disabled, "Background failure must not announce a manual error or disable the fallback");
+			element<HTMLButtonElement>(".follow-output").click();
+			const anchor = element(promptSelector(original, 6));
+			transcript.scrollTop += anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top + 1;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			const top = anchor.getBoundingClientRect().top;
+			let since = posts.length;
+			button().click();
+			const failed = await request(original, 6, since);
+			check(button().disabled, "The user-initiated earlier request did not enter its pending state");
+			await reply(failed, null);
+			const failure = "Earlier messages are unavailable. Try again.";
+			const announcements = [...document.querySelectorAll('[role="status"]')].filter(region => region.textContent?.includes(failure));
+			check(status().previousElementSibling === button() && status().checkVisibility() && status().textContent === failure && announcements.length === 1 && announcements[0] === status() && !button().disabled,
+				"Only the initiating earlier control must announce the unavailable page and stay retryable");
+			since = posts.length;
+			button().click();
+			await reply(await request(original, 6, since), page(original, 3, 5));
+			check(element(promptSelector(original, 6)) === anchor && Math.abs(anchor.getBoundingClientRect().top - top) <= 1,
+				"Retrying earlier paging moved or replaced the paused prompt");
+			check(element(promptSelector(original, 3)).isConnected && !status().textContent && transcript.querySelectorAll(".day-sep").length === 1,
+				"A successful retry did not clear the local failure and join the same-day seam between initially loaded and newly loaded rows");
+
+			await reply(await request(original, 3), null);
+			since = posts.length;
+			button().click();
+			const superseded = await request(original, 3, since);
+			send({ type: "reset", conversationId: currentId, state: baseState, messages: [], inflight: null, runningTools: [], changes: [], diffGeneration: 0,
+				inlineDiffSources: [], presentation: { statuses: {}, widgets: {} }, subagents: [], transcriptPage: page(replacement, 6, 9) });
+			await reply(await request(replacement, 6), null);
+			const restored = element(promptSelector(replacement, 6));
+			check(!button().disabled && !status().textContent, "A superseded manual request kept the replacement control disabled or left a failure notice");
+			since = posts.length;
+			button().click();
+			const fresh = await request(replacement, 6, since);
+			await reply(superseded, page(original, 0, 2));
+			check(element(promptSelector(replacement, 6)) === restored && !document.querySelector(promptSelector(original, 0)) && button().disabled && !status().textContent,
+				"A late page from the old generation changed replacement history or its active earlier request");
+			await reply(fresh, page(replacement, 3, 5));
+			check(element(promptSelector(replacement, 3)).isConnected && !button().disabled && !status().textContent,
+				"The replacement generation could not complete its own earlier request");
+		} finally { transcript.removeAttribute("style"); }
+	}, false);
+	run("reconnect orders missed tail prompts before the retained date boundary without duplicating it", async () => {
+		const generation = 94;
+		const cursor = (index: number) => `reconnect-days/${generation}/${index}/0/${index + 1}`;
+		const sunday = { role: "user", messageId: "reconnect-middle", timestamp: new Date(2026, 10, 29, 12).getTime(), content: "Paused middle prompt" };
+		const monday = { role: "user", messageId: "reconnect-monday", timestamp: new Date(2026, 10, 30, 12).getTime(), content: "Missed Monday prompt" };
+		const tuesday = { role: "user", messageId: "reconnect-tuesday", timestamp: new Date(2026, 11, 1, 12).getTime(), content: "Retained Tuesday prompt" };
+		const transcript = element(".transcript");
+		transcript.style.cssText = "height: 160px; flex: 0 0 160px;";
+		try {
+			init([], { transcriptPage: { generation, watermark: 0, rootCount: 100, offset: 40, anchor: cursor(40), before: cursor(40), after: cursor(40), messages: [sunday], subagents: [], runtimeEvents: [] } });
+			const follow = element<HTMLButtonElement>(".follow-output");
+			if (follow.ariaPressed === "true") follow.click();
+			event({ type: "message_end", messageId: tuesday.messageId, message: tuesday });
+			transcript.scrollTop = 0;
+			transcript.dispatchEvent(new Event("scroll"));
+			flush();
+			const anchor = element('[data-row-key="root:reconnect-middle"]');
+			const retained = element('[data-row-key="root:reconnect-tuesday"]');
+			const top = anchor.getBoundingClientRect().top;
+			init([], { transcriptPage: { generation, watermark: 0, rootCount: 100, offset: 98, anchor: cursor(98), before: cursor(98), after: null, messages: [monday, tuesday], subagents: [], runtimeEvents: [] } });
+			await updated();
+			flush();
+			const next = { ...tuesday, messageId: "reconnect-tuesday-next", timestamp: tuesday.timestamp + 60_000, content: "Next Tuesday prompt" };
+			event({ type: "message_end", messageId: next.messageId, message: next });
+			const order = [...transcript.querySelectorAll<HTMLElement>('.day-sep, [data-row-key^="root:reconnect-"]')].map(row => row.dataset.day ?? row.dataset.rowKey?.replace("root:reconnect-", ""));
+			check(order.join(", ") === "2026-11-29, middle, 2026-11-30, monday, 2026-12-01, tuesday, tuesday-next", `Reconnect did not preserve ordered, unique day boundaries: ${order.join(", ")}`);
+			check(element('[data-row-key="root:reconnect-middle"]') === anchor && Math.abs(anchor.getBoundingClientRect().top - top) <= 1 && element('[data-row-key="root:reconnect-tuesday"]') === retained,
+				"Reconnecting the tail moved the paused anchor or replaced the retained live prompt");
+		} finally { transcript.removeAttribute("style"); }
+	}, false);
+	run("Find supersedes a pending page discovery on reset and can reveal a replacement match", async () => {
+		const original = 95;
+		const replacement = 96;
+		const cursor = (generation: number, index: number) => `find-reset/${generation}/${index}/0/${index + 1}`;
+		const staleNeedle = "Superseded archive phrase";
+		const freshNeedle = "Replacement archive phrase";
+		const page = (generation: number, index: number, content: string): ChatTranscriptPage => ({
+			generation, watermark: 0, rootCount: 2, offset: index, anchor: cursor(generation, index),
+			before: index ? cursor(generation, index) : null, after: index ? null : cursor(generation, index),
+			messages: [{ role: "assistant", messageId: `find-reset-${generation}-${index}`, content }], subagents: [], runtimeEvents: [],
+		});
+		const field = element<VscodeTextfield>(".find-input");
+		const previous = field.value;
+		const open = (query: string) => {
+			window.getSelection()?.removeAllRanges();
+			field.value = query;
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }));
+			flush();
+		};
+		const pendingFrom = (generation: number, since: number) => posts.slice(since).find(post => post.type === "requestTranscriptPage" && post.generation === generation && post.before === cursor(generation, 1));
+		async function request(generation: number, since = 0) {
+			for (let i = 0; i < 10; i++) {
+				const pending = pendingFrom(generation, since);
+				if (pending) return pending;
+				await updated();
+				flush();
+			}
+			throw new Error(`Find did not request an earlier page in generation ${generation}`);
+		}
+		const reply = (pending: Record<string, unknown>, loaded: ChatTranscriptPage | null) => send({ type: "transcriptPage", generation: pending.generation, requestId: pending.requestId, page: loaded });
+		try {
+			init([], { transcriptPage: page(original, 1, "Original latest evidence") });
+			reply(await request(original), null);
+			let since = posts.length;
+			open(staleNeedle);
+			const old = await request(original, since);
+			check(text(".find-status").startsWith("Searching"), "The old Find request must still be pending before reset");
+			since = posts.length;
+			send({ type: "reset", conversationId: currentId, state: baseState, messages: [], inflight: null, runningTools: [], changes: [], diffGeneration: 0,
+				inlineDiffSources: [], presentation: { statuses: {}, widgets: {} }, subagents: [], transcriptPage: page(replacement, 1, "Replacement latest evidence") });
+			const warm = pendingFrom(replacement, since);
+			if (warm) reply(warm, null);
+			since = posts.length;
+			open(freshNeedle);
+			const fresh = await request(replacement, since);
+			reply(old, page(original, 0, staleNeedle));
+			await updated();
+			check(element(".find-bar").checkVisibility() && text(".find-status").startsWith("Searching") && !document.querySelector('[data-row-key="root:find-reset-95-0"]'),
+				"A late discovery from the old generation changed replacement Find status or mounted old evidence");
+			const archived = page(replacement, 0, freshNeedle);
+			reply(fresh, archived);
+			await settleFind();
+			const findPage = element<VscodeButton>(findEarlierButton);
+			check(text(".find-status") === "Matches in earlier messages" && findPage.checkVisibility() && !findPage.disabled, "Replacement Find did not expose a usable history action");
+			since = posts.length;
+			findPage.click();
+			reply(await request(replacement, since), archived);
+			await settleFind();
+			check(text(".find-status") === "1/1" && text('[data-row-key="root:find-reset-96-0"] mark.current') === freshNeedle && !findPage.checkVisibility(),
+				"Replacement Find did not select the new archive match or clear its busy action");
+		} finally {
+			if (element(".find-bar").checkVisibility()) element('.find-bar [aria-label="Close find"]').click();
+			field.value = previous;
+		}
+	}, false);
+	run("tree selection identifies an already-retained row even without a stamped journal entry", () => {
+		const at = new Date(2026, 11, 1, 12).getTime();
+		const reply = { role: "assistant", content: "Identical wording on two response rows" };
+		event({ type: "message_end", messageId: "selected-live-reply", message: { ...reply, timestamp: at } });
+		event({ type: "message_end", messageId: "later-live-reply", message: { ...reply, timestamp: at + 1 } });
+		const selected = element('[data-row-key="root:selected-live-reply"]');
+		const later = element('[data-row-key="root:later-live-reply"]');
+		const entryId = "recorded-tree-leaf";
+		send({ type: "meta", meta: { ...meta, id: currentId, activeTreeEntry: { entryId } } });
+		check(!document.querySelector(".tree-context-marker") && element(".tree-context-status").checkVisibility(), "An unresolved tree selection was attached to an arbitrary row");
+		send({ type: "meta", meta: { ...meta, id: currentId, activeTreeEntry: { entryId, messageId: `assistant:${at}` } } });
+		const marker = element(".tree-context-marker");
+		check(marker.parentElement === selected && marker.textContent === "Active context selected here" && !later.querySelector(".tree-context-marker") && later.isConnected,
+			"A verified tree selection did not identify the cached live row while preserving later retained evidence");
+	});
 	run("Find pages to deferred tool evidence without mounting the rest of history", async () => {
 		const read = { toolCallId: "earlier-find-read", toolName: "read" };
 		const sample = { toolCallId: "earlier-find-sample", toolName: "sample" };
@@ -693,14 +1925,16 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(text(workingLabel) === "Working...", "Raw, blank or markup-only thinking replaced the working label");
 		const reasoning = "  **Checking** <files>......  ";
 		const expected = ["Planning. Checking scope...", "Reading the prompt...", "Choosing a tool...", "Checking <files>..."];
-		update([{ ...blank, thinking: "Planning. Checking scope…\r\n \nReading the prompt.\rChoosing a tool.." }, { type: "thinking", thinking: "Unmarked" }, { ...blank, thinking: reasoning }, blank, markupOnly]);
-		check(workingLabelsAre(...expected) && [...document.querySelectorAll(workingLabel)].every(node => !node.childElementCount), "Working did not show every nonblank summary line as literal text in order");
+		update([{ ...blank, thinking: "Planning. Checking scope…\r\n \nReading the prompt.\rChoosing a tool.." }, { type: "thinking", thinking: "Unmarked" }, { ...blank, thinking: reasoning, providerNote: "Do not show this metadata" }, blank, markupOnly]);
+		check(workingLabelsAre(...expected) && [...document.querySelectorAll(workingLabel)].every(node => !node.childElementCount), "Working must show every nonblank provider summary line as literal text, without a Thinking prefix or metadata");
 		const glyphs = [...document.querySelectorAll(`${activityRow} .pilot-spinner-frame`)];
 		check(glyphs.length === expected.length && glyphs.every(node => node.checkVisibility() && node.nextElementSibling?.matches(workingLabel)), "Each summary line must have its own visible spinner");
+		check(glyphs.every(glyph => getComputedStyle(glyph).color === "rgb(191, 154, 255)"), "Working must retain its purple spinner");
+		check(matchMedia("(prefers-reduced-motion: reduce)").matches || glyphs.every(glyph => glyph.getAnimations({ subtree: true }).some(animation => animation.playState === "running")), "Every Working spinner must animate unless reduced motion is enabled");
 		check(glyphs.slice(1).every((glyph, index) => glyphs[index].getBoundingClientRect().bottom <= glyph.getBoundingClientRect().top), "Live summary lines did not stack vertically");
 		check(!text(activityRow).includes("·"), "Stacked summary lines must not have middle dots between them");
-		const evidence = [...document.querySelectorAll<HTMLElement>(".transcript .thinking > .md")].find(body => body.dataset.src === reasoning);
-		check(evidence?.querySelector("strong")?.textContent === "Checking" && evidence.textContent?.includes("......"), "Normalizing Working changed the transcript reasoning evidence");
+		const evidence = [...document.querySelectorAll<HTMLElement>(".transcript .thinking:not(.thinking-summary) > .md")].find(body => body.dataset.src === reasoning);
+		check(evidence?.parentElement instanceof HTMLDetailsElement && !evidence.parentElement.open && evidence.querySelector("strong")?.textContent === "Checking" && evidence.textContent?.includes("......"), "Live root reasoning must keep its ordinary collapsed disclosure and unmodified Markdown evidence");
 		update([blank, markupOnly]);
 		check(workingLabelsAre(...expected), "A blank or markup-only update displaced the last nonblank summary lines");
 
@@ -740,55 +1974,56 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(text(workingLabel) === "Working...", "The next turn inherited the stopped provider's summary");
 		});
 	}
-	run("Working restores only in-flight summary text as live activity and retains finalized summaries as static history", async () => {
+	run("Working restores only in-flight summaries and keeps finalized provider text in history", async () => {
 		const inFlight = "**Checking** https://example.com/status";
+		const headline = "Retained plan…";
+		const remainder = ["Continuing the review.", "Confirm the result before requesting another round of provider review!"];
+		const signature = "opaque-retained-provider-signature";
 		const retained = { role: "assistant", content: [
-			{ type: "thinking", summary: true, thinking: "Retained **plan**…\r\nContinuing the review." },
+			{ type: "thinking", summary: true, thinking: " \r\n\t", duration: 0 },
+			{ type: "thinking", summary: true, thinking: ["", "Retained **plan**…", " \t", ...remainder].join("\r\n"), signature },
 			{ type: "thinking", summary: false, thinking: "Raw reasoning" },
 		] };
-		const retainedLabels = ["Retained plan...", "Continuing the review..."];
+		const workingHistory = ["Retained plan...", "Continuing the review...", `${remainder[1]}...`];
 		const snapshot = { conversationId: `${currentId}-restored`, meta: { ...meta, id: currentId, status: "working" }, messages: [retained], inflight: { messageId: "live", message: thinkingMessage(inFlight) } };
 		const replay = [{ type: "agent_start" }, { type: "message_update", messageId: "older", message: thinkingMessage("Replayed") }];
-		function retainedSummary(): HTMLElement {
-			const [marked, raw] = document.querySelectorAll<HTMLElement>(".transcript > .msg.assistant .thinking");
-			const heading = marked?.querySelector(":scope > div.thinking-summary-heading");
-			const lineGroup = marked?.querySelector(":scope > div.thinking-summary-lines");
-			check(marked?.matches("div.thinking") && marked.childElementCount === 2 && heading && lineGroup
-				&& heading.checkVisibility() && lineGroup.checkVisibility(), "Finalized provider summary did not show only a static heading and lines");
-			check(!marked.matches("[role=button], [aria-expanded], [tabindex]") && !marked.querySelector("details, summary, button, a, [role=button], [aria-expanded], [tabindex], .md"), "Retained summary had an interactive control or duplicate Markdown body");
-			const glyph = heading.querySelector<HTMLElement>(":scope > .card-icon");
-			check(glyph?.checkVisibility() && glyph.dataset.icon === "thought" && glyph.dataset.tone === "neutral" && glyph.getAttribute("aria-hidden") === "true", "Retained summary did not show a neutral decorative thought icon");
-			const title = heading.querySelector(":scope > .thinking-summary-title");
-			check(title && title.checkVisibility() && title.textContent === "Thinking summary", "Retained summary did not show its title");
-			const lines = [...lineGroup.querySelectorAll(":scope > span.thinking-summary-line")];
-			check(lines.length === retainedLabels.length, "Retained summary did not show every formatted line exactly once");
-			check(title.getBoundingClientRect().bottom <= lines[0].getBoundingClientRect().top, "Thinking summary title did not sit above the lines");
-			for (const [index, line] of lines.entries()) {
-				check(line.checkVisibility() && line.textContent === retainedLabels[index], "Retained summary lines were not formatted and visible in order");
-				if (index > 0) check(lines[index - 1].getBoundingClientRect().bottom <= line.getBoundingClientRect().top, "Retained summary lines did not stack vertically");
-			}
-			check(!marked.textContent?.includes("·"), "Retained summary lines must not have middle dots between them");
-			check(!marked.textContent?.includes("⠋") && marked.getAnimations({ subtree: true }).length === 0, "Retained summary showed Corner Roll frames or animation");
-			check(raw instanceof HTMLDetailsElement && raw.querySelector(":scope > summary > .thinking-label")?.textContent === "Thinking"
-				&& !raw.querySelector(".thinking-summary-title, .thinking-summary-line"), "Raw thinking lost its disclosure or gained summary lines");
+		function retainedSummary(): HTMLDetailsElement {
+			const marked = element<HTMLDetailsElement>(".transcript > .msg.assistant .thinking-summary");
+			check(marked.closest(".msg.assistant")?.querySelectorAll(".thinking-summary").length === 1, "A blank marked block must not manufacture a summary or its duration tab stop");
+			const heading = marked.querySelector(":scope > summary.thinking-summary-heading");
+			check(marked instanceof HTMLDetailsElement && heading && heading.checkVisibility() && !marked.open, "Finalized multiline provider reasoning must start with one collapsed disclosure");
+			check(heading.textContent === `Thinking · ${headline}` && marked.querySelectorAll("summary").length === 1, "The retained heading must show the exact provider headline with one Thinking prefix");
+			const chevron = getComputedStyle(heading, "::before");
+			check(chevron.content !== "none" && chevron.insetInlineStart !== "auto" && getComputedStyle(heading, "::after").content === "none" && getComputedStyle(heading).listStyleType === "none", "The disclosure must show a single leading chevron");
+			check(!marked.querySelector(".card-icon, .md") && !marked.textContent?.includes(signature) && marked.getAnimations({ subtree: true }).length === 0, "Retained provider text must not show a thought glyph, animation, duplicate Markdown, or signature");
+			const lines = [...marked.querySelectorAll(".thinking-summary-line")];
+			check(lines.length === remainder.length && lines.every((line, index) => line.textContent === remainder[index] && !line.checkVisibility()), "Only the subsequent nonblank provider lines belong in the closed body, with punctuation and source order intact");
 			return marked;
 		}
 
 		event({ type: "agent_start" });
 		event({ type: "message_end", messageId: "completion-only", message: retained });
-		check(workingLabelsAre(...retainedLabels), "A summary received only on message_end did not update Working while still busy");
+		check(workingLabelsAre(...workingHistory), "A summary received only on message_end did not update Working while still busy");
 		retainedSummary();
 
 		init(replay, snapshot);
 		check(workingLabelsAre("Checking https://example.com/status..."), "Historical updates displaced the formatted current summary");
 		check(!element(workingLabel).querySelector("a"), "Restoring a summary turned the activity label into a link");
 		const restored = retainedSummary();
-		restored.querySelector<HTMLElement>(":scope > .thinking-summary-heading")!.click();
-		check(retainedSummary() === restored, "Clicking the retained summary heading changed its visible content");
-		const raw = element<HTMLDetailsElement>(".transcript > .msg.assistant details.thinking");
+		const retainedHeading = restored.querySelector<HTMLElement>(":scope > summary.thinking-summary-heading")!;
+		restored.style.maxInlineSize = "18ch";
+		retainedHeading.click();
+		const lines = [...restored.querySelectorAll(".thinking-summary-line")];
+		check(restored.open && lines.length === remainder.length && lines.every((line, index) => line.checkVisibility() && line.textContent === remainder[index]), "One disclosure must reveal every remaining provider line intact");
+		const longLine = document.createRange();
+		longLine.selectNodeContents(lines[1]);
+		check(new Set([...longLine.getClientRects()].map(rect => rect.top)).size > 1, "A retained source line must wrap visually without being split into multiple disclosure entries");
+		retainedHeading.click();
+		restored.style.removeProperty("max-inline-size");
+		const raw = element<HTMLDetailsElement>(".transcript > .msg.assistant details.thinking:not(.thinking-summary)");
 		const rawHeading = raw.querySelector<HTMLElement>(":scope > summary");
 		const rawBody = raw.querySelector(":scope > .md");
-		check(rawHeading && rawHeading.checkVisibility() && rawBody && !raw.open && !rawBody.checkVisibility(), "Raw thinking was not collapsed initially");
+		check(rawHeading?.querySelector(".thinking-label")?.textContent === "Thinking" && rawHeading.checkVisibility() && rawBody && !raw.open && !rawBody.checkVisibility(), "Ordinary thinking must retain its original collapsed disclosure");
 		rawHeading.click();
 		check(raw.open && rawBody.checkVisibility() && rawBody.textContent?.trim() === "Raw reasoning", "Opening raw thinking did not reveal its reasoning");
 		rawHeading.click();
@@ -796,13 +2031,19 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const findInput = element<VscodeTextfield>(".find-input");
 		const previousQuery = findInput.value;
 		try {
-			await searchTranscript("Thinking summary");
-			check(text(".find-status") === "No matches", "Find treated the retained summary title as evidence");
-			await searchTranscript("Continuing the review...");
-			const match = restored.querySelector(".thinking-summary-line mark.current");
-			check(text(".find-status") === "1/1" && match?.checkVisibility() && match.textContent === retainedLabels[1], "Find did not highlight the visible formatted line exactly once");
+			for (const query of ["Thinking ·", "Thinking summary", "Continuing the review...", signature]) {
+				await searchTranscript(query);
+				check(text(".find-status") === "No matches", `Find included non-provider summary text: ${query}`);
+			}
+			await searchTranscript(headline);
+			const headlineMatch = restored.querySelector(".thinking-summary-headline mark.current");
+			check(text(".find-status") === "1/1" && !restored.open && headlineMatch?.checkVisibility() && headlineMatch.textContent === headline, "Find must highlight the exact headline once without expanding it");
+			await searchTranscript(remainder[0]);
+			const lineMatch = restored.querySelector(".thinking-summary-line mark.current");
+			check(text(".find-status") === "1/1" && restored.open && lineMatch?.checkVisibility() && lineMatch.textContent === remainder[0], "Find did not open the disclosure and highlight the exact provider line once");
 		} finally {
 			element('.find-bar [aria-label="Close find"]').click();
+			restored.open = false;
 			findInput.value = previousQuery;
 		}
 		event({ type: "message_update", messageId: "live", message: thinkingMessage("Verifying returned status") });
@@ -1112,6 +2353,77 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			else check(!document.querySelector(".notice.error"), "Successful retry reported exhaustion");
 		});
 	}
+	const retryDiagnostic = "Provider returned 429: model rate limit exceeded";
+	const retryStatus = "Retrying (2/4) in 1.5s";
+	const retryStart = { type: "auto_retry_start", attempt: 2, maxAttempts: 4, delayMs: 1500, errorMessage: retryDiagnostic, errorId: 9 };
+	const retryFor = (messageId: string) => ({ ...retryStart, pilotRetryMessageId: `host-namespace:${messageId}` });
+	const assistantFailure = { role: "assistant", stopReason: "error", errorMessage: retryDiagnostic, errorId: 9, content: [] };
+	const transcriptErrors = ".transcript :is(.msg-error, .notice.error)";
+	run("a matching live retry replaces an empty assistant failure with one warning", () => {
+		event({ type: "message_end", messageId: "host-namespace:failed-empty", message: assistantFailure });
+		event(retryFor("failed-empty"));
+		includes(".footer", retryStatus);
+		includes(".transcript .msg.assistant .notice.warning", `${retryStatus}: ${retryDiagnostic}`);
+		check(text(".transcript").split(retryDiagnostic).length === 2, "The empty assistant failure repeated its diagnostic");
+		check(!document.querySelector(transcriptErrors), "The retry also left a red error behind");
+		check(!document.querySelector(".transcript .retained-partial-label"), "An empty failure claimed that partial output existed");
+	});
+	run("a successful live retry preserves the prior partial response without reporting an error", () => {
+		const partialText = "The assistant started explaining the result.";
+		const partial = { role: "assistant", content: [{ type: "text", text: partialText }] };
+		event({ type: "message_update", messageId: "host-namespace:failed-partial", message: partial });
+		event({ type: "message_end", messageId: "host-namespace:failed-partial", message: { ...assistantFailure, content: partial.content } });
+		event(retryFor("failed-partial"));
+		const warning = element(".transcript .msg.assistant .notice.warning");
+		check(warning.closest(".msg.assistant")?.textContent?.includes(partialText), "The retry warning lost its associated partial response");
+		event({ type: "message_end", messageId: "successful-retry", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "The retried request completed." }] } });
+		event({ type: "auto_retry_end", success: true, attempt: 2 });
+		includes(".transcript", partialText);
+		includes(".transcript", "The retried request completed.");
+		check(text(".transcript").split(retryDiagnostic).length === 2, "The successful retry removed or repeated the diagnostic");
+		check(!document.querySelector(transcriptErrors), "The successful retry reported an error");
+		check(!text(".footer").includes("Retrying"), "The successful retry left its active footer status behind");
+	});
+	run("an untagged retry does not replace an unrelated red assistant failure with the same error class", () => {
+		const unrelated = "Provider returned a different rate limit diagnostic";
+		event({ type: "message_end", messageId: "unrelated-failure", message: { ...assistantFailure, errorMessage: unrelated } });
+		event(retryStart);
+		includes(".transcript .msg.assistant .msg-error", unrelated);
+		includes(".transcript > .notice.warning", `${retryStatus}: ${retryDiagnostic}`);
+		check(text(".transcript").split(unrelated).length === 2, "The unrelated assistant error was repeated");
+	});
+	run("retry exhaustion stays red and a standalone terminal assistant error is still shown", () => {
+		event({ type: "message_end", messageId: "host-namespace:failed-before-exhaustion", message: assistantFailure });
+		event(retryFor("failed-before-exhaustion"));
+		event({ type: "auto_retry_end", success: false, attempt: 4, finalError: "Provider did not recover" });
+		includes(".transcript .msg.assistant .notice.warning", `${retryStatus}: ${retryDiagnostic}`);
+		includes(".transcript .notice.error", "Retries exhausted: Provider did not recover");
+		check(!text(".footer").includes("Retrying"), "Retry exhaustion left an active footer status");
+		event({ type: "agent_start" });
+		event({ type: "message_end", messageId: "standalone-terminal-failure", message: { ...assistantFailure, errorMessage: "Terminal provider failure" } });
+		includes(".transcript .msg.assistant .msg-error", "Terminal provider failure");
+	});
+	run("normalized retry replay and paged reset warn only on the owned assistant message and are findable", async () => {
+		const retained = { ...assistantFailure, messageId: "host-namespace:assistant-attempt", timestamp: 1, pilotRetryStatus: retryStatus, content: [{ type: "text", text: "Retained partial response" }] };
+		const terminal = { ...assistantFailure, messageId: "host-namespace:terminal-attempt", timestamp: 2, content: [{ type: "text", text: "Another failed response" }] };
+		const messages = [retained, terminal];
+		const runtimeEvents = [{ ...retryStart, pilotRetryMessageId: retained.messageId }];
+		function assertReplay(): void {
+			const warnings = document.querySelectorAll(".transcript .notice.warning");
+			check(warnings.length === 1 && warnings[0]?.textContent?.includes(`${retryStatus}: ${retryDiagnostic}`), "Replay did not produce exactly one full retry warning");
+			check(warnings[0]?.closest(".msg.assistant")?.textContent?.includes("Retained partial response"), "Replay attached the warning to the wrong response");
+			const errors = document.querySelectorAll(transcriptErrors);
+			check(errors.length === 1 && errors[0]?.textContent?.includes(retryDiagnostic) && errors[0]?.closest(".msg.assistant")?.textContent?.includes("Another failed response"), "Replay suppressed the unrelated error with an identical diagnostic");
+		}
+		init(runtimeEvents, { messages });
+		assertReplay();
+		const transcriptPage = { generation: 1, watermark: 0, before: null, after: null, anchor: null, offset: 0, rootCount: messages.length, messages, subagents: [], runtimeEvents };
+		send({ type: "reset", conversationId: currentId, state: baseState, messages: [], inflight: null, runningTools: [], changes: [], diffGeneration: 0, inlineDiffSources: [], presentation: { statuses: {}, widgets: {} }, subagents: [], transcriptPage });
+		assertReplay();
+		await searchTranscript(retryStatus);
+		check(text(".find-status") === "1/1" && text(".transcript mark.current") === retryStatus, "Find did not locate the retry status on its projected assistant message");
+		element('.find-bar [aria-label="Close find"]').click();
+	});
 	run("retry_fallback_applied: model role and full reason survive display and reconnect", () => {
 		const frame = { type: "retry_fallback_applied", from: "model-a", to: "model-b", role: "advisor", reason: complete };
 		event(frame);
@@ -1151,86 +2463,150 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(rows() === 0, "Configuration refresh duplicated transcript output");
 		});
 	}
-	run("missing configured thinking falls back to auto with a narrow independent selector", async () => {
+	run("current model and override text remain readable on VS Code theme surfaces", async () => {
 		const rootStyle = document.documentElement.style.cssText;
+		const bodyClass = document.body.className;
 		try {
-			document.documentElement.style.setProperty("--vscode-charts-orange", "rgb(220, 130, 50)");
-			document.documentElement.style.setProperty("--vscode-menu-foreground", "rgb(200, 200, 200)");
-			document.documentElement.style.setProperty("--vscode-menu-selectionForeground", "rgb(220, 130, 50)");
-			send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {} });
-			init([], { state: { model: baseState.model, effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" }, meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready" } } });
-			await updated();
-			includes(".thinking-setting", "Thinking: auto");
-			check(element(".thinking-setting").dataset.overridden === "false", "Fallback auto was marked as an override");
-			check(element(".thinking-btn").getAttribute("aria-label") === "Thinking level: auto", "Native auto acquired a default annotation");
-			check(element(".thinking-setting").nextElementSibling?.classList.contains("mode-setting"), "Thinking must remain immediately before mode");
-			send({ type: "models", models: [baseState.model], levels: ["off", "medium", "high"], starred: [] });
-			async function choices(): Promise<{ auto: VscodeButton; high: VscodeButton }> {
-				element<VscodeButton>(".thinking-btn").click();
+			for (const theme of vscodeThemes) {
+				applyTheme(document, theme);
+				send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { model: { provider: "test", id: "original" }, thinkingLevel: "high", permissionMode: "edits" } });
+				init([], { state: { ...baseState, thinkingLevel: "low" }, meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } } });
 				await updated();
-				const buttons = [...document.querySelectorAll<VscodeButton>('.thinking-menu [role="menuitemradio"]')];
-				const auto = buttons.find(button => button.dataset.level === "auto");
-				const high = buttons.find(button => button.textContent === "high");
-				check(auto && high, "Thinking selector did not offer supplied levels");
-				check(element(".thinking-menu").getBoundingClientRect().width <= 140, "Thinking selector is not narrow");
-				check(buttons.every(button => button.dataset.overridden === "false"), "Thinking choices must all remain neutral");
-				check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem" && !element('.thinking-menu [data-level="default"]').hasAttribute("aria-checked"), "Resolved default is not a distinct action");
-				check(!element('.thinking-menu [data-level="default"]').hasAttribute("aria-checked"), "Default action must not claim selection intent");
-				for (const button of buttons) {
-					for (const property of ["--vscode-button-foreground", "--vscode-button-secondaryForeground"]) {
-						check(getComputedStyle(button).getPropertyValue(property).trim() === "rgb(200, 200, 200)", `Thinking option ${button.textContent} is not neutral`);
+				for (const selector of [".model-setting", ".thinking-setting", ".mode-setting"]) {
+					const setting = element(selector);
+					check(setting.dataset.overridden === String(selector !== ".model-setting"), `${theme.name}: wrong override state for ${selector}`);
+					const button = setting.querySelector<HTMLElement>(".model-btn");
+					const value = setting.querySelector<HTMLElement>(".setting-value");
+					check(value && contrast(value) >= 4.5, `${theme.name}: ${selector} value text is below 4.5:1 on its actual rendered surface (${value ? contrast(value).toFixed(2) : "missing"}:1)`);
+					if (setting.dataset.overridden === "true") {
+						check(!getComputedStyle(setting.querySelector(".setting-content")!, "::after").content.includes("Override"), `${theme.name}: override added a second badge`);
+						check(button?.getAttribute("aria-description")?.includes("Override"), `${theme.name}: override is missing its accessible description`);
 					}
 				}
-				return { auto, high };
+				check(getComputedStyle(element(".thinking-setting .setting-value")).color !== getComputedStyle(element(".model-setting .setting-value")).color, `${theme.name}: overridden value is indistinguishable from the default`);
+				send({ type: "models", models: [baseState.model], levels: ["low", "high"], starred: [] });
+				element<VscodeButton>(".model-setting .model-btn").click();
+				await updated();
+				const selected = element<HTMLElement>(".picker .pick.current");
+				const selectedLabel = element<HTMLElement>(".model-summary", selected);
+				const selectedChoice = element<HTMLElement>(".model-choice", selected);
+				const selectedSurface = selected.shadowRoot?.querySelector<HTMLElement>(".base");
+				check(selectedSurface, `${theme.name}: could not observe the selected button surface`);
+				check(selected.getAttribute("aria-checked") === "true" && getComputedStyle(selectedLabel, "::after").content.includes("Current"), `${theme.name}: current model lacks a visible marker or its checked state`);
+				check(contrast(selectedChoice, selectedSurface) >= 4.5, `${theme.name}: current model text is below 4.5:1 on its actual selected button surface`);
+				document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+				busy();
+				element<HTMLButtonElement>(".busy-send-toggle").click();
+				const choice = element<HTMLInputElement>('.busy-send-option input:not(:checked)');
+				const choiceId = choice.id;
+				choice.focus();
+				choice.click();
+				await updated();
+				const selectedDelivery = element<HTMLInputElement>(`#${choiceId}`);
+				const selectedDeliveryLabel = element<HTMLElement>('.busy-send-option:has(input:checked) > label');
+				const selectedDeliveryHint = element<HTMLElement>('.busy-send-option:has(input:checked) > p');
+				check(selectedDelivery.checked && document.activeElement === selectedDelivery && getComputedStyle(selectedDeliveryLabel).fontWeight === "600", `${theme.name}: checked delivery lacks its native selection or bold label`);
+				check(contrast(selectedDeliveryLabel) >= 4.5 && contrast(selectedDeliveryHint) >= 4.5, `${theme.name}: selected delivery text or its explanation is below 4.5:1 on the actual widget surface`);
+				check(getComputedStyle(selectedDelivery).accentColor === getComputedStyle(selectedDeliveryLabel).color, `${theme.name}: checked delivery radio does not use its readable selected foreground`);
+				document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+				check(!element(".busy-send-chooser").checkVisibility() && element(".busy-send-toggle").getAttribute("aria-expanded") === "false", `${theme.name}: Escape did not dismiss the delivery chooser`);
+				noSubmission();
+				init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } } });
+				const checkStatus = (selector: string, expected: string): HTMLElement => {
+					const label = element<HTMLElement>(selector);
+					check(label.checkVisibility() && label.textContent?.includes(expected), `${theme.name}: expected visible status ${expected}`);
+					const ratio = contrast(label);
+					check(ratio >= 4.5, `${theme.name}: ${expected} is below 4.5:1 on its actual rendered surface (${ratio.toFixed(2)}:1)`);
+					return label;
+				};
+				const ready = checkStatus('.footer [data-activity="ready"]', "Ready");
+				check(parseFloat(getComputedStyle(ready).borderInlineStartWidth) >= 2, `${theme.name}: Ready has no independent status accent`);
+				send({ type: "connection", connected: false });
+				checkStatus('.footer [data-activity="disconnected"]', "Connection lost · activity unknown");
+				const reconnect = checkStatus(".banner .pilot-spinner > :last-child", "Connection lost");
+				check(parseFloat(getComputedStyle(element(".banner")).borderInlineStartWidth) >= 2 && reconnect.textContent?.includes("unknown"), `${theme.name}: reconnect status lacks a leading accent or the unknown-activity qualifier`);
+				send({ type: "connection", connected: true });
+				init([], { meta: { ...meta, id: currentId, permissionState: { status: "error", revision: 2, error: "Policy not acknowledged" } } });
+				checkStatus('.footer [data-activity="blocked"]', "Policy blocked");
+				const policy = checkStatus(".banner [role=status]", "Permission policy unavailable");
+				check(parseFloat(getComputedStyle(element(".banner")).borderInlineStartWidth) >= 2 && policy.textContent?.includes("blocked"), `${theme.name}: policy banner has no leading accent or blocked-work explanation`);
+				busy();
+				event({ type: "agent_start" });
+				element<VscodeButton>(".stop").click();
+				checkStatus('.footer [data-activity="interrupt-requested"] .pilot-spinner > :last-child', "Interruption requested");
+				check(text(".delivery-status").includes("awaiting reported outcome"), `${theme.name}: interruption lost its pending-outcome label`);
+				event({ type: "agent_end", isTerminal: true });
 			}
-			let options = await choices();
-			check(options.auto.getAttribute("aria-checked") === "true" && options.high.getAttribute("aria-checked") === "false", "Fallback auto is not the sole current choice");
-			options.high.click();
-			check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "high", "Thinking selection was not dispatched");
-			includes(".thinking-setting", "auto");
-			send({ type: "error", message: "Thinking change rejected" });
-			includes(".thinking-setting", "auto");
-			send({ type: "state", state: { ...baseState, thinkingLevel: "high" } });
-			await updated();
-			check(element(".thinking-setting").dataset.overridden === "true", "Acknowledged high was not marked non-default");
-			check(getComputedStyle(element(".thinking-setting .setting-value")).color === "rgb(220, 130, 50)", "Non-default footer thinking value is not orange");
-			options = await choices();
-			check(options.high.getAttribute("aria-checked") === "true" && options.auto.getAttribute("aria-checked") === "false", "Current thinking did not update independently of its default");
-			options.auto.click();
-			check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "auto", "Return to auto was not dispatched");
-			send({ type: "state", state: { ...baseState, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
-			element<VscodeButton>(".thinking-btn").click();
-			send({ type: "state", state: { ...baseState, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
-			check(document.querySelector('.thinking-menu [aria-checked="true"]')?.textContent === "auto", "Native auto did not remain selected");
-			check(element(".thinking-btn .setting-value").textContent === "auto", "Footer auto included a misleading effort");
-			check(element(".thinking-setting").dataset.overridden === "false", "Return to auto retained an override");
-			options = await choices();
-			check(options.auto.getAttribute("aria-checked") === "true", "Return to auto retained high as current");
-			send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { thinkingLevel: "high", launchThinkingLevel: "high" } });
-			send({ type: "state", state: { ...baseState, thinkingLevel: "high" } });
-			await updated();
-			check(element(".thinking-setting").dataset.overridden === "false", "Matching high default was marked as an override");
-			send({ type: "state", state: { ...baseState, thinkingLevel: "low" } });
-			await updated();
-			check(element(".thinking-setting").dataset.overridden === "true", "Low did not differ from the known high default");
-			check(getComputedStyle(element(".thinking-setting .setting-value")).color === "rgb(220, 130, 50)", "Low override is not orange against the high default");
-			options = await choices();
-			options.auto.click();
-			check(posts.at(-1)?.type === "setThinking" && posts.at(-1)?.level === "auto", "Auto was not dispatched against the known high default");
-			send({ type: "state", state: { ...baseState, thinkingLevel: "auto", effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
-			await updated();
-			check(element(".thinking-setting").dataset.overridden === "false", "Auto was marked as an override against the known high default");
-			check(getComputedStyle(element(".thinking-setting .setting-value")).color === getComputedStyle(element(".model-setting .setting-value")).color, "Auto is not neutral against the known high default");
-			options = await choices();
-			check(options.auto.getAttribute("aria-checked") === "true", "Auto did not remain current against the known high default");
-			element<VscodeButton>(".model-setting .model-btn").click();
-			await updated();
-			check(!document.querySelector('.picker .thinking-btn') && !document.querySelector('.picker .think-row'), "Model picker duplicated thinking controls");
-			document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 		} finally {
 			document.documentElement.style.cssText = rootStyle;
+			document.body.className = bodyClass;
 		}
-	}, false);
+	});
+	run("empty onboarding keeps its top visible and Follow ready until real output arrives", () => shortChat(async (doc, sendToChat) => {
+		const transcript = element(".transcript", doc);
+		const follow = element<HTMLButtonElement>('button[aria-label="Follow output"]', doc);
+		const banner = element(".empty-banner-art", doc);
+		const bannerImage = element<HTMLImageElement>("img.empty-banner", banner);
+		const firstStarter = element<VscodeButton>(".starter", doc);
+		const starterTitle = element(".starter-title", firstStarter);
+		await Promise.all([bannerImage.decode(), firstStarter.updateComplete, doc.fonts.ready]);
+		const hint = element(".empty-hints", doc);
+		check(follow.getAttribute("aria-pressed") === "true" && transcript.scrollTop === 0, "An empty conversation started paused or scrolled away from its top");
+		function assertWelcomeVisible(action: string): void {
+			const transcriptBounds = transcript.getBoundingClientRect();
+			const bannerBounds = bannerImage.getBoundingClientRect();
+			const titleBounds = starterTitle.getBoundingClientRect();
+			const fullyVisible = (node: HTMLElement, bounds: DOMRect) => node.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+				bounds.width > 0 && bounds.height > 0 &&
+				bounds.left >= Math.max(0, transcriptBounds.left) && bounds.top >= Math.max(0, transcriptBounds.top) &&
+				bounds.right <= Math.min(doc.documentElement.clientWidth, transcriptBounds.right) && bounds.bottom <= Math.min(doc.documentElement.clientHeight, transcriptBounds.bottom);
+			const bannerShown = fullyVisible(bannerImage, bannerBounds);
+			const titleShown = fullyVisible(starterTitle, titleBounds);
+			check(bannerShown && titleShown, `${action} did not fully show the banner and first starter title ` +
+				`(banner shown=${bannerShown} bounds=${JSON.stringify(bannerBounds)}; first title shown=${titleShown} bounds=${JSON.stringify(titleBounds)}; ` +
+				`transcript=${JSON.stringify(transcriptBounds)}; viewport=${doc.documentElement.clientWidth}×${doc.documentElement.clientHeight}; font=${getComputedStyle(transcript).fontSize})`);
+		}
+		assertWelcomeVisible("Opening a short conversation");
+		check(hint.textContent?.includes("Close the editor and reconnect later. Work continues on an awake workspace host: your computer locally, the server over SSH."),
+			"The empty-chat hint did not distinguish reconnecting after closing the editor from a sleeping local host");
+		check(transcript.scrollHeight > transcript.clientHeight, "The short welcome view did not produce a real scroll range");
+		async function scrollWithKey(step: "welcome-end" | "welcome-home"): Promise<void> {
+			const { promise: scrolled, resolve, reject } = Promise.withResolvers<void>();
+			const onScrollEnd = () => resolve();
+			transcript.addEventListener("scrollend", onScrollEnd, { once: true });
+			// Bound a missing native event without delaying a successful scroll.
+			const deadline = window.setTimeout(() => reject(new Error(`${step}: native Conversation scroll did not finish`)), 2_000);
+			try {
+				await Promise.all([browserStep(step), scrolled]);
+			} finally {
+				window.clearTimeout(deadline);
+				transcript.removeEventListener("scrollend", onScrollEnd);
+			}
+		}
+		const initialTop = transcript.scrollTop;
+		transcript.focus();
+		await scrollWithKey("welcome-end");
+		check(transcript.scrollTop > initialTop && follow.getAttribute("aria-pressed") === "true", "Native End did not reveal the empty welcome hints without clearing Follow");
+		await scrollWithKey("welcome-home");
+		check(transcript.scrollTop === 0 && banner.checkVisibility() && firstStarter.checkVisibility(), "Native Home did not return to the welcome banner and first starter");
+		assertWelcomeVisible("Native Home");
+		const chatWindow = doc.defaultView!;
+		const frame = chatWindow.frameElement as HTMLIFrameElement | null;
+		check(frame, "The short welcome view lost its real iframe viewport");
+		const previousHeight = chatWindow.innerHeight;
+		frame.height = "260";
+		const requestFrame = Reflect.get(chatWindow, "testNativeRequestAnimationFrame") as typeof requestAnimationFrame;
+		const { promise: painted, resolve: paint } = Promise.withResolvers<void>();
+		requestFrame(() => requestFrame(() => paint()));
+		await painted;
+		flush(Reflect.get(chatWindow, "testFrames") as typeof frames);
+		check(chatWindow.innerHeight < previousHeight && chatWindow.innerHeight === frame.clientHeight && transcript.clientHeight > 0 && transcript.scrollTop === 0 && follow.getAttribute("aria-pressed") === "true",
+			"Resizing short onboarding snapped the empty conversation away from its initial view or changed Follow");
+		sendToChat({ type: "event", ev: { type: "message_end", messageId: "first-real-row", message: { role: "assistant", content: [{ type: "text", text: "First real response row." }] } } });
+		check(doc.querySelector(".empty-banner-art")?.checkVisibility() === false && !element(".starters", doc).checkVisibility(), "First real output retained the empty-chat onboarding");
+		check(follow.getAttribute("aria-pressed") === "true" && transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop <= 1,
+			"Follow did not remain enabled and track the first real row after onboarding");
+	}, 340));
 	run("unknown defaults never use the initial configured state as a reset target", async () => {
 		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {} });
 		const model = { provider: "test", id: "unknown-default" };
@@ -1267,8 +2643,10 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		await updated();
 		check(JSON.stringify(options()) === JSON.stringify(["off", "auto"]), "New model retained old model's thinking levels");
 		send({ type: "models", models: [second], model: first, levels: ["max"], starred: [] });
+		await updated();
 		check(JSON.stringify(options()) === JSON.stringify(["off", "auto"]), "Stale model response restored unsupported levels");
 		send({ type: "models", models: [second], model: second, levels: [], starred: [] });
+		await updated();
 		check(JSON.stringify(options()) === JSON.stringify(["off", "auto"]), "Empty supported levels must offer only off and auto");
 		check(!document.querySelector(".thinking-menu .dim:last-child")?.textContent?.includes("Loading"), "Empty levels were misrepresented as loading");
 		check(element(".thinking-btn .setting-value").textContent === "auto", "Missing model default must display plain auto");
@@ -1315,6 +2693,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		await updated();
 		check(document.querySelectorAll('.thinking-menu [aria-checked="true"]').length === 1 && element('.thinking-menu [data-level="auto"]').getAttribute("aria-checked") === "true", "Auto did not become the sole selected native level");
 		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { thinkingLevel: "auto" } });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem" && !element('.thinking-menu [data-level="default"]').hasAttribute("aria-checked"), "Configured auto did not retain separate action semantics");
 		element<VscodeButton>('.thinking-menu [data-level="default"]').click();
 		check(posts.at(-1)?.level === "auto", "Default auto did not apply native auto");
@@ -1337,13 +2716,17 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		unavailable.click();
 		check(posts.filter(post => post.type === "setThinking").length === before, "Unsupported Default sent an RPC action");
 		event({ type: "thinking_level_changed", configured: "high", thinkingLevel: "high", resolved: "low" });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Effort event changed catalogue default action role");
 		const second = { ...first, id: "second", thinkingDefaultLevel: "max" };
 		send({ type: "state", state: { model: second, thinkingLevel: "auto", effectiveThinkingLevel: "low" } });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem" && element<VscodeButton>('.thinking-menu [data-level="default"]').disabled, "Model change retained stale default or availability");
 		send({ type: "models", models: [second], model: first, levels: ["max"], starred: [] });
+		await updated();
 		check(element<VscodeButton>('.thinking-menu [data-level="default"]').disabled, "Stale model response enabled unsupported reset");
 		send({ type: "models", models: [second], model: second, levels: ["max"], starred: [] });
+		await updated();
 		check(!element<VscodeButton>('.thinking-menu [data-level="default"]').disabled, "Current model options did not enable supported reset");
 		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 	});
@@ -1373,16 +2756,21 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const other = { ...model, id: "other", thinkingDefaultLevel: "max" };
 		send({ type: "state", state: { model: other, thinkingLevel: "auto" } });
 		check(element(".thinking-btn").title.includes("Default: max"), "Another selected model inherited role suffix");
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Open menu lost default action role");
 		send({ type: "state", state: { model: { provider: "other-provider", id: model.id, reasoning: true }, thinkingLevel: "auto" } });
 		check(element(".thinking-btn").title.includes("Default: off"), "Same id in another provider inherited role suffix instead of global fallback");
 		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { model: defaults.model, modelThinkingLevel: "medium" } });
+		await updated();
 		check(!document.querySelector('.thinking-menu [data-level="default"]'), "Unknown model default retained a stale role default");
 		send({ type: "state", state: { model, thinkingLevel: "auto" } });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Returning to configured model lost default role action");
 		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { ...defaults, launchThinkingLevel: "high" } });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Explicit --thinking did not retain default action role");
 		send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { ...defaults, launchThinkingLevel: "auto" } });
+		await updated();
 		check(element('.thinking-menu [data-level="default"]').getAttribute("role") === "menuitem", "Explicit auto did not retain default action role");
 		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 	});
@@ -1463,6 +2851,85 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		includes(".footer", "Reminders: 1/5");
 		check(rows() === 0, "Todo reminder duplicated full plan into transcript");
 	});
+	run("Todo completion count preserves distinct accessible states, including legacy blocked", () => {
+		const finished = [
+			{ content: "Check references", status: "completed" },
+			{ content: "Drop duplicate section", status: "abandoned" },
+		];
+		for (const nextStatus of ["blocked", "pending", "in_progress"]) {
+			const tasks = [...finished, { content: "Translate examples", status: nextStatus }];
+			send({ type: "state", state: { ...baseState, todoPhases: [{ name: "Rollout", tasks }] } });
+			const details = element<HTMLDetailsElement>(".todos details");
+			if (!details.open) element("summary", details).click();
+			check(text(".todo-summary") === "Todos 2/3", `Incorrect finished Todo count with ${nextStatus} work`);
+			for (const task of tasks) {
+				const todo = [...details.querySelectorAll<HTMLElement>(".todo")].find(row => row.textContent?.includes(task.content));
+				check(todo?.checkVisibility(), `Missing expanded Todo: ${task.content}`);
+				const status = element(".sr-only", todo);
+				const label = task.status.replace("_", " ");
+				check(status.textContent?.trim().replace(/:$/, "").toLowerCase() === label && status.checkVisibility({ visibilityProperty: true }) &&
+					!status.closest('[aria-hidden="true"]'), `No accessible ${label} status for ${task.content}`);
+				check(element('[aria-hidden="true"]', todo).textContent?.trim(), `Decorative status glyph was not hidden for ${task.content}`);
+			}
+		}
+		element(".todos summary").click();
+	});
+	run("a long active Todo leaves the collapsed count and chevron visible in a short panel, including with Find open", () => shortChat(async (doc, sendToChat) => {
+		const active = `Prepare ${"translation".repeat(80)}TranslationEnd`;
+		sendToChat({ type: "state", state: { ...baseState, todoPhases: [{ name: "Rollout", tasks: [
+			{ content: "Finalize wording", status: "completed" }, { content: active, status: "in_progress" },
+		] }] } });
+		const todos = element(".todos", doc);
+		const details = element<HTMLDetailsElement>("details", todos);
+		const summary = element("summary", details);
+		const count = element(".todo-summary", summary);
+		const preview = element(".todo-current", summary);
+		const chevron = element(".todo-chevron", summary);
+		check(!details.open && todos.scrollTop === 0 && count.textContent === "Todos 1/2" && isHit(count) && isHit(chevron),
+			`The long collapsed Todo pushed the count or chevron outside the visible panel: open=${details.open}; scroll=${todos.scrollTop}; count=${count.textContent}; viewport=${doc.defaultView?.innerWidth}×${doc.defaultView?.innerHeight}; ${boxDetails(todos)}; ${boxDetails(count)}; ${boxDetails(chevron)}`);
+		check(preview.scrollWidth > preview.clientWidth && getComputedStyle(preview).textOverflow === "ellipsis", "The active Todo preview was not ellipsized");
+		const chatWindow = doc.defaultView!;
+		const frame = chatWindow.frameElement;
+		check(frame instanceof HTMLIFrameElement, "The short Todo fixture must run inside a resizable panel");
+		const originalHeight = frame.height;
+		frame.height = "250";
+		const chatFrames = Reflect.get(chatWindow, "testFrames") as typeof frames;
+		const renderFrame = Reflect.get(chatWindow, "testNativeRequestAnimationFrame") as typeof requestAnimationFrame;
+		const history = ["Findable reading marker", ...Array.from({ length: 28 }, (_, i) => `Retained context paragraph ${i}`)].join("\n\n");
+		sendToChat({ type: "event", ev: { type: "message_end", messageId: "short-todo-find-history", message: { role: "assistant", content: history } } });
+		const transcript = element(".transcript", doc);
+		const field = element<VscodeTextfield>(".find-input", doc);
+		field.value = "Findable reading marker";
+		doc.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }));
+		for (let i = 0; i < 10 && !doc.querySelector(".transcript mark.current"); i++) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			renderFrame(() => resolve());
+			await promise;
+			flush(chatFrames);
+		}
+		await field.updateComplete;
+		const focused = () => doc.activeElement;
+		check(element(".find-bar", doc).checkVisibility() && focused() === field && doc.querySelector(".transcript mark.current")?.textContent === "Findable reading marker",
+			"Find in the short Todo panel did not focus the field and select the transcript match");
+		const scrollTop = transcript.scrollTop;
+		const maxScroll = transcript.scrollHeight - transcript.clientHeight;
+		transcript.scrollTop = scrollTop < maxScroll ? Math.min(scrollTop + 40, maxScroll) : Math.max(0, scrollTop - 40);
+		transcript.dispatchEvent(new Event("scroll"));
+		flush(chatFrames);
+		check(transcript.clientHeight > 0 && transcript.scrollTop !== scrollTop, `Find left Conversation without usable scrolling: height=${transcript.clientHeight}, scroll=${transcript.scrollTop}, previous=${scrollTop}, max=${maxScroll}`);
+		if (!isHit(count) || !isHit(chevron)) summary.scrollIntoView({ block: "nearest" });
+		check(!details.open && count.textContent === "Todos 1/2" && isHit(count) && isHit(chevron) && transcript.getBoundingClientRect().bottom <= todos.getBoundingClientRect().top + 1,
+			`Find clipped or covered the collapsed Todo controls: ${boxDetails(transcript)}; ${boxDetails(todos)}; ${boxDetails(count)}; ${boxDetails(chevron)}`);
+		element('.find-bar [aria-label="Close find"]', doc).click();
+		frame.height = originalHeight;
+		flush(chatFrames);
+		summary.focus();
+		check(focused() === summary, "The Todo disclosure could not take keyboard focus");
+		summary.click();
+		const row = element(".todo.in_progress", details);
+		check(details.open && row.textContent?.includes(active), "The expanded Todo omitted part of the task");
+		readEnding(todos, row, "TranslationEnd");
+	}));
 	run("todo_auto_clear: mirrored plan and reminder status clear", () => {
 		init([], { state: { ...baseState, todoPhases: [{ name: "Plan", tasks: [{ content: "Work", status: "pending" }] }] } });
 		event({ type: "todo_reminder", todos: [{ content: "Work", status: "pending" }], attempt: 1, maxAttempts: 3 });
@@ -1522,13 +2989,168 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(document.querySelectorAll(".notice.warning").length === 1, "Replay duplicated notice");
 		includes(".notice.warning", complete);
 	});
-	run("queue_update: adopted steering cannot be removed but pending messages can", () => {
-		event({ type: "queue_update", steering: ["Already adopted", complete], followUp: ["Next turn"], liveSteered: 1 });
-		const chips = document.querySelectorAll<HTMLElement>(".qchip");
-		check(chips.length === 3 && !chips[0].querySelector("vscode-button"), "Adopted steering still has a remove action");
-		check(chips[1].textContent?.includes(complete), "Pending steering was clipped");
-		chips[2].querySelector<VscodeButton>("vscode-button")!.click();
-		check(posts.some(post => post.type === "removeQueued" && post.text === "Next turn" && post.queue === "followUp"), "Queue removal targeted wrong message");
+	run("queue_update: a short panel keeps prompt disclosures and every pending removal reachable without displacing chat", () => shortChat(async (doc, sendToChat, chatPosts) => {
+		const transcript = pauseShortTranscript(doc, sendToChat);
+		const transcriptTop = transcript.scrollTop;
+		const adopted = `Review ${"adopted".repeat(70)}AdoptedEnd`;
+		const pending = `Inspect ${"pending".repeat(70)}PendingEnd`;
+		const followUp = ["Review links", "Review snippets", "Review footnotes", "Review examples", "Review title"];
+		sendToChat({ type: "event", ev: { type: "queue_update", steering: [adopted, pending], followUp, liveSteered: 1 } });
+		const queue = element(".queue", doc);
+		const input = element<VscodeTextarea>(".input", doc);
+		const [adoptedChip, pendingChip, ...followUpChips] = queue.querySelectorAll<HTMLElement>(".qchip");
+		check(adoptedChip && pendingChip && followUpChips.length === followUp.length, "Queued messages disappeared before activation");
+		check(!adoptedChip.querySelector(".x"), "Adopted steering presented a remove action");
+		const composerVisible = () => transcript.clientHeight >= 55 && isHit(transcript) && isHit(input);
+		check(queue.scrollHeight > queue.clientHeight, `Queue did not overflow locally: ${queue.scrollHeight}px of content in a ${queue.clientHeight}px scrollport`);
+		check(composerVisible(), `Queue displaced chat or input: transcript ${transcript.clientHeight}px (hit: ${isHit(transcript)}), editor ${input.getBoundingClientRect().top}–${input.getBoundingClientRect().bottom}px (hit: ${isHit(input)}), viewport ${doc.defaultView?.innerHeight}px`);
+		for (const [chip, ending] of [[adoptedChip, "AdoptedEnd"], [pendingChip, "PendingEnd"]] as const) {
+			const disclosure = element<HTMLDetailsElement>("details", chip);
+			const summary = element("summary", disclosure);
+			summary.focus();
+			check(doc.activeElement === summary && isHit(summary) && !disclosure.open, `The collapsed prompt was not reachable: ${ending}`);
+			const preview = element(".qchip-text", summary);
+			check(preview.scrollWidth > preview.clientWidth && getComputedStyle(preview).textOverflow === "ellipsis", `The long queued prompt did not stay compact: ${ending}`);
+			summary.click();
+			check(disclosure.open, `The prompt did not open: ${ending}`);
+			readEnding(queue, preview, ending);
+			check(composerVisible(), "Expanding a long prompt displaced chat or the composer");
+			summary.focus();
+			summary.click();
+		}
+		for (const [chip, message] of [[pendingChip, pending] as const, ...followUpChips.map((chip, i) => [chip, followUp[i]] as const)]) {
+			const remove = element<VscodeButton>(".x", chip);
+			await remove.updateComplete;
+			remove.focus();
+			check(doc.activeElement === remove && remove.tabIndex >= 0 && isHit(remove), `Unable to reach Remove for ${message}`);
+			check(isHit(element("summary", chip)), "Remove was not visible beside its collapsed prompt");
+			if (chip === pendingChip) remove.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+			else remove.click();
+			const post = chatPosts.filter(sent => sent.type === "removeQueued").at(-1);
+			check(post?.text === message && post?.queue === (chip === pendingChip ? "steering" : "followUp"), "Remove targeted the wrong queued message");
+		}
+		check(chatPosts.filter(post => post.type === "removeQueued").length === followUp.length + 1, "A Remove activation posted more than once");
+		check(queue.scrollTop > 0 && queue.scrollWidth <= queue.clientWidth + 1, "Reaching all removals required scrolling outside the queue");
+		check(transcript.scrollTop === transcriptTop && !doc.scrollingElement?.scrollTop && composerVisible(), "Reading or operating the queue moved the transcript or input");
+		input.focus();
+		check(doc.activeElement === input, "The composer was not focusable after operating the queue");
+	}));
+
+	run("equivalent queue state preserves the selected Remove; acknowledgements advance, backtrack, or return to input", async () => {
+		const first = "First steering";
+		const middle = "Middle steering";
+		const next = "Next steering";
+		const last = "Last follow-up";
+		const state = { ...baseState, queuedMessages: { steering: [first, middle, next], followUp: [last], liveSteered: 0 } };
+		const queue = (steering: string[], followUp: string[], liveSteered = 0): void => event({ type: "queue_update", steering, followUp, liveSteered });
+		const removes = () => [...document.querySelectorAll<VscodeButton>(".queue .qchip .x")];
+		const focused = () => document.activeElement;
+		send({ type: "state", state });
+		draft("Retain this unrelated draft");
+		await updated();
+		const input = element<VscodeTextarea>(".input");
+		const editor = input.wrappedElement;
+		editor.setSelectionRange(7, 11, "backward");
+		const [, selected] = removes();
+		check(selected, "The middle pending removal is missing");
+		selected.focus();
+		send({ type: "state", state: structuredClone(state) });
+		queue([first, middle, next], [last]);
+		await updated();
+		check(focused() === selected && selected.isConnected, "Equivalent state detached the focused Remove");
+		selected.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		check(posts.some(post => post.type === "removeQueued" && post.text === middle && post.queue === "steering"), "The focused Remove lost its selected message after refresh");
+		check(removes().length === 4 && focused() === selected, "An unacknowledged request removed its row or moved focus");
+		queue([first, next], [last]);
+		await updated();
+		check(focused() === removes()[1] && focused()?.closest(".qchip")?.textContent?.includes(next), "Removing the selected message did not focus the next pending Remove");
+		const lastRemove = removes().at(-1);
+		check(lastRemove, "The last pending removal is missing");
+		lastRemove.focus();
+		lastRemove.click();
+		queue([first, next], []);
+		await updated();
+		check(focused() === removes().at(-1) && focused()?.closest(".qchip")?.textContent?.includes(next), "Removing the last message did not focus the previous pending Remove");
+		const firstRemove = removes()[0];
+		check(firstRemove, "The first steering removal is missing");
+		firstRemove.focus();
+		queue([first, next], [], 1);
+		await updated();
+		check(!firstRemove.isConnected && removes().length === 1 && focused() === removes()[0] &&
+			focused()?.closest(".qchip")?.textContent?.includes(next), "Adoption did not advance from the retained chip to the next pending Remove");
+		queue([first, next], [], 2);
+		await updated();
+		check(!removes().length && focused() === input, "Adopting the remaining messages did not return focus to the composer");
+		check(editor.value === "Retain this unrelated draft" && editor.selectionStart === 7 && editor.selectionEnd === 11 &&
+			editor.selectionDirection === "backward", "Queue focus handoff changed the draft or its selection");
+		noSubmission();
+	});
+
+	run("returned steering preserves focus on the original last pending duplicate", async () => {
+		const steering = ["Repeated steering", "Other steering", "Repeated steering"];
+		event({ type: "queue_update", steering, followUp: [], liveSteered: 1 });
+		await updated();
+		check(!document.querySelector(".qchip:first-child .x"), "The first steering prompt should be adopted before it is returned");
+		const selected = element<VscodeButton>(".qchip:last-child .x");
+		selected.focus();
+		event({ type: "queue_update", steering: [...steering], followUp: [], liveSteered: 0 });
+		await updated();
+		check(document.querySelectorAll(".qchip .x").length === 3 && document.activeElement === selected &&
+			selected === element(".qchip:last-child .x"), "Returning the first duplicate moved focus away from the original last pending prompt");
+	});
+
+	run("offline queue removals do not post; init and reset replace prior queue state even with older replay", async () => {
+		const stale = { type: "queue_update", steering: ["Old steering"], followUp: ["Old follow-up"], liveSteered: 0 };
+		const fresh = { steering: ["Adopted in snapshot", "Pending in snapshot"], followUp: [], liveSteered: 1 };
+		event(stale);
+		send({ type: "state", state: { ...baseState, queuedMessages: { steering: ["Superseded state prompt"], followUp: [] } } });
+		check(!text(".queue").includes("Superseded state prompt"), "A stale state frame replaced the live queue");
+		await updated();
+		element<VscodeButton>(".qchip .x").click();
+		const requests = () => posts.filter(post => post.type === "removeQueued");
+		check(requests().length === 1 && requests()[0].text === "Old steering", "Connected removal did not target the queued steering");
+		send({ type: "connection", connected: false });
+		await updated();
+		includes(".queue", "Old steering");
+		const offlinePrompt = element<HTMLDetailsElement>(".qchip details");
+		const disclosure = element("summary", offlinePrompt);
+		disclosure.focus();
+		check(document.activeElement === disclosure, "Disconnect made a pending message's disclosure unreachable");
+		disclosure.click();
+		check(offlinePrompt.open, "Pending text could not be expanded while offline");
+		const offline = [...document.querySelectorAll<VscodeButton>(".qchip .x")];
+		check(offline.length === 2 && offline.every(remove => remove.disabled && remove.tabIndex < 0), "Offline pending rows still offered removal");
+		for (const remove of offline) {
+			remove.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+			remove.click();
+		}
+		check(requests().length === 1, "Offline activation submitted a new removal");
+		init([stale], { connected: false, state: { ...baseState, queuedMessages: fresh } });
+		await updated();
+		includes(".queue", "Adopted in snapshot");
+		includes(".queue", "Pending in snapshot");
+		check(!text(".queue").includes("Old") && !document.querySelector(".qchip:first-child .x") &&
+			element<VscodeButton>(".qchip .x").disabled, "Offline init did not honor snapshot queue, adoption, or availability");
+		init([], { state: { ...baseState, queuedMessages: fresh } });
+		await updated();
+		const remove = element<VscodeButton>(".qchip .x");
+		check(!remove.disabled && requests().length === 1, "Reconnect did not re-enable removal or replayed an old request");
+		remove.click();
+		check(requests().length === 2 && requests()[1].text === "Pending in snapshot", "Reconnect removal did not target the current queue");
+		const reset = (conversationId: string, state: Record<string, unknown>, runtimeEvents: Array<Record<string, unknown>> = []): void => {
+			send({ type: "reset", conversationId, state, messages: [], subagents: [], changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, runtimeEvents });
+		};
+		const empty = { steering: [], followUp: [], liveSteered: 0 };
+		event({ type: "queue_update", ...empty });
+		check(!element(".queue").checkVisibility(), "The live queue update did not clear the pending prompt");
+		reset(currentId, { ...baseState, queuedMessages: fresh });
+		includes(".queue", "Pending in snapshot");
+		send({ type: "state", state: { ...baseState, queuedMessages: empty } });
+		check(!element(".queue").checkVisibility() && !document.querySelector(".qchip .x"), "The correcting state could not clear a phantom prompt after a same-conversation reset");
+		reset(`${currentId}-replacement`, { ...baseState, queuedMessages: { steering: [], followUp: ["Replacement follow-up"] } });
+		check(document.querySelectorAll(".qchip").length === 1 && text(".queue").includes("Replacement follow-up"), "Reset without queue replay retained stale chips");
+		reset(`${currentId}-empty`, baseState, [stale]);
+		check(!element(".queue").checkVisibility() && !document.querySelector(".qchip .x"), "An older replayed queue overrode the empty reset snapshot");
 	});
 
 	run("prompt_result: pending work stays busy and terminal admission error settles", () => {
@@ -1605,6 +3227,32 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(!element(".voicebar").classList.contains("hidden"), "Voice capture surface is hidden");
 		check(rows() === 0, "Phase transitions duplicated conversation");
 	});
+	for (const [label, title, command] of [
+		["Mute", "Mute or unmute the microphone", "voiceMute"],
+		["End", "End voice mode", "voiceStop"],
+	] as const) {
+		run(`voice ${label} stays focused and activates after partial and phase updates`, async () => {
+			event({ type: "live_phase", phase: "listening" });
+			const selector = `.voicebar vscode-button[title="${title}"]`;
+			const button = element<VscodeButton>(selector);
+			await button.updateComplete;
+			button.focus();
+			check(document.activeElement === button, `Could not focus ${label}`);
+			event({ type: "live_transcript", role: "user", turn: 1, text: "Still talking", final: false });
+			check(element(selector) === button && document.activeElement === button, `Partial update displaced focused ${label}`);
+			includes(".vb-line.user", "Still talking");
+			event({ type: "live_phase", phase: label === "Mute" ? "muted" : "speaking" });
+			await updated();
+			check(document.activeElement === button && element(selector) === button && !button.disabled, `Phase update displaced or disabled focused ${label}`);
+			check(text(selector) === (label === "Mute" ? "Unmute" : label), "Phase update did not update the control in place");
+			button.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+			check(posts.filter(post => post.type === "command" && post.name === command).length === 1, `Focused ${label} did not activate exactly once`);
+			if (command === "voiceStop") {
+				event({ type: "live_end" });
+				check(document.activeElement === element(".voice-btn") && !element(".voicebar").checkVisibility(), "Ending voice did not return focus to the start control");
+			}
+		});
+	}
 	run("live_phase: error clears the active microphone and controls before a terminal diagnostic arrives", async () => {
 		const mic = element(".voice-btn");
 		event({ type: "live_phase", phase: "connecting" });
@@ -1693,6 +3341,56 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		init(prefix, { messages: [canonical] });
 		check(document.querySelectorAll(".pilot-voice").length === 2, "Canonical snapshot replaces matching fallback without deleting unrelated retained recording");
 		check(!document.querySelector(".pilot-voice button, .pilot-voice audio, .pilot-voice video"), "Recovered history must remain inert");
+	});
+	run("voice availability follows authoritative reconnect and reset without disturbing connected refresh", async () => {
+		const segment = { voiceSegment: "remote-voice" };
+		const listening = { type: "live_phase", phase: "listening", ...segment };
+		const history = [
+			{ type: "live_phase", phase: "connecting", ...segment }, listening,
+			{ type: "live_transcript", role: "user", turn: 0, text: "Keep the remote turn", final: true, ...segment },
+		];
+		const mic = element<VscodeButton>(".voice-btn");
+		const endSelector = '.voicebar vscode-button[title="End voice mode"]';
+		const bar = element(".voicebar");
+		const noControls = () => !bar.checkVisibility() && !bar.querySelector("vscode-button, button");
+		const presentation = { statuses: {}, widgets: {} };
+		event(listening);
+		const end = element<VscodeButton>(endSelector);
+		await end.updateComplete;
+		end.focus();
+		check(document.activeElement === end, "Could not focus the initial End control");
+		init(history);
+		await updated();
+		check(bar.checkVisibility() && element(endSelector) === end && document.activeElement === end, "Connected same-conversation refresh displaced active voice controls");
+		includes(".vb-phase", "Listening");
+		send({ type: "connection", connected: false });
+		await updated();
+		check(noControls() && mic.disabled && mic.tabIndex === -1, "Disconnected voice still offered live commands");
+		mic.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		check(!posts.some(post => post.type === "command" && post.name === "voiceStart"), "Disconnected microphone dispatched a start");
+		init(history, { presentation: { ...presentation, voicePhase: "muted" } });
+		const restoredEnd = element<VscodeButton>(endSelector);
+		await restoredEnd.updateComplete;
+		check(restoredEnd.checkVisibility() && text('.voicebar vscode-button[title="Mute or unmute the microphone"]') === "Unmute", "Authoritative muted reconnect did not restore End and Unmute");
+		restoredEnd.focus();
+		check(document.activeElement === restoredEnd && !restoredEnd.disabled, "Restored End was not focusable and enabled");
+		restoredEnd.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		check(posts.filter(post => post.type === "command" && post.name === "voiceStop").length === 1, "Restored End did not dispatch exactly one command");
+		send({ type: "connection", connected: false });
+		init([...history, { type: "live_end", ...segment }], { presentation: { ...presentation, voicePhase: null } });
+		check(noControls() && !mic.disabled, "Ended remote voice was restored as active after reconnect");
+		includes(".pilot-voice .record-turn pre", "Keep the remote turn");
+		send({ type: "connection", connected: false });
+		init(history);
+		check(noControls(), "Legacy historical replay resurrected stale microphone controls without live state");
+		event({ type: "live_phase", phase: "listening", voiceSegment: "fresh-live-voice" });
+		check(element(endSelector).checkVisibility(), "Current live voice phase did not restore capture controls");
+		init(history, { presentation: { ...presentation, voicePhase: null } });
+		check(noControls(), "An explicit inactive refresh did not retire active controls while connected");
+		event({ type: "live_phase", phase: "listening", voiceSegment: "reset-live-voice" });
+		check(element(endSelector).checkVisibility(), "Capture was not active before changing conversations");
+		send({ type: "reset", conversationId: `${currentId}-replacement`, messages: [], subagents: [], state: baseState, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation, runtimeEvents: [] });
+		check(noControls() && !document.querySelector(".pilot-voice"), "Replacement conversation inherited stale live or historical voice");
 	});
 	run("wrong-job task evidence cannot create subagents or mutate settled invocation", () => {
 		event({ type: "tool_execution_start", toolCallId: "guarded-task", toolName: "task", args: {} });
@@ -2037,6 +3735,103 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(!text(".footer").includes("Dictation:"), "Terminal dictation left capture active");
 		noSubmission();
 	});
+	run("dictation final replaces its preview in place while preserving a later note", () => {
+		draft("Draft");
+		const captureId = "capture-note";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "hello" });
+		check(element<VscodeTextarea>(".input").value === "Draft hello", "Dictation did not render its preview");
+		draft("Draft hello [note]");
+		const terminal = { type: "dictation_end", captureId, text: "hello world" };
+		event(terminal);
+		check(element<VscodeTextarea>(".input").value === "Draft hello world [note]", "Final dictation did not replace only its preview");
+		event(terminal);
+		check(element<VscodeTextarea>(".input").value === "Draft hello world [note]", "Duplicate terminal dictation changed the edited draft");
+		noSubmission();
+	});
+	run("dictation final does not treat matching user prose as a removed preview", () => {
+		draft("Draft hello");
+		const captureId = "capture-repeated-prose";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "hello" });
+		const input = element<VscodeTextarea>(".input");
+		check(input.value === "Draft hello hello", "Dictation did not add its separate preview");
+		input.focus();
+		input.wrappedElement.setSelectionRange("Draft hello".length, input.value.length);
+		check(document.execCommand("delete"), "Could not remove the dictated preview");
+		check(element<VscodeTextarea>(".input").value === "Draft hello", "Removing the preview changed matching user prose");
+		event({ type: "dictation_end", captureId, text: "hello world" });
+		check(element<VscodeTextarea>(".input").value === "Draft hello", "Final dictation overwrote user prose or revived the removed preview");
+		noSubmission();
+	});
+	run("dictation final preserves a completed context mention after its preview", () => {
+		draft("Draft");
+		const captureId = "capture-context";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "hello" });
+		const input = element<VscodeTextarea>(".input");
+		input.focus();
+		input.wrappedElement.setSelectionRange(input.value.length, input.value.length);
+		check(document.execCommand("insertText", false, " @"), "Could not start a mention after the dictation preview");
+		const activeFile = [...document.querySelectorAll<HTMLElement>('#composer-completion [role="option"]')]
+			.find(option => option.querySelector(".plabel")?.textContent === "@Active File");
+		check(activeFile && activeFile.checkVisibility(), "Missing Active File completion after the preview");
+		activeFile.click();
+		check(element<VscodeTextarea>(".input").value === "Draft hello @file ", "Accepting the mention did not preserve the dictated preview");
+		event({ type: "dictation_end", captureId, text: "hello world" });
+		check(element<VscodeTextarea>(".input").value === "Draft hello world @file ", "Final dictation did not preserve the completed mention");
+		noSubmission();
+	});
+	run("dictation final does not overwrite a completion that replaced its preview", () => {
+		draft("Draft");
+		const captureId = "capture-context-overlap";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "@f" });
+		const input = element<VscodeTextarea>(".input");
+		input.focus();
+		input.wrappedElement.setSelectionRange(input.value.length, input.value.length);
+		check(document.execCommand("insertText", false, "i"), "Could not extend the dictated mention to @fi");
+		check(input.value === "Draft @fi", "Typing did not extend the dictated mention");
+		const activeFile = [...document.querySelectorAll<HTMLElement>('#composer-completion [role="option"]')]
+			.find(option => option.querySelector(".plabel")?.textContent === "@Active File");
+		check(activeFile && activeFile.checkVisibility(), "Missing Active File completion for @fi");
+		activeFile.click();
+		check(element<VscodeTextarea>(".input").value === "Draft @file ", "Accepting the mention did not replace @fi");
+		event({ type: "dictation_end", captureId, text: "hello" });
+		check(element<VscodeTextarea>(".input").value === "Draft @file ", "Final dictation rewrote a completed mention that replaced its preview");
+		noSubmission();
+	});
+	run("dictation final still updates its preview after undoing a later note", () => {
+		draft("Draft");
+		const captureId = "capture-undo";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "hello" });
+		const input = element<VscodeTextarea>(".input");
+		const field = input.wrappedElement;
+		input.focus();
+		field.setSelectionRange(input.value.length, input.value.length);
+		check(document.execCommand("insertText", false, " [note]"), "Could not enter the later note");
+		check(element<VscodeTextarea>(".input").value === "Draft hello [note]", "Typing the note changed the preview");
+		// Scripted undo does not always dispatch beforeinput, but keyboard Undo supplies this intent.
+		field.dispatchEvent(new InputEvent("beforeinput", { inputType: "historyUndo", bubbles: true, composed: true, cancelable: true }));
+		check(document.execCommand("undo"), "Could not undo the note");
+		check(element<VscodeTextarea>(".input").value === "Draft hello", "Undo did not remove only the note");
+		event({ type: "dictation_end", captureId, text: "hello world" });
+		check(element<VscodeTextarea>(".input").value === "Draft hello world", "Undo caused final dictation to lose its surviving preview");
+		noSubmission();
+	});
+	run("dictation does not rewrite matching prose in an authoritative replacement draft", () => {
+		draft("Draft");
+		const captureId = "capture-host-draft";
+		event({ type: "dictation_state", captureId, state: "recording" });
+		event({ type: "dictation_transcript", captureId, text: "hello" });
+		const replacement = "Draft hello from the editor";
+		ui("set_editor_text", { id: "dictation-editor-replacement", text: replacement });
+		check(element<VscodeTextarea>(".input").value === replacement, "Host editor text was not applied during capture");
+		event({ type: "dictation_end", captureId, text: "hello world" });
+		check(element<VscodeTextarea>(".input").value === replacement, "Final dictation rewrote a host-owned replacement");
+		noSubmission();
+	});
 
 	run("btw_delta: complete answers accumulate only in matching side-question records", () => {
 		for (const id of ["first", "second"]) event({ type: "btw_record", record: { id, question: id, status: "running" } });
@@ -2185,6 +3980,63 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		send({ type: "chatConfig", toolCardsCollapsed: false, sendWhileBusy: defaultDelivery, settingDefaults: {} });
 		send({ type: "state", state: { ...baseState, isStreaming: true } });
 	}
+	const screenReaderOnly = ".sr-only, .visually-hidden";
+	const politeRegions = () => [...document.querySelectorAll('[aria-live="polite"], [role="status"]:not([aria-live])')];
+	function visibleDeliveryText(message: string): boolean {
+		const walker = document.createTreeWalker(element("#app"), NodeFilter.SHOW_TEXT);
+		for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+			const parent = node.parentElement;
+			if (node.textContent?.includes(message) && parent?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && !parent.closest(screenReaderOnly)) return true;
+		}
+		return false;
+	}
+	function assertDeliveryReceipt(mounted: Element[], message: string): void {
+		const matches = politeRegions().filter(region => region.textContent?.includes(message));
+		const region = matches[0];
+		check(matches.length === 1 && mounted.includes(region) && region.textContent?.trim() === message,
+			`Expected exactly one acknowledgement in a pre-existing polite live region: ${message}`);
+		const hidden = region.closest(screenReaderOnly) ?? [...region.querySelectorAll(screenReaderOnly)].find(node => node.textContent?.includes(message));
+		check(hidden?.checkVisibility({ visibilityProperty: true }) && !hidden.closest('[aria-hidden="true"], [inert]'),
+			`Acknowledgement is not available as screen-reader-only text: ${message}`);
+		check(!visibleDeliveryText("Sending…") && !visibleDeliveryText(message), `Accepted delivery left visible feedback: ${message}`);
+	}
+	run("successive identical messages stay pending through runtime activity and announce only matching acknowledgements", async () => {
+		send({ type: "meta", meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
+		const mounted = politeRegions();
+		const message = "Repeat this message";
+		const receipt = "Message sent.";
+		const input = element<VscodeTextarea>(".input");
+		const button = element<VscodeButton>(".send");
+		let previousId: number | undefined;
+		for (const attempt of [1, 2]) {
+			draft(message);
+			await updated();
+			button.click();
+			const prompts = posts.filter(post => post.type === "prompt");
+			const prompt = prompts.at(-1);
+			check(prompts.length === attempt && prompt?.text === message && prompt.delivery === undefined && typeof prompt.requestId === "number" && prompt.requestId !== previousId,
+				"Each ordinary send must have its own admission request");
+			check(visibleDeliveryText("Sending…"), "Send did not show visible progress");
+			event({ type: "agent_start" });
+			check(document.querySelector(activityRow), "The browser did not process agent_start");
+			check(visibleDeliveryText("Sending…"), "Runtime activity cleared pending progress before the acknowledgement");
+			if (previousId !== undefined) {
+				send({ type: "promptResult", requestId: previousId, accepted: true });
+				send({ type: "promptResult", requestId: previousId, accepted: false, message: "Obsolete rejection" });
+				check(!visibleDeliveryText("Obsolete rejection"), "A stale rejection appeared during the current send");
+			}
+			input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
+			await updated();
+			check(button.disabled && posts.filter(post => post.type === "prompt").length === attempt, "Pending admission allowed a duplicate send");
+			check(input.value === message && visibleDeliveryText("Sending…"), "Runtime activity or a stale result replaced pending progress or lost the draft");
+			check(!politeRegions().some(region => region.textContent?.includes(receipt)), "An unacknowledged send announced success");
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+			check(element<VscodeTextarea>(".input").value === "", "Matching acknowledgement did not clear the unchanged draft");
+			assertDeliveryReceipt(mounted, receipt);
+			previousId = prompt.requestId;
+			event({ type: "agent_end", isTerminal: true });
+		}
+	});
 	run("busy delivery chooser and settings never submit or clear the draft; Escape only closes chooser", async () => {
 		busy("followUp");
 		draft("Unsent question");
@@ -2204,7 +4056,36 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(!posts.some(post => post.type === "abort"), "Closing delivery chooser interrupted the agent");
 		noSubmission();
 	});
-	for (const delivery of ["steer", "followUp", "task", "interrupt"] as const) {
+	for (const chooserOwnedFocus of [true, false]) {
+		run(`delivery invalidation ${chooserOwnedFocus ? "restores composer typing at the caret" : "does not steal focus"}`, async () => {
+			busy(); draft("Draft tail");
+			const input = element<VscodeTextarea>(".input");
+			input.focus();
+			input.wrappedElement.setSelectionRange(6, 6);
+			element<VscodeButton>(".busy-send-toggle").click();
+			const chooser = element("#busy-send-chooser");
+			check(chooser.checkVisibility() && chooser.contains(document.activeElement), "Opening the chooser did not focus a delivery option");
+			const outside = element<HTMLButtonElement>('button[aria-label="Follow output"]');
+			if (!chooserOwnedFocus) {
+				outside.focus();
+				check(document.activeElement === outside && chooser.checkVisibility(), "External focus did not leave the chooser open");
+			}
+			// A connection loss invalidates admission before the connection update arrives.
+			send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber + 1 } });
+			send({ type: "connection", connected: false });
+			await updated();
+			check(!chooser.checkVisibility() && input.value === "Draft tail", "Invalidating the chooser left it open or changed the draft");
+			if (chooserOwnedFocus) {
+				check(input.shadowRoot?.activeElement === input.wrappedElement, "Invalidation did not return focus to the composer textarea");
+				check(input.wrappedElement.selectionStart === 6 && input.wrappedElement.selectionEnd === 6, "Invalidation moved the caret");
+				check(document.execCommand("insertText", false, "new "), "Typing into the refocused composer failed");
+				check(element<VscodeTextarea>(".input").value === "Draft new tail", "Typing did not resume at the saved caret");
+			} else check(document.activeElement === outside, "Invalidation stole external focus");
+			noSubmission();
+			check(!posts.some(post => post.type === "abort"), "Invalidation interrupted current work");
+		});
+	}
+	for (const [delivery, receipt] of [["steer", "Steering sent to the current turn."], ["followUp", "Follow-up queued."], ["task", "Background task queued."], ["interrupt", "Message sent."]] as const) {
 		run(`busy ${delivery} radio selects without sending; Send and Enter retain its session choice`, async () => {
 			busy("followUp");
 			draft(`Selected ${delivery}`);
@@ -2219,13 +4100,29 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			noSubmission();
 			check(input.value === `Selected ${delivery}` && input.wrappedElement.selectionStart === 2 && input.wrappedElement.selectionEnd === 8, "Selecting delivery changed draft or caret selection");
 			check(element<HTMLInputElement>(`[data-delivery="${delivery}"]`).checked && document.querySelectorAll(".busy-send-options input:checked").length === 1, "Selected delivery is not exclusively checked");
+			const mounted = politeRegions();
 			element<VscodeButton>(".send").click();
 			const prompts = posts.filter(post => post.type === "prompt");
 			check(prompts.length === 1 && prompts[0].delivery === delivery && prompts[0].text === `Selected ${delivery}`, "Send did not post exactly the selected action and complete draft");
 			check(input.value === `Selected ${delivery}`, "Unacknowledged delivery discarded draft");
+			check(visibleDeliveryText("Sending…"), `Pending ${delivery} did not show visible progress`);
+			const queued = delivery === "steer" || delivery === "followUp";
+			if (queued) {
+				const message = `Selected ${delivery}`;
+				event({ type: "queue_update", steering: delivery === "steer" ? [message] : [], followUp: delivery === "followUp" ? [message] : [], liveSteered: 0 });
+				const chip = element(".queue .qchip");
+				check(chip.checkVisibility() && chip.textContent?.includes(message), `The reported ${delivery} chip was not visible while admission was pending`);
+				check(visibleDeliveryText("Sending…"), "A queue update prematurely settled prompt admission");
+				check(!politeRegions().some(region => region.textContent?.includes(receipt)), "A queue update announced success before acknowledgement");
+			}
 			send({ type: "promptResult", requestId: prompts[0].requestId, accepted: true });
 			await updated();
 			check(element<VscodeTextarea>(".input").value === "", "Accepted unchanged delivery did not clear draft");
+			assertDeliveryReceipt(mounted, receipt);
+			if (queued) {
+				const chip = element(".queue .qchip");
+				check(chip.checkVisibility() && chip.textContent?.includes(`Selected ${delivery}`), `${delivery} acknowledgement removed the visible queue chip`);
+			}
 			send({ type: "chatConfig", toolCardsCollapsed: false, sendWhileBusy: "steer", settingDefaults: {} });
 			draft("Sticky Enter delivery");
 			input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
@@ -2327,14 +4224,45 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(element<VscodeTextarea>(".input").value === command && posts.filter(post => post.type === "prompt").length === 1, "Rejected command lost draft or retried another action");
 		});
 	}
+	run("busy slash command and ordinary message advertise the action they actually send", async () => {
+		busy();
+		element<VscodeButton>(".busy-send-toggle").click();
+		element<HTMLInputElement>('[data-delivery="interrupt"]').click();
+		const button = element<VscodeButton>(".send");
+		for (const [message, label, delivery] of [["/tasks", "Send command", undefined], ["Ordinary request", "Interrupt and send", "interrupt"]] as const) {
+			draft(message);
+			await updated();
+			const hint = element(".busy-send-hint");
+			check(hint.checkVisibility() && hint.textContent === `Enter: ${label}`, "Visible delivery hint advertised the wrong action");
+			check(button.title === `${label} (Enter)` && button.getAttribute("aria-label") === `${label} (Enter)`, "Send tooltip or accessible name advertised the wrong action");
+			const disclosure = element<HTMLDetailsElement>(".session-menu");
+			disclosure.open = true;
+			disclosure.dispatchEvent(new Event("toggle"));
+			await updated();
+			const help = [...disclosure.querySelectorAll<VscodeButton>(".menu vscode-button")].find(control => control.querySelector(":scope > span")?.textContent === "Help");
+			check(help, "Missing composer Help");
+			help.click();
+			await updated();
+			includes("#composer-shortcuts .composer-shortcuts-body > p", `Enter: ${label}`);
+			element<VscodeButton>("#composer-shortcuts vscode-button").click();
+			button.click();
+			const prompt = posts.filter(post => post.type === "prompt").at(-1);
+			check(prompt?.text === message && prompt.delivery === delivery, `Incorrect delivery posted for ${message}`);
+			check(!posts.some(post => post.type === "abort"), "Send requested an independent abort");
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		}
+		check(posts.filter(post => post.type === "prompt").length === 2, "Command and ordinary message did not each send once");
+	});
 	run("task shortcut overrides selected busy action without changing session selection", () => {
 		busy(); draft("Shortcut task");
 		element<VscodeButton>(".busy-send-toggle").click();
 		element<HTMLInputElement>('[data-delivery="interrupt"]').click();
+		const mounted = politeRegions();
 		element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, composed: true, cancelable: true }));
 		const prompt = posts.find(post => post.type === "prompt");
 		check(prompt?.text === "/queue Shortcut task" && prompt.delivery === undefined, "Task shortcut did not preserve queue parser");
 		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		assertDeliveryReceipt(mounted, "Background task queued.");
 		includes(".busy-send-hint", "Interrupt and send");
 	});
 	run("Help exposes live composer shortcuts without sending or interrupting", async () => {
@@ -2373,7 +4301,140 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		send({ type: "promptResult", requestId: second.requestId, accepted: false, message: "Delivery rejected" });
 		await updated();
 		check(element<VscodeTextarea>(".input").value === "Newer unsent edits" && !element<VscodeButton>(".send").disabled, "Rejected admission discarded draft or prevented retry");
-		includes(".delivery-status", "Delivery rejected");
+		check(visibleDeliveryText("Delivery rejected") && !visibleDeliveryText("Sending…"), "Rejection did not replace pending progress with a visible error");
+		check(!politeRegions().some(region => region.textContent?.includes("Steering sent to the current turn.")), "Rejected delivery announced success");
+		event({ type: "agent_start" });
+		check(visibleDeliveryText("Delivery rejected"), "Agent activity hid the rejection");
+	});
+	for (const outcome of ["timeout", "context change"] as const) {
+		run(`${outcome} leaves visible admission uncertainty and ignores late success`, async () => {
+			busy(); draft("Keep this request");
+			const file = { name: "context.txt", path: "/project/context.txt", mimeType: "text/plain" };
+			send({ type: "attachFiles", images: [], files: [file] });
+			await updated();
+			element<VscodeButton>(".send").click();
+			const prompt = posts.find(post => post.type === "prompt");
+			check(prompt && visibleDeliveryText("Sending…"), "The request never entered visible pending admission");
+			const timeout = "Timed out waiting for omp; the command may have been accepted. It has not been replayed.";
+			const notice = outcome === "timeout" ? timeout : "Session context changed before admission was reconciled";
+			if (outcome === "timeout") send({ type: "promptResult", requestId: prompt.requestId, accepted: false, message: timeout });
+			else send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber + 1 } });
+			check(visibleDeliveryText(notice) && !visibleDeliveryText("Sending…"), "The uncertain outcome did not replace pending progress");
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+			event({ type: "agent_start" });
+			await updated();
+			check(visibleDeliveryText(notice) && !visibleDeliveryText("Sending…"), "The uncertain outcome was not retained visibly after late messages");
+			check(!politeRegions().some(region => region.textContent?.includes("Steering sent to the current turn.")), "A late success was announced after admission was no longer pending");
+			check(element<VscodeTextarea>(".input").value === "Keep this request" && text(".attachments").includes(file.name), "The uncertain outcome lost the draft or its attachment");
+			check(posts.filter(post => post.type === "prompt").length === 1, "The uncertain request was replayed");
+		});
+	}
+	for (const accepted of [true, false]) {
+		run(`${accepted ? "accepted" : "rejected"} attachment admission ${accepted ? "removes only the submitted attachment" : "retains both attachments and the newer draft"}`, async () => {
+			busy(); draft("First draft");
+			const fileA = { name: "A.txt", path: "/project/A.txt", mimeType: "text/plain" };
+			const fileB = { name: "B.txt", path: "/project/B.txt", mimeType: "text/plain" };
+			send({ type: "attachFiles", images: [], files: [fileA] });
+			await updated();
+			element<VscodeButton>(".send").click();
+			const first = posts.find(post => post.type === "prompt");
+			check(first?.text === "First draft" && Array.isArray(first.files) && first.files.length === 1 && first.files[0]?.path === fileA.path, "First admission did not include only A");
+			send({ type: "attachFiles", images: [], files: [fileB] });
+			if (!accepted) draft("Newer draft");
+			send({ type: "promptResult", requestId: first.requestId, accepted });
+			await updated();
+			const chips = text(".attachments");
+			check(chips.includes(fileB.name) && chips.includes(fileA.name) === !accepted, "Admission acknowledged the wrong attachment chips");
+			if (accepted) draft("Send B next");
+			await updated();
+			element<VscodeButton>(".send").click();
+			const prompts = posts.filter(post => post.type === "prompt");
+			const next = prompts[1];
+			const expected = accepted ? [fileB.path] : [fileA.path, fileB.path];
+			const files = next?.files;
+			check(prompts.length === 2 && next?.text === (accepted ? "Send B next" : "Newer draft"), "Next send used the wrong draft");
+			check(Array.isArray(files) && files.length === expected.length && expected.every(path => files.some(file => file?.path === path)), "Next send used the wrong attachment payload");
+			send({ type: "promptResult", requestId: next.requestId, accepted: true });
+		});
+	}
+	for (const ingress of ["paste", "drop", "failed paste"] as const) {
+		run(`${ingress} blocks sending and queueing until all attachment reads settle`, async () => {
+			busy(); draft("Keep this text");
+			const input = element<VscodeTextarea>(".input");
+			const button = element<VscodeButton>(".send");
+			const statusSelector = '.attachment-read-status[role="status"]';
+			await updated();
+			check(!button.disabled, "Draft was not sendable before attaching a file");
+			const attachments = [{ name: "pending.txt", contents: "contents" }];
+			if (ingress === "drop") attachments.push({ name: "second.txt", contents: "other bytes" });
+			const transfer = new DataTransfer();
+			for (const { name, contents } of attachments) transfer.items.add(new File([contents], name, { type: "text/plain" }));
+			const nativeRead = FileReader.prototype.readAsDataURL;
+			const reads: Array<{ reader: FileReader; blob: Blob }> = [];
+			FileReader.prototype.readAsDataURL = function (this: FileReader, blob: Blob) { reads.push({ reader: this, blob }); };
+			try {
+				const options = { bubbles: true, composed: true, cancelable: true };
+				if (ingress === "drop") element(".transcript").dispatchEvent(new DragEvent("drop", { ...options, dataTransfer: transfer }));
+				else input.wrappedElement.dispatchEvent(new ClipboardEvent("paste", { ...options, clipboardData: transfer }));
+				await updated();
+				check(reads.length > 0, "File event did not begin reading the attached file");
+				const status = element(statusSelector);
+				check(status.checkVisibility() && status.textContent?.includes("Reading attachments") && button.disabled, "Pending file read did not show visible progress and disable Send");
+				button.click();
+				for (const altKey of [false, true]) input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { ...options, key: "Enter", altKey }));
+				noSubmission();
+				if (ingress === "failed paste") reads[0].reader.dispatchEvent(new ProgressEvent("error"));
+				else {
+					for (const [index, attachment] of attachments.entries()) {
+						const read = reads.shift();
+						check(read, `No pending read for ${attachment.name}`);
+						if (index > 0) {
+							send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber + 1 } });
+							check(element(statusSelector).checkVisibility() && button.disabled, "Finishing one read released Send before the remaining file was ready");
+							input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { ...options, key: "Enter" }));
+							noSubmission();
+						}
+						const { promise: loaded, resolve } = Promise.withResolvers<void>();
+						read.reader.addEventListener("loadend", () => resolve(), { once: true });
+						nativeRead.call(read.reader, read.blob);
+						await loaded;
+						await updated();
+					}
+				}
+				await updated();
+				flush();
+				noSubmission();
+				check(!document.querySelector(statusSelector)?.checkVisibility() && !button.disabled && input.value === "Keep this text", "Settled read left Send blocked or lost the draft");
+				if (ingress === "failed paste") {
+					includes(".notice.warning", "pending.txt could not be read and was not attached");
+					check(element(".notice.warning").checkVisibility(), "Read failure warning was not visible");
+					check(!text(".attachments").includes(attachments[0].name), "A failed read appeared as a staged file");
+				} else {
+					for (const { name } of attachments) includes(".attachments", name);
+					button.click();
+					const prompts = posts.filter(post => post.type === "prompt");
+					const prompt = prompts[0];
+					check(prompts.length === 1 && prompt?.text === "Keep this text", "Explicit Send lost the draft or submitted more than once");
+					const files = prompt.files;
+					check(Array.isArray(files) && files.length === attachments.length && attachments.every(({ name, contents }) => files.some(file => file?.name === name && file.data === btoa(contents))), "Explicit Send lost or misread attachment bytes");
+					send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+				}
+			} finally {
+				FileReader.prototype.readAsDataURL = nativeRead;
+			}
+		});
+	}
+	run("composing Escape is left to the IME; ordinary Escape interrupts once", () => {
+		busy(); draft("Draft while working");
+		const input = element<VscodeTextarea>(".input");
+		input.focus();
+		const options = { key: "Escape", bubbles: true, composed: true, cancelable: true };
+		const composing = new KeyboardEvent("keydown", { ...options, isComposing: true });
+		input.wrappedElement.dispatchEvent(composing);
+		check(!composing.defaultPrevented && !posts.some(post => post.type === "abort"), "Composing Escape was consumed or interrupted active work");
+		const ordinary = new KeyboardEvent("keydown", options);
+		input.wrappedElement.dispatchEvent(ordinary);
+		check(ordinary.defaultPrevented && posts.filter(post => post.type === "abort").length === 1, "Ordinary Escape did not request exactly one interruption");
 	});
 	run("interruption acknowledgement is pending outcome and prevents duplicate interruption", async () => {
 		busy(); draft("Retained while interrupting");
@@ -2693,41 +4754,44 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(tooltip.querySelector('[data-usage-section="session"] dt')?.textContent === "Responses" && tooltip.textContent?.includes("69.5%") && !tooltip.textContent.includes("observed lower bounds"), "Recovery retained lower-bound labels or lost decimal formatting");
 		element<VscodeButton>(".usage-details-close").click();
 	});
-	run("model row selection stays orange independently of known, matching or unknown footer defaults", async () => {
+	run("model row selection uses visible current and override markers independently of setting defaults", async () => {
 		const rootStyle = document.documentElement.style.cssText;
 		try {
-			document.documentElement.style.setProperty("--vscode-charts-orange", "rgb(220, 130, 50)");
-			document.documentElement.style.setProperty("--vscode-foreground", "rgb(200, 200, 200)");
 			for (const [model, overridden] of [[undefined, false], [{ provider: "test", id: "original" }, false], [{ provider: "test", id: "other" }, true], [{ provider: "other", id: "original" }, true], [{ provider: "test", id: "original" }, false], [undefined, false]] as const) {
 				send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: model ? { model } : {} });
 				await updated();
 				const shell = element(".model-setting");
 				check(shell.dataset.overridden === String(overridden), "Model override did not compare the complete known identity");
-				check(getComputedStyle(element(".model-setting .setting-value")).color === (overridden ? "rgb(220, 130, 50)" : "rgb(200, 200, 200)"), "Model pill color does not match its known default state");
+				const highlighted = getComputedStyle(element(".model-setting .setting-value")).color !== getComputedStyle(element(".thinking-setting .setting-value")).color;
+				check(highlighted === overridden, "Model highlight did not follow the configured default");
 				check(element<VscodeButton>(".model-setting .model-btn").title.includes(`Default: ${model ? `${model.provider}/${model.id}` : "unknown"}`), "Model default is missing from the button description");
+				check(element(".model-setting .model-btn").hasAttribute("aria-description") === overridden, "Model override description did not follow the configured default");
 			}
-			send({ type: "models", models: [{ provider: "test", id: "original", name: "Current" }, { provider: "other", id: "original", name: "Favorite" }], levels: [], starred: ["other/original"] });
-			element<VscodeButton>(".model-setting .model-btn").click();
-			await updated();
-			const current = element<VscodeButton>(".picker .pick.current");
-			check(current.textContent?.includes("Current") && current.getAttribute("role") === "menuitemradio" && current.getAttribute("aria-checked") === "true", "Current model lost its independent accessible selection");
-			check(getComputedStyle(element(".picker .pick.current .model-choice")).color === "rgb(220, 130, 50)", "Current model row is not orange when the default is unknown");
-			check(element(".picker .star.on").parentElement !== current.parentElement && document.querySelectorAll(".picker .pick.current").length === 1, "Favorite or same id from another provider was marked current");
-			document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-		} finally {
-			document.documentElement.style.cssText = rootStyle;
-		}
-	});
-	run("thinking and acknowledged mode compare independent configured defaults and clear orange on return", async () => {
+				send({ type: "models", models: [{ provider: "test", id: "original", name: "Selected model" }, { provider: "other", id: "original", name: "Favorite" }], levels: [], starred: ["other/original"] });
+				element<VscodeButton>(".model-setting .model-btn").click();
+				await updated();
+				const current = element<VscodeButton>(".picker .pick.current");
+				const selectedLabel = element(".picker .pick.current .model-summary");
+				check(current.textContent?.includes("Selected model") && current.getAttribute("role") === "menuitemradio" && current.getAttribute("aria-checked") === "true", "Current model lost its independent accessible selection");
+				check(getComputedStyle(element(".picker .pick.current .model-choice")).color === getComputedStyle(selectedLabel).color, "Current model choice text does not use its selected foreground");
+				check(getComputedStyle(selectedLabel, "::after").content.includes("Current"), "Current model row lacks its visible marker");
+				check(element(".picker .star.on").parentElement !== current.parentElement && document.querySelectorAll(".picker .pick.current").length === 1, "Favorite or same id from another provider was marked current");
+				document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+			} finally {
+				document.documentElement.style.cssText = rootStyle;
+			}
+		});
+	run("thinking and acknowledged mode compare independent defaults while preserving readable text", async () => {
 		const rootStyle = document.documentElement.style.cssText;
 		const bodyClass = document.body.className;
 		const probe = document.createElement("span");
 		document.body.append(probe);
 		try {
 			document.documentElement.style.setProperty("--vscode-charts-orange", "rgb(220, 130, 50)");
-			document.documentElement.style.setProperty("--vscode-foreground", "rgb(200, 200, 200)");
+			document.documentElement.style.setProperty("--vscode-foreground", "rgb(210, 210, 210)");
+			document.documentElement.style.setProperty("--vscode-editor-foreground", "rgb(200, 200, 200)");
 			document.documentElement.style.setProperty("--vscode-descriptionForeground", "rgb(140, 140, 140)");
-			document.documentElement.style.setProperty("--vscode-contrastBorder", "rgb(90, 90, 90)");
+			document.documentElement.style.removeProperty("--vscode-contrastBorder");
 			const defaults = (settingDefaults: Record<string, unknown>): void => send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults });
 			const thinking = (level: string): void => send({ type: "state", state: { ...baseState, model: { provider: "test", id: "without-catalogue-default" }, thinkingLevel: level, effectiveThinkingLevel: "high", resolvedThinkingLevel: "high" } });
 			const mode = (permissionMode: string, status = "ready"): void => send({ type: "meta", meta: { ...meta, id: currentId, permissionMode, permissionState: { status } } });
@@ -2737,12 +4801,14 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 				check(shell.dataset.overridden === String(overridden), `${name} has incorrect override state`);
 				const value = shell.querySelector<HTMLElement>(".setting-value");
 				if (value) {
-					probe.style.color = overridden ? "var(--vscode-charts-orange)" : "var(--text)";
+					probe.style.color = overridden ? "var(--vscode-charts-orange)" : "var(--vscode-editor-foreground)";
 					const actual = getComputedStyle(value).color;
 					const expected = getComputedStyle(probe).color;
-					check(actual === expected, `${name} value color: expected ${expected}, got ${actual} (overridden=${overridden}, theme=${document.body.className})`);
+					if (overridden && document.body.classList.contains("vscode-high-contrast-light")) {
+						check(actual !== expected && actual !== getComputedStyle(shell.querySelector(".setting-content")!).color, `${name} needs a distinct light-theme accent`);
+					} else check(actual === expected, `${name} value color: expected ${expected}, got ${actual} (overridden=${overridden}, theme=${document.body.className})`);
 				}
-				probe.style.borderColor = overridden ? hc ? "var(--vscode-charts-orange)" : "color-mix(in srgb, var(--vscode-charts-orange) 45%, transparent)" : "var(--footer-pill-border)";
+				probe.style.borderColor = overridden ? hc ? "var(--vscode-contrastBorder)" : "color-mix(in srgb, var(--vscode-charts-orange) 45%, transparent)" : "var(--footer-pill-border)";
 				// The probe is outside the footer, so copy its scoped neutral token.
 				if (!overridden) probe.style.borderColor = getComputedStyle(element(".footer")).getPropertyValue("--footer-pill-border");
 				const actualBorder = getComputedStyle(shell).borderTopColor;
@@ -2759,10 +4825,12 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			await pill("thinking", false); await pill("mode", true);
 			thinking("low");
 			await pill("thinking", true); await pill("mode", true);
+			document.documentElement.style.setProperty("--vscode-contrastBorder", "rgb(90, 90, 90)");
 			for (const cls of ["vscode-high-contrast", "vscode-high-contrast-light"]) {
 				document.body.className = cls;
 				await pill("thinking", true, true); await pill("mode", true, true);
 			}
+			document.documentElement.style.removeProperty("--vscode-contrastBorder");
 			document.body.className = bodyClass;
 			thinking("high"); mode("edits");
 			await pill("thinking", false); await pill("mode", false);
@@ -2780,7 +4848,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			await pill("thinking", false); await pill("mode", true);
 			defaults({});
 			await pill("thinking", false); await pill("mode", false);
-			probe.style.color = "var(--text)";
+			probe.style.color = "var(--vscode-editor-foreground)";
 			check(getComputedStyle(element(".model-setting .setting-value")).color === getComputedStyle(probe).color, "Model value was recolored");
 		} finally {
 			probe.remove();
@@ -2833,8 +4901,8 @@ test("root operational events and non-dialog extension UI reach production brows
 		"<!doctype html>",
 		'<meta charset="utf-8">',
 		'<link rel="stylesheet" href="webview.css">',
-		"<style>:root { --vscode-charts-purple: #bf9aff; --vscode-charts-orange: #bf6d28; --vscode-charts-blue: #4daafc; --vscode-charts-red: #f14c4c; --vscode-testing-iconPassed: #40a060; --vscode-panel-border: #777; }</style>",
-		'<body data-empty-banner="pilot-banner.svg">',
+		"<style>:root { --vscode-charts-purple: #bf9aff; --vscode-charts-orange: #bf6d28; --vscode-charts-blue: #4daafc; --vscode-charts-red: #f14c4c; --vscode-testing-iconPassed: #40a060; --vscode-panel-border: #777; --vscode-textLink-foreground: #478bce; --vscode-focusBorder: #61a7f0; }</style>",
+		'<body data-empty-banner="pilot-banner.svg" data-pilot-version="1.2.3">',
 		'<div id="app"></div><pre id="test-result">PENDING</pre>',
 		"<script>",
 		"window.testErrors = []; window.testPosts = []; window.testSavedState = undefined;",
@@ -2842,6 +4910,7 @@ test("root operational events and non-dialog extension UI reach production brows
 		"window.addEventListener('unhandledrejection', event => window.testErrors.push(event.reason?.stack || String(event.reason)));",
 		"window.acquireVsCodeApi = () => ({ postMessage(message) { window.testPosts.push(message); }, getState() { return window.testSavedState; }, setState(value) { window.testSavedState = value; } });",
 		"window.testFrames = new Map(); let frameId = 0;",
+		"window.testNativeRequestAnimationFrame = window.requestAnimationFrame.bind(window);",
 		"window.requestAnimationFrame = callback => { const id = ++frameId; window.testFrames.set(id, callback); return id; };",
 		"window.cancelAnimationFrame = id => window.testFrames.delete(id);",
 		"</script>",
@@ -2852,7 +4921,18 @@ test("root operational events and non-dialog extension UI reach production brows
 	].join("\n");
 	const file = path.join(dir, "index.html");
 	fs.writeFileSync(file, html);
-	const encoded = await readBrowserResult(executable, pathToFileURL(file).href, path.join(dir, "profile"), "#test-result", { args: ["--allow-file-access-from-files"] });
+	const page = pathToFileURL(file).href;
+	const profile = path.join(dir, "profile");
+	const steps: BrowserStep[] = [
+		["welcome-end", "Input.dispatchKeyEvent", { type: "keyDown", key: "End", code: "End", windowsVirtualKeyCode: 35 }],
+		["welcome-home", "Input.dispatchKeyEvent", { type: "keyDown", key: "Home", code: "Home", windowsVirtualKeyCode: 36 }],
+		["keyboard-enter", "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }],
+		["keyboard-tab", "Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 }],
+	];
+	const controller = new AbortController();
+	const encodedResult = readBrowserResult(executable, page, profile, "#test-result", { args: ["--allow-file-access-from-files"] }).finally(() => controller.abort());
+	const drive = driveBrowser(page, profile, steps, controller.signal).catch(error => { if (!controller.signal.aborted) throw error; });
+	const [encoded] = await Promise.all([encodedResult, drive]);
 	const results = JSON.parse(decodeURIComponent(encoded)) as Array<{ name: string; error?: string }>;
 	assert.ok(results.length > 0, "Browser returned no behavioral cases");
 	for (const result of results) {

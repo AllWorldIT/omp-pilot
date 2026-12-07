@@ -44,19 +44,52 @@ function writeNativeReviewFixture(sessionFile: string, file: string): void {
 	fs.renameSync(pending, path.join(artifacts, "changes.jsonl"));
 }
 
-async function assertActiveSnapshotDiff(file: string, title: RegExp, expected: [string, string], labels: [string, string]): Promise<void> {
-	const tab = await waitFor(`active native diff ${title}`, () => {
-		const active = vscode.window.tabGroups.activeTabGroup.activeTab;
-		return active?.input instanceof vscode.TabInputTextDiff && title.test(active.label) ? active : undefined;
+async function assertActiveSnapshotDiff(workbench: Workbench, file: string, title: string, expected: [string, string], labels: [string, string], open: () => Promise<void>): Promise<void> {
+	const filePath = vscode.Uri.file(file).path;
+	// An earlier comparison can still be selected when a picker closes. Require the new snapshot pair.
+	const previous = new Set<string>();
+	for (const group of vscode.window.tabGroups.all) {
+		for (const { input } of group.tabs) {
+			if (!(input instanceof vscode.TabInputTextDiff) || input.modified.path !== filePath) continue;
+			previous.add(input.original.toString());
+			previous.add(input.modified.toString());
+		}
+	}
+	await open();
+	const diff = await waitFor(`focused native diff ${title}`, async () => {
+		// The extension-host tab group can still point to the chat split despite native editor focus.
+		const current = await workbench.focusedNativeDiff();
+		if (current?.title === title && !previous.has(current.original) && !previous.has(current.modified) &&
+			vscode.window.activeTextEditor?.document.uri.toString() === current.modified) return current;
 	});
-	assert.ok(tab.input instanceof vscode.TabInputTextDiff);
-	const sides = [tab.input.original, tab.input.modified];
+	const sides = [vscode.Uri.parse(diff.original), vscode.Uri.parse(diff.modified)];
 	for (const [index, uri] of sides.entries()) {
 		assert.equal(uri.scheme, "omp-pilot-snapshot");
-		assert.equal(uri.path, vscode.Uri.file(file).path);
+		assert.equal(uri.path, filePath);
 		assert.equal(new URLSearchParams(uri.query).get("l"), labels[index]);
 		assert.equal((await vscode.workspace.openTextDocument(uri)).getText(), expected[index]);
 	}
+}
+
+function reviewFailureState(id: string | undefined, file: string | undefined) {
+	const meta = id ? readMeta(id) : undefined;
+	const entry = id && file && meta ? new ReviewJournal(sessionDir(id), meta.cwd).update().entries.find(item => item.path === file) : undefined;
+	const editor = vscode.window.activeTextEditor;
+	return {
+		window: vscode.window.state,
+		activeEditor: editor && { uri: editor.document.uri.toString(), viewColumn: editor.viewColumn, dirty: editor.document.isDirty },
+		tabGroups: vscode.window.tabGroups.all.map(group => ({
+			viewColumn: group.viewColumn,
+			active: group.isActive,
+			tabs: group.tabs.map(tab => ({
+				label: tab.label, active: tab.isActive, input: tab.input?.constructor.name,
+				original: tab.input instanceof vscode.TabInputTextDiff ? tab.input.original.toString() : undefined,
+				modified: tab.input instanceof vscode.TabInputTextDiff ? tab.input.modified.toString() : undefined,
+			})),
+		})),
+		session: meta && { id, title: meta.title, status: meta.status, cwd: meta.cwd, reviewRestore: meta.reviewRestore },
+		reviewRecord: entry && { id: entry.id, path: entry.path, available: entry.available, reviewed: entry.reviewed, reviewedHunks: entry.reviewedHunks },
+	};
 }
 
 /** The session host must not be a descendant of this (extension host) process and must lead its own session. */
@@ -200,6 +233,170 @@ describe("OMP Pilot — local desktop extension host", () => {
 		);
 	});
 
+	it("keeps sidebar attention and the last interacted-with chat separate", async function () {
+		this.timeout(75_000);
+		await joinEditorGroups();
+		const liveEditor = readMeta(id);
+		assert.ok(liveEditor);
+		const previous = new Set(sessionIds());
+		const title = "Sidebar attention fixture";
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const target = vscode.ConfigurationTarget.Workspace;
+		const originalLocation = config.inspect<string>("chatLocation")?.workspaceValue;
+		const originalGrouping = config.inspect<string>("groupBy")?.workspaceValue;
+		const directory = fs.mkdtempSync(path.join(workspace, "sidebar-focus-"));
+		const file = path.join(directory, "source.txt");
+		const source = "source editor keeps typing";
+		fs.writeFileSync(file, [source].join("\n"));
+		const sidebar = await Workbench.connect(title);
+		const editor = await Workbench.connect(liveEditor.title);
+		let sideId: string | undefined;
+		let client: HostClient | undefined;
+		const resultsBadge = '.activitybar .badge[aria-label^="OMP Pilot"][aria-label*="1 with new results"]';
+		let scenarioPassed = false;
+		try {
+			await config.update("chatLocation", "sidebar", target);
+			await config.update("groupBy", "none", target);
+			await vscode.commands.executeCommand("ompPilot.newSession", workspace);
+			const session = sideId = await waitFor("new sidebar session", () => sessionIds().find(id => !previous.has(id)));
+			const sideMeta = await waitFor("sidebar session ready", () => {
+				const meta = readMeta(session);
+				return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
+			});
+			const { client: observer } = await HostClient.connect(sideMeta.socket, "e2e-sidebar-attention");
+			client = observer;
+			observer.send({ t: "rename", title });
+			await observer.next("named sidebar session", msg => msg.t === "meta" && msg.meta.title === title);
+			const layout = '.part.sidebar .pane-header';
+			await sidebar.waitForNativeControl(`${layout} h3.title`, "Chat");
+			await sidebar.withRoomForSidebarChat(async () => {
+				await sidebar.waitForRootActivity("ready");
+				await editor.waitForRootActivity("ready");
+				for (const [iteration, chat] of [editor, sidebar, editor, sidebar].entries()) {
+					const surface = chat === editor ? "editor chat" : "sidebar chat";
+					const step = `${surface}, focus loop iteration ${iteration + 1}`;
+					await chat.activateChatControl("vscode-textarea.input", "Message omp");
+					await chat.waitForComposerFocus(`${step}: after pointer activation`);
+					await chat.waitForWebview("move focus from the composer into this conversation", `
+						const transcript = doc.querySelector('.transcript');
+						transcript.focus();
+						return doc.hasFocus() && doc.activeElement === transcript;
+					`, true);
+					await chat.pressPilotShortcut("o");
+					await chat.waitForComposerFocus(`${step}: after Ctrl+Alt+O from the transcript`);
+				}
+
+				// Forgetting the last-used sidebar would now make Focus Chat choose the editor default.
+				await config.update("chatLocation", "editor", target);
+				const position = new vscode.Position(0, source.length);
+				const tab = await vscode.window.showTextDocument(vscode.Uri.file(file), {
+					viewColumn: vscode.ViewColumn.Two, selection: new vscode.Range(position, position), preview: false,
+				});
+				const since = Date.now();
+				// Reload the visible webviews without opening or focusing them again.
+				await vscode.commands.executeCommand("workbench.action.webview.reloadWebviewAction");
+				const initialized = `const perf = doc.defaultView.performance;
+					return perf.timeOrigin >= ${since} && perf.getEntriesByName('omp-pilot:webview:init').length > 0;`;
+				await sidebar.waitForWebview("passive sidebar reinitialization while the source editor is active", initialized, true);
+				await editor.waitForWebview("passive editor chat reinitialization beside the source editor", initialized, true);
+				await sidebar.insertText(" here");
+				try {
+					await waitFor("source editor receives the keystrokes after passive chat init", () => tab.document.getText() === `${source} here`, 5_000);
+				} finally {
+					if (tab.document.isDirty) await tab.document.save();
+				}
+				// Reloading the visible editor chat must not supplant the sidebar’s last actual use.
+				await sidebar.pressPilotShortcut("o");
+				await sidebar.waitForComposerFocus("sidebar chat: after Ctrl+Alt+O following passive reload and source typing");
+				assert.ok(!vscode.window.tabGroups.all.flatMap(group => group.tabs).some(tab => tab.label === title && tab.input instanceof vscode.TabInputWebview),
+					"Focus Chat must return to the last-used sidebar rather than opening its session in the editor");
+			});
+
+			const log = env("OMP_E2E_PILOT_LOG");
+			const completed = async (label: string, matchingVisible = false) => {
+				const start = fs.readFileSync(log, "utf8").split("\n").length - 1;
+				const lines = () => fs.readFileSync(log, "utf8").split("\n").slice(start).filter(line => line.includes(`[lifecycle] [${session}] window `));
+				observer.send({ t: "rpc", cmd: { id: label, type: "prompt", message: label, testHoldAdmission: true } });
+				observer.send({ t: "rpc", cmd: { id: `start-${label}`, type: "get_test_emit", frames: [{ type: "agent_start" }] } });
+				await waitFor(`${label}: the window observed the working session`, () => lines().some(line => line.includes("->working")));
+				if (matchingVisible) await sidebar.waitForRootActivity("working");
+				observer.send({ t: "rpc", cmd: { id: `release-${label}`, type: "get_test_release_prompt" } });
+				await waitFor(`${label}: the window observed completion`, () => lines().some(line => line.includes("working->idle")));
+				if (matchingVisible) await sidebar.waitForRootActivity("ready");
+				return lines();
+			};
+			await waitFor("desktop window is focused", () => vscode.window.state.focused);
+			await sidebar.withRoomForSidebarChat(async () => {
+				await sidebar.waitForRootActivity("ready");
+				const lines = await completed("sidebar-visible", true);
+				assert.ok(!lines.some(line => line.includes("notification=finished")), "visible Sidebar Chat must not raise a completion toast");
+			});
+			await vscode.commands.executeCommand("ompPilot.sessions.focus");
+			await sidebar.waitForSessionUnread(title, false);
+			const notification = `omp finished: ${title}`;
+			await sidebar.waitForNativeControl(".notification-toast-container .notification-list-item-message", notification, false);
+			await sidebar.waitForNativeControl(resultsBadge, "1", false);
+
+			const sidebarTitle = `${layout}[aria-expanded="true"] h3.title + .description`;
+			await vscode.commands.executeCommand("ompPilot.openInSidebar", liveEditor.id);
+			await sidebar.waitForNativeControl(sidebarTitle, liveEditor.title);
+			await completed("sidebar-showing-a-different-session");
+			await sidebar.waitForNativeControl(sidebarTitle, liveEditor.title);
+			await sidebar.waitForNotification(notification);
+			await sidebar.waitForSessionUnread(title, true);
+			await sidebar.waitForNativeControl(resultsBadge, "1");
+			await vscode.commands.executeCommand("notifications.clearAll");
+			await sidebar.waitForNativeControl(".notification-toast-container .notification-list-item-message", notification, false);
+			await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
+			await sidebar.waitForNativeControl(sidebarTitle, title);
+			await sidebar.waitForSessionUnread(title, false);
+
+			await sidebar.useNativeControl(`${layout}[aria-expanded="true"] h3.title`, "Chat");
+			await sidebar.waitForNativeControl(`${layout}[aria-expanded="false"] h3.title`, "Chat");
+			await completed("sidebar-hidden");
+			await sidebar.waitForNotification(notification);
+			await sidebar.waitForSessionUnread(title, true);
+			await sidebar.waitForNativeControl(resultsBadge, "1");
+			await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
+			await sidebar.withRoomForSidebarChat(() => sidebar.chooseChatSessionAction("Close session"));
+			await sidebar.waitForNativeControl(resultsBadge, "1", false);
+			scenarioPassed = true;
+		} finally {
+			const session = sideId;
+			try {
+				if (client) {
+					client.send({ t: "stop" });
+					client.close();
+				} else if (session) await vscode.commands.executeCommand("ompPilot.stopSession", session);
+				if (session) {
+					const stopped = await waitFor("sidebar fixture processes exited", () => {
+						const m = readMeta(session);
+						return m?.status === "stopped" && !pidAlive(m.pid) && !pidAlive(m.ompPid) ? m : undefined;
+					});
+					// Removing this fixture by ID also releases a reader left open by a failed assertion.
+					await vscode.commands.executeCommand("ompPilot.refresh");
+					if (!scenarioPassed) await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
+					await Promise.all([
+						vscode.commands.executeCommand("ompPilot.deleteSession", session),
+						sidebar.confirm("Remove", `Remove "${stopped.title}" from the list?`),
+					]);
+					assert.ok(!readMeta(session), "sidebar fixture not removed");
+				}
+			} catch (error) {
+				if (scenarioPassed) throw error;
+				console.error("Failed to clean up the sidebar attention fixture:", error);
+			} finally {
+				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.input instanceof vscode.TabInputText && tab.input.uri.fsPath === file);
+				if (tabs.length) await vscode.window.tabGroups.close(tabs);
+				await config.update("chatLocation", originalLocation, target);
+				await config.update("groupBy", originalGrouping, target);
+				fs.rmSync(directory, { recursive: true, force: true });
+				sidebar.close();
+				editor.close();
+			}
+		}
+	});
+
 	it("logs OMP traffic at inherited and direct Trace while retaining Info tool registration", async function () {
 		this.timeout(90_000);
 		const logPath = env("OMP_E2E_PILOT_LOG");
@@ -235,13 +432,6 @@ describe("OMP Pilot — local desktop extension host", () => {
 			tab.input instanceof vscode.TabInputText && tab.input.uri.fsPath === pickerEditor.fsPath);
 		const originalEditorTabs = new Set(pickerEditorTabs());
 		const setLogLevel = async (level: "Trace" | "Info", channel?: "OMP Pilot") => {
-			// A late initial snapshot can focus a chat in another editor group even
-			// after showTextDocument resolves. Close these test chats before the picker.
-			for (const [id, tab] of sessions) {
-				if (!tab) continue;
-				await vscode.window.tabGroups.close(tab);
-				sessions.set(id, undefined);
-			}
 			await vscode.window.showTextDocument(pickerEditor, { preview: false });
 			const selection = vscode.commands.executeCommand("workbench.action.setLogLevel");
 			// Both stages offer log levels. Accept only in the picker for the intended scope.
@@ -359,7 +549,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 		try {
 			assert.equal(snapshot.meta.id, id);
 			assert.equal(snapshot.meta.status, "idle");
-			workbench = await Workbench.connect();
+			workbench = await Workbench.connect(meta.title);
 			await workbench.waitForSessionCost(0);
 			// Use a visible per-assistant price for the tool call and final answer; the fixture's default is sub-cent.
 			const testAssistantCost = 0.068;
@@ -370,13 +560,19 @@ describe("OMP Pilot — local desktop extension host", () => {
 				type: "model_usage", purpose: "title", provider: "test", model: "title-model", timestamp: new Date().toISOString(),
 				usage: { input: 90, output: 10, totalTokens: 100, cost: { total: sideCost } },
 			})}\n`);
-			client.send({ t: "rpc", cmd: { id: "p1", type: "prompt", message: "write hello.txt hi", testAssistantCost } });
+			const firstPrompt = "write hello.txt hi";
+			client.send({ t: "rpc", cmd: { id: "p1", type: "prompt", message: firstPrompt, testAssistantCost } });
 			const change = await client.next("change broadcast", m => m.t === "change");
 			assert.equal(change.t === "change" && change.change.files[0]?.path, helloFile);
 			await waitFor("hello.txt written", () => fs.existsSync(helloFile) && fs.readFileSync(helloFile, "utf8") === "hi\n");
 			const nativeCost = 2 * testAssistantCost;
 			const estimate = nativeCost + sideCost;
-			await client.next("idle meta with the broad estimated cost", m => m.t === "meta" && m.meta.status === "idle" && m.meta.cost?.toFixed(4) === estimate.toFixed(4));
+			const settled = await client.next("titled idle session with the broad estimated cost", m => m.t === "meta" && m.meta.title === firstPrompt && m.meta.status === "idle" && m.meta.cost?.toFixed(4) === estimate.toFixed(4));
+			assert.ok(settled.t === "meta");
+			// The first prompt changes the title used to identify the editor chat.
+			const updatedWorkbench = await Workbench.connect(settled.meta.title);
+			workbench.close();
+			workbench = updatedWorkbench;
 			await workbench.waitForSessionCost(estimate);
 			await workbench.showSessionStats();
 			await workbench.waitForSessionCost(estimate, nativeCost);
@@ -898,6 +1094,9 @@ describe("OMP Pilot — local desktop extension host", () => {
 					child({ type: "message_end", messageId: "thinking-only", message: { role: "assistant", content: [
 						{ type: "thinking", thinking: "Checking task attribution" },
 					] } }),
+					child({ type: "message_end", messageId: "provider-thinking", message: { role: "assistant", content: [
+						{ type: "thinking", summary: true, thinking: "Checking the output.", duration: 0 },
+					] } }),
 					child({ type: "tool_execution_start", toolCallId: "desktop-child-tool", toolName: "bash", args: { command: "echo verified" } }),
 					{ type: "subagent_progress", payload: { assignment, progress: { id: assigned, status: "completed" } } },
 				] } });
@@ -909,7 +1108,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				] } });
 				await workbench.waitForDesktopTaskAssignment(assigned, assignment, "prompt");
 				await workbench.waitForInlineDesktopTask(worker, "running");
-				await workbench.waitForStaticThinkingSummary();
+				await workbench.waitForRetainedThinkingSummaries();
 				await workbench.checkAdvisorCards(worker);
 				await workbench.checkBackgroundOutputCard();
 				client.send({ t: "rpc", cmd: { id: "desktop-task-sibling", type: "test_emit", subagents: [activeWorker, sibling], frames: [
@@ -947,7 +1146,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				client.send({ t: "rpc", cmd: { id: "stop-live-transcript-tail", type: "abort" } });
 				await waitFor("session idle after the desktop live tool was aborted", () => readMeta(summarySession)?.status === "idle");
 			}
-			await workbench.waitForStaticThinkingSummary();
+			await workbench.waitForRetainedThinkingSummaries();
 			await workbench.checkFollowThroughRowGrowth();
 			const tab = await waitFor("active summary chat tab", () => {
 				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
@@ -955,7 +1154,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			});
 			assert.ok(await vscode.window.tabGroups.close(tab));
 			await vscode.commands.executeCommand("ompPilot.openSession", summarySession);
-			await workbench.waitForStaticThinkingSummary();
+			await workbench.waitForRetainedThinkingSummaries();
 			await workbench.checkBackgroundOutputCard();
 		} finally {
 			workbench?.close();
@@ -1469,19 +1668,28 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.equal((await vscode.workspace.openTextDocument(diff.input.modified)).getText(), "edited line\n");
 			await vscode.window.tabGroups.close(diff);
 			async function assertAndCloseAggregateDiff(route: string): Promise<void> {
-				const { tab, entries } = await waitFor(`aggregate diff opened by ${route}`, () => {
+				const aggregateTitle = `Session Start vs. Current · ${title} (2 files)`;
+				const expectedPaths = [first, second].sort();
+				let observed: { title: string; paths: string[] }[] = [];
+				const { tab, entries } = await waitFor(`complete two-file aggregate diff opened by ${route}`, () => {
+					const candidates: { tab: vscode.Tab; entries: vscode.TabInputTextDiff[]; paths: string[] }[] = [];
 					for (const group of vscode.window.tabGroups.all) {
 						for (const tab of group.tabs) {
 							const input = tab.input;
 							if (tab.label.includes("Session Start vs. Current") && input && typeof input === "object" && "textDiffs" in input && Array.isArray(input.textDiffs)) {
 								const entries = input.textDiffs as vscode.TabInputTextDiff[];
-								if (entries.some(entry => entry.modified.fsPath === first)) return { tab, entries };
+								candidates.push({ tab, entries, paths: entries.map(entry => entry.modified.fsPath) });
 							}
 						}
 					}
+					observed = candidates.map(candidate => ({ title: candidate.tab.label, paths: candidate.paths }));
+					return candidates.find(candidate => candidate.tab.label === aggregateTitle && candidate.paths.length === expectedPaths.length &&
+						candidate.paths.slice().sort().every((file, index) => file === expectedPaths[index]));
+				}).catch((error: unknown) => {
+					throw new Error(`${String(error)}; aggregate tabs: ${JSON.stringify(observed)}`, { cause: error });
 				});
-				assert.equal(tab.label, `Session Start vs. Current · ${title} (2 files)`, route);
-				assert.deepEqual(entries.map(entry => entry.modified.fsPath).sort(), [first, second].sort(), route);
+				assert.equal(tab.label, aggregateTitle, route);
+				assert.deepEqual(entries.map(entry => entry.modified.fsPath).sort(), expectedPaths, route);
 				for (const entry of entries) {
 					const file = entry.modified.fsPath;
 					const [before, after] = file === first ? ["original line\n", "edited line\n"] : ["", "created\n"];
@@ -1774,6 +1982,93 @@ describe("OMP Pilot — local desktop extension host", () => {
 		assert.ok(JSON.stringify(snapshot.messages).includes("Review the uncommitted changes in this repository"), "review prompt not in the transcript");
 	});
 
+	it("ompPilot.scm.review does not send an unmatched checkout's prompt to the last-active session", async function () {
+		this.timeout(30_000);
+		const previous = new Set(sessionIds());
+		const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
+		const repo = fs.mkdtempSync(path.join(path.dirname(workspace), "scm-review-"));
+		const nested = path.join(workspace, path.basename(repo));
+		const subdir = fs.mkdtempSync(path.join(workspace, "scm-cwd-"));
+		const alias = path.join(repo, "session-cwd");
+		const info: string[] = [];
+		const win = vscode.window as unknown as Record<string, unknown>;
+		const original = win.showInformationMessage;
+		let linked = false;
+		let session: string | undefined;
+		let client: HostClient | undefined;
+		try {
+			await gitOk(repo, ["init", "--quiet"]);
+			// Sharing the workspace's Git storage does not make this the same checkout.
+			await gitOk(workspace, ["worktree", "add", "--quiet", "--detach", nested, "HEAD"]);
+			linked = true;
+			for (const checkout of [repo, nested]) {
+				fs.writeFileSync(path.join(checkout, "review.txt"), ["Staged change to review", ""].join("\n"));
+				await gitOk(checkout, ["add", "--", "review.txt"]);
+			}
+			// Git sees the workspace checkout from this physical cwd, not the repository containing the symlink.
+			fs.symlinkSync(subdir, alias, "junction");
+			await vscode.commands.executeCommand("ompPilot.newSession", alias);
+			const active = session = await waitFor("new SCM review session", () => sessionIds().find(candidate => !previous.has(candidate)));
+			const meta = await waitFor("SCM review session ready", () => {
+				const current = readMeta(active);
+				return current?.ompPid && current.status === "idle" ? current : undefined;
+			});
+			await vscode.commands.executeCommand("ompPilot.openInEditor", active);
+			await waitFor("workspace session is the active, attached chat", () => {
+				const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+				return tab?.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat")
+					&& !previousTabs.has(tab) && tab.label === meta.title && (readMeta(active)?.viewers ?? 0) > 0;
+			});
+			({ client } = await HostClient.connect(meta.socket, "e2e-scm-review"));
+			win.showInformationMessage = async (message: string) => {
+				info.push(message);
+				return undefined;
+			};
+			// fake-omp logs the prompt before acknowledging it; the awaited command is the barrier.
+			const promptCount = () => fs.readFileSync(fakeLog, "utf8").split("\n").reduce((count, line) => {
+				if (!line) return count;
+				const { kind, pid, cmd } = JSON.parse(line) as { kind: string; pid: number; cmd?: OmpFrame };
+				return kind === "cmd" && pid === meta.ompPid && cmd?.type === "prompt" ? count + 1 : count;
+			}, 0);
+			const before = promptCount();
+			for (const checkout of [repo, nested, path.join(workspace, "missing-checkout")]) {
+				await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(checkout) });
+				assert.equal(promptCount(), before, `review for ${checkout} reached the last-active workspace session`);
+				assert.deepEqual(info.splice(0), ["Start an omp session for this repository first."], `no-match notice for ${checkout}`);
+			}
+			await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(workspace) });
+			assert.equal(promptCount(), before + 1, "review for the matching checkout did not reach its session");
+			assert.deepEqual(info, []);
+			fs.unlinkSync(alias);
+			fs.symlinkSync(repo, alias, "junction");
+			await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(repo) });
+			assert.equal(promptCount(), before + 1, "retargeting the launch path changed the destination of SCM prompts");
+			assert.deepEqual(info, ["Start an omp session for this repository first."]);
+		} finally {
+			win.showInformationMessage = original;
+			try {
+				const stopped = session;
+				if (stopped) {
+					if (client) {
+						client.send({ t: "stop" });
+						client.close();
+					} else await vscode.commands.executeCommand("ompPilot.stopSession", stopped);
+					await waitFor("SCM review fixture host exited", () => hostPids(stopped).length === 0);
+				}
+				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
+					!previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat"));
+				if (tabs.length) await vscode.window.tabGroups.close(tabs);
+			} finally {
+				try {
+					if (linked) await gitOk(workspace, ["worktree", "remove", "--force", nested]);
+				} finally {
+					fs.rmSync(repo, { recursive: true, force: true });
+					fs.rmSync(subdir, { recursive: true, force: true });
+				}
+			}
+		}
+	});
+
 	it("a second host for a running session refuses to start", async function () {
 		this.timeout(30_000);
 		assert.deepEqual(hostPids(id), [hostPid]);
@@ -1854,9 +2149,17 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await command;
 		}
 		let createdId: string | undefined;
+		let anchorUri: vscode.Uri | undefined;
 		let fileUri: vscode.Uri | undefined;
 		let live: vscode.TextDocument | undefined;
+		let stage = "new worktree wizard and review import";
 		try {
+			await joinEditorGroups();
+			// An empty group is reused for Beside; keep it occupied without replacing an existing preview.
+			if (!vscode.window.tabGroups.activeTabGroup.tabs.length) {
+				anchorUri = vscode.Uri.file(existingFile);
+				await vscode.window.showTextDocument(anchorUri, { viewColumn: vscode.ViewColumn.One, preview: false });
+			}
 			if (recordedRestorePlatformSupported) {
 				await runWizard(false);
 				assert.deepEqual(sessionIds().sort(), existing, "canceling opt-in started a session");
@@ -1874,6 +2177,19 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const file = path.join(fs.realpathSync.native(checkout), "review-desktop.txt");
 			const uri = fileUri = vscode.Uri.file(file);
 			await waitFor("review panel attached", () => (readMeta(reviewId)?.viewers ?? 0) === 1);
+			stage = "new worktree chat initialization";
+			await waitFor("new worktree chat tab is active", () => {
+				const group = vscode.window.tabGroups.activeTabGroup;
+				const active = group.activeTab;
+				return group.viewColumn === vscode.ViewColumn.Two && active?.input instanceof vscode.TabInputWebview && active.label === meta.title;
+			});
+			await workbench.waitForWebview("new worktree chat renders the ready composer", `
+				const title = doc.querySelector('.header > .title');
+				const input = doc.querySelector('vscode-textarea.input');
+				return title?.textContent === ${JSON.stringify(meta.title)} && input?.checkVisibility()
+					&& input.shadowRoot?.querySelector('textarea')?.disabled === false
+					&& !!doc.querySelector('.footer [data-activity="ready"]')?.checkVisibility();
+			`);
 			writeNativeReviewFixture(meta.ompSessionFile, file);
 			const row = await waitFor("native journal fixture imported", () => new ReviewJournal(sessionDir(reviewId), checkout).update().entries.find(entry => entry.path === file && entry.available));
 
@@ -1882,21 +2198,31 @@ describe("OMP Pilot — local desktop extension host", () => {
 				for (const label of [path.basename(file), ...labels]) await workbench.pick(label);
 				await command;
 			};
-			await vscode.commands.executeCommand("workbench.action.showCommands");
-			await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: Review Recorded Changes…");
-			await workbench.pickByPlaceholder("Review recorded changes from which session?", meta.title);
-			await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
-			await workbench.pick("Compare Recorded Change");
-			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			const chooseRecordedAction = (label: string, restoreAvailable = true) =>
+				workbench.pickByPlaceholder(restoreAvailable ? "Choose a file or hunk action" : "Recorded evidence — restore unavailable", label);
+			const snapshotTitle = (kind: string) => `${path.basename(file)} — ${kind} · ${row.id}`;
+			const compare = (open: () => Promise<void>) => assertActiveSnapshotDiff(workbench, file, snapshotTitle("Recorded Change"),
+				[reviewBefore, reviewAfter], ["recorded-before", "recorded-after"], open);
+			stage = "command palette recorded compare";
+			await compare(async () => {
+				await vscode.commands.executeCommand("workbench.action.showCommands");
+				await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: Review Recorded Changes…");
+				await workbench.pickByPlaceholder("Review recorded changes from which session?", meta.title);
+				await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
+				await chooseRecordedAction("Compare Recorded Change", recordedRestorePlatformSupported);
+			});
+			stage = "Sessions context menu recorded compare";
 			const sessionRows = '.customview-tree [role="tree"][aria-label="Sessions"]';
-			await vscode.commands.executeCommand("ompPilot.sessions.focus");
-			await workbench.waitForNativeControl(`${sessionRows} [role="treeitem"] .monaco-icon-name-container`, meta.title);
-			await workbench.waitForNativeListSettled(sessionRows);
-			await workbench.useNativeControl(`${sessionRows} [role="treeitem"] .monaco-icon-name-container`, meta.title, "right");
-			await workbench.chooseNativeMenu("Review Recorded Changes…");
-			await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
-			await workbench.pick("Compare Recorded Change");
-			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			await compare(async () => {
+				await vscode.commands.executeCommand("ompPilot.sessions.focus");
+				await workbench.waitForNativeControl(`${sessionRows} [role="treeitem"] .monaco-icon-name-container`, meta.title);
+				await workbench.waitForNativeListSettled(sessionRows);
+				await workbench.useNativeControl(`${sessionRows} [role="treeitem"] .monaco-icon-name-container`, meta.title, "right");
+				await workbench.chooseNativeMenu("Review Recorded Changes…");
+				await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
+				await chooseRecordedAction("Compare Recorded Change", recordedRestorePlatformSupported);
+			});
+			stage = "open the recorded file at the first hunk";
 			await pickActions("Open File");
 			const editor = await waitFor("active normal editor at the first recorded hunk", () => {
 				const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
@@ -1913,6 +2239,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				await vscode.commands.executeCommand("workbench.action.showCommands");
 				await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${label}`);
 			}
+			stage = "cancel and reject confirmation of the canceled hunk preview";
 			await pickActions("Hunk 1 of 3 — Replacement", "Restore Hunk…");
 			await workbench.waitForNotification("Inspect the restore preview. Nothing has been changed.");
 			await reviewCommand("Cancel Recorded Restore");
@@ -1921,18 +2248,20 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.equal(document.getText(), reviewAfter);
 			assert.equal(document.isDirty, false);
 
-			const restore = async (title: RegExp, next: string, detail: string, ...actions: string[]) => {
+			const restore = async (title: string, next: string, detail: string, restoredLabel: string, ...actions: string[]) => {
+				stage = `restore preview ${title}`;
 				const previous = document.getText();
 				const version = document.version;
 				const dirty = document.isDirty;
-				await pickActions(...actions);
-				await assertActiveSnapshotDiff(file, title, [previous, next], ["restore-preview-current", "restore-preview-proposed"]);
+				await assertActiveSnapshotDiff(workbench, file, snapshotTitle(title), [previous, next],
+					["restore-preview-current", "restore-preview-proposed"], () => pickActions(...actions));
 				assert.equal(document.getText(), previous, "preview changed the live text before confirmation");
 				assert.equal(document.version, version);
 				assert.equal(document.isDirty, dirty);
 				assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
 				await reviewCommand("Confirm Recorded Restore…");
 				await workbench.confirm("Restore in Editor", `${detail}. This edits the live editor and does not save the file.`);
+				await workbench.waitForNotification(`${path.basename(file)} — Restored ${restoredLabel} in editor; not saved by Pilot.`);
 				await waitFor("confirmed restore applied to the live editor", () => document.getText() === next);
 				assert.equal(document.version, version + 1, "restore should perform one native editor edit");
 				assert.equal(document.isDirty, true);
@@ -1941,9 +2270,10 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const afterOne = reviewAfter.replace("one new\n", "one old\none returned\n");
 			const afterTwo = afterOne.replace("two new\n", "two old\n");
 			const hunkScope = "only this hunk; other hunks will be left unchanged";
-			await restore(/Preview Restore Hunk 1 \(line 2\)/, afterOne, hunkScope, "Hunk 1 of 3 — Replacement", "Restore Hunk…");
+			await restore("Preview Restore Hunk 1 (line 2)", afterOne, hunkScope, "Hunk 1 (line 2)", "Hunk 1 of 3 — Replacement", "Restore Hunk…");
 			// The first edit added a line; the second hunk must now resolve one line later in the same dirty model.
-			await restore(/Preview Restore Hunk 2 \(line 5\)/, afterTwo, hunkScope, "Hunk 2 of 3 — Replacement", "Restore Hunk…");
+			await restore("Preview Restore Hunk 2 (line 5)", afterTwo, hunkScope, "Hunk 2 (line 5)", "Hunk 2 of 3 — Replacement", "Restore Hunk…");
+			stage = "mark the third hunk reviewed";
 			const markedAt = document.version;
 			await pickActions("Hunk 3 of 3 — Replacement", "Mark Hunk Reviewed");
 			await waitFor("third hunk recorded as Reviewed", () => new ReviewJournal(sessionDir(reviewId), checkout).update().entries.find(entry => entry.id === row.id)?.reviewedHunks.includes("v1:2"));
@@ -1951,26 +2281,43 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.equal(document.getText(), afterTwo);
 			assert.equal(fs.readFileSync(file, "utf8"), reviewAfter, "Reviewed wrote to disk");
 
-			await restore(/Preview Restore File/, reviewBefore, "the entire recorded before, including Reviewed hunks", "Restore File…");
-			await pickActions("Compare Recorded Change");
-			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			await restore("Preview Restore File", reviewBefore, "the entire recorded before, including Reviewed hunks", "File", "Restore File…");
+			stage = "recorded compare with a dirty restored editor";
+			await compare(async () => {
+				const dirtyCompare = vscode.commands.executeCommand("ompPilot.reviewRecordedChanges", reviewId);
+				await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
+				await chooseRecordedAction("Compare Recorded Change", false);
+				await dirtyCompare;
+			});
 			assert.equal(document.getText(), reviewBefore, "recorded compare used or changed the dirty editor");
 			assert.equal(document.isDirty, true);
 			assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
+			stage = "recorded compare after disabling restore";
 			await reviewCommand("Disable Recorded Restore for Session…");
 			await workbench.pickByPlaceholder("Disable recorded restore in which session?", meta.title);
 			await workbench.confirm("Disable Recorded Restore", "Permanently disable recorded restore for this session?");
 			await workbench.waitForNotification("Recorded restore disabled for this session. Recorded evidence is unchanged.");
-			const review = vscode.commands.executeCommand("ompPilot.reviewRecordedChanges", reviewId);
-			await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
-			const options = '.quick-input-widget .quick-input-list .label-name';
-			await workbench.waitForNativeControl(options, "Compare Recorded Change");
-			await workbench.waitForNativeControl(options, "Restore File…", false);
-			await workbench.pick("Compare Recorded Change");
-			await review;
-			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			await compare(async () => {
+				const review = vscode.commands.executeCommand("ompPilot.reviewRecordedChanges", reviewId);
+				await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
+				const options = '.quick-input-widget .quick-input-list .label-name';
+				await workbench.waitForNativeControl(options, "Compare Recorded Change");
+				await workbench.waitForNativeControl(options, "Restore File…", false);
+				await chooseRecordedAction("Compare Recorded Change", false);
+				await review;
+			});
 			assert.equal(document.getText(), reviewBefore);
 			assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
+		} catch (error) {
+			const state = (() => {
+				try {
+					return reviewFailureState(createdId, fileUri?.fsPath);
+				} catch (diagnosticError) {
+					return String(diagnosticError);
+				}
+			})();
+			const workbenchState = await workbench.nativeContext().catch((diagnosticError: unknown) => String(diagnosticError));
+			throw new Error(`${stage}: ${String(error)}; state: ${JSON.stringify(state)}; workbench: ${JSON.stringify(workbenchState)}`, { cause: error });
 		} finally {
 			try {
 				await vscode.commands.executeCommand("ompPilot.cancelRecordedRestore");
@@ -1982,6 +2329,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				const title = createdId ? readMeta(createdId)?.title : undefined;
 				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => {
 					const input = tab.input;
+					if (anchorUri && input instanceof vscode.TabInputText && input.uri.toString() === anchorUri.toString()) return true;
 					return (input instanceof vscode.TabInputWebview && tab.label === title) || !!uri && (
 						(input instanceof vscode.TabInputText && input.uri.toString() === uri.toString()) || (input instanceof vscode.TabInputTextDiff && input.modified.path === uri.path)
 					);
@@ -2307,10 +2655,19 @@ describe("OMP Pilot — local desktop extension host", () => {
 	});
 
 	after(async () => {
-		// The runner checks, after VS Code exits, that this host is still alive, then stops it.
-		if (id && pidAlive(hostPid)) {
-			const meta = readMeta(id);
-			fs.writeFileSync(stateFile, JSON.stringify({ id, pid: hostPid, ompPid, socket: meta?.socket, protocolVersion: HOST_PROTOCOL_VERSION }));
+		// Only the unfiltered desktop runner takes ownership of a surviving host.
+		const survivor = id ? readMeta(id) : undefined;
+		if (process.env.OMP_E2E_GREP) {
+			if (survivor) {
+				if (survivor.status !== "stopped" && pidAlive(survivor.pid)) {
+					const { client } = await HostClient.connect(survivor.socket, "e2e-filtered-cleanup");
+					client.send({ t: "stop" });
+					client.close();
+				}
+				await waitFor("filtered session fixture processes exited", () => !pidAlive(survivor.pid) && !pidAlive(survivor.ompPid));
+			}
+		} else if (id && pidAlive(hostPid)) {
+			fs.writeFileSync(stateFile, JSON.stringify({ id, pid: hostPid, ompPid, socket: survivor?.socket, protocolVersion: HOST_PROTOCOL_VERSION }));
 		}
 		// Do not leave fixtures from this suite in the native views used by later suites.
 		const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>

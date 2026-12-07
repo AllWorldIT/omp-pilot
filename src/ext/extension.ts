@@ -6,10 +6,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { type LaunchOptions, readHostVersion, readMeta, sendToHost, writeMetaFile } from "../shared/launch";
+import { type LaunchOptions, hostLockPath, readHostVersion, readMeta, sendToHost, writeMetaFile } from "../shared/launch";
 import { formatPathMention } from "../shared/mentions";
 import { OrganizeStore, organizeFile } from "../shared/organize";
-import { type SessionMeta, sessionDir } from "../shared/protocol";
+import { lockOwner } from "../shared/process-lock";
+import { type SessionMeta, sessionDir, stateRoot } from "../shared/protocol";
 import { cornerRollFirstFrame } from "../webview/spinner";
 import type { OmpApi } from "./api";
 import { registerBoard } from "./board";
@@ -39,6 +40,7 @@ import { type Node, SessionTree } from "./tree";
 import { registerToolbox } from "./toolbox";
 import { registerVscodeOpen } from "./vscode-open";
 import { registerWorktrees } from "./worktree";
+import { git, samePath } from "./worktree-git";
 import { HostClient } from "./client";
 import { DialogRouter, NativeDialogQueue, type SessionConnection } from "./dialogs";
 import { HostSnapshot } from "./host-snapshot";
@@ -115,6 +117,12 @@ class SessionHosts implements vscode.Disposable {
 		attach();
 		return entry;
 	}
+	currentStatus(meta: SessionMeta): SessionMeta["status"] {
+		const entry = this.entries.get(meta.id);
+		const live = entry?.client?.connected ? entry.mirror.meta : undefined;
+		// Live status can arrive before the host flushes meta.json.
+		return live?.pid === meta.pid && live.updatedAt >= meta.updatedAt ? live.status : meta.status;
+	}
 	private refresh(): void {
 		for (const meta of this.sessions.all()) if (meta.status !== "stopped") this.get(meta.id);
 		for (const [id, entry] of this.entries) if (!this.sessions.get(id)) { entry.dispose(); this.entries.delete(id); }
@@ -138,6 +146,12 @@ function idFrom(arg: unknown): string | undefined {
 export function activate(context: vscode.ExtensionContext): void {
 	if (!vscode.workspace.isTrusted) {
 		void vscode.window.showWarningMessage("Trust this workspace before using OMP Pilot: OMP executes commands and loads workspace configuration.");
+		return;
+	}
+	try {
+		stateRoot();
+	} catch (error) {
+		void vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
 		return;
 	}
 	registerDevReload(context);
@@ -173,13 +187,13 @@ export function activate(context: vscode.ExtensionContext): void {
 	function adopt(id: string, webviewPanel: vscode.WebviewPanel): ChatPanel {
 		const panel = new ChatPanel(id, panelSurface(webviewPanel, chatIcon), sessions, snapshots, context.extensionUri, context.globalState, hosts.get(id), pilotLog);
 		panels.set(id, panel);
-		lastActive = panel;
-		webviewPanel.onDidChangeViewState(e => {
-			if (panels.get(id) !== panel) return;
-			if (e.webviewPanel.active) lastActive = panel;
-			if (e.webviewPanel.visible) setUnread(id, false);
+		panel.onDidFocus(() => {
+			if (panels.get(id) === panel) lastActive = panel;
 		});
-		setUnread(id, false);
+		webviewPanel.onDidChangeViewState(e => {
+			if (panels.get(id) === panel && e.webviewPanel.visible) setUnread(id, false);
+		});
+		if (panel.isVisible) setUnread(id, false);
 		panel.onDidDispose(() => {
 			if (panels.get(id) === panel) panels.delete(id);
 			if (lastActive === panel) lastActive = undefined;
@@ -190,7 +204,10 @@ export function activate(context: vscode.ExtensionContext): void {
 	// ---------- side bar chat (a view, so it can live in the side bar, panel or secondary side bar) ----------
 	let sideView: vscode.WebviewView | undefined;
 	let sideChat: ChatPanel | undefined;
-	let pendingSide: { id: string; followOutput: boolean } | undefined;
+	let pendingSide: (PromiseWithResolvers<ChatPanel | undefined> & { id: string }) | undefined;
+	function isBoundPanel(panel: ChatPanel | undefined): panel is ChatPanel {
+		return !!panel && (sideChat === panel || panels.get(panel.sessionId) === panel);
+	}
 	const sidePlaceholder = (view: vscode.WebviewView) => {
 		view.webview.options = { enableCommandUris: ["ompPilot.openInSidebar", "ompPilot.newSession"] };
 		view.description = undefined;
@@ -199,36 +216,55 @@ export function activate(context: vscode.ExtensionContext): void {
 <p><a href="command:ompPilot.openInSidebar">Choose a session…</a> · <a href="command:ompPilot.newSession">New session</a></p></body></html>`;
 	};
 	function clearSidebarSelection(id: string): void {
-		if (pendingSide?.id === id) pendingSide = undefined;
+		if (pendingSide?.id === id) {
+			pendingSide.resolve(undefined);
+			pendingSide = undefined;
+		}
 		if (context.workspaceState.get<string>("ompPilot.sidebarSession") === id) void context.workspaceState.update("ompPilot.sidebarSession", undefined);
 	}
-	function showInSidebar(id: string, followOutput = true): ChatPanel | undefined {
-		pendingSide = { id, followOutput: !sideView && followOutput };
-		void context.workspaceState.update("ompPilot.sidebarSession", id);
-		if (!sideView) {
-			void vscode.commands.executeCommand("ompPilot.chatView.focus");
-			return undefined;
+	function bindSidebar(view: vscode.WebviewView, id: string): ChatPanel {
+		if (sideChat?.sessionId === id) return sideChat;
+		sideChat?.dispose(false);
+		const chat = new ChatPanel(id, viewSurface(view, () => {
+			// Disposal of a controller replaced in the same view must not reset that view.
+			if (sideView !== view || sideChat) return;
+			clearSidebarSelection(id);
+			sidePlaceholder(view);
+		}), sessions, snapshots, context.extensionUri, context.globalState, hosts.get(id), pilotLog);
+		chat.onDidDispose(() => {
+			if (sideChat === chat) sideChat = undefined;
+			if (lastActive === chat) lastActive = undefined;
+		});
+		chat.onDidFocus(() => {
+			if (sideChat === chat) lastActive = chat;
+		});
+		sideChat = chat;
+		if (view.visible) setUnread(id, false);
+		return chat;
+	}
+	async function showInSidebar(id: string): Promise<ChatPanel | undefined> {
+		if (sideView) {
+			void context.workspaceState.update("ompPilot.sidebarSession", id);
+			const chat = bindSidebar(sideView, id);
+			chat.reveal();
+			chat.followOutput();
+			return chat;
 		}
-		if (sideChat?.sessionId !== id) {
-			sideChat?.dispose(false);
-			const view = sideView;
-			const chat = new ChatPanel(id, viewSurface(view, () => {
-				// Only an explicit release of this selection may reset the shared view.
-				if (sideView !== view || pendingSide?.id !== id || sideChat) return;
-				clearSidebarSelection(id);
-				sidePlaceholder(view);
-			}), sessions, snapshots, context.extensionUri, context.globalState, hosts.get(id), pilotLog);
-			chat.onDidDispose(() => {
-				if (sideChat === chat) sideChat = undefined;
-				if (lastActive === chat) lastActive = undefined;
+		let request = pendingSide;
+		if (request?.id !== id) {
+			request?.resolve(undefined);
+			const next = { id, ...Promise.withResolvers<ChatPanel | undefined>() };
+			pendingSide = request = next;
+			void context.workspaceState.update("ompPilot.sidebarSession", id);
+			void vscode.commands.executeCommand("ompPilot.chatView.focus").then(undefined, error => {
+				if (pendingSide !== next) return;
+				pendingSide = undefined;
+				next.resolve(undefined);
+				pilotLog.error(`Could not reveal the OMP Pilot sidebar: ${String(error)}`);
 			});
-			sideChat = chat;
 		}
-		setUnread(id, false);
-		lastActive = sideChat;
-		sideView.show(false);
-		if (followOutput) sideChat?.followOutput();
-		return sideChat;
+		const chat = await request.promise;
+		return sideChat === chat ? chat : undefined;
 	}
 	context.subscriptions.push(
 		vscode.window.registerWebviewViewProvider(
@@ -243,14 +279,21 @@ export function activate(context: vscode.ExtensionContext): void {
 						sideChat = undefined;
 					});
 					view.onDidChangeVisibility(() => {
-						if (sideView === view && view.visible && sideChat) {
-							lastActive = sideChat;
-							setUnread(sideChat.sessionId, false);
-						}
+						if (sideView === view && view.visible && sideChat) setUnread(sideChat.sessionId, false);
 					});
-					const id = pendingSide?.id ?? context.workspaceState.get<string>("ompPilot.sidebarSession");
-					if (id && sessions.get(id)) showInSidebar(id, pendingSide?.followOutput ?? false);
-					else sidePlaceholder(view);
+					const request = pendingSide;
+					pendingSide = undefined;
+					const id = request?.id ?? context.workspaceState.get<string>("ompPilot.sidebarSession");
+					let chat: ChatPanel | undefined;
+					try {
+						if (id && sessions.get(id)) {
+							chat = bindSidebar(view, id);
+							// The explicit focus command already revealed the cold view.
+							if (request) chat.followOutput();
+						} else sidePlaceholder(view);
+					} finally {
+						request?.resolve(chat);
+					}
 				},
 			},
 			{ webviewOptions: { retainContextWhenHidden: true } },
@@ -262,7 +305,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		clearSidebarSelection(id);
 	}));
 
-	function openPanel(id: string, where?: "editor" | "sidebar"): ChatPanel | undefined {
+	async function openPanel(id: string, where?: "editor" | "sidebar"): Promise<ChatPanel | undefined> {
 		const meta = sessions.get(id);
 		if (!meta) {
 			void vscode.window.showWarningMessage("That omp session no longer exists.");
@@ -322,7 +365,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		return chosen?.[0]?.fsPath;
 	}
 
-	async function launchAndOpen(opts: LaunchOptions): Promise<ChatPanel | undefined> {
+	async function launchSession(opts: LaunchOptions): Promise<string | undefined> {
 		let id: string;
 		try {
 			id = sessions.launch(opts);
@@ -340,21 +383,35 @@ export function activate(context: vscode.ExtensionContext): void {
 				if (a) pilotLog.show();
 			});
 		}
-		return openPanel(id);
+		return id;
 	}
 
-	async function pickSession(placeHolder: string, filter: (m: SessionMeta) => boolean = () => true): Promise<string | undefined> {
-		const items = sessions
-			.all()
-			.filter(filter)
-			.map(m => ({
-				label: `${m.status === "working" ? cornerRollFirstFrame : m.status === "waiting" ? "$(bell-dot)" : m.status === "stopped" ? "$(circle-outline)" : "$(pass-filled)"} ${m.title}`,
-				description: `${m.status} · ${path.basename(m.cwd)}`,
-				detail: m.cwd,
-				id: m.id,
-			}));
+	async function launchAndOpen(opts: LaunchOptions) {
+		const id = await launchSession(opts);
+		if (!id) return undefined;
+		const panel = openPanel(id).catch(error => {
+			const message = `Could not open the chat for session ${id}: ${String(error)}`;
+			pilotLog.error(message);
+			void vscode.window.showErrorMessage(plain(message));
+			return undefined;
+		});
+		return { id, panel };
+	}
+
+	async function chooseSession(placeHolder: string, choices: SessionMeta[]): Promise<string | undefined> {
+		const items = choices.map(m => ({
+			label: `${m.status === "working" ? cornerRollFirstFrame : m.status === "waiting" ? "$(bell-dot)" : m.status === "stopped" ? "$(circle-outline)" : "$(pass-filled)"} ${m.title}`,
+			description: `${m.status} · ${path.basename(m.cwd)}`,
+			detail: m.cwd,
+			id: m.id,
+		}));
 		if (items.length === 0) return undefined;
 		return (await vscode.window.showQuickPick(items, { placeHolder, matchOnDescription: true, matchOnDetail: true }))?.id;
+	}
+
+	function pickSession(placeHolder: string, filter?: (m: SessionMeta) => boolean): Promise<string | undefined> {
+		const choices = sessions.all();
+		return chooseSession(placeHolder, filter ? choices.filter(filter) : choices);
 	}
 
 	/** Chat panel that editor integrations send to: the active chat when it belongs to `cwdHint`, else a related open chat, else ask. */
@@ -364,13 +421,19 @@ export function activate(context: vscode.ExtensionContext): void {
 			return !rel.startsWith("..") && !path.isAbsolute(rel);
 		};
 		const related = (m: SessionMeta | undefined): m is SessionMeta => !!m && (!cwdHint || within(cwdHint, m.cwd) || within(m.cwd, cwdHint));
-		if (lastActive && related(lastActive.meta)) return lastActive;
+		const recent = lastActive;
+		const recentMeta = recent?.meta;
+		if (related(recentMeta) && recentMeta.status !== "stopped") return recent;
 		const open = [...panels.values()].find(p => related(p.meta) && p.meta.status !== "stopped");
 		if (open) return open;
 		const candidates = sessions.all().filter(m => m.status !== "stopped" && sessions.inWorkspace(m) && related(m));
-		if (candidates.length === 0 && lastActive) return lastActive;
+		if (candidates.length === 0 && recentMeta && recentMeta.status !== "stopped") return recent;
 		const id = candidates.length === 1 ? candidates[0].id : await pickSession("Send to which omp session?", m => m.status !== "stopped" && sessions.inWorkspace(m) && (candidates.length === 0 || related(m)));
-		return id ? openPanel(id) : undefined;
+		const selected = id ? sessions.get(id) : undefined;
+		if (!selected || selected.status === "stopped") return undefined;
+		const panel = await openPanel(selected.id);
+		const current = panel?.meta;
+		return isBoundPanel(panel) && current && current.status !== "stopped" ? panel : undefined;
 	}
 
 	// ---------- commands ----------
@@ -436,17 +499,25 @@ export function activate(context: vscode.ExtensionContext): void {
 
 	reg("ompPilot.openSession", async (arg?: unknown) => {
 		const id = idFrom(arg) ?? (await pickSession("Open omp session"));
-		if (id) openPanel(id)?.focusComposer();
+		if (id) (await openPanel(id))?.focusComposer();
 	});
 
 	reg("ompPilot.openInSidebar", async (arg?: unknown) => {
-		const id = idFrom(arg) ?? (await pickSession("Open which session in the side bar?"));
-		if (id) showInSidebar(id)?.focusComposer();
+		let id = idFrom(arg);
+		if (!id) {
+			const choices = sessions.all();
+			if (!choices.length) {
+				void vscode.window.showInformationMessage("No Pilot sessions yet. Choose New session to start one.");
+				return;
+			}
+			id = await chooseSession("Open which session in the side bar?", choices);
+		}
+		if (id) (await openPanel(id, "sidebar"))?.focusComposer();
 	});
 
 	reg("ompPilot.openInEditor", async (arg?: unknown) => {
 		const id = idFrom(arg) ?? (await pickSession("Open which session in an editor tab?"));
-		if (id) openPanel(id, "editor")?.focusComposer();
+		if (id) (await openPanel(id, "editor"))?.focusComposer();
 	});
 
 	reg("ompPilot.focus", async () => {
@@ -456,16 +527,33 @@ export function activate(context: vscode.ExtensionContext): void {
 			return;
 		}
 		const running = sessions.all().find(m => m.status !== "stopped" && sessions.inWorkspace(m));
-		if (running) openPanel(running.id)?.focusComposer();
+		if (running) (await openPanel(running.id))?.focusComposer();
 		else await vscode.commands.executeCommand("ompPilot.newSession");
 	});
 
 	reg("ompPilot.stopSession", async (arg?: unknown) => {
 		const id = idFrom(arg) ?? (await pickSession("Stop which session?", m => m.status !== "stopped"));
-		const meta = id ? sessions.get(id) : undefined;
+		const meta = id ? readMeta(id) : undefined;
 		if (!meta || meta.status === "stopped") return;
-		if (meta.status === "working") {
-			const ok = await vscode.window.showWarningMessage(`"${meta.title}" is working. Stop it?`, { modal: true, detail: "The omp process exits; the transcript is kept and can be resumed." }, "Stop");
+		const status = hosts.currentStatus(meta);
+		if (status === "stopped") return;
+		const busy = status === "working" || status === "waiting";
+		let queueWarning: string | undefined;
+		try {
+			const { autoRun, startAt } = sessions.queue(meta.id);
+			if (autoRun || startAt !== undefined) {
+				const reason = autoRun ? "Queue auto-run is on." : "A queue start is scheduled.";
+				queueWarning = `${reason} Stopping does not pause the queue, so it may relaunch this session. To prevent that, cancel, choose Pause Queue in the Tasks toolbar, and check that auto-run is off and no start time is shown before stopping.`;
+			}
+		} catch {
+			queueWarning = "The task queue could not be read. Stopping does not pause it, so it may still relaunch this session.";
+		}
+		if (busy || queueWarning) {
+			const message = busy ? `"${meta.title}" is ${status}. Stop it?` : `Stop "${meta.title}"?`;
+			const transcript = "The omp process exits; the transcript is kept and can be resumed.";
+			const ok = await vscode.window.showWarningMessage(message, {
+				modal: true, detail: queueWarning ? `${transcript}\n\n${queueWarning}` : transcript,
+			}, "Stop");
 			if (ok !== "Stop") return;
 		}
 		if (!(await sendToHost(meta, { t: "stop" }))) {
@@ -477,15 +565,20 @@ export function activate(context: vscode.ExtensionContext): void {
 		}
 	});
 
-	reg("ompPilot.resumeSession", async (arg?: unknown) => {
+	reg("ompPilot.resumeSession", async (arg?: unknown, inPlace?: unknown) => {
 		const id = idFrom(arg) ?? (await pickSession("Resume which session?", m => m.status === "stopped"));
-		const meta = id ? sessions.get(id) : undefined;
+		if (!id) return;
+		const indexed = sessions.get(id);
+		if (!indexed) return;
+		// A chat can see the host's final stopped metadata before the Sessions watcher refreshes.
+		const meta = inPlace === true ? readMeta(id) : indexed;
 		if (!meta) return;
 		if (meta.status !== "stopped") {
-			openPanel(meta.id);
+			if (inPlace !== true) await openPanel(meta.id);
 			return;
 		}
-		await launchAndOpen({ cwd: meta.cwd, id: meta.id });
+		if (inPlace === true) await launchSession({ cwd: meta.cwd, id: meta.id });
+		else await launchAndOpen({ cwd: meta.cwd, id: meta.id });
 	});
 
 	reg("ompPilot.deleteSession", async (arg?: unknown) => {
@@ -498,7 +591,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		}
 		const ok = await vscode.window.showWarningMessage(
 			`Remove "${meta.title}" from the list?`,
-			{ modal: true, detail: "Deletes the session's OMP Pilot record and file snapshots. The omp transcript stays in ~/.omp/agent/sessions." },
+			{ modal: true, detail: "Deletes the OMP Pilot record and file snapshots, not native OMP history. Removal is blocked if it would affect native transcripts or their storage." },
 			"Remove",
 		);
 		if (ok !== "Remove") return;
@@ -510,9 +603,9 @@ export function activate(context: vscode.ExtensionContext): void {
 			return;
 		}
 		try {
-			sessions.remove(meta.id);
+			await sessions.remove(meta.id);
 		} catch (error) {
-			void vscode.window.showErrorMessage(`Could not remove session: ${error instanceof Error ? error.message : String(error)}`);
+			void vscode.window.showErrorMessage(plain(`Could not remove session: ${error instanceof Error ? error.message : String(error)}`));
 			return;
 		}
 	});
@@ -605,8 +698,14 @@ export function activate(context: vscode.ExtensionContext): void {
 		const rel = doc.uri.scheme === "file" ? path.relative(cwd, doc.uri.fsPath) : doc.uri.toString();
 		const shown = rel.startsWith("..") ? doc.uri.fsPath : rel;
 		let text: string;
-		if (sel.isEmpty) text = `${doc.uri.scheme === "file" ? formatPathMention(shown) : `@${shown}`} `;
-		else {
+		if (sel.isEmpty) {
+			const mention = doc.uri.scheme === "file" ? formatPathMention(shown) : `@${shown}`;
+			if (mention === undefined) {
+				void vscode.window.showWarningMessage("This path cannot be inserted as an @ reference. Use Add context to attach the file by path.");
+				return;
+			}
+			text = `${mention} `;
+		} else {
 			const a = sel.start.line + 1;
 			const b = sel.end.character === 0 && sel.end.line > sel.start.line ? sel.end.line : sel.end.line + 1;
 			text = `${shown}:${a}${b !== a ? `-${b}` : ""}\n\`\`\`${doc.languageId}\n${doc.getText(sel)}\n\`\`\`\n`;
@@ -622,14 +721,66 @@ export function activate(context: vscode.ExtensionContext): void {
 	);
 
 	// ---------- Source Control: hand git chores to the session working in that repository ----------
-	const repoRoot = (arg: unknown): string | undefined => {
-		const root = arg && typeof arg === "object" && "rootUri" in arg && arg.rootUri instanceof vscode.Uri ? arg.rootUri : undefined;
-		return root?.fsPath ?? vscode.workspace.workspaceFolders?.find(f => f.uri.scheme === "file")?.uri.fsPath;
-	};
+	type GitState = "uninitialized" | "initialized";
+	interface GitApi {
+		readonly state: GitState;
+		readonly onDidChangeState: vscode.Event<GitState>;
+		readonly repositories: readonly { rootUri: vscode.Uri }[];
+	}
 	const scmPrompt = (prompt: string) => async (arg?: unknown) => {
-		const panel = await targetPanel(repoRoot(arg));
-		if (!panel) {
+		let root: vscode.Uri | undefined;
+		if (arg && typeof arg === "object" && "rootUri" in arg && arg.rootUri instanceof vscode.Uri) {
+			root = arg.rootUri;
+		} else if (arg === undefined) {
+			const extension = vscode.extensions.getExtension<{ enabled: boolean; getAPI(version: 1): GitApi }>("vscode.git");
+			const gitExtension = await extension?.activate();
+			const api = gitExtension?.enabled ? gitExtension.getAPI(1) : undefined;
+			if (api?.state === "uninitialized") {
+				const initialized = Promise.withResolvers<void>();
+				const sub = api.onDidChangeState(state => { if (state === "initialized") initialized.resolve(); });
+				try { await initialized.promise; } finally { sub.dispose(); }
+			}
+			const detected = api?.repositories ?? [];
+			// Git can also discover sibling worktrees outside the workspace. Its repository menu passes those explicitly.
+			const workspaceRepos = detected.filter(({ rootUri }) => vscode.workspace.getWorkspaceFolder(rootUri));
+			const repos = workspaceRepos.length ? workspaceRepos : detected;
+			if (repos.length === 1) root = repos[0].rootUri;
+			else if (repos.length > 1) {
+				const pick = await vscode.window.showQuickPick(repos.map(({ rootUri }) => ({ label: path.basename(rootUri.fsPath), description: rootUri.fsPath, rootUri })), { placeHolder: "Choose the checkout for this Source Control action" });
+				if (!pick) return;
+				root = pick.rootUri;
+			}
+		}
+		const cwd = root?.scheme === "file" || root?.scheme === "vscode-remote" ? root.fsPath : undefined;
+		const matches: SessionMeta[] = [];
+		if (cwd) {
+			const checked = new Map<string, boolean>();
+			for (const meta of sessions.all()) {
+				if (meta.status === "stopped") continue;
+				// The child stays in its launch directory even if the spelling in meta.cwd is retargeted later.
+				const owner = lockOwner(hostLockPath(meta.id));
+				if (!owner || owner.pid !== meta.pid || owner.id !== meta.id || typeof owner.cwd !== "string" || !samePath(owner.cwd, meta.cwd)) continue;
+				let match = checked.get(owner.cwd);
+				if (match === undefined) {
+					const result = await git(owner.cwd, ["rev-parse", "--show-toplevel"]);
+					match = result.code === 0 && samePath(cwd, result.stdout.replace(/\r?\n$/, ""));
+					checked.set(owner.cwd, match);
+				}
+				if (match) matches.push(meta);
+			}
+		}
+		if (!matches.length) {
 			void vscode.window.showInformationMessage("Start an omp session for this repository first.");
+			return;
+		}
+		const open = matches.find(m => m.id === lastActive?.sessionId) ?? matches.find(m => panels.has(m.id) || m.id === sideChat?.sessionId);
+		const id = open?.id ?? (matches.length === 1 ? matches[0].id : await chooseSession("Send to which omp session in this checkout?", matches));
+		if (!id) return;
+		const panel = panels.get(id) ?? (sideChat?.sessionId === id ? sideChat : undefined) ?? await openPanel(id);
+		const selected = matches.find(m => m.id === id);
+		const current = readMeta(id);
+		if (!isBoundPanel(panel) || !current || current.status === "stopped" || current.pid !== selected?.pid) {
+			void vscode.window.showWarningMessage("The selected session is no longer available. Nothing was sent.");
 			return;
 		}
 		await panel.sendPrompt(prompt);
@@ -731,8 +882,9 @@ export function activate(context: vscode.ExtensionContext): void {
 	// ---------- notifications ----------
 	context.subscriptions.push(
 		sessions.onDidTransition(({ meta, from }) => {
-			const panel = panels.get(meta.id);
-			const attended = !!panel?.isVisible && vscode.window.state.focused;
+			const attended = vscode.window.state.focused && (
+				!!panels.get(meta.id)?.isVisible || (sideChat?.sessionId === meta.id && sideChat.isVisible)
+			);
 			pilotLog.info(`[lifecycle] [${meta.id}] window status=${from}->${meta.status} attended=${attended}`);
 			if (!attended && (meta.status === "waiting" || (meta.status === "idle" && from === "working"))) setUnread(meta.id, true);
 			if (!vscode.workspace.getConfiguration("ompPilot").get<boolean>("notifications", true)) return;
@@ -744,7 +896,7 @@ export function activate(context: vscode.ExtensionContext): void {
 			if (!message) return;
 			if (meta.status === "idle") pilotLog.info(`[lifecycle] [${meta.id}] window notification=finished`);
 			void vscode.window.showInformationMessage(plain(message), "Open").then(a => {
-				if (a) openPanel(meta.id);
+				if (a) return openPanel(meta.id);
 			});
 		}),
 	);

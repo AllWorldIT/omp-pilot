@@ -3,7 +3,7 @@
 
 // Starting session hosts, shared by the VS Code extension and the scheduler server, so every
 // launcher uses the same argv, environment and launch.json semantics. Node-only (no vscode).
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -12,10 +12,11 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { settleDeadHost } from "./health";
+import { record, writePrivateJson } from "./native-policy";
 import { type PermissionMode, isPermissionMode, nativeApprovalMode, permissionModeInArgs, withoutApprovalArgs } from "./permissions";
-import { beforeBoot, claimLock, lockOwner, processStamp, stampAlive } from "./process-lock";
+import { type ProcessStamp, beforeBoot, claimLock, lockOwner, processStamp, stampAlive } from "./process-lock";
 import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type SessionMeta, sessionDir, sessionsRoot, stateRoot } from "./protocol";
-import { type SessionToggles, applyFlags, newSessionLaunch, readFlags, readLaunchArgs, readLaunchTitle, sessionOverlayArgs, writeLaunchArgs, writeSessionToggles } from "./session-config";
+import { type SessionToggles, applyFlags, newSessionLaunch, readFlags, readLaunchArgs, readLaunchTitle, sessionOverlayArgs, writeSessionToggles } from "./session-config";
 import { canonicalWorktreePath, withUnboundWorktreeHandoff, withWorktreeLaunch, withWorktreeLaunchTicket } from "./worktree-lock";
 
 /** Options for starting (or resuming, with `id`) a background session. */
@@ -79,10 +80,45 @@ export function terminalLockPath(id: string): string {
 	return path.join(sessionDir(id), "terminal.lock");
 }
 
+let windowsBootTicks: string | null | undefined;
+
+/** Use a boot identifier, not wall-clock elapsed time, for an unidentified writer. */
+function writerBootId(): string | undefined {
+	if (process.platform !== "win32") return processStamp(0).bootId;
+	if (windowsBootTicks === undefined) {
+		windowsBootTicks = null;
+		try {
+			const script = "$ErrorActionPreference='Stop'; (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks";
+			const ticks = execFileSync("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).trim();
+			if (/^\d+$/.test(ticks)) windowsBootTicks = ticks;
+		} catch { /* Without a boot identity, retain the guard. */ }
+	}
+	return windowsBootTicks ?? undefined;
+}
+
+/** A Windows shim can leave OMP descendants that are not represented by the recorded PID. */
+export function backgroundOmpDescendantsUnknown(meta: SessionMeta): boolean {
+	if (meta.ompDescendantsUnknown !== true) return false;
+	const boot = writerBootId();
+	const stamp = meta.ompProcess ?? meta.hostProcess;
+	if (boot && stamp?.bootId) return boot === stamp.bootId;
+	// The background writer's Windows creation time uses the same UTC ticks as LastBootUpTime.
+	const start = stamp?.start?.match(/^win32:(\d+)$/)?.[1];
+	return !(boot && start && /^\d+$/.test(boot) && BigInt(start) < BigInt(boot));
+}
+
 export function terminalHandoffActive(id: string): boolean {
 	const file = terminalLockPath(id);
 	const owner = lockOwner(file);
-	if (owner) return stampAlive(owner);
+	if (owner) {
+		if (owner.writerExitUnverified !== true) return stampAlive(owner);
+		const boot = writerBootId();
+		if (!boot || typeof owner.bootId !== "string" || boot === owner.bootId) return true;
+		// Token comparison keeps a concurrent replacement safe. Leave the record active if removal fails.
+		if (typeof owner.token !== "string") return true;
+		try { return !releaseTerminalHandoff(id, owner.token); }
+		catch { return true; }
+	}
 	try {
 		// A newly created lock can still be in the middle of its initial write.
 		return Date.now() - fs.statSync(file).mtimeMs <= 5000;
@@ -103,7 +139,7 @@ export function claimTerminalHandoff(id: string, cwd = readMeta(id)?.cwd): strin
 }
 
 /** Serialize replacement/removal with process-lock's stale-lock reclamation. */
-function changeTerminalHandoff(id: string, token: string, pid?: number): boolean {
+function changeTerminalHandoff(id: string, token: string, writer?: ProcessStamp | "unverified", source: "background" | "terminal" = "terminal"): boolean {
 	const file = terminalLockPath(id);
 	const breaker = `${file}.break`;
 	let fd: number;
@@ -118,11 +154,12 @@ function changeTerminalHandoff(id: string, token: string, pid?: number): boolean
 		fs.writeSync(fd, String(process.pid));
 		const owner = lockOwner(file);
 		if (owner?.token !== token) return false;
-		if (pid === undefined) fs.unlinkSync(file);
+		if (writer === undefined) fs.unlinkSync(file);
 		else {
-			const stamp = processStamp(pid);
-			if (!stampAlive(stamp)) return false;
-			fs.writeFileSync(temp, JSON.stringify({ ...stamp, token, cwd: owner.cwd }), { mode: 0o600 });
+			// No PID means no verified owner, not a dead or reusable PID.
+			if (writer !== "unverified" && !stampAlive(writer)) return false;
+			const identity = writer === "unverified" ? { writerExitUnverified: true, bootId: writerBootId() } : writer;
+			fs.writeFileSync(temp, JSON.stringify({ ...identity, source, token, cwd: owner.cwd }), { mode: 0o600 });
 			fs.renameSync(temp, file);
 		}
 		return true;
@@ -133,8 +170,18 @@ function changeTerminalHandoff(id: string, token: string, pid?: number): boolean
 	}
 }
 
-export function transferTerminalHandoff(id: string, token: string, pid: number): boolean {
-	return changeTerminalHandoff(id, token, pid);
+export function transferTerminalHandoff(id: string, token: string, writer: number | ProcessStamp): boolean {
+	return changeTerminalHandoff(id, token, typeof writer === "number" ? processStamp(writer) : writer);
+}
+
+/** An opening terminal with no confirmed writer identity must survive extension reload as a reservation. */
+export function holdUnverifiedTerminalHandoff(id: string, token: string): boolean {
+	return changeTerminalHandoff(id, token, "unverified");
+}
+
+/** A failed handoff must not allow a new writer while the previous background OMP may still run. */
+export function retainBackgroundTerminalHandoff(id: string, token: string, writer?: ProcessStamp): boolean {
+	return changeTerminalHandoff(id, token, writer ?? "unverified", "background");
 }
 
 /** A stale terminal callback cannot remove a successor's reservation. */
@@ -154,8 +201,9 @@ export function hostAlive(meta: SessionMeta): boolean {
 
 /** Session metadata as written, without checking whether its host is alive. */
 export function readRawMeta(id: string): SessionMeta | undefined {
+	const file = path.join(sessionDir(id), "meta.json");
 	try {
-		return JSON.parse(fs.readFileSync(path.join(sessionDir(id), "meta.json"), "utf8")) as SessionMeta;
+		return JSON.parse(fs.readFileSync(file, "utf8")) as SessionMeta;
 	} catch {
 		return undefined;
 	}
@@ -189,9 +237,10 @@ export async function waitForPolicyReady(id: string, timeoutMs = 60_000): Promis
 
 /** Every session on disk (dead hosts settled to stopped). */
 export function listMetas(): SessionMeta[] {
+	const root = sessionsRoot();
 	let entries: string[] = [];
 	try {
-		entries = fs.readdirSync(sessionsRoot());
+		entries = fs.readdirSync(root);
 	} catch {
 		return [];
 	}
@@ -240,8 +289,9 @@ export function launcherSettingsPath(): string {
 }
 
 export function readLauncherSettings(): LauncherSettings {
+	const file = launcherSettingsPath();
 	try {
-		const raw: unknown = JSON.parse(fs.readFileSync(launcherSettingsPath(), "utf8"));
+		const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
 		if (!raw || typeof raw !== "object") return {};
 		const out: LauncherSettings = {};
 		if ("ompPath" in raw && typeof raw.ompPath === "string" && raw.ompPath.trim()) out.ompPath = raw.ompPath.trim();
@@ -321,26 +371,51 @@ export function findOmp(configured?: string): string | undefined {
 
 // ---------- launching ----------
 
-/** Resume in the native TUI with the same saved flags and capability toggles as the host. */
+export class TerminalPolicyError extends Error {}
+
+/** Shared authorization for preflight and argv; re-read state after stopping the host. */
+export function terminalResumePolicy(id: string): { args: string[]; mode: Exclude<PermissionMode, "plan"> } {
+	const meta = readMeta(id);
+	const launch = readLaunchRecord(path.join(sessionDir(id), "launch.json"));
+	const args = Array.isArray(launch?.ompArgs) ? launch.ompArgs.filter((arg): arg is string => typeof arg === "string") : [];
+	const saved = permissionModeInArgs(args);
+	const acknowledged = meta?.permissionState?.status === "ready" && isPermissionMode(meta.permissionMode) ? meta.permissionMode : undefined;
+	let mode: PermissionMode | undefined;
+	if (meta && meta.status !== "stopped") {
+		mode = meta.status === "starting" ? undefined : acknowledged;
+	} else {
+		const selection = record(launch?.stoppedPermission);
+		// Only an explicit selection on this stopped host generation can supersede its last Plan acknowledgement.
+		const selected = meta && saved !== undefined && selection?.mode === saved && selection.pid === meta.pid && selection.start === meta.hostProcess?.start;
+		mode = selected ? saved
+			: saved === "plan" || meta?.permissionMode === "plan" ? "plan"
+			: acknowledged ?? (meta?.permissionState === undefined ? saved : undefined);
+	}
+	if (mode === "plan") throw new TerminalPolicyError("Terminal handoff is unavailable in Plan mode: OMP's terminal does not enforce Pilot's read-only gate. Switch modes explicitly before continuing in the terminal.");
+	if (!mode) throw new TerminalPolicyError("Terminal handoff needs an acknowledged permission policy. Resume the session in Pilot and wait for acknowledgement before retrying.");
+	return { args, mode };
+}
+
+/** Resume in the native TUI with the effective non-Plan mode, saved flags and capability toggles. */
 export function terminalResumeArgs(id: string, sessionFile: string, omp: string, cwd: string, env: NodeJS.ProcessEnv = process.env): string[] {
-	const saved = readLaunchArgs(id) ?? [];
-	const mode = permissionModeInArgs(saved);
-	if (mode === "plan") throw new Error("Continue in Terminal is unavailable in Plan mode: the terminal does not carry Pilot's read-only gate");
+	const { args, mode } = terminalResumePolicy(id);
 	return [
-		...withoutApprovalArgs(saved),
+		...withoutApprovalArgs(args),
 		...sessionOverlayArgs(sessionDir(id), omp, cwd, env),
-		...(mode ? ["--approval-mode", nativeApprovalMode(mode)] : []),
+		"--approval-mode", nativeApprovalMode(mode),
 		"--resume", sessionFile,
 	];
 }
 
 
+function readLaunchRecord(file: string): Record<string, unknown> | undefined {
+	try { return record(JSON.parse(fs.readFileSync(file, "utf8"))); }
+	catch { return undefined; }
+}
+
 function readReviewRestoreOptIn(file: string): boolean | undefined {
-	try {
-		const saved: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-		if (saved && typeof saved === "object" && "reviewRestore" in saved && typeof saved.reviewRestore === "boolean") return saved.reviewRestore;
-	} catch { /* missing or unreadable state never opts in */ }
-	return undefined;
+	const value = readLaunchRecord(file)?.reviewRestore;
+	return typeof value === "boolean" ? value : undefined;
 }
 
 /**
@@ -372,7 +447,19 @@ export function launchHost(launcher: HostLauncher, opts: LaunchOptions): string 
 	if (launcher.traceClient) argv.push("--trace-client", launcher.traceClient);
 	for (const a of ompArgs) argv.push("--omp-arg", a);
 	const child = withWorktreeLaunchTicket(opts.cwd, (ticketEnv, releaseTicket) => {
-		if (terminalHandoffActive(id)) throw new Error("This session is reserved for omp's terminal UI. Exit the terminal before resuming it in the background.");
+		if (terminalHandoffActive(id)) {
+			const owner = lockOwner(terminalLockPath(id));
+			const writer = owner?.source === "background" ? "the previous background OMP process" : "the terminal OMP process";
+			const recovery = owner?.writerExitUnverified === true
+				? `Pilot cannot verify that ${writer} has exited. Restart the machine before resuming; restarting VS Code is not enough.`
+				: owner?.source ? `Verify that ${writer} has exited.` : "Wait for the handoff to finish.";
+			throw new Error(`This session is reserved for terminal handoff. ${recovery} Do not clear an active reservation.`);
+		}
+		const previous = opts.id ? readRawMeta(id) : undefined;
+		if (previous?.ompDescendantsUnknown === true && !backgroundOmpDescendantsUnknown(previous)) {
+			// A verified reboot killed those descendants. Do not copy the shim's stale uncertainty into the next host.
+			writeMetaFile(id, { ...previous, ompDescendantsUnknown: false });
+		}
 		const reviewRestore = opts.reviewRestore ?? readReviewRestoreOptIn(launchFile);
 		if (reviewRestore) argv.push("--review-restore", "1");
 		fs.mkdirSync(sessionDir(id), { recursive: true, mode: 0o700 });
@@ -438,9 +525,16 @@ export function sessionPermissionMode(meta: SessionMeta): PermissionMode | undef
  */
 export async function setSessionPermissionMode(meta: SessionMeta, mode: PermissionMode): Promise<boolean> {
 	if (meta.status !== "stopped") return meta.permissionState !== undefined && sendToHost(meta, { t: "mode", mode });
-	const args = readLaunchArgs(meta.id) ?? [];
-	writeLaunchArgs(meta.id, applyFlags(args, { ...readFlags(args), approvalMode: mode }));
-	return true;
+	return withWorktreeLaunch(meta.cwd, () => {
+		const current = readMeta(meta.id);
+		if (current?.status !== "stopped" || hostAlive(current) || stampAlive(lockOwner(hostLockPath(meta.id)))) return false;
+		const file = path.join(sessionDir(meta.id), "launch.json");
+		const launch = readLaunchRecord(file);
+		const args = Array.isArray(launch?.ompArgs) ? launch.ompArgs.filter((arg): arg is string => typeof arg === "string") : [];
+		const ompArgs = applyFlags(withoutApprovalArgs(args), { ...readFlags(args), approvalMode: mode });
+		writePrivateJson(file, { ...launch, ompArgs, stoppedPermission: { mode, pid: current.pid, start: current.hostProcess?.start } });
+		return true;
+	});
 }
 
 export function canConnect(socket: string): Promise<boolean> {

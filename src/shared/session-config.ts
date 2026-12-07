@@ -187,8 +187,9 @@ export function writeSessionToggles(id: string, toggles: SessionToggles): void {
 
 /** The launch.json `ompArgs` a session was (or will be) started with. */
 export function readLaunchArgs(id: string): string[] | undefined {
+	const file = path.join(sessionDir(id), "launch.json");
 	try {
-		const parsed: unknown = JSON.parse(fs.readFileSync(path.join(sessionDir(id), "launch.json"), "utf8"));
+		const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
 		if (isRecord(parsed) && Array.isArray(parsed.ompArgs)) return parsed.ompArgs.filter((x): x is string => typeof x === "string");
 	} catch {
 		/* sessions created before launch.json existed */
@@ -198,8 +199,9 @@ export function readLaunchArgs(id: string): string[] | undefined {
 
 /** launch.json `title`: an explicit title a queued session was created with, not yet handed to its first host. */
 export function readLaunchTitle(id: string): string | undefined {
+	const file = path.join(sessionDir(id), "launch.json");
 	try {
-		const parsed: unknown = JSON.parse(fs.readFileSync(path.join(sessionDir(id), "launch.json"), "utf8"));
+		const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
 		if (isRecord(parsed) && typeof parsed.title === "string" && parsed.title.trim()) return parsed.title;
 	} catch {
 		/* none */

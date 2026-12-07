@@ -3,13 +3,20 @@
 
 // Transcript usage parsing/aggregation (dashboard, today's spend) and the history-search matcher.
 import assert from "node:assert/strict";
+import type * as Esbuild from "esbuild";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
+import type { OmpApi } from "../../src/ext/api";
+import type * as Dashboard from "../../src/ext/dashboard";
+import type { DashboardUpdate } from "../../src/ext/views/dashboard-page";
 import { type UsageRecord, parseUsageLine } from "../../src/shared/cost";
-import { TranscriptCache, listSubagentTranscripts, parseHead, scanLines } from "../../src/shared/transcript-files";
+import type { SessionMeta } from "../../src/shared/protocol";
+import { type TranscriptFile, TranscriptCache, listSubagentTranscripts, parseHead, scanLines } from "../../src/shared/transcript-files";
 import { type MessageText, buildSnippet, dayKey, formatCost, formatTokens, matchTerms, parseQuery, parseTextLine, searchMessages, startOfDay, summarize } from "../../src/ext/transcripts";
 
 // Day bucketing must follow local time; pin a zone with DST and a non-zero UTC offset.
@@ -338,4 +345,308 @@ test("scanLines: lines spanning chunk boundaries and oversized lines", async () 
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+let dashboardBundle: string | undefined;
+let dashboardModule = 0;
+
+async function dashboardHarness(t: TestContext, listTranscripts: () => Promise<TranscriptFile[]> = async () => []) {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "omp-dashboard-host-"));
+	const settings = { workspace: false as boolean | undefined, global: true };
+	const sessions: SessionMeta[] = [];
+	const updates: DashboardUpdate[] = [];
+	const info: string[] = [];
+	const resumes: string[] = [];
+	const pages: string[] = [];
+	const commands = new Map<string, () => unknown>();
+	const subscriptions: { dispose(): void }[] = [];
+	let initial = Promise.withResolvers<string>();
+	let openingAt = 0;
+	let receive: (message: unknown) => Promise<unknown> = async () => { throw new Error("Dashboard not opened"); };
+	let changed = () => {};
+	let configurationsChanged: (event: { affectsConfiguration(key: string): boolean }) => void = () => {};
+	let viewStateChanged: (event: { webviewPanel: { visible: boolean } }) => void = () => {};
+	let panelClosed = () => {};
+	const dispose = () => ({ dispose() {} });
+	let panel = { visible: false };
+	const createWebviewPanel = () => {
+		const created = {
+			visible: true,
+			webview: {
+				cspSource: "test:",
+				set html(html: string) {
+					pages.push(html);
+					if (pages.length === openingAt + 2) initial.resolve(html);
+				},
+				onDidReceiveMessage: (listener: typeof receive) => { receive = listener; return dispose(); },
+				postMessage: async (message: DashboardUpdate) => { updates.push(message); return true; },
+			},
+			onDidDispose: (listener: typeof panelClosed) => { panelClosed = listener; return dispose(); },
+			onDidChangeViewState: (listener: typeof viewStateChanged) => { viewStateChanged = listener; return dispose(); },
+		};
+		panel = created;
+		return created;
+	};
+	const vscode = {
+		ConfigurationTarget: { Workspace: "workspace", Global: "global" }, ViewColumn: { Active: 1 }, StatusBarAlignment: { Left: 1 }, ProgressLocation: { Window: 1 },
+		Uri: { joinPath: path.join },
+		commands: { registerCommand: (id: string, fn: () => unknown) => { commands.set(id, fn); return dispose(); } },
+		workspace: {
+			getConfiguration: () => ({
+				get: (key: string) => key === "showTodayCost" ? false : key === "dashboard.includeTerminalSessions" ? settings.workspace ?? settings.global : undefined,
+				inspect: () => ({ workspaceValue: settings.workspace }),
+				update: async (key: string, value: boolean, target: "workspace" | "global") => {
+					settings[target] = value;
+					configurationsChanged({ affectsConfiguration: id => id === `ompPilot.${key}` });
+				},
+			}),
+			onDidChangeConfiguration: (listener: typeof configurationsChanged) => { configurationsChanged = listener; return dispose(); },
+		},
+		window: {
+			createWebviewPanel,
+			createStatusBarItem: () => ({ ...dispose(), hide() {} }),
+			showErrorMessage: (message: string) => assert.fail(message),
+			showInformationMessage: async (message: string) => { info.push(message); },
+			withProgress: (_options: unknown, task: () => Promise<unknown>) => task(),
+		},
+	};
+	Reflect.set(globalThis, "ompDashboardHostTest", { vscode, listTranscripts });
+	t.after(() => {
+		Reflect.deleteProperty(globalThis, "ompDashboardHostTest");
+		for (const subscription of subscriptions) subscription.dispose();
+		fs.rmSync(cwd, { recursive: true, force: true });
+	});
+	if (!dashboardBundle) {
+		const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
+		const entry = path.resolve("src/ext/dashboard.ts");
+		const output = await build({
+			entryPoints: [entry], bundle: true, write: false, platform: "node", format: "esm",
+			plugins: [{ name: "dashboard-host-boundary", setup(builder) {
+				builder.onResolve({ filter: /^vscode$/ }, () => ({ path: "vscode", namespace: "dashboard" }));
+				builder.onResolve({ filter: /^\.\.\/shared\/transcript-files$/ }, args => args.importer === entry ? { path: "listing", namespace: "dashboard" } : undefined);
+				builder.onLoad({ filter: /.*/, namespace: "dashboard" }, args => ({ loader: "js", contents: [
+					'const boundary = Reflect.get(globalThis, "ompDashboardHostTest");',
+					args.path === "listing" ? "export const { listTranscripts } = boundary;" : "export const { ConfigurationTarget, ViewColumn, StatusBarAlignment, ProgressLocation, Uri, commands, workspace, window } = boundary.vscode;",
+				].join("\n") }));
+			} }],
+		});
+		dashboardBundle = Buffer.from(output.outputFiles[0]!.text).toString("base64");
+	}
+	// The generated module is loaded only after substituting its VS Code and listing boundaries.
+	const dashboard = await import(`data:text/javascript;base64,${dashboardBundle}#${++dashboardModule}`) as typeof Dashboard;
+	dashboard.registerDashboard({
+		context: { extensionUri: cwd, subscriptions },
+		sessions: { all: () => sessions, onDidChange: (listener: typeof changed) => { changed = listener; return dispose(); } },
+		launchAndOpen: async ({ resumeFile }: { resumeFile: string }) => { resumes.push(resumeFile); },
+	} as unknown as OmpApi);
+	return {
+		cwd, settings, sessions, updates, info, pages, resumes,
+		async open() {
+			openingAt = pages.length;
+			initial = Promise.withResolvers<string>();
+			commands.get("ompPilot.dashboard")!();
+			const html = await initial.promise;
+			await receive({ type: "dashboardReady" });
+			return html;
+		},
+		close() {
+			panel.visible = false;
+			panelClosed();
+			return receive;
+		},
+		includeAll: (value: boolean) => receive({ type: "includeAll", value }),
+		refresh: () => receive({ type: "refresh" }),
+		resume: (key: string) => receive({ type: "resume", key }),
+		ready: () => receive({ type: "dashboardReady" }),
+		setVisible(visible: boolean) {
+			panel.visible = visible;
+			viewStateChanged({ webviewPanel: panel });
+		},
+		sessionsChanged: () => changed(),
+		todayCost: () => commands.get("ompPilot.todayCost")!(),
+	};
+}
+
+function dashboardTranscript(cwd: string, title: string, cost: number): TranscriptFile {
+	const file = path.join(cwd, `${title}.jsonl`);
+	const mtimeMs = Date.now();
+	fs.writeFileSync(file, [JSON.stringify({ type: "title", title }), JSON.stringify({ type: "session", id: title, cwd }), assistant(mtimeMs, "fixture", cost, 10), ""].join("\n"));
+	return { file, mtimeMs, archived: false };
+}
+
+function dashboardSession(cwd: string, file?: string): SessionMeta {
+	return { id: "known", title: "Pilot fixture", cwd, status: "stopped", pid: 0, socket: "", createdAt: 0, updatedAt: 0, changedFiles: 0, ompSessionFile: file };
+}
+
+test("remembered workspace scope wins; a late inclusive scan cannot replace fresh inclusive results or cache", async t => {
+	const started = Promise.withResolvers<void>();
+	const delayed = Promise.withResolvers<TranscriptFile[]>();
+	let reads = 0;
+	let recent: TranscriptFile;
+	t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-03-08T16:00:00Z") });
+	const h = await dashboardHarness(t, async () => {
+		if (++reads === 1) {
+			started.resolve();
+			return delayed.promise;
+		}
+		return [recent];
+	});
+	h.sessions.push(dashboardSession(h.cwd, dashboardTranscript(h.cwd, "pilot", 1).file));
+	const stale = dashboardTranscript(h.cwd, "Stale terminal fixture", 9);
+	recent = dashboardTranscript(h.cwd, "Recent terminal fixture", 2);
+	await h.open();
+	const pending = h.includeAll(true);
+	await started.promise;
+	await h.includeAll(false);
+	assert.equal(h.updates.at(-1)?.includeAll, false);
+	assert.doesNotMatch(h.updates.at(-1)!.html, /terminal fixture/);
+	await h.includeAll(true);
+	const current = h.updates.at(-1)!;
+	assert.match(current.html, /Recent terminal fixture/);
+	assert.equal(current.includeAll, true);
+	delayed.resolve([stale]);
+	await pending;
+	assert.equal(h.updates.at(-1), current);
+	await h.todayCost();
+	assert.match(h.info.at(-1)!, /omp today: \$3\.00/);
+	await h.includeAll(false);
+	assert.doesNotMatch(h.updates.at(-1)!.html, /Recent terminal fixture/);
+	assert.deepEqual(h.settings, { workspace: false, global: true });
+});
+
+test("a delayed inclusive error cannot replace the current Pilot-only dashboard", async t => {
+	const started = Promise.withResolvers<void>();
+	const delayed = Promise.withResolvers<TranscriptFile[]>();
+	const h = await dashboardHarness(t, () => {
+		started.resolve();
+		return delayed.promise;
+	});
+	h.settings.workspace = undefined;
+	h.settings.global = false;
+	h.sessions.push(dashboardSession(h.cwd, dashboardTranscript(h.cwd, "pilot", 1).file));
+	await h.open();
+	const pending = h.includeAll(true);
+	await started.promise;
+	assert.equal(h.settings.global, true);
+	await h.includeAll(false);
+	const current = h.updates.at(-1)!;
+	assert.match(current.html, /Pilot fixture/);
+	assert.equal(current.includeAll, false);
+	delayed.reject(new Error("Archive listing failed"));
+	await pending;
+	assert.equal(h.updates.at(-1), current);
+	assert.equal(h.settings.global, false);
+});
+
+test("the dashboard distinguishes known unavailable usage from partial totals and genuinely empty sessions", async t => {
+	const h = await dashboardHarness(t);
+	const broken = path.join(h.cwd, "broken.jsonl.gz");
+	const unreadable = ["not a gzip archive", ""].join("\n");
+	fs.writeFileSync(broken, unreadable);
+	h.sessions.push(dashboardSession(h.cwd, broken));
+	assert.match(await h.open(), /Usage is unavailable/i);
+	fs.writeFileSync(broken, gzipSync(["", ""].join("\n")));
+	await h.refresh();
+	assert.match(h.updates.at(-1)!.html, /No usage recorded by OMP Pilot yet/);
+	h.sessions[0] = dashboardSession(h.cwd);
+	await h.refresh();
+	assert.match(h.updates.at(-1)!.html, /No usage recorded by OMP Pilot yet/);
+	const billed = dashboardTranscript(h.cwd, "billed", 4);
+	fs.writeFileSync(broken, unreadable);
+	h.sessions[0] = { ...dashboardSession(h.cwd, billed.file), ompSessionFiles: [broken] };
+	await h.refresh();
+	const partial = h.updates.at(-1)!.html;
+	assert.match(partial, /Partial usage totals/i);
+	assert.match(partial, /\$4\.00/);
+});
+
+test("an unchanged background refresh leaves the rendered dashboard intact", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+	const h = await dashboardHarness(t);
+	h.sessions.push(dashboardSession(h.cwd, dashboardTranscript(h.cwd, "pilot", 1).file));
+	const initial = await h.open();
+	assert.match(initial, /Pilot fixture/);
+	h.sessionsChanged();
+	t.mock.timers.tick(1);
+	await setImmediate();
+	assert.equal(h.pages.at(-1), initial);
+	assert.deepEqual(h.updates, []);
+});
+
+test("a restored dashboard receives the latest rows and cannot resume a row from the old view", async t => {
+	const started = Promise.withResolvers<void>();
+	const delayed = Promise.withResolvers<TranscriptFile[]>();
+	let old: TranscriptFile;
+	let reads = 0;
+	const h = await dashboardHarness(t, async () => {
+		if (++reads === 1) return [old];
+		started.resolve();
+		return delayed.promise;
+	});
+	h.settings.workspace = true;
+	old = dashboardTranscript(h.cwd, "Old terminal fixture", 1);
+	const current = dashboardTranscript(h.cwd, "Current terminal fixture", 2);
+	assert.match(await h.open(), /Old terminal fixture/);
+	const refreshing = h.refresh();
+	await started.promise;
+	h.setVisible(false);
+	delayed.resolve([current]);
+	await refreshing;
+	assert.equal(h.updates.length, 0);
+	await h.resume(`f:${old.file}`);
+	h.setVisible(true);
+	await h.ready();
+	const latest = h.updates.at(-1)!.html;
+	assert.match(latest, /Current terminal fixture/);
+	assert.doesNotMatch(latest, /Old terminal fixture/);
+	await h.resume(`f:${old.file}`);
+	await h.resume(`f:${current.file}`);
+	assert.deepEqual(h.resumes, [current.file]);
+});
+
+test("a new dashboard tab does not inherit a pending read from the closed tab", async t => {
+	const delayed = Promise.withResolvers<TranscriptFile[]>();
+	let original: TranscriptFile;
+	let replacement: TranscriptFile;
+	let reads = 0;
+	const h = await dashboardHarness(t, async () => {
+		switch (++reads) {
+			case 1: return [original];
+			case 2: return delayed.promise;
+			default: return [replacement, original];
+		}
+	});
+	h.settings.workspace = true;
+	original = dashboardTranscript(h.cwd, "Closed tab fixture", 1);
+	replacement = dashboardTranscript(h.cwd, "Replacement tab fixture", 2);
+	assert.match(await h.open(), /Closed tab fixture/);
+	const refreshing = h.refresh();
+	const closedPanelMessage = h.close();
+	const reopened = h.open();
+	delayed.resolve([original]);
+	assert.match(await reopened, /Replacement tab fixture/);
+	await refreshing;
+	assert.deepEqual(h.updates, []);
+	await closedPanelMessage({ type: "resume", key: `f:${original.file}` });
+	assert.deepEqual(h.resumes, []);
+	await h.resume(`f:${original.file}`);
+	assert.deepEqual(h.resumes, [original.file]);
+});
+
+test("the latest archive error stays retryable without replacing the dashboard shell", async t => {
+	let fail = true;
+	let terminal: TranscriptFile;
+	const h = await dashboardHarness(t, async () => {
+		if (fail) throw new Error("Archive listing failed");
+		return [terminal];
+	});
+	terminal = dashboardTranscript(h.cwd, "Recovered terminal fixture", 2);
+	const initial = await h.open();
+	await h.includeAll(true);
+	assert.match(h.updates.at(-1)!.html, /Usage is unavailable.*Archive listing failed/i);
+	assert.equal(h.pages.at(-1), initial);
+	fail = false;
+	await h.refresh();
+	assert.match(h.updates.at(-1)!.html, /Recovered terminal fixture/);
+	assert.equal(h.pages.at(-1), initial);
 });

@@ -1,6 +1,7 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
+import { thinkingSummaryText } from "../../../shared/transcript-presentation";
 import { rec, str } from "../../dom";
 
 export function receivedDataText(data: unknown): string {
@@ -18,7 +19,19 @@ export function contentText(content: unknown): string {
 		.join("\n");
 }
 
-/** Project summary text as literal labels without changing the received text. */
+/** Use the same diagnostic in the assistant row and its offscreen Find entry. */
+export function assistantFailureText(message: Record<string, unknown>): string {
+	const reason = str(message.errorMessage) || "The model request failed.";
+	const retry = str(message.pilotRetryStatus);
+	return retry ? `${retry}: ${reason}` : reason;
+}
+
+/** Transcript headings and Find share literal lines; the “Thinking” prefix is presentation only. */
+export function retainedThinkingSummaryLines(text: string): string[] {
+	return thinkingSummaryText(text).split(/\r\n?|\n/).map(line => line.trim()).filter(Boolean);
+}
+
+/** Format the provider's lines for the purple live Working indicator only. */
 export function thinkingSummaryLines(text: string): string[] {
 	const lines: string[] = [];
 	for (const line of text.replace(/\*\*(.*?)\*\*/gs, "$1").split(/\r\n?|\n/)) {

@@ -14,7 +14,8 @@ const workspace = env("OMP_E2E_WORKSPACE");
 const welcomeLinks = ".welcome-view a";
 
 describe("OMP Pilot — Empty views", () => {
-	it("launches, resumes, and explains the queue prerequisite through the Welcome links", async () => {
+	it("launches and resumes from Welcome links, and explains empty session and queue choices", async function () {
+		this.timeout(75_000);
 		const workbench = await Workbench.connect();
 		const previous = new Set(sessionIds());
 		const tabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
@@ -22,6 +23,8 @@ describe("OMP Pilot — Empty views", () => {
 		const global = vscode.ConfigurationTarget.Global;
 		const originalArgs = config.inspect<string[]>("extraArgs")?.globalValue;
 		const args = config.get<string[]>("extraArgs", []);
+		const workspaceSettings = vscode.ConfigurationTarget.Workspace;
+		const originalLocation = config.inspect<string>("chatLocation")?.workspaceValue;
 		const directory = fs.mkdtempSync(path.join(env("HOME"), "welcome-transcripts-"));
 		async function removeCreatedSessions(): Promise<void> {
 			const ids = sessionIds().filter(id => !previous.has(id));
@@ -61,6 +64,54 @@ describe("OMP Pilot — Empty views", () => {
 			fs.writeFileSync(file, [...transcript.map(line => JSON.stringify(line)), ""].join("\n"));
 			await config.update("extraArgs", [...args, "--session-dir", directory], global);
 
+			// Check the initial placeholder before any session has been bound to Sidebar Chat.
+			if (process.env.OMP_E2E_SUITE === "default") {
+				assert.equal(previous.size, 0, "first-use Chat coverage requires an empty Pilot profile");
+				const empty = "No Pilot sessions yet. Choose New session to start one.";
+				const toast = ".notification-toast-container .notification-list-item-message";
+				await config.update("chatLocation", "editor", workspaceSettings);
+				await vscode.commands.executeCommand("ompPilot.chatView.focus");
+				await workbench.withRoomForSidebarChat(async () => {
+					await workbench.activateWebviewLink("a", "Choose a session…");
+					await workbench.waitForNotification(empty);
+					await vscode.commands.executeCommand("notifications.clearAll");
+					await workbench.waitForNativeControl(toast, empty, false);
+					await workbench.activateWebviewLink("a", "New session");
+				});
+				const live = await waitFor("Chat welcome link starts a live session", () => {
+					const id = sessionIds().find(id => !previous.has(id));
+					const meta = id ? readMeta(id) : undefined;
+					return meta?.status === "idle" && meta.ompSessionFile ? meta : undefined;
+				});
+				const editorTabs = await waitFor("editor chat opened from the welcome link", () => {
+					const opened = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !tabs.has(tab) && tab.input instanceof vscode.TabInputWebview);
+					return opened.length ? opened : undefined;
+				});
+				await vscode.window.tabGroups.close(editorTabs);
+				const source = await vscode.window.showTextDocument(vscode.Uri.file(path.join(workspace, "existing.txt")));
+				const line = source.document.lineAt(0);
+				source.selection = new vscode.Selection(line.range.start, line.range.end);
+				await config.update("chatLocation", "sidebar", workspaceSettings);
+				await workbench.pressPilotShortcut("k");
+				await workbench.withRoomForSidebarChat(async () => {
+					const draft = ["existing.txt:1", `\`\`\`${source.document.languageId}`, line.text, "```", ""].join("\n");
+					await workbench.waitForDraft(draft);
+					assert.ok(live.ompSessionFile);
+					assert.ok(!fs.readFileSync(live.ompSessionFile, "utf8").includes("existing.txt:1"), "Send Selection must not submit the draft");
+					assert.ok(!vscode.window.tabGroups.all.flatMap(group => group.tabs).some(tab => !tabs.has(tab) && tab.input instanceof vscode.TabInputWebview),
+						"sidebar draft insertion must not reopen an editor chat");
+					await workbench.chooseChatSessionAction("Close session");
+					await workbench.activateWebviewLink("a", "Choose a session…");
+					const picker = '.quick-input-widget:has(input[placeholder$="Open which session in the side bar?"])';
+					await workbench.waitForNativeControl(`${picker} .quick-input-list .label-name`, live.title);
+					await workbench.dismissNativeOverlay();
+					await workbench.waitForNativeControl(`${picker} input`, "", false);
+					await workbench.waitForNativeControl(toast, empty, false);
+				});
+				await removeCreatedSessions();
+				await config.update("chatLocation", "editor", workspaceSettings);
+			}
+
 			await vscode.commands.executeCommand("ompPilot.tasks.focus");
 			await workbench.useNativeControl(welcomeLinks, "Add task");
 			await workbench.waitForNotification("Start an omp session first, then add tasks to its queue.");
@@ -90,6 +141,7 @@ describe("OMP Pilot — Empty views", () => {
 			try {
 				await removeCreatedSessions();
 			} finally {
+				await config.update("chatLocation", originalLocation, workspaceSettings);
 				await config.update("extraArgs", originalArgs, global);
 				fs.rmSync(directory, { recursive: true, force: true });
 			}

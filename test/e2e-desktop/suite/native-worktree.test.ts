@@ -27,9 +27,13 @@ const newWorktreeAction = "New Session in Git Worktree…";
 const bestOfNAction = "Best-of-N: Same Task in Parallel Worktrees…";
 const linkedBranch = "native-worktree-change";
 const trackedFile = "worktree-example.txt";
+const targetNotes = "main-checkout-notes.txt";
 const baseText = ["original contents", ""].join("\n");
 const changedText = ["changes from the worktree", ""].join("\n");
 const removeTitle = `Remove "${title}" and its worktree?`;
+const mergeDialogButtons = ".monaco-dialog-box .monaco-button";
+const mergeTitle = `Merge ${linkedBranch} into main?`;
+const commitAndMergeTitle = `${linkedBranch} has uncommitted changes in its worktree.`;
 
 function isFixtureTitle(label: string): boolean {
 	return label === title || label.startsWith(`${parallelTask} #`);
@@ -142,16 +146,16 @@ describe("OMP Pilot — Native worktree menus", () => {
 		}
 	}
 
-	async function addChangedWorktree(commitFromSourceControl = false) {
+	async function addChangedWorktree(commit: "git" | "source control" | "uncommitted" = "git") {
 		const checkout = path.join(fixture, "linked-checkout");
 		const baseCommit = await gitOk(repo, ["rev-parse", "HEAD"]);
 		await gitOk(repo, ["worktree", "add", "--quiet", "-b", linkedBranch, checkout]);
 		fs.writeFileSync(path.join(checkout, trackedFile), changedText);
-		if (commitFromSourceControl) await commitInSourceControl(checkout, baseCommit);
-		else await gitOk(checkout, ["commit", "--quiet", "-am", "Change the worktree fixture"]);
+		if (commit === "source control") await commitInSourceControl(checkout, baseCommit);
+		else if (commit === "git") await gitOk(checkout, ["commit", "--quiet", "-am", "Change the worktree fixture"]);
 		const branchCommit = await gitOk(checkout, ["rev-parse", "HEAD"]);
-		await addStoppedSession(title, checkout);
-		return { checkout, baseCommit, branchCommit };
+		const id = await addStoppedSession(title, checkout);
+		return { id, checkout, baseCommit, branchCommit };
 	}
 
 	async function registeredWorktrees(root: string) {
@@ -227,7 +231,8 @@ describe("OMP Pilot — Native worktree menus", () => {
 		await gitOk(repo, ["config", "user.email", "e2e@localhost"]);
 		await gitOk(repo, ["config", "commit.gpgsign", "false"]);
 		fs.writeFileSync(path.join(repo, trackedFile), baseText);
-		await gitOk(repo, ["add", "--", trackedFile]);
+		fs.writeFileSync(path.join(repo, targetNotes), ["main checkout notes", ""].join("\n"));
+		await gitOk(repo, ["add", "--", trackedFile, targetNotes]);
 		await gitOk(repo, ["commit", "--quiet", "-m", "Initial worktree fixture"]);
 		previousWorkspaceCheckouts = new Set((await registeredWorktrees(workspace)).map(checkout => checkout.cwd));
 		workbench = await Workbench.connect();
@@ -273,17 +278,69 @@ describe("OMP Pilot — Native worktree menus", () => {
 		});
 	}
 
-	it("creates a linked checkout from the project menu’s selected base and starts the task", async () => {
+	it("starts one task in a sidebar worktree chat from the project menu’s selected base", async () => {
 		const baseCommit = await gitOk(repo, ["rev-parse", "HEAD"]);
 		const mainCommit = await advanceProjectMain();
 
-		const { meta } = await createFromProjectMenu(projectBase);
-		await assertCreatedCheckout(meta, repo, pilotBranch, projectBase, baseCommit);
-		assert.equal(await gitOk(repo, ["rev-parse", "HEAD"]), mainCommit);
-		assert.equal(fs.readFileSync(path.join(meta.cwd, trackedFile), "utf8"), baseText);
-		await waitFor("created worktree chat in an editor tab", () => fixtureTabs(fixture).some(tab => tab.isActive && tab.input instanceof vscode.TabInputWebview));
-		await workbench.waitForNativeControl(sessionLabels, title);
+		const configuration = vscode.workspace.getConfiguration("ompPilot");
+		const target = vscode.ConfigurationTarget.Workspace;
+		const original = configuration.inspect<string>("chatLocation")?.workspaceValue;
+		const mainSession = await projectMenu(newWorktreeAction);
+		await configuration.update("chatLocation", "sidebar", target);
+		try {
+			const meta = await finishNewWorktree(projectBase);
+			await assertCreatedCheckout(meta, repo, pilotBranch, projectBase, baseCommit);
+			assert.equal(await gitOk(repo, ["rev-parse", "HEAD"]), mainCommit);
+			assert.equal(fs.readFileSync(path.join(meta.cwd, trackedFile), "utf8"), baseText);
+			assert.ok(meta.ompSessionFile);
+			const turns = fs.readFileSync(meta.ompSessionFile, "utf8").split("\n").filter(line => line.includes('"role":"user"'));
+			assert.equal(turns.length, 1, "Start working on it must submit exactly one first prompt");
+			assert.ok(turns.some(line => line.includes(title)));
+			const chat = await Workbench.connect(title);
+			try {
+				await workbench.withRoomForSidebarChat(async () => {
+					await chat.waitForRootActivity("ready");
+					await workbench.waitForNativeControl('.part.sidebar .pane-header[aria-expanded="true"] h3.title + .description', title);
+					assert.equal(fixtureTabs(fixture).length, 0, "the ready sidebar worktree chat must not also open an editor tab");
+					await chat.chooseChatSessionAction("Close session");
+				});
+			} finally {
+				chat.close();
+			}
+			assert.equal(readMeta(mainSession)?.status, "stopped");
+			await workbench.waitForNativeControl(sessionLabels, title);
+		} finally {
+			await configuration.update("chatLocation", original, target);
+		}
 	});
+
+	for (const [command, label, bestOf] of [
+		["ompPilot.newWorktreeSession", "New Session in Git Worktree", false],
+		["ompPilot.bestOfN", "Best-of-N", true],
+	] as const) {
+		it(`refuses a publishing first prompt in ${label} before creating a worktree`, async () => {
+			const task = "/share:worktree-fixture";
+			const checkouts = await registeredWorktrees(repo);
+			const sessions = sessionIds().sort();
+			const log = env("FAKE_OMP_LOG");
+			const start = fs.existsSync(log) ? fs.statSync(log).size : 0;
+			const completion = vscode.commands.executeCommand(command, repo);
+			if (bestOf) {
+				await workbench.quickInput("Best-of-N in git worktrees (1/4)", { text: task });
+			} else {
+				const step = (n: number) => `New session in a git worktree (${n}/${recordedRestorePlatformSupported ? 4 : 3})`;
+				await workbench.quickInput(step(1), { text: task });
+				await workbench.pickByPlaceholder("Base branch (Enter = current); or type any branch, tag or commit", "main");
+				await workbench.quickInput(step(3), { key: "Enter", focusedItem: "Start working on it" });
+			}
+			await workbench.waitForNotification("Worktree tasks cannot publish a conversation.", "contains");
+			await completion;
+			assert.deepEqual(await registeredWorktrees(repo), checkouts);
+			assert.deepEqual(sessionIds().sort(), sessions);
+			const recorded = fs.existsSync(log) ? fs.readFileSync(log).subarray(start).toString("utf8") : "";
+			assert.ok(!recorded.includes(task), "fake OMP must not receive the publishing task");
+		});
+	}
 
 	for (const placement of ["Sessions toolbar", "project row", "Command Palette", "Command Center"] as const) {
 		const fromProject = placement === "project row";
@@ -320,7 +377,7 @@ describe("OMP Pilot — Native worktree menus", () => {
 	type WorktreeAction = (label: string, picker: string) => Promise<void>;
 
 	async function checkDiff(activate: WorktreeAction, commitFromSourceControl: boolean): Promise<void> {
-		const { checkout } = await addChangedWorktree(commitFromSourceControl);
+		const { checkout } = await addChangedWorktree(commitFromSourceControl ? "source control" : "git");
 		await activate("Compare Worktree Branch with Base", "Compare which worktree session with its base?");
 		await workbench.pickByPlaceholder("Open which diff?", trackedFile);
 
@@ -361,7 +418,7 @@ describe("OMP Pilot — Native worktree menus", () => {
 	async function checkMerge(activate: WorktreeAction): Promise<void> {
 		const { checkout, baseCommit, branchCommit } = await addChangedWorktree();
 		await activate("Merge Worktree Branch into Main Checkout…", "Merge which worktree session's branch?");
-		await workbench.confirm("Merge", `Merge ${linkedBranch} into main?`);
+		await workbench.confirm("Merge", mergeTitle);
 
 		const parents = await waitFor("main checkout advances to a merge commit", async () =>
 			await gitOk(repo, ["rev-parse", "HEAD"]) !== baseCommit && gitOk(repo, ["show", "-s", "--format=%P", "HEAD"]));
@@ -403,6 +460,114 @@ describe("OMP Pilot — Native worktree menus", () => {
 		it(`merges the selected worktree branch from the ${placement}`, () => checkMerge(activate));
 		it(`removes the running worktree session from the ${placement} but keeps its branch and transcript`, () => checkRemoveKeepingBranch(activate));
 	}
+
+	for (const [change, mutate] of [
+		["the target branch switches at the same tip", () => gitOk(repo, ["switch", "--quiet", "--create", "other-target"])],
+		["the target detaches at the same tip", () => gitOk(repo, ["switch", "--quiet", "--detach"])],
+		// Unrelated unstaged changes would not normally stop Git from merging.
+		["the target gains unrelated dirt", () => fs.writeFileSync(path.join(repo, targetNotes), ["uncommitted notes", ""].join("\n"))],
+		["the target gains an untracked file", () => fs.writeFileSync(path.join(repo, "untracked-notes.txt"), ["untracked notes", ""].join("\n"))],
+		["the target tip advances", () => gitOk(repo, ["commit", "--quiet", "--allow-empty", "-m", "Advance the target"])],
+		["the source revision advances", (checkout: string) => gitOk(checkout, ["commit", "--quiet", "--allow-empty", "-m", "Advance the source"])],
+		["the source checkout is replaced at the same path and revision", async (checkout: string) => {
+			const registered = await registeredWorktrees(repo);
+			await gitOk(repo, ["worktree", "remove", checkout]);
+			await gitOk(repo, ["worktree", "add", "--quiet", checkout, linkedBranch]);
+			assert.deepEqual(await registeredWorktrees(repo), registered, "the replacement must keep the same path, branch and revision");
+		}],
+	] as const) {
+		it(`refuses a stale merge when ${change}`, async () => {
+			const { id, checkout } = await addChangedWorktree();
+			const completion = vscode.commands.executeCommand("ompPilot.worktree.merge", id);
+			await workbench.waitForNativeControl(mergeDialogButtons, "Merge");
+			await mutate(checkout);
+			const checkouts = await registeredWorktrees(repo);
+			const targetDiff = await gitOk(repo, ["diff", "HEAD"]);
+			const targetStatus = await gitOk(repo, ["status", "--porcelain"]);
+			await workbench.confirm("Merge", mergeTitle);
+			await completion;
+
+			assert.deepEqual(await registeredWorktrees(repo), checkouts, "both checkouts must keep their post-change branch and tip");
+			assert.equal(await gitOk(repo, ["diff", "HEAD"]), targetDiff, "the merge must not touch the target's working changes");
+			assert.equal(await gitOk(repo, ["status", "--porcelain"]), targetStatus, "the merge must not remove untracked files or stage local changes");
+			assert.equal(fs.readFileSync(path.join(repo, trackedFile), "utf8"), baseText);
+			await workbench.waitForNotification("Review the merge again.", "contains");
+		});
+	}
+
+	it("refuses to commit when the target detaches during Commit and Merge", async () => {
+		const { id, checkout, baseCommit } = await addChangedWorktree("uncommitted");
+		const completion = vscode.commands.executeCommand("ompPilot.worktree.merge", id);
+		await workbench.waitForNativeControl(mergeDialogButtons, "Commit and Merge");
+		await gitOk(repo, ["switch", "--quiet", "--detach"]);
+		await workbench.confirm("Commit and Merge", commitAndMergeTitle);
+		await workbench.waitForNotification("Review the merge again.", "contains");
+		await completion;
+
+		assert.equal(await gitOk(checkout, ["rev-parse", "HEAD"]), baseCommit);
+		assert.equal(await gitOk(checkout, ["diff", "--name-only"]), trackedFile, "the source change must remain unstaged");
+		assert.equal(fs.readFileSync(path.join(checkout, trackedFile), "utf8"), changedText);
+	});
+
+	it("merges the revision committed by Commit and Merge after final confirmation", async () => {
+		const { id, checkout, baseCommit } = await addChangedWorktree("uncommitted");
+		const completion = vscode.commands.executeCommand("ompPilot.worktree.merge", id);
+		await workbench.confirm("Commit and Merge", commitAndMergeTitle);
+		await workbench.waitForNativeControl(mergeDialogButtons, "Merge");
+		const reviewedSource = await gitOk(checkout, ["rev-parse", "HEAD"]);
+		assert.notEqual(reviewedSource, baseCommit);
+		await workbench.confirm("Merge", mergeTitle);
+		await completion;
+
+		assert.equal(await gitOk(repo, ["show", "-s", "--format=%P", "HEAD"]), `${baseCommit} ${reviewedSource}`);
+		assert.equal(fs.readFileSync(path.join(repo, trackedFile), "utf8"), changedText);
+	});
+
+	it("preserves merge conflict handling and lets the user abort", async () => {
+		const { id } = await addChangedWorktree();
+		const targetText = ["conflicting changes from main", ""].join("\n");
+		fs.writeFileSync(path.join(repo, trackedFile), targetText);
+		await gitOk(repo, ["commit", "--quiet", "-am", "Change the same file on main"]);
+		const targetCommit = await gitOk(repo, ["rev-parse", "HEAD"]);
+		const completion = vscode.commands.executeCommand("ompPilot.worktree.merge", id);
+		await workbench.confirm("Merge", mergeTitle);
+		const conflict = `Merging ${linkedBranch} into main stopped with conflicts in 1 file: ${trackedFile}. Resolve them in Source Control and commit, or abort the merge.`;
+		await workbench.waitForNotification(conflict);
+		assert.equal(await gitOk(repo, ["diff", "--name-only", "--diff-filter=U"]), trackedFile);
+		await workbench.activateNotificationAction(conflict, "Abort Merge");
+		await completion;
+
+		assert.equal(await gitOk(repo, ["rev-parse", "HEAD"]), targetCommit);
+		assert.equal(await gitOk(repo, ["status", "--porcelain"]), "");
+		assert.equal(fs.readFileSync(path.join(repo, trackedFile), "utf8"), targetText);
+	});
+
+	for (const location of ["Pilot record", "checkout", "checkout dependency"] as const) it(`Remove Worktree and Session keeps the checkout and branch when a transcript is in the ${location}`, async () => {
+		const { id, checkout, branchCommit: initialCommit } = await addChangedWorktree();
+		const dir = location === "Pilot record" ? sessionDir(id) : location === "checkout" ? checkout : path.join(checkout, "node_modules", "local-tool");
+		fs.mkdirSync(dir, { recursive: true });
+		const transcript = path.join(dir, "worktree-history.jsonl");
+		const saved = [JSON.stringify({ type: "session", version: 3, id: randomUUID(), cwd: checkout, timestamp: new Date().toISOString() }), ""].join("\n");
+		fs.writeFileSync(transcript, saved);
+		if (location !== "Pilot record") {
+			// A clean checkout must still be protected; Git's dirty-worktree check cannot mask the bug.
+			await gitOk(checkout, ["add", "--force", "--", path.relative(checkout, transcript)]);
+			await gitOk(checkout, ["commit", "--quiet", "-m", "Add the checked-in transcript fixture"]);
+		}
+		const branchCommit = location === "Pilot record" ? initialCommit : await gitOk(checkout, ["rev-parse", "HEAD"]);
+		await gitOk(repo, ["merge", "--ff-only", linkedBranch]);
+
+		await rowMenu(title, "Remove Worktree and Session…");
+		await workbench.confirm("Remove and Delete Branch", removeTitle);
+		await workbench.confirm("Delete Branch", `Also delete branch ${linkedBranch}?`);
+		await workbench.waitForNotification(transcript, "contains");
+
+		assert.equal(readMeta(id)?.cwd, checkout);
+		assert.equal(fs.readFileSync(transcript, "utf8"), saved);
+		assert.equal(fs.readFileSync(path.join(checkout, trackedFile), "utf8"), changedText);
+		assert.equal(await registeredWorktree(linkedBranch), true);
+		assert.equal(await gitOk(repo, ["rev-parse", `refs/heads/${linkedBranch}`]), branchCommit);
+	});
 
 	it("preserves uncommitted work unless force removal is confirmed", async () => {
 		const { meta } = await createFromProjectMenu("main");

@@ -15,8 +15,9 @@ import { cardIcon, copyButton, h, icon, post, rec, setCardIconState, str } from 
 import { linkify } from "../../links";
 import { messageTime } from "../../time";
 import { outputBlock, renderMarkdownInto, renderText, updateEvidence, updateBlockEvidence, renderContentInto } from "./content-blocks";
-import { contentText, setStatusPill, thinkingSummaryLines, updateOwnedText, usageCost } from "./received-text";
+import { assistantFailureText, contentText, setStatusPill, updateOwnedText, usageCost } from "./received-text";
 import { contextDivider } from "./transcript-viewport";
+import { renderThinkingSummary } from "./thinking-summary";
 
 export function authoredPrompt(m: Record<string, unknown>): string | undefined {
 	if (m.role !== "user" || m.attribution === "agent" || parentIrcRecord(m)) return;
@@ -51,14 +52,15 @@ export function renderUser(m: Record<string, unknown>): HTMLElement {
 		});
 		bubble.append(details);
 	}
+	const userAuthored = m.attribution !== "agent";
 	const media = Array.isArray(m.content) ? m.content.filter(block => rec(block)?.type !== "text") : [];
 	if (media.length) {
 		const row = h("div", { class: "user-images" });
-		renderContentInto(row, media);
+		renderContentInto(row, media, userAuthored ? "sent" : "text");
 		bubble.append(row);
 	}
-	const userAuthored = m.attribution !== "agent";
 	el.append(
+		h("span", { class: "sr-only msg-speaker" }, userAuthored ? "User: " : "Agent: "),
 		h("div", { class: "user-bubble-row" }, cardIcon(userAuthored ? "person" : "agent"), bubble),
 		h(
 			"div",
@@ -409,15 +411,24 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 		el.dataset.phase = phase;
 		el.classList.toggle("assistant-commentary", phase === "commentary");
 		el.classList.toggle("assistant-final", phase === "final");
-		el.setAttribute("aria-label", phase === "commentary" ? "Assistant commentary" : phase === "final" ? "Assistant final answer" : "Assistant");
+		const label = phase === "commentary" ? "Assistant commentary" : phase === "final" ? "Assistant final answer" : "Assistant";
+		el.setAttribute("aria-label", label);
+		const agent = el.closest<HTMLElement>(".sa-entry")?.dataset.agentId;
+		const attribution = `${label}${agent ? ` (${agent})` : ""}: `;
 		if (!host) {
 			host = h("div", { class: "blocks" });
-			el.prepend(host);
+			el.prepend(h("span", { class: "sr-only msg-speaker no-link" }, attribution), host);
+		} else {
+			const speaker = el.querySelector<HTMLElement>(":scope > .msg-speaker")!;
+			if (speaker.textContent !== attribution) speaker.textContent = attribution;
 		}
+		const reply: string[] | undefined = live ? undefined : [];
 		for (let i = 0; i < blocks.length; i++) {
 			const raw = blocks[i];
 			const b = rec(raw) ?? {};
-			const kind = str(b.type);
+			// Provider-marked narration is prose in the transcript, but remains signed thinking for replay.
+			const narration = b.type === "thinking" && b.narration === true;
+			const kind = narration ? "text" : str(b.type);
 			let child = host.children[i] as HTMLElement | undefined;
 			if (child && child.dataset.kind !== kind) {
 				if (child.dataset.kind === "toolCall") unmountWithin(child);
@@ -425,7 +436,8 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 				child = undefined;
 			}
 			if (kind === "text") {
-				const text = str(b.text);
+				const text = str(narration ? b.thinking : b.text);
+				reply?.push(text);
 				if (!child) {
 					child = h("div", { class: "md", "data-kind": kind });
 					host.insertBefore(child, host.children[i] ?? null);
@@ -440,31 +452,14 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 					if (evidence) child.append(evidence);
 					if (!live) linkify(child);
 				}
-				updateBlockEvidence(child, b, ["type", "text", "phase", "channel"]);
+				updateBlockEvidence(child, b, narration ? ["type", "thinking", "narration", "phase", "channel"] : ["type", "text", "phase", "channel"]);
 			} else if (kind === "thinking") {
-				const text = str(b.thinking);
-				const retainedSummary = !live && !toolPrefix && b.summary === true;
-				if (child && child.localName !== (retainedSummary ? "div" : "details")) {
-					child.remove();
-					child = undefined;
-				}
-				if (retainedSummary) {
-					if (!child) {
-						child = h("div", { class: "thinking", "data-kind": kind },
-							h("div", { class: "thinking-summary-heading" }, cardIcon("thought"), h("span", { class: "thinking-summary-title" }, "Thinking summary")),
-							h("div", { class: "thinking-summary-lines" }));
-						host.insertBefore(child, host.children[i] ?? null);
-					}
-					if (child.dataset.src !== text) {
-						child.dataset.src = text;
-						const lines = thinkingSummaryLines(text);
-						const summaryLines = child.querySelector(".thinking-summary-lines")!;
-						summaryLines.replaceChildren();
-						if (!lines.length && text.trim()) lines.push(text.trim());
-						for (const line of lines) summaryLines.append(h("span", { class: "thinking-summary-line" }, line));
-					}
-					updateBlockEvidence(child, b, ["type", "thinking", "summary"]);
+				if (b.summary === true && (!live || !!toolPrefix)) {
+					const summary = renderThinkingSummary(child, b);
+					if (!child) host.insertBefore(summary, host.children[i] ?? null);
 				} else {
+					const text = str(b.thinking);
+					if (child && (child.localName !== "details" || child.classList.contains("thinking-summary"))) { child.remove(); child = undefined; }
 					if (!child) {
 						child = h("details", { class: "thinking", "data-kind": kind }, h("summary", {}, cardIcon("thought"), h("span", { class: "thinking-label" })), h("div", { class: "md" }));
 						host.insertBefore(child, host.children[i] ?? null);
@@ -478,8 +473,8 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 						renderMarkdownInto(body, text);
 					}
 					updateBlockEvidence(child, b, ["type", "thinking"]);
+					child.classList.toggle("hidden", !text);
 				}
-				child.classList.toggle("hidden", retainedSummary ? !text.trim() : !text);
 			} else if (kind === "toolCall") {
 				const mounted = mountAssistantCall(`${toolPrefix}${str(b.id)}`, host, child ?? null);
 				if (child && child !== mounted) { unmountWithin(child); child.remove(); }
@@ -497,17 +492,24 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 			if (child.dataset.kind === "toolCall") unmountWithin(child);
 			child.remove();
 		}
-		el.querySelectorAll(":scope > .msg-error, :scope > .msg-aborted").forEach(e => e.remove());
-		if (!live && m.stopReason === "error") el.append(h("div", { class: "msg-error" }, `⚠ ${str(m.errorMessage) || "The model request failed."}`));
-		if (!live && (m.stopReason === "error" || m.stopReason === "aborted")) {
-			let retained = el.querySelector<HTMLElement>(":scope > .retained-partial-label");
-			if (!retained) { retained = h("div", { class: "retained-partial-label dim small" }); el.prepend(retained); }
-			retained.textContent = "Retained partial · not streaming";
+		el.querySelectorAll(":scope > .msg-error, :scope > .msg-aborted, :scope > .notice.warning, :scope > .retained-partial-label").forEach(e => e.remove());
+		if (!live && m.stopReason === "error") {
+			const failure = assistantFailureText(m);
+			el.append(m.pilotRetryStatus ? noticeEl(failure, "warning") : h("div", { class: "msg-error" }, `⚠ ${failure}`));
+		}
+		const interrupted = !live && (m.stopReason === "error" || m.stopReason === "aborted");
+		if (interrupted && blocks.some(raw => {
+			const block = rec(raw);
+			if (block?.type === "text") return str(block.text).trim() !== "";
+			if (block?.type === "thinking") return str(block.thinking).trim() !== "";
+			return true;
+		})) {
+			el.prepend(h("div", { class: "retained-partial-label dim small" }, "Retained partial · not streaming"));
 		}
 		if (!live && m.stopReason === "aborted") el.append(h("div", { class: "msg-aborted" }, "Interrupted"));
 		if (m.pilotInterrupted && !el.querySelector(":scope > .recovery-interrupted")) el.append(h("div", { class: "recovery-interrupted msg-aborted" }, "Interrupted before host recovery; available partial output"));
-		const text = blocks.map(b => rec(b)).filter(b => b?.type === "text").map(b => str(b?.text)).join("\n\n");
-		if (!live && text.trim()) {
+		const text = reply?.join("\n\n");
+		if (text?.trim()) {
 			const usage = rec(m.usage);
 			const cost = usageCost(m) ? `$${usageCost(m).toFixed(4)}` : "";
 			const tokens = typeof usage?.totalTokens === "number" ? `${Math.round(usage.totalTokens / 100) / 10}k tok` : "";
@@ -544,7 +546,7 @@ export function createMessageRenderer({ mountAssistantCall, unmountWithin, ownsA
 		if (!text.trim() && m.content === undefined) return null;
 		const label = role === "compactionSummary" ? "Context compacted" : role === "branchSummary" ? "Branch summary" : str(m.customType) || role || "note";
 		const body = h("div", { class: "md" });
-		if (Array.isArray(m.content)) renderContentInto(body, m.content, true);
+		if (Array.isArray(m.content)) renderContentInto(body, m.content, "markdown");
 		else renderMarkdownInto(body, text);
 		const identity = role === "compactionSummary" || role === "branchSummary" ? "archive" : "inbox";
 		const card = h("details", { class: "note" }, h("summary", {}, cardIcon(identity), label), body);

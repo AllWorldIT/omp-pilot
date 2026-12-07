@@ -3,6 +3,7 @@
 
 import { finishScaleTiming, startScaleTiming } from "../../../shared/scale-stats";
 import type { SubagentPlacement } from "../../../shared/subagent-transcript";
+import { withCitationScope } from "../../links";
 import { captureRowUiState, restoreRowUiState, type RowUiState } from "./row-ui-state";
 import { TranscriptWindowIndex } from "./window-index";
 
@@ -13,6 +14,8 @@ export type RowRender = (current?: HTMLElement) => HTMLElement | undefined;
 export interface TranscriptRowOptions {
 	placement?: SubagentPlacement;
 	index?: number;
+	atBoundaryStart?: boolean;
+	citationRevision?: number;
 	text?: () => string;
 	unmount?: (row: HTMLElement) => void;
 	pageAnchor?: string;
@@ -28,13 +31,13 @@ export interface TranscriptRowSink {
 	promote(key: string): void;
 }
 
-type Row = { key: string; render: RowRender; options: TranscriptRowOptions; index: number; height: number; element?: HTMLElement; ui?: RowUiState; promoted?: boolean };
+type Row = { key: string; render: RowRender; options: TranscriptRowOptions; index: number; height: number; element?: HTMLElement; ui?: RowUiState; promoted?: boolean; citationOwner?: object };
 const ESTIMATED_HEIGHT = 48;
 const FOCUSABLE = 'a[href], button:not([disabled]), summary, input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"]), vscode-button:not([disabled]), vscode-textfield:not([disabled]), vscode-textarea:not([disabled])';
 const FOLLOW_OVERSCAN = 160;
 
 /** Owns row order and presentation lifetimes; only the mounted range has DOM references. */
-export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement, end: HTMLElement, queue: () => void, following: () => boolean, pause: () => void, onPromotion: () => void) {
+export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement, end: HTMLElement, queue: () => void, following: () => boolean, pause: () => void, onPromotion: () => void, onMount: (row: HTMLElement) => void) {
 	const index = new TranscriptWindowIndex();
 	const rows: Row[] = [];
 	const keys = new Map<string, Row>();
@@ -50,6 +53,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 	let pointerId: number | undefined;
 	let scrollIntentUntil = 0;
 	let dirty = false;
+	let selectionPinned = false;
 	let anchor: { row: Row; offset: number } | undefined;
 	const observer = new ResizeObserver(entries => {
 		let changed = false;
@@ -67,7 +71,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 
 	// Layout can clamp the scroll offset even when the extent returns to its
 	// previous value before scroll fires. Only reader input may pause Follow.
-	const noteScrollIntent = () => { scrollIntentUntil = performance.now() + 150; };
+	const noteScrollIntent = () => { if (visibleRows) scrollIntentUntil = performance.now() + 150; };
 	host.addEventListener("wheel", noteScrollIntent, { passive: true });
 	// Focusing a row can scroll it into view without a keydown in the transcript.
 	host.addEventListener("focusin", event => {
@@ -84,7 +88,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 	window.addEventListener("blur", () => { pointerId = undefined; });
 	const resumePromotion = () => { if (tail.size) queue(); };
 	host.addEventListener("focusout", resumePromotion);
-	document.addEventListener("selectionchange", resumePromotion);
+	document.addEventListener("selectionchange", () => { if (selectionPinned || tail.size) queue(); });
 
 	function origin(): number {
 		return startMarker.getBoundingClientRect().top - host.getBoundingClientRect().top - host.clientTop + host.scrollTop;
@@ -119,21 +123,20 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		const old = keys.get(key);
 		if (old) {
 			const hidden = old.options.hidden;
+			if (options.citationRevision !== undefined && options.citationRevision !== old.options.citationRevision) old.citationOwner = {};
 			old.render = render;
 			old.options = {
 				...options,
 				pageAnchor: options.pageAnchor ?? old.options.pageAnchor,
 				placement: options.placement ?? old.options.placement,
 				index: options.index ?? old.options.index,
+				citationRevision: options.citationRevision ?? old.options.citationRevision,
 			};
 			if (old.element && !options.hidden) {
 				const element = old.element;
 				const next = element.nextSibling;
 				const replacement = draw(old);
-				if (replacement && replacement !== element) {
-					host.insertBefore(replacement, next);
-					restoreRowUiState(replacement, old.ui);
-				}
+				if (replacement && replacement !== element) insertRow(old, replacement, next, true);
 			}
 			if (!!hidden !== !!options.hidden) {
 				visibleRows += options.hidden ? -1 : 1;
@@ -192,7 +195,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 
 	function draw(row: Row): HTMLElement | undefined {
 		const old = row.element;
-		const el = row.render(old);
+		const el = withCitationScope(row.citationOwner ?? row, () => row.render(old));
 		if (el === old) return el;
 		unmount(row);
 		if (!el) return;
@@ -201,6 +204,13 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		mountedRows.add(row);
 		observer.observe(el);
 		return el;
+	}
+
+	function insertRow(row: Row, el: HTMLElement, before: Node | null, newlyMounted: boolean): void {
+		if (!newlyMounted) row.ui = captureRowUiState(el, row.ui);
+		host.insertBefore(el, before);
+		restoreRowUiState(el, row.ui);
+		if (newlyMounted) onMount(el);
 	}
 
 	function remove(key: string): void {
@@ -241,10 +251,8 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		queue();
 	}
 
-	function applyPromotions(): boolean {
+	function applyPromotions(range: Range | undefined): boolean {
 		if (!tail.size) return false;
-		const selection = getSelection();
-		const range = selection && !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : undefined;
 		let ready: Map<Row, "promote" | "append"> | undefined;
 		let first = rows.length;
 		for (const [row, kind] of tail) {
@@ -316,9 +324,11 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 	}
 
 	function refresh(target?: Row): void {
-		const promoted = applyPromotions();
+		const selection = getSelection();
+		const selected = selection && !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : undefined;
+		const promoted = applyPromotions(selected);
 		rebuild();
-		const followTail = !target && following();
+		const followTail = !target && visibleRows > 0 && following();
 		const height = host.clientHeight;
 		const max = Math.max(0, index.totalHeight - height);
 		const top = target ? index.offsetAt(target.index) : followTail ? max : anchor ? index.offsetAt(anchor.row.index) + anchor.offset : base + host.scrollTop - origin();
@@ -329,13 +339,19 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		const { start, end: last } = index.range(geometry.logicalTop, height, followTail ? FOLLOW_OVERSCAN : undefined);
 		const wanted = new Set<Row>(rows.slice(start, last));
 		if (target) wanted.add(target);
-		const selection = getSelection();
 		const focused = document.activeElement;
-		const selected = selection && !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : undefined;
-		for (const pinned of [rowFor(focused), rowFor(selection?.anchorNode), rowFor(selection?.focusNode)]) {
-			if (pinned) wanted.add(pinned);
+		const focusedRow = rowFor(focused);
+		for (const pinned of [focusedRow, rowFor(selection?.anchorNode), rowFor(selection?.focusNode)]) if (pinned) wanted.add(pinned);
+		selectionPinned = false;
+		// A native range can span virtual gaps. Retain the mounted rows it covers,
+		// but never build DOM for intervening history only because it is selected.
+		for (const row of mountedRows) {
+			if (wanted.has(row) && (!row.options.hidden || row === focusedRow)) continue;
+			if (row.element && selected?.intersectsNode(row.element)) {
+				selectionPinned = true;
+				wanted.add(row);
+			} else unmount(row);
 		}
-		for (const row of mountedRows) if (!wanted.has(row) || row.options.hidden && !row.element?.contains(document.activeElement)) unmount(row);
 		const nodes: HTMLElement[] = [];
 		const live = new Set<string>();
 		const physicalEnd = base + geometry.height;
@@ -368,20 +384,19 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 				if (!newlyMounted && row && typeof host.moveBefore === "function" &&
 					(node.contains(focused) || selected?.intersectsNode(node))) {
 					host.moveBefore(node, next);
-				} else {
-					if (row && !newlyMounted) row.ui = captureRowUiState(node, row.ui);
-					host.insertBefore(node, next);
-					if (row) restoreRowUiState(node, row.ui);
-				}
+				} else if (row) insertRow(row, node, next, newlyMounted);
+				else host.insertBefore(node, next);
 			}
 			next = node;
 		}
-		const anchoredElement = anchor?.row.element;
 		if (followTail) host.scrollTop = host.scrollHeight;
-		else if (!target && anchor && anchoredElement && !anchoredElement.classList.contains("transcript-pinned")) {
-			const viewportTop = host.getBoundingClientRect().top + host.clientTop;
-			host.scrollTop += rowBounds(anchoredElement).top - viewportTop + anchor.offset;
-		} else host.scrollTop = geometry.top + origin() + (base === 0 ? Math.min(0, top) : 0);
+		else if (visibleRows > 0) {
+			const anchoredElement = anchor?.row.element;
+			if (!target && anchor && anchoredElement && !anchoredElement.classList.contains("transcript-pinned")) {
+				const viewportTop = host.getBoundingClientRect().top + host.clientTop;
+				host.scrollTop += rowBounds(anchoredElement).top - viewportTop + anchor.offset;
+			} else host.scrollTop = geometry.top + origin() + (base === 0 ? Math.min(0, top) : 0);
+		}
 		appliedTop = host.scrollTop;
 		const limit = host.scrollHeight - host.clientHeight;
 		extentChanged = limit !== appliedLimit;
@@ -391,6 +406,8 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 	}
 
 	function onScroll(): number {
+		// Reading onboarding content is native scrolling, not pausing Follow.
+		if (!visibleRows) return 0;
 		const top = host.scrollTop;
 		const delta = top - appliedTop;
 		if (Math.abs(delta) < 1) return 0;
@@ -505,6 +522,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		base = appliedTop = appliedLimit = visibleRows = 0;
 		extentChanged = false;
 		scrollIntentUntil = 0;
+		selectionPinned = false;
 		anchor = undefined;
 	}
 
@@ -518,6 +536,11 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		get loadedCount() { return rows.length; }, get mountedCount() { return mountedRows.size; },
 		get gapCount() { return gaps.size; },
 		has: (key: string) => keys.has(key), mounted: (key: string) => keys.get(key)?.element,
+		withMountedCitationScope(key: string, scan: (el: HTMLElement) => void): void {
+			const row = keys.get(key);
+			const el = row?.element;
+			if (row && el) withCitationScope(row.citationOwner ?? row, () => scan(el));
+		},
 		readerAnchor: () => following() || !anchor ? undefined : { key: anchor.row.key, offset: anchor.offset, pageAnchor: anchor.row.options.pageAnchor },
 		*entries(reverse = false) {
 			for (let i = reverse ? rows.length - 1 : 0; i >= 0 && i < rows.length; i += reverse ? -1 : 1) {

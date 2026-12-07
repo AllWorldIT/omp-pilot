@@ -11,6 +11,7 @@ import * as vscode from "vscode";
 import { sendToHost, waitForPolicyReady } from "../shared/launch";
 import type { SessionMeta } from "../shared/protocol";
 import { recordedRestorePlatformSupported } from "../shared/review-platform";
+import { isNativeSharePrompt } from "../shared/native-share";
 import type { OmpApi } from "./api";
 import { loadModels } from "./launch-options";
 import { plain } from "./plain";
@@ -22,6 +23,7 @@ import {
 	type CreatedWorktree,
 	type WorktreeInfo,
 	type CheckoutIdentity,
+	type MergeTarget,
 	checkoutIdentity,
 	checkoutIdentityProblem,
 	aheadCount,
@@ -37,8 +39,10 @@ import {
 	isDirty,
 	localBranches,
 	mainRepoRoot,
+	readMergeTarget,
 	readWorktreeInfo,
 	resolveBase,
+	sameCheckoutIdentity,
 	slugify,
 	taskTitle,
 	writeWorktreeInfo,
@@ -128,6 +132,12 @@ async function startPrompt(api: OmpApi, id: string, text: string): Promise<boole
 	const meta = await waitForPolicyReady(id);
 	if (!meta) return false;
 	return sendToHost(meta, { t: "rpc", cmd: { type: "prompt", message: text } });
+}
+
+function canStartWorktreeTask(text: string): boolean {
+	if (!isNativeSharePrompt(text)) return true;
+	void vscode.window.showWarningMessage("Worktree tasks cannot publish a conversation. Use /share in the chat or Share Session… instead.");
+	return false;
 }
 
 /** Stop every known user of this checkout and require both host and OMP death. */
@@ -249,7 +259,7 @@ async function newWorktreeSession(api: OmpApi, arg: unknown): Promise<void> {
 		],
 		{ title: step(3), ignoreFocusOut: true },
 	);
-	if (!start) return;
+	if (!start || (start.start && !canStartWorktreeTask(task))) return;
 	let reviewRestore = false;
 	if (recordedRestorePlatformSupported) {
 		const review = await vscode.window.showQuickPick(
@@ -269,12 +279,12 @@ async function newWorktreeSession(api: OmpApi, arg: unknown): Promise<void> {
 		void vscode.window.showErrorMessage(plain(`Could not create the worktree: ${errorText(err)}`));
 		return;
 	}
-	const panel = await api.launchAndOpen({ cwd: created.cwd, title: taskTitle(task), reviewRestore });
-	if (!panel) return;
-	writeWorktreeInfo(panel.sessionId, created);
+	const launched = await api.launchAndOpen({ cwd: created.cwd, title: taskTitle(task), reviewRestore });
+	if (!launched) return;
+	writeWorktreeInfo(launched.id, created);
 	api.refreshTree();
-	if (start.start && !(await startPrompt(api, panel.sessionId, task))) void vscode.window.showWarningMessage("The session did not accept the task; send it from the chat.");
-	panel.focusComposer();
+	void launched.panel.then(chat => chat?.focusComposer());
+	if (start.start && !(await startPrompt(api, launched.id, task))) void vscode.window.showWarningMessage("The session did not accept the task; send it from the chat.");
 }
 
 async function bestOfN(api: OmpApi, arg: unknown): Promise<void> {
@@ -282,7 +292,7 @@ async function bestOfN(api: OmpApi, arg: unknown): Promise<void> {
 	if (!folder) return;
 	const step = (n: number) => `Best-of-N in git worktrees (${n}/4)`;
 	const task = await askTask(step(1));
-	if (!task) return;
+	if (!task || !canStartWorktreeTask(task)) return;
 	const models = await askModels(folder, step(2));
 	if (!models) return;
 	const runsFor = (n: number) => Array.from({ length: n }, (_, i) => (models.length ? models[i % models.length] : undefined));
@@ -322,14 +332,14 @@ async function bestOfN(api: OmpApi, arg: unknown): Promise<void> {
 	const title = taskTitle(task, 50);
 	const started = await Promise.all(
 		created.map(async ({ wt, model, index }) => {
-			const panel = await api.launchAndOpen({
+			const launched = await api.launchAndOpen({
 				cwd: wt.cwd,
 				title: `${title} #${index}${model ? ` · ${model.split("/").pop()}` : ""}`,
 				ompArgs: model ? [...defaults, "--model", model] : undefined,
 			});
-			if (!panel) return false;
-			writeWorktreeInfo(panel.sessionId, { ...wt, batch });
-			return startPrompt(api, panel.sessionId, task);
+			if (!launched) return false;
+			writeWorktreeInfo(launched.id, { ...wt, batch });
+			return startPrompt(api, launched.id, task);
 		}),
 	);
 	api.refreshTree();
@@ -399,50 +409,91 @@ async function compareWithBase(api: OmpApi, arg: unknown): Promise<void> {
 	await vscode.commands.executeCommand("vscode.diff", left ?? gitUri(wt.worktree, "", pick.file.path), right ?? gitUri(wt.worktree, "", pick.file.path), `${path.basename(abs.fsPath)} (${label})`);
 }
 
-async function mergeIntoMain(api: OmpApi, arg: unknown): Promise<void> {
-	const picked = await pickWorktreeSession(api, arg, "Merge which worktree session's branch?");
-	if (!picked) return;
-	const { meta } = picked;
-	const wt = picked.wt;
-	if (!wt.branch || !(await branchExists(wt.mainRoot, wt.branch))) {
-		void vscode.window.showErrorMessage(plain(`Branch ${wt.branch || "(unknown)"} does not exist in ${wt.mainRoot}.`));
+async function mergeSourceTip(meta: SessionMeta, wt: SessionWorktree): Promise<string> {
+	const ref = `refs/heads/${wt.branch}`;
+	if (wt.present) {
+		if (checkoutIdentityProblem(wt, meta.cwd, wt.selectedIdentity) || (await gitOk(wt.worktree, ["symbolic-ref", "--quiet", "HEAD"])) !== ref) {
+			throw new Error("The selected source checkout or branch changed.");
+		}
+	} else if (fs.existsSync(wt.worktree)) {
+		throw new Error("The selected source checkout changed.");
+	}
+	return gitOk(wt.mainRoot, ["rev-parse", "--verify", `${ref}^{commit}`]);
+}
+
+async function revalidateMerge(meta: SessionMeta, wt: SessionWorktree, target: MergeTarget, sourceTip: string): Promise<boolean> {
+	try {
+		const [current, revision] = await Promise.all([readMergeTarget(wt.mainRoot), mergeSourceTip(meta, wt)]);
+		if (!current || current.rootIdentity !== target.rootIdentity || !sameCheckoutIdentity(target.checkout, current.checkout) || current.branch !== target.branch || current.tip !== target.tip) {
+			throw new Error("The target checkout, branch or branch tip changed.");
+		}
+		if (current.dirty) throw new Error("The target checkout now has uncommitted changes.");
+		if (revision !== sourceTip) throw new Error("The source branch tip changed.");
+		return true;
+	} catch (err) {
+		void vscode.window.showErrorMessage(plain(`Merge not started: ${errorText(err)} Review the merge again.`));
+		return false;
+	}
+}
+
+async function confirmMerge(meta: SessionMeta, wt: SessionWorktree): Promise<{ target: MergeTarget; sourceTip: string } | undefined> {
+	if (!wt.branch) {
+		void vscode.window.showErrorMessage(plain(`Branch (unknown) does not exist in ${wt.mainRoot}.`));
 		return;
 	}
 	if (meta.status === "working" && (await confirm(`"${meta.title}" is still working.`, "Merge what it has done so far?", "Merge Anyway")) !== "Merge Anyway") return;
-	if (wt.present && (await isDirty(wt.worktree))) {
-		const commit = await confirm(`${wt.branch} has uncommitted changes in its worktree.`, `Commit all of them (including untracked files) to ${wt.branch} and merge?`, "Commit and Merge");
-		if (commit !== "Commit and Merge") return;
-		try {
-			await gitOk(wt.worktree, ["add", "-A"]);
-			await gitOk(wt.worktree, ["commit", "-m", meta.title]);
-		} catch (err) {
-			void vscode.window.showErrorMessage(plain(`Could not commit in the worktree: ${errorText(err)}`));
+	try {
+		const target = await readMergeTarget(wt.mainRoot);
+		if (!target) {
+			void vscode.window.showErrorMessage(plain(`${wt.mainRoot} is not on a branch (detached HEAD). Check out the branch to merge into first.`));
 			return;
 		}
+		const into = target.branch;
+		if (into === wt.branch) {
+			void vscode.window.showErrorMessage(plain(`The main checkout already has ${wt.branch} checked out.`));
+			return;
+		}
+		if (target.dirty) {
+			const open = await vscode.window.showErrorMessage(plain(`${path.basename(wt.mainRoot)} has uncommitted changes. Commit or stash them before merging ${wt.branch}.`), "Open Source Control");
+			if (open) await vscode.commands.executeCommand("workbench.view.scm");
+			return;
+		}
+		let sourceTip = await mergeSourceTip(meta, wt);
+		const targetDetail = `Target: ${into} at ${target.tip} in ${wt.mainRoot}`;
+		if (wt.present && await isDirty(wt.worktree)) {
+			const commit = await confirm(`${wt.branch} has uncommitted changes in its worktree.`, `Commit all of them (including untracked files) to ${wt.branch} in ${wt.worktree}?\n\nCurrent source commit: ${sourceTip}\n${targetDetail}\n\nYou will confirm the resulting commit before merging.`, "Commit and Merge");
+			if (commit !== "Commit and Merge" || !(await revalidateMerge(meta, wt, target, sourceTip))) return;
+			try {
+				await gitOk(wt.worktree, ["add", "-A"]);
+				await gitOk(wt.worktree, ["commit", "-m", meta.title]);
+			} catch (err) {
+				void vscode.window.showErrorMessage(plain(`Could not commit in the worktree: ${errorText(err)}`));
+				return;
+			}
+			sourceTip = await mergeSourceTip(meta, wt);
+		}
+		const ahead = await aheadCount(wt.mainRoot, target.tip, sourceTip);
+		if (ahead === 0) {
+			void vscode.window.showInformationMessage(plain(`${into} already contains everything on ${wt.branch}.`));
+			return;
+		}
+		const note = wt.base && wt.base !== into ? `\n\nNote: the branch started from ${wt.base}, but the main checkout is on ${into}.` : "";
+		const sourceDetail = `Source: ${wt.branch} at ${sourceTip}${wt.present ? ` in ${wt.worktree}` : ""}`;
+		const go = await confirm(`Merge ${wt.branch} into ${into}?`, `${sourceDetail}\n${targetDetail}\n\n${ahead} commit${ahead === 1 ? "" : "s"}; runs \`git merge --no-ff ${sourceTip}\`.${note}`, "Merge");
+		if (go === "Merge") return { target, sourceTip };
+	} catch (err) {
+		void vscode.window.showErrorMessage(plain(`Could not prepare merge: ${errorText(err)}`));
 	}
-	const into = await currentBranch(wt.mainRoot);
-	if (!into) {
-		void vscode.window.showErrorMessage(plain(`${wt.mainRoot} is not on a branch (detached HEAD). Check out the branch to merge into first.`));
-		return;
-	}
-	if (into === wt.branch) {
-		void vscode.window.showErrorMessage(plain(`The main checkout already has ${wt.branch} checked out.`));
-		return;
-	}
-	const ahead = await aheadCount(wt.mainRoot, into, wt.branch);
-	if (ahead === 0) {
-		void vscode.window.showInformationMessage(plain(`${into} already contains everything on ${wt.branch}.`));
-		return;
-	}
-	if (await isDirty(wt.mainRoot, true)) {
-		const open = await vscode.window.showErrorMessage(plain(`${path.basename(wt.mainRoot)} has uncommitted changes. Commit or stash them before merging ${wt.branch}.`), "Open Source Control");
-		if (open) await vscode.commands.executeCommand("workbench.view.scm");
-		return;
-	}
-	const note = wt.base && wt.base !== into ? `\n\nNote: the branch started from ${wt.base}, but the main checkout is on ${into}.` : "";
-	const go = await confirm(`Merge ${wt.branch} into ${into}?`, `${ahead} commit${ahead === 1 ? "" : "s"}; runs \`git merge --no-ff ${wt.branch}\` in ${wt.mainRoot}.${note}`, "Merge");
-	if (go !== "Merge") return;
-	const res = await git(wt.mainRoot, ["merge", "--no-ff", "-m", `Merge branch '${wt.branch}': ${meta.title}`, wt.branch]);
+}
+
+async function mergeIntoMain(api: OmpApi, arg: unknown): Promise<void> {
+	const picked = await pickWorktreeSession(api, arg, "Merge which worktree session's branch?");
+	if (!picked) return;
+	const { meta, wt } = picked;
+	const reviewed = await confirmMerge(meta, wt);
+	if (!reviewed || !(await revalidateMerge(meta, wt, reviewed.target, reviewed.sourceTip))) return;
+	const into = reviewed.target.branch;
+	const res = await git(wt.mainRoot, ["merge", "--no-ff", "-m", `Merge branch '${wt.branch}': ${meta.title}`, reviewed.sourceTip]);
 	if (res.code !== 0) {
 		const conflicts = await conflictedFiles(wt.mainRoot);
 		if (!conflicts.length) {
@@ -477,17 +528,28 @@ async function mergeIntoMain(api: OmpApi, arg: unknown): Promise<void> {
 	} else if (after && removeAll) {
 		const ok = await confirm(
 			`Remove ${siblings.length + 1} Pilot-created worktree sessions?`,
-			`Stops all sessions sharing these worktrees and deletes only the verified Pilot-created worktrees:\n${[meta, ...siblings].map(m => `• ${m.title}`).join("\n")}\n\nUncommitted work is lost only after separate force confirmation. Branches are kept unless you choose the branch-deletion action. omp transcripts are kept.`,
+			`Stops all sessions sharing these worktrees and removes the verified Pilot-created worktrees and selected Pilot session records:\n${[meta, ...siblings].map(m => `• ${m.title}`).join("\n")}\n\nCleanup is blocked if it would affect native OMP history. Uncommitted work is lost only after separate force confirmation. Branches are kept unless you choose the branch-deletion action.`,
 			"Remove All Worktrees",
 			"Remove All Worktrees and Branches",
 		);
 		if (ok !== "Remove All Worktrees" && ok !== "Remove All Worktrees and Branches") return;
 		const deleteBranches = ok === "Remove All Worktrees and Branches";
 		if (deleteBranches && (await confirm("Also delete these runs' branches?", "Unmerged commits on the other runs are lost. Branch deletion is separate from removing worktrees.", "Delete Branches")) !== "Delete Branches") return;
-		if (!(await removeSession(api, meta, wt, { deleteBranch: deleteBranches, forceBranch: false, ownedOnly: true }))) return;
-		for (const m of siblings) {
-			const other = worktreeOf(m);
-			if (other && !(await removeSession(api, m, other, { deleteBranch: deleteBranches, forceBranch: deleteBranches, ownedOnly: true }))) return;
+		const removals = [{ meta, wt }];
+		for (const sibling of siblings) {
+			const other = worktreeOf(sibling);
+			if (other) removals.push({ meta: sibling, wt: other });
+		}
+		// A record in the batch may be the only reference to history in another checkout.
+		// Preflight them all before any such reference can be removed.
+		try {
+			for (const removal of removals) await api.sessions.assertRemovalSafe(removal.meta.id, removal.wt.worktree);
+		} catch (error) {
+			void vscode.window.showErrorMessage(plain(`No worktrees removed: ${errorText(error)}`));
+			return;
+		}
+		for (const removal of removals) {
+			if (!(await removeSession(api, removal.meta, removal.wt, { deleteBranch: deleteBranches, forceBranch: deleteBranches && removal.meta.id !== meta.id, ownedOnly: true }))) return;
 		}
 	}
 }
@@ -516,19 +578,24 @@ async function removeReservedSession(api: OmpApi, meta: SessionMeta, wt: Session
 		const problem = checkoutIdentityProblem(wt, current.cwd, wt.selectedIdentity) ?? (opts.ownedOnly ? worktreeOwnershipProblem(wt, current.cwd) : undefined);
 		if (problem) throw new Error(problem);
 	};
+	const preflight = async () => {
+		await api.sessions.assertRemovalSafe(meta.id, wt.worktree);
+		validate();
+	};
 	let branchCommit: string;
 	try {
-		validate();
 		branchCommit = opts.deleteBranch && (await branchExists(wt.mainRoot, wt.branch)) ? await gitOk(wt.mainRoot, ["rev-parse", "--verify", `refs/heads/${wt.branch}`]) : "";
+		await preflight();
 		await stopAndWait(api, wt);
-		validate();
+		await preflight();
 		let res = fs.existsSync(wt.worktree) ? await git(wt.mainRoot, ["worktree", "remove", wt.worktree]) : { code: 0, stdout: "", stderr: "" };
 		if (res.code !== 0) {
 			const force = await confirm(`Could not remove the worktree of "${meta.title}".`, `${res.stderr.trim()}\n\nForce removal deletes its uncommitted and untracked changes.`, "Force Remove");
 			if (force !== "Force Remove") return false;
 			branchCommit = opts.deleteBranch && (await branchExists(wt.mainRoot, wt.branch)) ? await gitOk(wt.mainRoot, ["rev-parse", "--verify", `refs/heads/${wt.branch}`]) : "";
+			await preflight();
 			await stopAndWait(api, wt);
-			validate();
+			await preflight();
 			res = await git(wt.mainRoot, ["worktree", "remove", "--force", wt.worktree]);
 			if (res.code !== 0) throw new Error(`git worktree remove failed: ${res.stderr.trim()}`);
 		}
@@ -557,7 +624,12 @@ async function removeReservedSession(api: OmpApi, meta: SessionMeta, wt: Session
 			}
 		}
 	}
-	api.sessions.remove(meta.id);
+	try {
+		await api.sessions.remove(meta.id);
+	} catch (error) {
+		void vscode.window.showErrorMessage(plain(`Worktree removed, but the Pilot session record was not removed: ${errorText(error)}`));
+		return false;
+	}
 	api.refreshTree();
 	return true;
 }
@@ -568,7 +640,7 @@ async function removeWorktree(api: OmpApi, arg: unknown): Promise<void> {
 	const { meta, wt } = picked;
 	const choice = await confirm(
 		`Remove "${meta.title}" and its worktree?`,
-		`Stops every session sharing this checkout, deletes the worktree folder\n${wt.worktree}\nand this session record. Other session records and omp transcripts are kept. Branches are kept unless you explicitly choose Delete Branch.${wt.branch ? `\n\nBranch: ${wt.branch}` : ""}`,
+		`Stops every session sharing this checkout, deletes the worktree folder\n${wt.worktree}\nand removes this Pilot session record. Cleanup is blocked if it would affect native OMP history. Branches are kept unless you explicitly choose Delete Branch.${wt.branch ? `\n\nBranch: ${wt.branch}` : ""}`,
 		"Remove",
 		"Remove and Delete Branch",
 	);

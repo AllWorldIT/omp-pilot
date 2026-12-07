@@ -8,7 +8,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { stateRoot } from "../shared/protocol";
-import { MAX_CONCURRENT, listLeases, listWaiting, readScheduler, slotsDir, writeScheduler } from "../shared/scheduler";
+import { listLeases, listWaiting, readScheduler, slotsDir, writeScheduler } from "../shared/scheduler";
+import { MAX_CONCURRENT } from "../shared/scheduler-limit";
 import type { OmpApi } from "./api";
 
 export interface SchedulerSnapshot {
@@ -62,16 +63,19 @@ export function watchScheduler(listener: (s: SchedulerSnapshot) => void): vscode
 	const poke = () => {
 		timer ??= setTimeout(check, 100);
 	};
+	const root = stateRoot();
+	const slots = slotsDir();
+	const waiting = path.join(slots, "waiting");
 	const watchers: fs.FSWatcher[] = [];
 	try {
-		fs.mkdirSync(path.join(slotsDir(), "waiting"), { recursive: true, mode: 0o700 });
+		fs.mkdirSync(waiting, { recursive: true, mode: 0o700 });
 	} catch {
 		/* polling still works once something creates it */
 	}
 	for (const [dir, wanted] of [
-		[stateRoot(), (name: string) => name === "scheduler.json"],
-		[slotsDir(), () => true],
-		[path.join(slotsDir(), "waiting"), () => true],
+		[root, (name: string) => name === "scheduler.json"],
+		[slots, () => true],
+		[waiting, () => true],
 	] as const) {
 		try {
 			const w = fs.watch(dir, (_e, name) => {

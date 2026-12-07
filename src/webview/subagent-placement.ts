@@ -75,7 +75,14 @@ export function* replayInlineSubagentSteps(messages: unknown[], frames: OmpFrame
 		yield;
 	}
 	for (const frame of frames) {
-		const payload = frame.payload as Record<string, unknown> | undefined;
+		const payload = rec(frame.payload);
+		const header = retainedPlacement(payload?.headerPlacement);
+		if (header) {
+			// Register at the observed receipt so same-boundary rows from other owners can precede this header.
+			schedule(header, () => subagent(frame, schedule));
+			yield;
+			continue;
+		}
 		const position = typeof payload?.transcriptIndex === "number" ? payload.transcriptIndex : offset + messages.length;
 		const index = Math.min(messages.length, Math.max(0, Math.ceil(position - offset)));
 		const entries = positions.get(index);

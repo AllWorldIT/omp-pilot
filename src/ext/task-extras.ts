@@ -5,7 +5,7 @@
 // duplicate/retry — the UI for what queue.json already carries and the host already honours.
 // The Tasks view re-renders on its own when session data changes, so no view refresh is needed.
 import * as vscode from "vscode";
-import { THINKING_LEVELS } from "../shared/queue";
+import { isInterruptedRun, THINKING_LEVELS } from "../shared/queue";
 import type { QueueTask, QueueTaskOptions } from "../shared/protocol";
 import { parseStartTime } from "../shared/task-text";
 import type { OmpApi } from "./api";
@@ -101,12 +101,12 @@ export function registerTaskExtras(api: OmpApi, _view: vscode.TreeView<TaskNode>
 		const meta = node.kind === "session" ? node.meta : undefined;
 		const id = node.kind === "session" ? node.meta.id : node.sessionId;
 		const at = meta?.queue?.startAt;
-		const cancel = at ? await vscode.window.showQuickPick(
-			[{ label: `Start now (cancel ${new Date(at).toLocaleString()})`, id: "cancel" }, { label: `Change scheduled time…`, id: "change" }],
+		const choice = at ? await vscode.window.showQuickPick(
+			[{ label: "Cancel scheduled start", description: new Date(at).toLocaleString(), id: "cancel" }, { label: "Change scheduled time…", id: "change" }],
 			{ title: meta?.title ?? "Task queue", ignoreFocusOut: true },
 		) : { id: "change" };
-		if (!cancel || cancel.id === "cancel") {
-			if (cancel?.id === "cancel") await sessions.editQueue(id, [{ op: "schedule", at: null }]);
+		if (!choice || choice.id === "cancel") {
+			if (choice?.id === "cancel") await sessions.editQueue(id, [{ op: "schedule", at: null }]);
 			return;
 		}
 		const input = await vscode.window.showInputBox({
@@ -120,6 +120,19 @@ export function registerTaskExtras(api: OmpApi, _view: vscode.TreeView<TaskNode>
 			void vscode.window.showWarningMessage("Couldn't read that time. Use HH:MM, YYYY-MM-DD HH:MM, or +30m / +2h.");
 			return;
 		}
-		await sessions.editQueue(id, [{ op: "schedule", at: time }]);
+		const expectedInterruptions: Array<{ id: string; interrupted: number }> = [];
+		for (const task of sessions.queue(id).tasks) {
+			if (task.interrupted !== undefined && isInterruptedRun(task)) expectedInterruptions.push({ id: task.id, interrupted: task.interrupted });
+		}
+		const count = expectedInterruptions.length;
+		if (count) {
+			const approved = await vscode.window.showWarningMessage(
+				`Scheduling will authorize replay of ${count} interrupted ${count === 1 ? "task" : "tasks"}.`,
+				{ modal: true, detail: "Review their earlier effects before continuing. These tasks can run again along with other eligible work when this queue starts." },
+				"Schedule Queue Start",
+			);
+			if (approved !== "Schedule Queue Start") return;
+		}
+		await sessions.editQueue(id, [{ op: "schedule", at: time, expectedInterruptions }]);
 	});
 }

@@ -13,7 +13,7 @@ import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elem
 import type * as Esbuild from "esbuild";
 import type { OmpFrame, SessionMeta } from "../../src/shared/protocol";
 import type { FromWebview, PanelCommand, SlimState, ToWebview } from "../../src/shared/webview";
-import { readBrowserResult } from "../browser-result";
+import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 
 function chromium(): string {
 	if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
@@ -30,6 +30,7 @@ function chromium(): string {
 	return executable;
 }
 
+
 async function browserAssertions(scenario: string | null): Promise<void> {
 	const result = document.getElementById("test-result")!;
 	try {
@@ -42,6 +43,13 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			return found;
 		}
 		function visible(node: HTMLElement | null): boolean { return node?.checkVisibility({ visibilityProperty: true }) ?? false; }
+		function active(): Element | null { return document.activeElement; }
+		function browserStep(step: string): Promise<void> {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			document.addEventListener("test-browser-step", () => resolve(), { once: true });
+			document.documentElement.dataset.browserStep = step;
+			return promise;
+		}
 		function flush(): void {
 			while (frames.size) {
 				const callbacks = [...frames.values()];
@@ -50,12 +58,15 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			}
 		}
 		async function updated(): Promise<void> {
+			// Message-driven menu refills can enqueue new Elements before they commit.
+			await Promise.resolve();
 			await Promise.all([...document.querySelectorAll<VscodeButton | VscodeTextarea | VscodeTextfield>("vscode-button, vscode-textarea, vscode-textfield")].map(control => control.updateComplete));
 			await Promise.resolve();
 			flush();
 		}
 		function send(data: ToWebview): void {
-			window.dispatchEvent(new MessageEvent("message", { data }));
+			// The VS Code postMessage boundary delivers a separate payload on each receipt.
+			window.dispatchEvent(new MessageEvent("message", { data: structuredClone(data) }));
 			flush();
 		}
 		function event(ev: OmpFrame): void { send({ type: "event", ev }); }
@@ -83,12 +94,18 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			check(item, `Menu does not offer ${label}`);
 			click(item);
 		}
-		async function openActions(): Promise<void> {
+		async function openActions(keyboard = false): Promise<void> {
 			const disclosure = element<HTMLDetailsElement>(".session-menu");
 			check(!disclosure.open, "Previous menu action left Session actions open");
 			const { promise: opened, resolve } = Promise.withResolvers<void>();
 			disclosure.addEventListener("toggle", () => resolve(), { once: true });
-			click(element('summary[aria-label="Session actions"]', disclosure));
+			const summary = element('summary[aria-label="Session actions"]', disclosure);
+			if (keyboard) {
+				summary.focus();
+				check(active() === summary && document.hasFocus(), "The browser did not focus the Session summary before Enter");
+				await browserStep("enter-session");
+				check(disclosure.open, "Enter did not open the focused Session summary");
+			} else click(summary);
 			await opened;
 			await updated();
 			check(disclosure.open && visible(disclosure.querySelector('[role="menu"]')), "Click did not open the Session actions menu");
@@ -117,11 +134,21 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 		const original = { provider: "primary", id: "shared", name: "Original" };
 		const state: SlimState = { model: original, isStreaming: false, fastModeEnabled: false, autoCompactionEnabled: true };
 		const promptText = "Compare the second result.\n\nKeep the exact text.";
+		const restoredDraft = "Keep this draft.\n  The spacing matters. ";
+		const otherSession = { id: "other-chat-session", draft: "Keep the other session's draft." };
+		if (scenario === "starter-replacement") {
+			Reflect.set(window, "testState", { composerDrafts: {
+				[context.sessionId]: { text: restoredDraft },
+				[otherSession.id]: { text: otherSession.draft },
+			} });
+		}
 		const messages = scenario === "prompt-actions" ? [
 			{ role: "user", messageId: "first", content: "First prompt" },
 			{ role: "user", messageId: "second", content: promptText },
 			{ role: "user", messageId: "agent", content: "Agent-authored prompt", attribution: "agent" },
 		] : [];
+		if (scenario === "picker-layout") await browserStep("short-sidebar");
+		if (scenario === "popup-layout") await browserStep("popup-viewport");
 		send({ type: "composerContext", context });
 		send({
 			type: "init", meta, state, messages, conversationId: context.sessionId, connected: true, home: "/home/test",
@@ -133,6 +160,19 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 		posts.length = 0;
 		const input = element<VscodeTextarea>('vscode-textarea[aria-label="Message omp"]');
 		function draftText(): string { return input.value; }
+		function savedDraftText(sessionId = context.sessionId): string | undefined {
+			const saved = Reflect.get(window, "testState") as { composerDrafts?: Record<string, { text: string }> } | undefined;
+			return saved?.composerDrafts?.[sessionId]?.text;
+		}
+		function fileReviewStarter(): VscodeButton {
+			const starter = [...document.querySelectorAll<VscodeButton>(".starter")].find(choice => choice.querySelector(".starter-title")?.textContent === "Find bugs in the open file");
+			check(starter, "The empty conversation did not offer its file-review starter");
+			return starter;
+		}
+		const mixedQuotePath = `release's "draft" notes.md`;
+		function checkAttachByPathNotice(): void {
+			check([...document.querySelectorAll<HTMLElement>(".notice.warning")].some(notice => visible(notice) && /attach .*by path/i.test(notice.textContent ?? "")), "Refusing an inline path did not explain how to attach it by path");
+		}
 
 		switch (scenario) {
 			case "session-commands": {
@@ -168,17 +208,46 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(!menuItem("Redo Checkpoint") && !document.querySelector(".header .chip-btn"), "History shortcuts appeared with zero changed files or redo entries");
 				check(press(element(".session-menu [role=menu]"), "Escape").defaultPrevented, "Escape did not consume the open menu");
 				menuClosed(); expectPosts();
-				send({ type: "meta", meta: { ...meta, changedFiles: 2 } });
-				send({ type: "checkpoints", redo: 1 });
+				const summary = element('summary[aria-label="Session actions"]');
+				summary.focus();
+				send({ type: "meta", meta: { ...meta, changedFiles: 1 } });
+				send({ type: "checkpoints", redo: 2 });
 				await updated();
-				const chips = [...document.querySelectorAll<VscodeButton>(".header .chip-btn")];
-				check(chips[0]?.textContent === "Captured history · 2 files" && chips[1]?.textContent === "Redo Checkpoint", "Header did not expose captured history and redo for the reported state");
-				click(chips[0]); expectPosts({ type: "command", name: "reviewChanges" });
-				click(chips[1]); expectPosts({ type: "command", name: "redoTurn" });
+				check(active() === summary && !element<HTMLDetailsElement>(".session-menu").open, "History updates disconnected or opened the focused Session summary");
+				const [history, redo] = document.querySelectorAll<VscodeButton>(".header .chip-btn");
+				check(history?.textContent === "Captured history · 1 file" && redo?.textContent === "Redo Checkpoint", "Header did not offer shortcuts for the reported history and redo entries");
+				history.focus();
+				send({ type: "meta", meta: { ...meta, changedFiles: 2 } });
+				await updated();
+				check(active() === history && element(".header .chip-btn").textContent === "Captured history · 2 files", "Updated captured-history count lost keyboard focus or used a stale label");
+				press(history, "Enter"); expectPosts({ type: "command", name: "reviewChanges" });
+				click(redo); expectPosts({ type: "command", name: "redoTurn" });
+				send({ type: "checkpoints", redo: 1 });
 				await command("Redo Checkpoint", "redoTurn");
+				input.focus();
 				send({ type: "checkpoints", redo: 0 });
+				await updated();
+				check(active() === input && !visible(redo), "Clearing redo left its shortcut visible or took focus from the composer");
 				await openActions();
-				check(!menuItem("Redo Checkpoint") && ![...document.querySelectorAll(".header .chip-btn")].some(chip => chip.textContent === "Redo Checkpoint"), "Redo remained available after the host cleared it");
+				check(!menuItem("Redo Checkpoint"), "Redo remained in Session actions after the host cleared it");
+				break;
+			}
+			case "review-request": {
+				const summary = element('summary[aria-label="Session actions"]');
+				summary.focus();
+				send({ type: "meta", meta: { ...meta, status: "waiting" } });
+				send({ type: "dialogs", requests: ["withdrawn", "remaining"].map(id => ({ type: "extension_ui_request", id, method: "select", title: id, options: ["Yes", "No"] })) });
+				await updated();
+				const questions = element(".question-toggle");
+				const review = element<VscodeButton>(".banner .review-request");
+				check(active() === summary && visible(review) && questions.textContent?.includes("Questions (2)"), "Assigned questions stole focus or did not expose both requests");
+				review.focus();
+				event({ type: "extension_ui_request", id: "withdraw", method: "cancel", targetId: "withdrawn" });
+				await updated();
+				check(active() === review && visible(review) && questions.textContent?.includes("Questions (1)"), "Cancelling one question removed Review request or dropped its focus while another remained");
+				press(review, "Enter");
+				check(active() === questions && questions.getAttribute("aria-expanded") === "false", "Review request did not focus the closed Questions toggle");
+				expectPosts();
 				break;
 			}
 			case "execution-settings": {
@@ -186,16 +255,30 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				await command("Fast mode: off", "toggleFast");
 				await command("Auto-compaction: on", "toggleAutoCompact");
 				await openActions();
-				check(menuItem("Fast mode: off") && menuItem("Auto-compaction: on"), "Menu claimed unacknowledged settings were applied");
+				const fast = menuItem("Fast mode: off");
+				const compaction = menuItem("Auto-compaction: on");
+				check(fast && compaction, "Menu claimed unacknowledged settings were applied");
+				fast.focus();
+				send({ type: "state", state: { ...state, fastModeEnabled: true } });
+				await updated();
+				check(active() === fast && menuItem("Fast mode: on") === fast && menuItem("Auto-compaction: on") === compaction, "Fast acknowledgement did not refresh the retained action independently or preserve its focus");
+				compaction.focus();
+				send({ type: "state", state: { ...state, fastModeEnabled: true, autoCompactionEnabled: false } });
+				await updated();
+				check(active() === compaction && menuItem("Auto-compaction: off") === compaction, "Auto-compaction acknowledgement left a stale action or moved focus");
+				expectPosts();
+				press(compaction, "Enter");
+				menuClosed(); expectPosts({ type: "command", name: "toggleAutoCompact" });
+				await command("Fast mode: on", "toggleFast");
+				await openActions();
 				mouseDown(element(".transcript"));
 				menuClosed(); expectPosts();
-				send({ type: "state", state: { ...state, fastModeEnabled: true, autoCompactionEnabled: false } });
-				await command("Fast mode: on", "toggleFast");
-				await command("Auto-compaction: off", "toggleAutoCompact");
 				check(draftText() === "Unsent draft", "Execution settings or menu dismissal changed the draft");
 				break;
 			}
 			case "menu-switching": {
+				event({ type: "agent_start" });
+				await updated();
 				setField(input, "Keep this draft selected.");
 				input.wrappedElement.setSelectionRange(5, 15, "backward");
 				await openActions();
@@ -220,9 +303,26 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				const filter = element<VscodeTextfield>('.picker [aria-label="Filter models"]');
 				check(visible(filter) && document.activeElement === filter && !document.querySelector(".mode-menu"), "Opening model selection did not replace the permission menu and focus its filter");
 				expectPosts({ type: "getModels" });
-				press(filter.wrappedElement, "Escape");
+				check(press(filter.wrappedElement, "Escape").defaultPrevented, "Escape in the busy model filter did not consume the menu dismissal");
 				menuClosed(); expectPosts();
+				check(active() === input && input.shadowRoot?.activeElement === input.wrappedElement, "Escape from the model filter did not return keyboard focus to the composer");
 				check(draftText() === "Keep this draft selected." && input.wrappedElement.selectionStart === 5 && input.wrappedElement.selectionEnd === 15 && input.wrappedElement.selectionDirection === "backward", "Switching or dismissing menus changed the draft selection");
+				await openActions();
+				const action = menuItem("Find in conversation");
+				check(action, "Session actions did not offer Find in conversation");
+				action.focus();
+				check(press(action, "f", { ctrlKey: true }).defaultPrevented, "Ctrl+F did not open conversation Find from Session actions");
+				await updated();
+				const find = element<VscodeTextfield>('.find-bar [aria-label="Find in conversation"]');
+				check(active() === find && visible(find) && disclosure.open, "Ctrl+F did not focus Find while preserving the open menu");
+				check(press(find.wrappedElement, "Escape").defaultPrevented && !visible(find) && disclosure.open, "Escape from Find dismissed the Session menu instead of Find");
+				expectPosts();
+				send({ type: "focusComposer" });
+				check(active() === input && element<HTMLDetailsElement>(".session-menu").open, "Focus Chat did not focus the busy composer with Session actions still open");
+				check(press(input.wrappedElement, "Escape").defaultPrevented, "Escape did not consume Session actions after Focus Chat");
+				menuClosed(); expectPosts();
+				check(press(input.wrappedElement, "Escape").defaultPrevented, "Escape did not request interruption when no menu remained");
+				expectPosts({ type: "abort", requestId: 1, context });
 				break;
 			}
 			case "assistant-submenus": {
@@ -297,6 +397,8 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				send({ type: "meta", meta: { ...meta, status: "stopped" } });
 				await expectUnavailable("in a stopped session");
 				send({ type: "meta", meta });
+				await expectUnavailable("before the resumed host reconnects");
+				send({ type: "connection", connected: true });
 				await openActions();
 				choose("Prewalk…");
 				check(menuItem("Arm Prewalk"), "Expected an open Prewalk submenu before the catalog changed");
@@ -350,12 +452,21 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(!choices().length && visible(picker), "An unmatched query exposed unrelated models or closed the picker");
 				setField(filter, "Alternative");
 				await updated();
-				click(star("Star Alternative"));
+				const starring = star("Star Alternative");
+				starring.focus();
+				press(starring, "Enter");
 				expectPosts({ type: "starModel", provider: other.provider, id: other.id });
-				check(visible(picker) && filter.value === "Alternative" && star("Star Alternative").getAttribute("aria-pressed") === "false", "Starring closed the menu, altered its filter, or claimed unacknowledged success");
+				check(visible(picker) && filter.value === "Alternative" && starring.getAttribute("aria-pressed") === "false", "Starring closed the menu, altered its filter, or claimed unacknowledged success");
+				send({ type: "state", state: { ...state, fastModeEnabled: true } });
+				await updated();
+				check(active() === star("Star Alternative"), "State refresh lost keyboard focus on Star before acknowledgement");
 				send({ ...loaded, starred: ["secondary/shared"] });
 				await updated();
-				check(star("Unstar Alternative").getAttribute("aria-pressed") === "true" && choices().length === 1, "Favorite acknowledgement did not preserve the active filter or mark the favorite");
+				const unstar = star("Unstar Alternative");
+				check(active() === unstar && unstar.getAttribute("aria-pressed") === "true" && choices().length === 1, "Favorite acknowledgement did not retain logical focus or the active filter");
+				send({ type: "state", state });
+				await updated();
+				check(active() === star("Unstar Alternative"), "Later state refresh lost keyboard focus on Unstar");
 				setField(filter, "");
 				await updated();
 				const [favorite, current] = choices();
@@ -364,16 +475,249 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				click(favorite);
 				menuClosed(); expectPosts({ type: "setModel", provider: other.provider, id: other.id });
 				check(element(".model-setting .setting-value").textContent === "Original", "Model chip changed before host acknowledgement");
+				send({ type: "modelsUnavailable", reason: "invalidated" });
 				send({ type: "state", state: { ...state, model: other } });
 				check(element(".model-setting .setting-value").textContent === "Alternative", "Acknowledged model did not reach the footer");
 				await openPicker();
 				const reopened = element(".picker");
+				check(reopened.textContent?.includes("Loading models…") && !reopened.querySelector('[role="menuitemradio"]'), "Changing the model left stale cached options selectable while refreshing");
+				send({ ...loaded, model: other, starred: ["secondary/shared"] });
+				await updated();
 				check(element('[aria-checked="true"]', reopened).textContent?.includes("Alternative"), "Reopened picker did not show the acknowledged selection");
-				click(element('[aria-label="Unstar Alternative"]', reopened));
+				const unstarring = element<VscodeButton>('[aria-label="Unstar Alternative"]', reopened);
+				unstarring.focus();
+				click(unstarring);
 				expectPosts({ type: "starModel", provider: other.provider, id: other.id });
 				send({ ...loaded, starred: [] });
+				// Give the menu its refill turn, then move focus before its new Elements commit.
+				await Promise.resolve();
+				input.focus();
 				await updated();
-				check(element('[aria-label="Star Alternative"]', reopened).getAttribute("aria-pressed") === "false" && element('[role="menuitemradio"]', reopened).textContent?.includes("Original"), "Unstar acknowledgement did not restore unpinned order");
+				check(active() === input && element('[aria-label="Star Alternative"]', reopened).getAttribute("aria-pressed") === "false" && element('[role="menuitemradio"]', reopened).textContent?.includes("Original"), "Unstar acknowledgement stole outside focus or did not restore unpinned order");
+				break;
+			}
+			case "keyboard-menu-focus": {
+				await openActions(true);
+				const first = menuItem("Session Start vs. Current");
+				check(first && active() === first, "Keyboard opening did not focus the first Session action after Elements committed");
+				check(press(first, "ArrowDown").defaultPrevented && active() === menuItem("Restore Last Checkpoint…"), "ArrowDown did not navigate Session actions immediately after opening");
+				press(element(".session-menu [role=menu]"), "Escape");
+				menuClosed(); expectPosts();
+				const loaded = { type: "models" as const, models: [original], levels: ["low", "medium", "high"], starred: [] };
+				send({ type: "state", state: { ...state, thinkingLevel: "medium" } });
+				send(loaded);
+				await updated();
+				const trigger = element<VscodeButton>(".thinking-btn");
+				trigger.focus();
+				press(trigger, "Enter");
+				await updated();
+				expectPosts({ type: "getModels" });
+				const selected = element('.thinking-menu [aria-checked="true"]');
+				check(selected.textContent === "medium" && active() === selected, "Keyboard opening did not focus the selected Thinking level after Elements committed");
+				const high = element('.thinking-menu [data-level="high"]');
+				check(press(selected, "ArrowDown").defaultPrevented && active() === high, "ArrowDown did not navigate Thinking choices immediately after opening");
+				press(high, "Escape");
+				menuClosed(); expectPosts();
+				trigger.focus();
+				send({ type: "state", state: { ...state, thinkingLevel: "high" } });
+				await updated();
+				const refreshed = element<VscodeButton>(".thinking-btn");
+				check(active() === refreshed && refreshed.getAttribute("aria-label") === "Thinking level: high", "State refresh did not retain focus on the updated footer setting");
+				press(refreshed, "Enter");
+				await updated();
+				expectPosts({ type: "getModels" });
+				input.focus();
+				send({ ...loaded, levels: ["low", "high"] });
+				await updated();
+				const refreshedMenu = element(".thinking-menu");
+				check(active() === input && visible(refreshedMenu) && !refreshedMenu.querySelector('[data-level="medium"]'), "The delayed Thinking catalogue update stole outside focus or kept stale choices");
+				break;
+			}
+			case "model-list-results": {
+				async function openModelMenu(): Promise<HTMLElement> {
+					click(element(".model-setting [aria-haspopup=menu]"));
+					await updated();
+					expectPosts({ type: "getModels" });
+					return element(".picker");
+				}
+				const empty = { type: "models" as const, models: [], levels: [], starred: [] };
+				const menu = await openModelMenu();
+				check(menu.textContent?.includes("Loading models…"), "An uncached Model picker did not report pending loading");
+				send(empty);
+				await updated();
+				check(menu.textContent?.includes("No models available.") && !menu.textContent.includes("Loading models"), "A successful empty response left Model loading or showed the wrong status");
+				mouseDown(element(".transcript")); menuClosed();
+				const retry = await openModelMenu();
+				check(retry.textContent?.includes("Loading models…"), "Retry after an empty result did not show the outstanding load");
+				send({ type: "modelsUnavailable", reason: "failed" });
+				await updated();
+				check(retry.textContent?.includes("Could not load models.") && !retry.textContent.includes("Loading models"), "A failed response left Model loading or looked like an empty success");
+				mouseDown(element(".transcript")); menuClosed();
+				const recovered = await openModelMenu();
+				check(recovered.textContent?.includes("Loading models…"), "Retry after a failed result did not show the outstanding load");
+				const available = { provider: "recovered", id: "available", name: "Available model" };
+				send({ ...empty, models: [available] });
+				await updated();
+				check(!recovered.textContent?.includes("Could not load models") && !recovered.textContent?.includes("No models available"), "Recovery kept a stale model status beside the available options");
+				click(element('[role="menuitemradio"][aria-label^="Available model"]', recovered));
+				menuClosed(); expectPosts({ type: "setModel", provider: available.provider, id: available.id });
+				break;
+			}
+			case "picker-layout": {
+				check(innerWidth === 360 && innerHeight === 280, "The picker fixture did not open in a short sidebar");
+				send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: { thinkingLevel: "medium" } });
+				await openActions();
+				choose("Help");
+				const help = element<HTMLDetailsElement>(".composer-shortcuts");
+				check(help.open && visible(help), "Help was not expanded in the short sidebar");
+				const choices = Array.from({ length: 20 }, (_, i) => ({ provider: "example", id: `model-${i}`, name: `Model ${i + 1}` }));
+				const loaded = { type: "models" as const, models: choices, levels: ["low", "medium", "high"], starred: [] };
+				async function resizeSidebar(step: string, width: number): Promise<void> {
+					await browserStep(step);
+					const animationFrame = Reflect.get(window, "testAnimationFrame") as typeof requestAnimationFrame;
+					const { promise: painted, resolve } = Promise.withResolvers<void>();
+					animationFrame(() => animationFrame(() => resolve()));
+					await painted;
+					await updated();
+					check(innerWidth === width && innerHeight === 280 && help.open, "The short sidebar did not narrow with Help still open");
+				}
+				function fullyVisible(control: HTMLElement, clip?: HTMLElement): void {
+					const bounds = control.getBoundingClientRect();
+					const limits = clip?.getBoundingClientRect();
+					check(visible(control) && bounds.width > 0 && bounds.height > 0
+						&& bounds.left >= Math.max(0, limits?.left ?? 0) - 1 && bounds.top >= Math.max(0, limits?.top ?? 0) - 1
+						&& bounds.right <= Math.min(innerWidth, limits?.right ?? innerWidth) + 1 && bounds.bottom <= Math.min(innerHeight, limits?.bottom ?? innerHeight) + 1,
+					`${control.getAttribute("aria-label") ?? control.textContent} was clipped at ${innerWidth}×${innerHeight}`);
+				}
+				function hit(control: HTMLElement): void {
+					const bounds = control.getBoundingClientRect();
+					const target = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+					check(target && control.contains(target), `Control was not pointer-reachable: ${control.getAttribute("aria-label")}`);
+				}
+				for (const edge of ["first", "last"] as const) {
+					const trigger = element(".model-setting [aria-haspopup=menu]");
+					trigger.focus();
+					click(trigger);
+					expectPosts({ type: "getModels" });
+					send(loaded);
+					await updated();
+					const picker = element(".picker");
+					const filter = element<VscodeTextfield>('[aria-label="Filter models"]', picker);
+					const list = element(".plist", picker);
+					if (edge === "first") {
+						fullyVisible(picker);
+						setField(filter, "Model ");
+						await resizeSidebar("narrow-model-sidebar", 290);
+						check(filter.value === "Model ", "Resizing the open Model picker changed the filter text");
+					}
+					const options = [...list.querySelectorAll<VscodeButton>('[role="menuitemradio"]')];
+					fullyVisible(picker);
+					fullyVisible(filter, picker); hit(filter);
+					check(active() === filter && press(filter.wrappedElement, "ArrowDown").defaultPrevented && active() === options[0], "Model filter or first choice was not keyboard reachable with Help open");
+					if (edge === "last") {
+						const lastStar = element('[aria-label="Star Model 20"]', list);
+						check(press(options[0], "End").defaultPrevented && active() === lastStar, "End did not reach the final model's favorite control");
+						press(lastStar, "ArrowUp");
+					}
+					const index = edge === "first" ? 0 : options.length - 1;
+					const option = options[index];
+					check(active() === option, `Keyboard navigation did not reach the ${edge} model`);
+					const row = option.parentElement;
+					check(row, "Model option had no visible row");
+					fullyVisible(row, list); hit(option); hit(element('[aria-pressed]', row));
+					fullyVisible(filter, picker); hit(filter);
+					if (edge === "first") click(option);
+					else press(option, "Enter");
+					menuClosed(); expectPosts({ type: "setModel", provider: choices[index].provider, id: choices[index].id });
+				}
+				const thinking = element(".thinking-btn");
+				thinking.focus();
+				press(thinking, "Enter");
+				expectPosts({ type: "getModels" });
+				await updated();
+				send(loaded);
+				await updated();
+				const menu = element(".thinking-menu");
+				await resizeSidebar("narrow-thinking-sidebar", 230);
+				fullyVisible(menu);
+				const high = element('[data-level="high"]', menu);
+				const current = element('[aria-checked="true"]', menu);
+				check(active() === current && press(current, "End").defaultPrevented && active() === high, "The narrowed Thinking menu lost focus or its last option");
+				fullyVisible(high, menu); hit(high);
+				const configuredDefault = element<VscodeButton>('[data-level="default"]', menu);
+				check(configuredDefault.textContent === "default (medium)" && !configuredDefault.disabled, "The narrowed Thinking menu did not offer the configured default");
+				check(press(high, "Home").defaultPrevented && active() === configuredDefault, "The configured default was not keyboard reachable after narrowing");
+				fullyVisible(configuredDefault, menu); hit(configuredDefault);
+				click(configuredDefault);
+				menuClosed(); expectPosts({ type: "setThinking", level: "medium" });
+				break;
+			}
+			case "popup-layout": {
+				check(innerWidth === 320 && innerHeight === 500, "The popup fixture did not open in its short split");
+				send({ type: "chatConfig", toolCardsCollapsed: true, sendWhileBusy: "steer", settingDefaults: {} });
+				const draft = Array.from({ length: 14 }, (_, index) => `Retain popup draft line ${index + 1}.`).join("\n") + "\n@";
+				setField(input, draft);
+				await updated();
+				const completion = element("#composer-completion");
+				const items = [...completion.querySelectorAll<HTMLElement>(".pitem")];
+				check(visible(completion) && items.length > 1 && input.getAttribute("aria-expanded") === "true", "The long draft did not open file completion in the short split");
+				const bounds = completion.getBoundingClientRect();
+				check(bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= 0 && bounds.bottom <= innerHeight, "The completion popup escaped the real viewport bounds");
+				const first = items[0]!;
+				const last = items.at(-1)!;
+				for (const item of [first, last]) {
+					// The list scrolls locally. Use its active descendant to reveal each end.
+					if (item === last) press(input.wrappedElement, "ArrowUp");
+					check(item.getAttribute("aria-selected") === "true" && input.wrappedElement.ariaActiveDescendantElement === item, `Completion did not expose ${item.textContent} as the active option to the native field`);
+					const rect = item.getBoundingClientRect();
+					const target = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+					check(visible(item) && target && item.contains(target), `Completion option was not pointer-reachable: ${item.textContent}`);
+				}
+				press(input.wrappedElement, "ArrowDown");
+				check(document.activeElement === input && input.shadowRoot?.activeElement === input.wrappedElement && element('[aria-selected="true"]', completion) === first, "Keyboard completion did not retain composer focus and active selection");
+				press(input.wrappedElement, "Escape");
+				check(!visible(completion) && draftText() === draft, "Escape submitted or changed the unfinished completion draft");
+				setField(input, draft);
+				press(input.wrappedElement, "ArrowUp");
+				press(input.wrappedElement, "Enter");
+				press(input.wrappedElement, "Enter", { repeat: true });
+				check(draftText() === `${draft}terminal ` && !visible(completion) && !posts.some(post => post.type === "prompt" || post.type === "abort"), "Holding Enter on the last completion sent or corrupted the draft");
+				setField(input, draft);
+				press(input.wrappedElement, "Escape");
+				event({ type: "agent_start" });
+				await updated();
+				const toggle = element<VscodeButton>(".busy-send-toggle");
+				click(toggle);
+				const chooser = element(".busy-send-chooser");
+				check(visible(chooser), "Busy delivery choices did not open at the short viewport edge");
+				for (const action of ["steer", "followUp", "task", "interrupt"]) {
+					const radio = element<HTMLInputElement>(`#busy-send-${action}`);
+					radio.focus();
+					radio.scrollIntoView({ block: "nearest" });
+					const rect = radio.getBoundingClientRect();
+					const target = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+					check(visible(radio) && target && radio.contains(target), `Delivery radio was not pointer-reachable: ${action}`);
+					radio.click();
+					await updated();
+					const selected = element<HTMLInputElement>(`#busy-send-${action}`);
+					check(selected.checked && document.activeElement === selected && getComputedStyle(element(`label[for="busy-send-${action}"]`)).fontWeight === "600", `Selecting ${action} lost native radio focus or its checked marker`);
+					check(draftText() === draft && !posts.some(post => post.type === "prompt"), `Selecting ${action} changed or sent the draft`);
+				}
+				press(element<HTMLInputElement>("#busy-send-interrupt"), "Escape");
+				check(!visible(chooser) && draftText() === draft && !posts.some(post => post.type === "prompt"), "Escape from delivery choices submitted or changed the draft");
+				await browserStep("popup-shorter");
+				send({ type: "dialogs", requests: [{ type: "extension_ui_request", id: "popup-page-scroll", method: "confirm", title: "Concurrent confirmation", message: "Review this choice. ".repeat(90) }] });
+				await updated();
+				toggle.scrollIntoView({ block: "center" });
+				click(toggle);
+				check(visible(chooser), "The delivery chooser did not open at the visible trigger");
+				document.body.scrollTop = 0;
+				window.scrollTo(0, 0);
+				const frame = Reflect.get(window, "testAnimationFrame") as typeof requestAnimationFrame;
+				await new Promise<void>(resolve => frame(() => frame(() => resolve())));
+				flush();
+				check(toggle.getBoundingClientRect().top >= innerHeight, "The short split did not scroll the delivery trigger out of view");
+				check(!visible(chooser) && draftText() === draft && !posts.some(post => post.type === "prompt" || post.type === "abort"), "An offscreen delivery trigger kept its popup open or dispatched a message");
 				break;
 			}
 			case "permission-and-completion": {
@@ -388,22 +732,63 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(plan && !element<HTMLDetailsElement>(".session-menu").open, "Session actions did not hand off to the mode picker");
 				click(plan); menuClosed(); expectPosts({ type: "setMode", mode: "plan" });
 				check(element(".mode-btn .setting-value").textContent === "Ask", "Permission chip changed before policy acknowledgement");
-				send({ type: "meta", meta: { ...meta, permissionMode: "plan" } });
+				click(element(".mode-btn"));
 				await updated();
-				click(element('[aria-label="Permission mode: Plan"]'));
+				const modeMenu = element(".mode-menu");
+				const pendingPlan = [...modeMenu.querySelectorAll<VscodeButton>('[role="menuitemradio"]')].find(option => option.querySelector(".mode-label")?.textContent === "Plan");
+				check(pendingPlan && element('[aria-checked="true"] .mode-label', modeMenu).textContent === "Ask", "Reopening before acknowledgement did not retain the reported mode");
+				pendingPlan.focus();
+				send({ type: "meta", meta: { ...meta, permissionMode: undefined, permissionState: { status: "initializing", revision: 2, requested: "plan" } } });
 				await updated();
-				const chosen = element('.mode-menu [aria-checked="true"]');
-				check(chosen.querySelector(".mode-label")?.textContent === "Plan", "Mode menu retained a stale checked choice");
+				check(active() === pendingPlan && !modeMenu.querySelector('[aria-checked="true"], .current') && element(".mode-btn").textContent === "policy pending", "Pending Plan left a stale Ask marker, updated the summary prematurely, or moved focus");
+				mouseDown(element(".transcript")); menuClosed();
+				click(element(".mode-btn"));
+				await updated();
+				const pendingMenu = element(".mode-menu");
+				const pendingChoice = [...pendingMenu.querySelectorAll<VscodeButton>('[role="menuitemradio"]')].find(option => option.querySelector(".mode-label")?.textContent === "Plan");
+				check(pendingChoice && visible(pendingMenu) && !pendingMenu.querySelector('[aria-checked="true"], .current'), "Opening the pending footer setting exposed a mode as current");
+				pendingChoice.focus();
+				send({ type: "meta", meta: { ...meta, permissionMode: "plan", permissionState: { status: "ready", revision: 2 } } });
+				await updated();
+				const chosen = element('[aria-checked="true"]', pendingMenu);
+				check(active() === pendingChoice && chosen === pendingChoice && pendingMenu.querySelector(".current") === pendingChoice && visible(element('[aria-label="Permission mode: Plan"]')), "Open mode radio and footer did not agree on acknowledged Plan without moving focus");
 				press(chosen, "Escape"); menuClosed();
 				check(document.activeElement === input, "Escape did not return from the menu to the composer");
 				expectPosts();
-				setField(input, "/insp");
+				setField(input, "/insp src/entry.ts --verbose", "/insp".length);
 				const list = element('#composer-completion[role="listbox"]');
 				check(visible(list) && input.getAttribute("aria-expanded") === "true", "Typing a slash query did not expose suggestions");
 				press(input.wrappedElement, "ArrowDown");
 				check(element('[aria-selected="true"] .plabel', list).textContent === "/inspect-short", "ArrowDown did not select the command alias");
 				press(input.wrappedElement, "Tab", { shiftKey: true });
-				check(!visible(list) && draftText() === "/inspect-short " && document.activeElement === input, "Shift+Tab did not accept the completion into the focused draft");
+				check(!visible(list) && draftText() === "/inspect-short src/entry.ts --verbose" && document.activeElement === input, "Shift+Tab did not stage the selected alias and preserve its arguments");
+				expectPosts();
+				const field = input.wrappedElement;
+				for (const activation of ["Tab", "mousedown", "click", "Enter"]) {
+					setField(input, "/inspect");
+					const option = element('[aria-selected="true"]', list);
+					check(visible(option) && option.querySelector(".plabel")?.textContent === "/inspect", "No /inspect suggestion was offered before moving the caret");
+					press(field, "Home");
+					// Synthetic keydown does not perform Home's native caret movement.
+					field.setSelectionRange(0, 0);
+					if (activation === "mousedown") {
+						mouseDown(option);
+					} else if (activation === "click") {
+						option.click();
+					} else {
+						const event = press(field, activation);
+						if (activation === "Enter") check(event.defaultPrevented, "Rejecting a stale completion did not consume Enter");
+					}
+					check(draftText() === "/inspect" && field.selectionStart === 0 && field.selectionEnd === 0, `Home then ${activation} accepted a stale slash completion`);
+					expectPosts();
+				}
+				const command = "/insp src/entry.ts";
+				const caret = "/insp".length;
+				setField(input, command, caret);
+				check(visible(list), "No slash completion was offered before extending the selection");
+				press(field, "End", { shiftKey: true });
+				field.setSelectionRange(caret, command.length);
+				check(press(field, "Enter").defaultPrevented && draftText() === command && field.selectionStart === caret && field.selectionEnd === command.length, "Extending only the selection end allowed a stale completion to overwrite or send the draft");
 				expectPosts();
 				setField(input, "/insp"); press(input.wrappedElement, "Escape");
 				check(!visible(list) && draftText() === "/insp", "Escape accepted or discarded the unfinished slash draft");
@@ -450,18 +835,23 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				break;
 			}
 			case "file-completion": {
-				const { promise: posted, resolve } = Promise.withResolvers<FromWebview>();
-				window.addEventListener("test-post", event => resolve((event as CustomEvent<FromWebview>).detail), { once: true });
-				setField(input, "Compare @fi");
+				async function requestFiles(draft: string, query: string): Promise<number> {
+					const { promise: posted, resolve } = Promise.withResolvers<FromWebview>();
+					window.addEventListener("test-post", event => resolve((event as CustomEvent<FromWebview>).detail), { once: true });
+					setField(input, draft);
+					const request = await posted;
+					check(request.type === "suggestFiles" && request.query === query, `File completion did not request paths for ${query}`);
+					expectPosts(request);
+					return request.reqId;
+				}
+				const fileRequest = requestFiles("Compare @fi", "fi");
 				const list = element('#composer-completion[role="listbox"]');
 				const initialLabels = [...list.querySelectorAll('[role="option"] .plabel')].map(option => option.textContent);
 				check(visible(list) && initialLabels.join("|") === "@File…|@Active File", "Typing a partial mention did not immediately offer @File… before @Active File");
-				const request = await posted;
-				check(request.type === "suggestFiles" && request.query === "fi", "File completion did not request paths for the active query");
-				expectPosts({ type: "suggestFiles", reqId: request.reqId, query: "fi" });
-				send({ type: "fileSuggestions", reqId: request.reqId + 1, files: ["stale.ts"] });
+				const reqId = await fileRequest;
+				send({ type: "fileSuggestions", reqId: reqId + 1, files: ["stale.ts"] });
 				check(!list.textContent?.includes("stale.ts"), "An unrelated file response contaminated the active menu");
-				send({ type: "fileSuggestions", reqId: request.reqId, files: ["fixtures/source.ts"] });
+				send({ type: "fileSuggestions", reqId, files: ["fixtures/source.ts"] });
 				const options = [...list.querySelectorAll<HTMLElement>('[role="option"]')];
 				const labels = options.map(option => option.querySelector(".plabel")?.textContent);
 				check(labels.join("|") === "@File…|@Active File|@fixtures/source.ts" && options.every(visible), "Matching @path suggestions did not appear after both picker actions");
@@ -471,6 +861,30 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(!visible(list) && draftText() === "Compare @fixtures/source.ts " && document.activeElement === input, "Picking a file did not replace just the active mention and return focus to the draft");
 				check(visible(element('[aria-label="Remove @fixtures/source.ts"]', filePill)), "The inline path pill lost its accessible token");
 				check(element('.draft-context-label', filePill).textContent === "source.ts" && element('.draft-context-location', filePill).textContent === "fixtures", "The inline path pill did not distinguish the filename and its parent");
+				const unicodeReqId = await requestFiles("Compare @設", "設");
+				send({ type: "fileSuggestions", reqId: unicodeReqId, files: ["設計.md"] });
+				const unicodeOption = element('[aria-selected="true"]', list);
+				check(visible(unicodeOption) && unicodeOption.querySelector(".plabel")?.textContent === "@設計.md", "Typing @設 did not offer @設計.md");
+				check(press(input.wrappedElement, "Enter").defaultPrevented && draftText() === "Compare @設計.md ", "Selecting @設計.md did not stage the exact path");
+				check(visible(element('.mention-chips .mchip[title="設計.md"]')), "The Unicode mention did not resolve to the exact inline reference");
+				expectPosts();
+				const releasePath = "release notes.md";
+				for (const [file, expectedDraft] of [[releasePath, 'Compare @"release notes.md" '], [mixedQuotePath, "Compare @release"]] as const) {
+					const releaseReqId = await requestFiles("Compare @release", "release");
+					send({ type: "fileSuggestions", reqId: releaseReqId, files: [releasePath, mixedQuotePath] });
+					const option = [...list.querySelectorAll<HTMLElement>('[role="option"]')].find(item => item.querySelector(".plabel")?.textContent === `@${file}`);
+					check(option && visible(option), `The file suggestion did not offer ${file}`);
+					mouseDown(option);
+					await updated();
+					check(draftText() === expectedDraft && savedDraftText() === expectedDraft && !visible(list), `Selecting ${file} did not preserve the expected visible and saved draft`);
+					if (file === mixedQuotePath) {
+						check(!document.querySelector(".mention-chips .mchip"), "Refusing the mixed-quote suggestion left a bogus file pill");
+						checkAttachByPathNotice();
+					} else {
+						check(visible(element('.mention-chips .mchip[title="release notes.md"]')), "The quoted mention did not resolve to the exact inline reference");
+					}
+					expectPosts();
+				}
 				setField(input, "Compare @fi");
 				press(input.wrappedElement, "ArrowDown");
 				check(press(input.wrappedElement, "Enter").defaultPrevented, "Enter did not accept Active File");
@@ -641,9 +1055,12 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			case "file-reference-pills": {
 				setField(input, "Compare @file and `@literal.ts`.");
 				send({ type: "insertText", text: '@"brief @git notes.txt" ' });
-				const transfer = new DataTransfer();
-				transfer.setData("text/uri-list", "file:///project/README\r\nfile:///project/docs/a%20b.md");
-				element(".input-box").dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: transfer }));
+				function dropExplorerFiles(...uris: string[]): void {
+					const transfer = new DataTransfer();
+					transfer.setData("text/uri-list", uris.join("\r\n"));
+					element(".input-box").dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: transfer }));
+				}
+				dropExplorerFiles("file:///project/README", "file:///project/docs/a%20b.md");
 				await updated();
 				const chips = element(".mention-chips");
 				const file = element('[title="brief @git notes.txt"]', chips);
@@ -653,16 +1070,36 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(draftText() === 'Compare @file and `@literal.ts`.\n@"brief @git notes.txt" @"README" @"docs/a b.md" ', "File paths did not remain intact and editable in the draft");
 				click(element('[aria-label="Remove @brief @git notes.txt"]', chips));
 				check(draftText() === 'Compare @file and `@literal.ts`.\n@"README" @"docs/a b.md" ' && !chips.querySelector('[title="brief @git notes.txt"]') && document.activeElement === input, "Removing the file pill changed unrelated text or left the file in the draft");
+				const before = draftText();
+				dropExplorerFiles(`file:///project/${encodeURIComponent(mixedQuotePath)}`);
+				await updated();
+				check(draftText() === before && savedDraftText() === before, "Dropping a path with mixed quotes changed the draft instead of refusing it");
+				check(chips.querySelectorAll(".mchip").length === 3 && visible(element('[title="README"]', chips)) && visible(element('[title="docs/a b.md"]', chips)), "Refusing the mixed-quote drop changed the existing file pills");
+				checkAttachByPathNotice();
+				const mixed = new DataTransfer();
+				mixed.setData("text/plain", "Review this:\n/project/a.ts");
+				const prose = new DragEvent("drop", { bubbles: true, composed: true, cancelable: true, dataTransfer: mixed });
+				const cancelWebviewDrop = (event: DragEvent) => event.preventDefault();
+				window.addEventListener("drop", cancelWebviewDrop);
+				try { input.wrappedElement.dispatchEvent(prose); }
+				finally { window.removeEventListener("drop", cancelWebviewDrop); }
+				check(!prose.defaultPrevented && draftText() === before, "Mixed prose and a path did not reach the native textarea unchanged");
+				for (const [type, value, name] of [["ResourceURLs", "file:///project/first.ts", "first.ts"], ["CodeFiles", "/project/second.ts", "second.ts"]]) {
+					const transfer = new DataTransfer();
+					transfer.setData(type, JSON.stringify([value]));
+					const drop = new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer });
+					element(".transcript").dispatchEvent(drop);
+					check(drop.defaultPrevented && draftText().includes(`@${name}`) && visible(element(`[title="${name}"]`, chips)), `Explorer ${type} did not stage its path`);
+				}
 				expectPosts();
 				break;
 			}
 			case "starter-context": {
-				const starter = [...document.querySelectorAll<VscodeButton>(".starter")].find(choice => choice.querySelector(".starter-title")?.textContent === "Find bugs in the open file");
-				check(starter, "The empty conversation did not offer its file-review starter");
-				click(starter);
+				click(fileReviewStarter());
 				const chips = element(".mention-chips");
 				const active = element('.mchip:has([aria-label="Remove @file"])', chips);
 				check(document.activeElement === input && draftText().includes("Find bugs in @file") && visible(active) && active.textContent?.includes("Active File"), "The starter did not stage its prompt and Active File context in the composer");
+				check(savedDraftText() === draftText() && !document.querySelector("dialog[open]"), "An empty draft did not stage and persist the starter in one action");
 				expectPosts();
 				setField(input, "Review @file with @selection today.");
 				await updated();
@@ -670,6 +1107,60 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(draftText() === "Review with @selection today." && !chips.textContent?.includes("Active File") && chips.textContent?.includes("Editor Selection") && visible(element('[aria-label="Remove @selection"]', chips)), "Removing one editor context changed unrelated text or removed the other context");
 				check(document.activeElement === input, "Removing editor context did not return focus to the draft");
 				expectPosts();
+				break;
+			}
+			case "starter-replacement": {
+				const field = input.wrappedElement;
+				const selection = [5, 14, "backward"] as const;
+				function checkKeptDraft(expected: string): void {
+					check(draftText() === expected && savedDraftText() === expected, "Closing starter confirmation changed the visible or saved draft");
+					check(document.activeElement === input && field.selectionStart === selection[0] && field.selectionEnd === selection[1] && field.selectionDirection === selection[2], "Cancelling starter replacement did not restore the draft selection");
+					expectPosts();
+				}
+				function dialogButton(dialog: HTMLDialogElement, label: string): HTMLElement {
+					const button = [...dialog.querySelectorAll<HTMLElement>("button, vscode-button")].find(control => control.textContent?.trim() === label);
+					check(button, `Starter confirmation does not offer ${label}`);
+					return button;
+				}
+				async function openReplacement(expected: string): Promise<HTMLDialogElement> {
+					field.setSelectionRange(...selection);
+					click(fileReviewStarter());
+					await updated();
+					const dialog = element<HTMLDialogElement>("dialog[open]");
+					check(visible(dialog) && dialog.textContent?.includes("Replace draft?") && document.activeElement === dialogButton(dialog, "Cancel"), "Starter did not ask before replacing the draft with focus on Cancel");
+					check(draftText() === expected && savedDraftText() === expected, "Opening starter confirmation already replaced the draft");
+					expectPosts();
+					return dialog;
+				}
+				check(draftText() === restoredDraft, "The prior draft was not restored before activating the starter");
+				const restoredConfirmation = await openReplacement(restoredDraft);
+				press(dialogButton(restoredConfirmation, "Cancel"), "Enter");
+				check(press(field, "Enter", { repeat: true }).defaultPrevented, "Holding Enter on Cancel sent the kept draft");
+				field.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true, composed: true }));
+				check(!restoredConfirmation.open, "Cancel left the starter confirmation open");
+				checkKeptDraft(restoredDraft);
+				const typedDraft = "Keep my newly typed draft.";
+				setField(input, typedDraft);
+				const typedConfirmation = await openReplacement(typedDraft);
+				// Exercise native dialog cancellation, also used by Escape.
+				typedConfirmation.requestClose();
+				check(!typedConfirmation.open, "A close request did not cancel starter replacement");
+				checkKeptDraft(typedDraft);
+				const confirmed = await openReplacement(typedDraft);
+				click(dialogButton(confirmed, "Replace"));
+				const stagedDraft = draftText();
+				check(!confirmed.open && document.activeElement === input && stagedDraft.includes("Find bugs in @file") && !stagedDraft.includes(typedDraft) && savedDraftText() === stagedDraft, "Explicit Replace did not replace and persist the draft with the starter");
+				expectPosts();
+				const whitespaceDraft = "        \n        ";
+				setField(input, whitespaceDraft);
+				const whitespaceConfirmation = await openReplacement(whitespaceDraft);
+				click(dialogButton(whitespaceConfirmation, "Cancel"));
+				check(!whitespaceConfirmation.open, "Cancel left the whitespace draft confirmation open");
+				checkKeptDraft(whitespaceDraft);
+				check(savedDraftText(otherSession.id) === otherSession.draft, "Starter confirmation changed the saved draft of another session");
+				setField(input, typedDraft);
+				press(field, "Enter");
+				expectPosts({ type: "prompt", requestId: 1, context: { sessionId: "chat-menu-session", generation: 1 }, text: typedDraft, images: [], files: [] });
 				break;
 			}
 			case "prompt-actions": {
@@ -702,6 +1193,236 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				pathLink.focus();
 				check(document.activeElement === pathLink && press(pathLink, "Enter").defaultPrevented, "The resolved file link was not keyboard operable");
 				expectPosts({ type: "openFile", path: "/project/src/main.ts", line: 12, column: 4 });
+				break;
+			}
+			case "citation-refresh": {
+				async function prompt(id: string, text: string): Promise<HTMLElement> {
+					event({ type: "message_end", messageId: id, message: { role: "user", content: text } });
+					await updated();
+					return element(`[data-row-key="root:${id}"] .bubble`);
+				}
+				function expectResolution(...candidates: string[]): number {
+					const request = posts[0];
+					check(request?.type === "resolvePaths", `No resolution request for ${candidates.join(", ")}`);
+					expectPosts({ type: "resolvePaths", reqId: request.reqId, candidates });
+					return request.reqId;
+				}
+				const file = "docs/x.md";
+				const miss = "src/late.ts";
+				const drive = String.raw`D:\work\main.ts`;
+				const share = String.raw`\\server\build$\src\main.ts`;
+				const decoy = String.raw`src\main.ts`;
+				const spacedShare = String.raw`\\server\share\release notes.md`;
+				const makefile = String.raw`D:\work\build.d\Makefile`;
+				const first = await prompt("first-citation", `Read ${file}#L7 and \`${file}#L7\`, compare ${drive}:2:4 with main.ts, and see ${share}#L7, \`${share}#L7\`, \`${decoy}\`, \`${spacedShare}#L8\`, ${makefile}#L9 and \`${miss}\`.`);
+				const initial = expectResolution(file, drive, "main.ts", share, decoy, spacedShare, makefile, miss);
+				check(!first.querySelector('[role="link"]'), "A citation was actionable before path resolution");
+				send({ type: "pathsResolved", reqId: initial, resolved: {
+					[file]: `/project/${file}`, [drive]: drive, "main.ts": "/project/main.ts", [share]: share, [decoy]: "/project/src/main.ts", [spacedShare]: spacedShare, [makefile]: makefile,
+				} });
+				expectPosts();
+				const anchorLinks = [...first.querySelectorAll<HTMLElement>('[role="link"]')].filter(link => link.textContent === `${file}#L7`);
+				check(anchorLinks.length === 2, "Plain and inline citations did not retain the whole line locator");
+				click(anchorLinks[0]);
+				anchorLinks[1].focus();
+				check(active() === anchorLinks[1] && press(anchorLinks[1], "Enter").defaultPrevented, "Inline citation was not keyboard operable");
+				expectPosts({ type: "openFile", path: `/project/${file}`, line: 7 }, { type: "openFile", path: `/project/${file}`, line: 7 });
+				const pathLinks = [...first.querySelectorAll<HTMLElement>('[role="link"]')];
+				const uncLinks = pathLinks.filter(link => link.textContent === `${share}#L7`);
+				check(uncLinks.length === 2, "Plain and inline UNC text did not both retain the hidden share and line locator");
+				click(uncLinks[0]);
+				uncLinks[1].focus();
+				check(active() === uncLinks[1] && press(uncLinks[1], "Enter").defaultPrevented, "The inline UNC path was not keyboard operable");
+				expectPosts({ type: "openFile", path: share, line: 7 }, { type: "openFile", path: share, line: 7 });
+				const workspaceFile = pathLinks.find(link => link.textContent === decoy);
+				check(workspaceFile, "The same-named workspace file was not independently resolved");
+				click(workspaceFile);
+				expectPosts({ type: "openFile", path: "/project/src/main.ts" });
+				for (const [text, path, line, column] of [
+					[`${drive}:2:4`, drive, 2, 4], [`${spacedShare}#L8`, spacedShare, 8, undefined], [`${makefile}#L9`, makefile, 9, undefined],
+				] as const) {
+					const link = pathLinks.find(link => link.textContent === text);
+					check(link, `The Windows citation ${text} was split or shadowed by a workspace file`);
+					click(link);
+					expectPosts({ type: "openFile", path, line, column });
+				}
+				function firstMissIsInert(): void {
+					check(first.textContent?.includes(miss) && ![...first.querySelectorAll('[role="link"]')].some(link => link.textContent === miss), "The initial miss stopped being inert");
+				}
+				firstMissIsInert();
+				const next = await prompt("second-citation", `Read ${miss}#L3 now.`);
+				const retry = expectResolution(miss);
+				send({ type: "pathsResolved", reqId: initial, resolved: {} });
+				check(!next.querySelector('[role="link"]'), "An earlier reply settled the retry");
+				expectPosts();
+				send({ type: "pathsResolved", reqId: retry, resolved: { [miss]: `/project/${miss}` } });
+				const late = element<HTMLElement>('[role="link"]', next);
+				check(late.textContent === `${miss}#L3`, "The fresh citation lost its locator");
+				click(late);
+				late.focus();
+				check(active() === late && press(late, "Enter").defaultPrevented, "The fresh citation was not keyboard operable");
+				expectPosts({ type: "openFile", path: `/project/${miss}`, line: 3 }, { type: "openFile", path: `/project/${miss}`, line: 3 });
+				firstMissIsInert();
+
+				const handoff = "src/handoff.ts";
+				await prompt("before-cwd-change", `See ${handoff}.`);
+				const oldCwdRequest = expectResolution(handoff);
+				send({ type: "meta", meta: { ...meta, cwd: "/new-worktree" } });
+				const moved = await prompt("after-cwd-change", `See ${file}#L2 and ${handoff}.`);
+				const newCwdRequest = expectResolution(file, handoff);
+				send({ type: "pathsResolved", reqId: oldCwdRequest, resolved: { [handoff]: `/project/${handoff}` } });
+				check(!moved.querySelector('[role="link"]'), "A reply or cached hit from the old working directory was reused");
+				send({ type: "pathsResolved", reqId: newCwdRequest, resolved: { [file]: `/new-worktree/${file}`, [handoff]: `/new-worktree/${handoff}` } });
+				const movedLinks = [...moved.querySelectorAll<HTMLElement>('[role="link"]')];
+				check(movedLinks.length === 2, "The new working directory did not resolve both citations");
+				for (const link of movedLinks) click(link);
+				expectPosts({ type: "openFile", path: `/new-worktree/${file}`, line: 2 }, { type: "openFile", path: `/new-worktree/${handoff}` });
+				break;
+			}
+			case "citation-remount": {
+				const file = "src/late.ts";
+				const citation = `${file}#L7`;
+				const original = { role: "user", messageId: "retained-citation", content: `Open ${citation}.` };
+				const selector = '[data-row-key="root:retained-citation"] .bubble';
+				event({ type: "message_end", messageId: original.messageId, message: original });
+				await updated();
+				const first = element(selector);
+				const initial = posts[0];
+				check(initial?.type === "resolvePaths", "The initial citation did not request resolution");
+				expectPosts({ type: "resolvePaths", reqId: initial.reqId, candidates: [file] });
+				send({ type: "pathsResolved", reqId: initial.reqId, resolved: {} });
+				expectPosts();
+				const later = Array.from({ length: 60 }, (_, index) => ({ role: "user", messageId: `later-${index}`, content: `Later retained prompt ${index}` }));
+				send({ type: "reset", conversationId: context.sessionId, messages: [original, ...later], state, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [] });
+				await updated();
+				click(element('[aria-label="Jump to latest"]'));
+				await updated();
+				check(!first.isConnected, "The old citation did not leave the virtual transcript window on replay");
+				expectPosts();
+				const jumpStart = element('[aria-label="Jump to start"]');
+				click(jumpStart);
+				await updated();
+				const remounted = element(selector);
+				check(remounted !== first && remounted.textContent?.includes(citation) && !remounted.querySelector('[role="link"]'), "The remounted miss did not remain inert");
+				expectPosts();
+				const follow = element('[aria-label="Follow output"]');
+				if (follow.getAttribute("aria-pressed") === "false") click(follow);
+				await updated();
+				event({ type: "message_end", messageId: "fresh-citation", message: { role: "user", content: `Now open ${citation}.` } });
+				await updated();
+				const retry = posts[0];
+				check(retry?.type === "resolvePaths", "The same citation in a fresh message did not recheck the file");
+				expectPosts({ type: "resolvePaths", reqId: retry.reqId, candidates: [file] });
+				send({ type: "pathsResolved", reqId: retry.reqId, resolved: { [file]: `/project/${file}` } });
+				click(element('[data-row-key="root:fresh-citation"] .bubble [role="link"]'));
+				expectPosts({ type: "openFile", path: `/project/${file}`, line: 7 });
+				click(jumpStart);
+				await updated();
+				check(!element(selector).querySelector('[role="link"]'), "A later successful check promoted the old missed citation on remount");
+				break;
+			}
+			case "edit-path-links": {
+				const drive = String.raw`D:\work\main.ts`;
+				const share = String.raw`\\server\share\main.ts`;
+				const targets = [
+					[drive, drive],
+					[share, share],
+					["./src/main.ts", "/project/src/main.ts"],
+					["/other/main.ts", "/other/main.ts"],
+					["~/src/main.ts", "/home/test/src/main.ts"],
+				];
+				for (const [index, [path, absolute]] of targets.entries()) {
+					const toolCallId = `local-edit-${index}`;
+					event({ type: "tool_execution_start", toolCallId, toolName: "edit", args: { path } });
+					const details = { path, firstChangedLine: 2, diff: ["-2|old text", "+2|new text"].join("\n") };
+					event({ type: "tool_execution_end", toolCallId, toolName: "edit", result: { content: [], details } });
+					await updated();
+					const card = element<HTMLDetailsElement>(`details[data-tool-call-id="${toolCallId}"]`);
+					const header = element(":scope > summary .file-link", card);
+					click(header);
+					header.focus();
+					check(active() === header && press(header, "Enter").defaultPrevented, `The ${path} edit header was not operable with Enter`);
+					expectPosts({ type: "openFile", path: absolute }, { type: "openFile", path: absolute });
+					if (!card.open) {
+						const { promise: opened, resolve } = Promise.withResolvers<void>();
+						card.addEventListener("toggle", () => resolve(), { once: true });
+						click(element(":scope > summary", card));
+						await opened;
+					}
+					click(element(".file-head .file-link", card));
+					expectPosts({ type: "openFile", path: absolute, line: 2 });
+				}
+				break;
+			}
+			case "side-question-links": {
+				function openAnswer(file: string, root: ParentNode = document): void {
+					const request = posts[0];
+					check(request?.type === "resolvePaths", `The settled answer did not resolve ${file}`);
+					expectPosts({ type: "resolvePaths", reqId: request.reqId, candidates: [file] });
+					const path = `/project/${file}`;
+					send({ type: "pathsResolved", reqId: request.reqId, resolved: { [file]: path } });
+					const link = element('.btw-answer [role="link"]', root);
+					check(link.textContent === `${file}:12`, "The settled answer lost its line citation");
+					click(link);
+					link.focus();
+					check(active() === link && press(link, "Enter").defaultPrevented, "The settled answer link was not keyboard operable");
+					expectPosts({ type: "openFile", path, line: 12 }, { type: "openFile", path, line: 12 });
+				}
+				const live = { id: "live-btw", question: "Where?", status: "running", evidence: "src/raw.ts" };
+				event({ type: "btw_record", record: live });
+				event({ type: "btw_delta", recordId: live.id, delta: "See src/main.ts:12." });
+				await updated();
+				check(!document.querySelector('.btw-answer [role="link"]'), "A streaming answer became actionable");
+				expectPosts();
+				event({ type: "btw_record", record: { id: live.id, status: "complete" } });
+				await updated();
+				openAnswer("src/main.ts");
+
+				const firstFollowUp = { id: "first-follow-up", question: "Where is the new file?", status: "complete", answer: "See src/late.ts:12." };
+				event({ type: "btw_record", record: { id: live.id, followUps: [firstFollowUp] } });
+				await updated();
+				const missing = posts[0];
+				check(missing?.type === "resolvePaths", "The first follow-up did not resolve its citation");
+				expectPosts({ type: "resolvePaths", reqId: missing.reqId, candidates: ["src/late.ts"] });
+				send({ type: "pathsResolved", reqId: missing.reqId, resolved: {} });
+				expectPosts();
+				event({ type: "btw_record", record: { id: live.id, followUps: [firstFollowUp, { ...firstFollowUp, id: "new-follow-up", question: "And now?" }] } });
+				await updated();
+				openAnswer("src/late.ts", element('.btw-turn[data-turn="2"]'));
+				check(!element('.btw-turn[data-turn="1"] .btw-answer').querySelector('[role="link"]'), "The fresh follow-up promoted the previous answer's miss");
+
+				send({ type: "reset", conversationId: "restored-side-questions", messages: [], state, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [], runtimeEvents: [
+					{ type: "btw_record", record: { id: "replayed-btw", question: "Where in the replay?", status: "complete", answer: "See src/restored.ts:12.", evidence: "src/raw.ts" } },
+					{ type: "btw_record", record: { id: "running-btw", question: "Not finished?", status: "running", answer: "Maybe src/unfinished.ts:12." } },
+				] });
+				await updated();
+				openAnswer("src/restored.ts");
+				check(!document.querySelector('.btw-turn[data-status="running"] [role="link"], .side-q > details [role="link"]'), "Snapshot promoted a streaming answer or raw evidence to links");
+				break;
+			}
+			case "read-artifact-links": {
+				function read(id: string, url: string, shapedUrl: string): void {
+					event({ type: "tool_execution_start", toolCallId: id, toolName: "read", args: { path: "docs/readme.md" } });
+					event({ type: "tool_execution_end", toolCallId: id, toolName: "read", result: { content: [{ type: "text", text: "Retained output" }], details: { spotlight: { original: { url, shapedUrl } } } } });
+				}
+				read("spotlight-captures", "local://91.log", "local://92.log");
+				read("inert-references", "local://../bad.log", "https://example.invalid/preview");
+				await updated();
+				expectPosts();
+				const card = element<HTMLDetailsElement>('details[data-tool-call-id="spotlight-captures"]');
+				if (!card.open) click(element(":scope > summary", card));
+				const links = [...card.querySelectorAll<HTMLElement>('.read-artifact [role="link"]')];
+				check(links.length === 2, "The Read card did not expose both Spotlight captures");
+				for (const [index, url] of ["local://91.log", "local://92.log"].entries()) {
+					const link = links[index];
+					link.focus();
+					check(visible(link) && active() === link && press(link, "Enter").defaultPrevented, "The artifact was not keyboard operable");
+					expectPosts({ type: "openLink", url });
+					click(element('[title="Copy artifact reference"]', link.parentElement!));
+					expectPosts({ type: "copy", text: url });
+				}
+				const inert = element('details[data-tool-call-id="inert-references"]');
+				check(inert.querySelectorAll('.read-artifact code').length === 2 && !inert.querySelector('.read-artifact [role="link"]'), "Unsupported capture references were not retained as inert text");
 				break;
 			}
 			case "attachment-and-voice": {
@@ -773,10 +1494,10 @@ test("chat webview menus and actions in Chromium", async t => {
 		'<link rel="stylesheet" href="webview.css">',
 		'<div id="app"></div><pre id="test-result" hidden>PENDING</pre>',
 		"<script>",
-		"window.testErrors = []; window.testPosts = []; let saved;",
+		"window.testErrors = []; window.testPosts = [];",
 		"window.addEventListener('error', event => window.testErrors.push(event.error?.stack || event.message));",
 		"window.addEventListener('unhandledrejection', event => window.testErrors.push(event.reason?.stack || String(event.reason)));",
-		"window.acquireVsCodeApi = () => ({ postMessage(message) { const detail = structuredClone(message); window.testPosts.push(detail); window.dispatchEvent(new CustomEvent('test-post', { detail })); }, getState() { return saved; }, setState(state) { saved = state; } });",
+		"window.acquireVsCodeApi = () => ({ postMessage(message) { const detail = structuredClone(message); window.testPosts.push(detail); window.dispatchEvent(new CustomEvent('test-post', { detail })); }, getState() { return window.testState; }, setState(state) { window.testState = state; } });",
 		"window.testFrames = new Map(); let frameId = 0;",
 		"window.testAnimationFrame = window.requestAnimationFrame.bind(window);",
 		"window.requestAnimationFrame = callback => { const id = ++frameId; window.testFrames.set(id, callback); return id; };",
@@ -791,28 +1512,55 @@ test("chat webview menus and actions in Chromium", async t => {
 	const scenarios = [
 		["session-commands", "session actions dispatch the chosen history, execution, account and lifecycle command"],
 		["header-shortcuts", "dashboard, board, captured history and redo shortcuts follow reported session state"],
-		["execution-settings", "execution settings wait for host state and outside dismissal preserves the draft"],
-		["menu-switching", "native dismissal and switching between header and footer menus preserve the draft selection"],
+		["review-request", "cancelling one pending question retains Review request focus and Enter returns to the closed Questions toggle"],
+		["execution-settings", "acknowledgements refresh the retained Fast and auto-compaction controls without moving focus"],
+		["menu-switching", "busy menu Escape preserves the backward draft selection and interrupts only with no menu open"],
 		["assistant-submenus", "Advisor and Skillful submenus expose explicit actions only while connected"],
 		["prewalk", "Prewalk offers native arm and disarm actions without submitting or altering the draft"],
 		["tool-cards", "the menu and Alt+T toggle all tool cards and reveal their retained output"],
 		["model-picker", "model filtering, favorites, keyboard focus and selection retain provider identity"],
-		["permission-and-completion", "permission modes, command completion and snippets respect selection and shortcut precedence"],
+		["keyboard-menu-focus", "keyboard menus focus the first Session action or selected Thinking level and refresh preserves focus"],
+		["model-list-results", "Model distinguishes pending, empty and failed replies and offers choices after recovery"],
+		["picker-layout", "Model and Thinking remain operable at short and narrow viewport edges with Help open"],
+		["popup-layout", "completion and all delivery radios stay reachable in a short split and offscreen triggers dismiss without sending"],
+		["permission-and-completion", "permission shortcuts and slash commands honor live completion selection without accepting stale suggestions"],
 		["permission-recovery", "the permission error chip can request recovery without unlocking the draft before acknowledgement"],
-		["file-completion", "inline paths and Active File stage mentions, while a separate Enter sends the unchanged context token"],
+		["file-completion", "inline paths preserve Unicode and quoted filenames or explain refusal, while Active File stages before a separate Send"],
 		["file-picker", "typed @File… and Add context open the picker only on selection, keep the draft, and show wrapping pills"],
 		["file-reselection", "replacing an attachment or inline reference preserves its kind and cancel keeps the original draft"],
-		["file-reference-pills", "inserted and dropped references show removable pills above the input"],
+		["file-reference-pills", "inserted and dropped references show exact removable pills and mixed-quote drops explain refusal"],
 		["starter-context", "a starter stages editor context and removing one mention retains the rest of the draft"],
+		["starter-replacement", "starter cancellation keeps restored and newly typed drafts, and explicit Replace never sends"],
 		["prompt-actions", "prompt row actions target only the selected user message"],
 		["transcript-links", "resolved transcript paths open the exact editor position and missing paths remain text"],
+		["citation-remount", "replaying and remounting an old citation do not retry its miss or promote it after a later hit"],
+		["citation-refresh", "whole citations resolve without shadowing and misses only recheck on a fresh citation"],
+		["edit-path-links", "edit headers and final file rows agree on Windows, relative, POSIX and home paths"],
+		["side-question-links", "settled side answers resolve citations live and in a restored transcript without scanning raw evidence"],
+		["read-artifact-links", "validated Read captures open only on activation and remain copyable"],
 		["attachment-and-voice", "attachment selection, image previews and voice controls follow confirmed availability"],
 	];
 	for (const [scenario, name] of scenarios) {
 		await t.test(name, async () => {
 			const url = pathToFileURL(page);
 			url.searchParams.set("scenario", scenario);
-			const actual = await readBrowserResult(executable, url.href, path.join(dir, scenario), "#test-result", { args: ["--allow-file-access-from-files"] });
+			const profile = path.join(dir, scenario);
+			const steps: BrowserStep[] = scenario === "keyboard-menu-focus" ? [
+				["enter-session", "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r", unmodifiedText: "\r" }],
+			] : scenario === "picker-layout" ? [
+				["short-sidebar", "Emulation.setDeviceMetricsOverride", { width: 360, height: 280, deviceScaleFactor: 1, mobile: false }],
+				["narrow-model-sidebar", "Emulation.setDeviceMetricsOverride", { width: 290, height: 280, deviceScaleFactor: 1, mobile: false }],
+				["narrow-thinking-sidebar", "Emulation.setDeviceMetricsOverride", { width: 230, height: 280, deviceScaleFactor: 1, mobile: false }],
+			] : scenario === "popup-layout" ? [
+				["popup-viewport", "Emulation.setDeviceMetricsOverride", { width: 320, height: 500, deviceScaleFactor: 1, mobile: false }],
+				["popup-shorter", "Emulation.setDeviceMetricsOverride", { width: 320, height: 190, deviceScaleFactor: 1, mobile: false }],
+			] : [];
+			const controller = new AbortController();
+			const result = readBrowserResult(executable, url.href, profile, "#test-result", { args: ["--allow-file-access-from-files"] });
+			const driving = steps.length ? driveBrowser(url.href, profile, steps, controller.signal).catch(error => {
+				if (!controller.signal.aborted) throw error;
+			}) : undefined;
+			const [actual] = await Promise.all([result.finally(() => controller.abort()), driving]);
 			assert.equal(actual, "PASS", actual);
 		});
 	}

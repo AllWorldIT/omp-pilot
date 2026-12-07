@@ -75,8 +75,8 @@ describe("OMP Pilot — Live AI", function () {
 							await workbench.waitForWebview("live composer admits and clears the draft", `
 								const input = doc.querySelector('vscode-textarea.input');
 								if (input?.checkVisibility() && input.value === '') return true;
-								const status = doc.querySelector('.delivery-status')?.textContent;
-								if (status && !status.startsWith('Awaiting message admission')) throw new Error(status);
+								const status = doc.querySelector('.prompt-status:not(.sr-only)');
+								if (status?.checkVisibility() && status.textContent && status.textContent !== 'Sending…') throw new Error(status.textContent);
 								return false;
 							`);
 							await workbench.waitForFirstPromptWithoutBanner(prompt);

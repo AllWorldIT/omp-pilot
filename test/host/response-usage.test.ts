@@ -67,6 +67,7 @@ test("root usage publishes from final events and reconstructs across reconnect, 
 	assert.ok(isRecord(forked.totals));
 	assert.equal(forked.totals.input, 207, "copied fork records count once, distinct IDs with identical usage count separately");
 	assert.deepEqual(usageOf((await h.connect("fork-snapshot")).snapshot.state), forked);
+	await until(() => h.meta().cost === 3.725, "broad fork cost counts both paid calls and no copied calls twice");
 
 	// Mapped ancestry may disappear after a successful cached read; snapshots must not claim totals.
 	const rootText = fs.readFileSync(file);

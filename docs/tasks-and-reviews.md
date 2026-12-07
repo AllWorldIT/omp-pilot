@@ -16,9 +16,15 @@ and a file marked **Reviewed** has not been restored or merged.
    add a checklist. Right-click the task and choose **Edit Details…** for scope
    and acceptance criteria.
 3. Check the session name, task order and approval mode before running. Drag to
-   reorder within the queue or use **Move Up** and **Move Down**. Dragging a
-   non-running task to another session creates a pending task in that session;
-   it does not move the previous run's chat history or files.
+   reorder within the queue or use **Move Up** and **Move Down**. A move to
+   another session creates a new pending task with its notes, checklist and
+   options, not the previous run's history or files. Running and interrupted
+   tasks cannot move between sessions. The destination needs one free slot per
+   selected task (500 entries total, including finished tasks). Pilot removes
+   the originals only after the destination saves the tasks, and holds the new
+   tasks out of dispatch until it confirms removal. If a move is interrupted,
+   inspect **both** queues and check for work already started. Do not retry the
+   drag or run a held copy until you know which copy to keep.
 4. Choose **Start Queue** on the session row, or **Run Now** on a task to put
    it first and enable the queue. **Run Now** is not a one-shot run: later tasks
    can follow. Adding a task to an already enabled queue can make it eligible
@@ -46,11 +52,16 @@ anything already done. Use retries only when another attempt is safe.
   session must be ready and idle with its approval policy applied, and the
   scheduler must allow a start. Neither queue admission nor **Run Now**
   bypasses approvals or frees a slot.
-- **Pause Queue** stops future automatic dispatch in that session and clears
-  its scheduled start; it does not interrupt the current task. Right-click the
-  session row in **Tasks** for **Schedule Queue Start…**. Enter `+30m` or a date
-  and time to set when the queue becomes eligible, not when it is guaranteed to
-  start.
+- **Pause Queue** in the Tasks toolbar stops future automatic dispatch in that
+  session and clears its scheduled start. It does not interrupt the current
+  task. Right-click the session row for **Schedule Queue Start…**. Enter
+  `+30m` or a date and time to set when work becomes eligible, not a guaranteed
+  start time. With an existing schedule:
+  - **Change scheduled time…** replaces the time; auto-run stays off until due.
+  - Dismiss the picker or time input to keep the current time and auto-run state.
+  - **Cancel scheduled start** clears the time and leaves auto-run off.
+  - **Start Queue** clears the time and enables auto-run now. It does not
+    authorize replay of an interrupted entry.
 - **OMP Pilot: Pause / Resume Queued Tasks** applies to the shared scheduler on
   the workspace host. It prevents new queued tasks from starting while letting
   running tasks finish. **OMP Pilot: Set Max Concurrent Queued Tasks…** limits
@@ -71,10 +82,21 @@ slot, not every session with pending tasks. **Lanes**, **Groups** and **Priority
 organize the same sessions. Reordering waiting sessions within **Queued** can
 change their scheduler rank and priority, not the ordering inside their task
 queues. Lane and group membership does not create dependencies or separate
-checkouts. Check capacity in the board toolbar or VS Code status bar, then open
-chat to inspect a session that needs input.
+checkouts. The board toolbar shows shared queue capacity or a scheduler error.
+For a queue with pending tasks, check its state on the card: a paused queue will not start,
+a scheduled queue has a start time, and an armed queue is enabled even if no
+task is running yet. Open chat to inspect a session that needs input.
 In **Groups** view, collapse a group to hide its cards and nested sections
 without changing assignments or hiding cards in other groups.
+Project swimlanes group sessions from the same repository, including sessions
+started in subdirectories. Bulk actions accept up to 256 sessions at a time.
+Deleting a shared lane keeps the sessions but clears their lane assignments,
+including assignments outside the current workspace. At least one lane remains.
+
+In the board filter, press `Down` to focus the first visible match. Collapsed
+sections stay collapsed. `Escape` dismisses an open card or bulk-action menu
+without clearing the selection. **Toggle full width** maximizes or restores
+the board’s current editor group without moving its tabs.
 
 ![The Tasks sidebar lists individual work items; the Sessions Board shows four sessions grouped by status, with one running slot in use and one session waiting.](screenshots/sessions-board.png)
 
@@ -83,12 +105,27 @@ failed and stops automatic dispatch for that queue. Inspect chat and any side
 effects before choosing **Run Now** on the task or **Retry Failed Tasks** from
 the session row's context menu. The latter returns failed entries to pending;
 it does not start a paused queue. If a crash, reboot or storage failure leaves
-an outcome uncertain, **Start Queue** alone does not authorize replay. An
-interrupted task at the head of the pending work blocks dispatch past it. Review
-its effects, then explicitly choose **Run Now** on that task or schedule a new
-start for the queue. There is no exactly-once guarantee for external side
-effects. Preserve any reported recovery markers and repair storage before
-restarting dispatch; see [Troubleshooting](troubleshooting.md).
+an outcome uncertain, **Start Queue** does not authorize replay. An interrupted
+task at the head of the pending work blocks later entries. Inspect its effects
+before choosing how much work to retry:
+
+- **Run Now** retries the selected entry and enables auto-run for the queue;
+  it does not stop after that entry. With interrupted A, pending B, and
+  interrupted C, running A lets B follow when eligible. C stays blocked.
+- Setting or changing a scheduled start can clear **all ordinary interrupted
+  entries in that session’s queue**. Review the count in the confirmation. If
+  you accept, A and C both become eligible for replay when the schedule is
+  due; a copy held after an uncertain move remains held. Dismissing the prompt
+  leaves the markers and time unchanged.
+
+If an older running host cannot verify replay approval, **Run Now** and setting
+a start time refuse the edit, even when no task looks interrupted. Use
+**Upgrade Session Host**, or pause the queue and stop/resume the session when
+idle. Review the current entries before retrying.
+
+External effects are not guaranteed to happen only once. Preserve reported
+recovery markers and repair storage before restarting dispatch; see
+[Troubleshooting](troubleshooting.md#recover-a-queue).
 
 Closing VS Code does not stop a detached session. A reboot does stop its
 processes. The private scheduler can launch stopped sessions with runnable work
@@ -107,16 +144,25 @@ checklist, when present in **Tasks**, is also separate from your queue. Neither 
 status nor an assistant summary proves that edits are correct or that every side
 effect was captured.
 
+When chat has only a recent excerpt from a subagent, expand **Progress
+snapshot** to read it. The **Partial** label distinguishes it from the task's
+final output. **Snapshot source** shows the retained text before formatting.
+
 |To see|Use|What is compared|
 |---|---|---|
 |What a particular tool call reported|**Diff** on the tool card, when available|Historical evidence for that call, not a live-file comparison.|
-|How a tracked session file looks now|`/changes` in chat, **OMP Pilot: Review Changes**, or **OMP Pilot: Show Changed Files…** for one file|The captured content before the session first touched the file versus the current file. This is not all repository changes or a rollback.|
+|How a tracked session file looks now|`/changes` in chat, **OMP Pilot: Review Changes**, or **OMP Pilot: Show Changed Files…** for one file|The content before the first captured edit versus the live file. This is not a checkout-wide review or a rollback.|
 |What OMP recorded for a specific change|**OMP Pilot: Review Recorded Changes…** → **Compare Recorded Change**|That journal entry's recorded before and after, independently of the current file.|
-|What is in a worktree compared with its Git base|**OMP Pilot: Compare Worktree Branch with Base**|Committed, uncommitted and untracked changes in that checkout, not just OMP's edits.|
+|What changed in a worktree relative to its Git base|**OMP Pilot: Compare Worktree Branch with Base**|The net change from the Git merge base to the working tree, plus nonignored untracked files. This is not a separate index diff.|
 
 For a single file, run **OMP Pilot: Show Changed Files…**, then pick the session
 and file. The **Session Start vs. Current** editor puts the captured version on
 the left and the live file on the right.
+
+A file changed only by a shell command may not appear in the session list. If
+a shell command changes the file before the first captured edit, that shell
+change is already part of the baseline. For checkout-wide review, use Git or
+the [worktree comparison](#work-in-a-git-worktree).
 
 ![VS Code diff for the Weather Notes README: the old quick-start line on the left, and the new install and start commands on the right.](screenshots/review-diff.png)
 
@@ -147,21 +193,41 @@ sending it. On hosts with a fourth step, keep **Review only** unless you need
 [guarded recorded restore](#restore-a-recorded-hunk-or-file). The worktree is a
 separate checkout, not a sandbox or a backup for shell, network, database or
 other external effects. **Best-of-N: Same Task in Parallel Worktrees…** starts
-independent alternatives from one base, without recorded restore.
+independent alternatives from one base, without recorded restore. Neither wizard
+publishes a conversation from its first task prompt. To share, open the intended
+session and use `/share` or **Share Session…** to review the possible recipients.
 
 In **Sessions**, use **Open Worktree in New Window** to inspect the checkout or
 **Compare Worktree Branch with Base** to open all changes or a selected file.
-Check the worktree diff and stop work before merging. **Merge Worktree Branch
-into Main Checkout…** targets the branch currently checked out in the main
-checkout and requires explicit merge confirmation. If the worktree has
-uncommitted changes, **Commit and Merge** commits them all, including untracked
-files, before the final merge prompt; review and commit only the intended files
-yourself if you do not want that. Commit or stash local changes in the main
-checkout before merging.
+Pilot-created worktrees use their recorded base. If an adopted worktree has no
+recorded base, Pilot finds the merge base using the primary checkout's current
+branch (or its commit if `HEAD` is detached). Check the `branch vs base` title in
+the picker: this fallback can show inherited commits as changes.
+
+This compares against files on disk, not a separate view of staged changes. If
+you staged a change but then reverted it only on disk, the comparison can omit
+it. Check **Staged Changes** in Source Control or run `git diff --cached` before
+a manual commit. Ignored untracked files are not listed, so do not use the
+comparison to decide what is safe to remove.
+
+Before reviewing the final diff, use **Pause Queue** in Tasks for **every
+session sharing the checkout**. Verify that scheduled starts have cleared and
+wait for active work to finish. Stop alone leaves schedules in place. Now
+inspect the diff. **Merge Worktree Branch into Main Checkout…** names the
+target branch in the main checkout. Commit or stash local changes there first.
+Do not switch branches or change either reviewed revision while the prompt is
+open. If the checkout, target branch or tip, source revision, or target
+cleanliness has changed, Pilot refuses the merge. Review the current diff and
+start the command again.
+
+If the worktree has uncommitted changes, **Commit and Merge** stages from disk
+again, including nonignored untracked files, and commits before the final merge
+prompt. To commit only selected changes, review and commit them yourself.
 
 **Remove Worktree and Session…** is a separate confirmed cleanup action. Preserve
-wanted files first. OMP Pilot waits for known sessions sharing the checkout and their
-processes to exit before removal. The branch is kept unless you separately
+wanted files first. Pilot checks for [native history](how-it-works.md#where-data-lives)
+at risk before removing the checkout or its session record. It waits for known
+sessions sharing the checkout and their processes to exit. The branch is kept unless you separately
 confirm deletion. OMP Pilot does not automatically clean up adopted user resources;
 on Windows, unverifiable launcher descendants prevent automatic removal. Check
 for remaining processes before any manual cleanup. OMP Pilot cannot account for
@@ -177,7 +243,13 @@ checkouts and Best-of-N cannot opt in. On Windows extension hosts the wizard has
 three steps; new sessions are review only, and checkpoint file **Restore** and
 **Redo** are unchanged.
 
-1. Pause the queue and let the session settle. Open the live file in a visible
+Another VS Code window connected to the same session hides **Restore Hunk…**
+and **Restore File…**, even if its chat is not open. **Compare Recorded Change**
+still works. Close the other window to disconnect it, then reopen the review
+actions in the window where you want to restore.
+
+1. Pause the queue and let the session settle. Turn off VS Code **Auto Save**
+   if you plan to restore more than one hunk. Open the live file in a visible
    normal text editor. Return to its review actions and choose **Restore Hunk…**
    for just that hunk, or **Restore File…** for the complete recorded before
    image, including Reviewed hunks.
@@ -187,13 +259,17 @@ three steps; new sessions are review only, and checkpoint file **Restore** and
    **Restore in Editor**. If the file or session changes or the preview
    expires, start over with a new preview. Use **OMP Pilot: Cancel Recorded
    Restore** to abandon the preview without an edit.
-3. Inspect the edited buffer before saving. OMP Pilot does not save it, but VS Code
-   Auto Save still applies. Ordinary editor Undo can undo the edit. If OMP Pilot
-   reports an uncertain outcome, inspect both the buffer and disk; it will not
-   retry the edit automatically.
+3. If you want more hunks from the same recording, repeat the preview and
+   confirmation in the same unsaved buffer without making other edits. Saving
+   between hunks, including through Auto Save, prevents the next restore.
+   Inspect the edited buffer before saving. OMP Pilot does not save it, and
+   ordinary editor Undo can undo the edit. If OMP Pilot reports an uncertain
+   outcome, inspect both the buffer and disk; it will not retry automatically.
 
 Restore requires a complete, eligible recording of the latest supported edit
-and an existing UTF-8 file whose live buffer and on-disk baseline still match.
+and an existing UTF-8 file. The file on disk must still contain the recorded
+after image. The editor must match it for the first restore; for later hunks,
+the editor must contain only the unsaved restores from that recording.
 It does not recreate, delete, move or restore binary files. Older recordings
 and entries imported on startup are for inspection, not restore. OMP Pilot refuses
 restore if it cannot verify exclusive access among its own sessions and writers,
@@ -208,10 +284,18 @@ resume the session if it is stopped. Comparisons and Reviewed state remain.
 Checkpoint file **Restore** and **Redo** are unavailable in opted-in sessions,
 even after disabling recorded restore. In other sessions, prompt checkpoints
 (`/undo`, `/redo` or the chat controls) restore only captured file snapshots and
-the conversation branch. They preserve conflicting newer edits and can report
-partial results; they are not a filesystem transaction or a rollback of
-arbitrary external effects. **Clean Up File Snapshots…** can remove the data
-needed for historical diffs and checkpoint restores, not just a disposable cache.
+the conversation branch. Confirming an overwrite can replace a conflicting
+saved change if it has not changed since the prompt. Cancel to leave it intact.
+Dirty editor buffers and edits made after confirmation are not overwritten.
+Checkpoints can report partial results; they are not a filesystem transaction or
+a rollback of arbitrary external effects.
+
+**Clean Up File Snapshots…** offers stopped sessions with snapshots whose last
+saved session update is older than the cutoff. The command starts with the
+configured cutoff (14 days by default), but you can enter a different number.
+Opening a stopped chat does not reset its age. Review the confirmation before
+deleting: cleanup can remove data needed for historical diffs and checkpoint
+restores, not just a disposable cache.
 
 Upgrade OMP Pilot and reload VS Code; use **OMP Pilot: Upgrade Session Host** for a
 running older host or **OMP Pilot: Resume Session** for a stopped one. Upgrading

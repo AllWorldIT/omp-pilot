@@ -1,6 +1,6 @@
 # Sessions and chat
 
-A OMP Pilot session runs OMP in a working directory on the machine that hosts the
+An OMP Pilot session runs OMP in a working directory on the machine that hosts the
 VS Code workspace. Chat is a view onto that session, not the process that runs
 it. For installation, workspace trust and provider login, see
 [Getting started](getting-started.md).
@@ -8,9 +8,10 @@ it. For installation, workspace trust and provider login, see
 ## Start with an empty chat
 
 A new live chat shows the **Put OMP in the pilot seat!** banner above
-**What should omp do?**. Choose a starter card to fill the composer, or type
-your own prompt. Choosing a card does not send it. The banner and starters give
-way to the conversation when you send your first message.
+**What should omp do?**. Choose a starter card to fill an empty composer. If
+the composer already contains a draft, choose **Replace** to use the starter
+or **Cancel** to keep your text. Neither choice sends a message. The banner
+and starters give way to the conversation when you send your first message.
 
 ![An empty OMP Pilot chat showing “Put OMP in the pilot seat!” above five starter prompts and the message composer.](screenshots/empty-chat.png)
 
@@ -21,18 +22,24 @@ way to the conversation when you send your first message.
    use **OMP Pilot: New Session with Options…** and choose **Plan** in the
    permission picker. **Plan first**, a separate launch option, is not Plan
    permission mode.
-2. Check the working directory in the chat header. Open a source file, select
-   a few lines, and run **OMP Pilot: Send Selection to omp**. Despite its
-   name, this inserts the selection into the draft. Add a question such as
-   “What calls this function? Explain without changing files,” then press
-   `Enter` when chat is ready.
+2. Before sending, check the working directory in the chat header and wait for
+   the live footer to show **Mode: Plan**. A Plan selection in the launch wizard
+   is not an acknowledgement, and a ready **Mode: Auto** is not read-only.
+   If a different mode is active, select **Plan** from **Permission mode…** in
+   **Session actions** and wait for the footer to update. Open a source file,
+   select a few lines, and run
+   **OMP Pilot: Send Selection to omp**. Despite its name, this inserts the
+   selection into the draft. Add a question such as “What calls this function?
+   Explain without changing files,” then press `Enter` once Plan is active.
 3. Expand any read or search cards to see what OMP actually inspected. A
    **Read** card is evidence of what was returned at the time, not necessarily
    what is on disk now.
 4. Choose **Close session** in **Session actions**, then reopen the same
-   session from **Sessions**. Check its status and continue the conversation.
-   Use **OMP Pilot: Stop Session** when you want OMP to exit; the saved
-   transcript remains available.
+   session from **Sessions**. If you have to resume a stopped session, wait
+   for **Mode: Plan** again before sending another prompt for this recipe.
+   Use **OMP Pilot: Stop Session** to stop the host and keep its transcript.
+   To prevent relaunch, use **Pause Queue** in **Tasks** and check that any
+   scheduled time clears before stopping.
 
 ## Pick a folder and reconnect
 
@@ -41,33 +48,61 @@ in a multi-root workspace, and opens a folder picker when no workspace folder is
 open. Start from a folder's Explorer context menu or from a project row in
 **Sessions** to use that directory directly. **New Session with Options…**
 also lets you choose model, thinking level, permission mode, launch flags and
-an optional goal. Sessions can share a checkout. For separate Git checkouts, use
+an optional goal. The two commands use [different launch defaults](#choose-settings-and-permissions).
+Sessions can share a checkout. For separate Git checkouts, use
 [managed worktrees](tasks-and-reviews.md); a worktree is not an OS sandbox.
 
 On Remote-SSH, the working directory, OMP executable, configuration and session
 state are on the **remote** machine. Reopen a window connected to that host and
 use its **Sessions** view or **OMP Pilot: Open Session…**. Reconnecting does
-not move a session to the desktop or another host. Closing the editor or losing
-SSH does not itself stop the detached process. Host sleep suspends work and a
-reboot ends the process; disconnection alone tells you neither whether the turn
-finished nor whether an interruption succeeded.
+not move a session to the desktop or another host. You can close the editor
+or let your SSH client sleep: work continues while the workspace host stays
+awake. For a local session, that host is your computer. Host sleep pauses the
+work; a reboot ends the process. A lost connection alone does not tell you
+whether the turn finished or an interruption succeeded.
 
 |What you want|What to use|
 |---|---|
 |Read or return to an existing OMP Pilot session|Select it in **Sessions** or run **Open Session…**. A stopped session opens as read-only until resumed.|
 |Change where the chat appears|Use **Open in Side Bar** or **Open in Editor Tab**. **Close session** closes the current chat; in the side bar it returns to the chooser. None of these stop OMP.|
-|Exit OMP but keep the conversation|Use **Stop Session**. Use **Resume Session** or the chat's **Resume** button to restart with the saved working directory and launch settings. An interrupted turn is not replayed automatically.|
-|Find a session outside the current filter|Use **Show All Sessions** or clear the view filter. **Archive** only hides the OMP Pilot entry by default; use **Show Archived Sessions** and **Unarchive** to bring it back. Archiving does not stop OMP or archive its native transcript.|
-|Bring a native OMP conversation into OMP Pilot|Use **Resume omp Transcript in Background…**, choose the folder, then pick a transcript recorded for that directory. This launches a new OMP Pilot record for the chosen conversation, including transcripts created in OMP's terminal UI. Native transcripts archived by `omp gc` are restored before resume. Exit any other writer to the transcript first.|
-|Remove OMP Pilot's record|Stop the session, then confirm **Remove Session**. This removes OMP Pilot metadata and file snapshots, and closes the chats showing that session in the current window. It leaves the native OMP transcript intact.|
+|Exit OMP but keep the conversation|**Stop Session** stops the host, not its queue. To prevent relaunch, use **Pause Queue** in Tasks and check that any scheduled time clears before stopping. **Resume** restarts the chat in the same editor tab or side bar without sending the draft or replaying the interrupted turn.|
+|Find a session outside the current filter|Use **Show All Sessions** or clear the view filter. Use **Show Archived Sessions** to find archived entries and **Unarchive** to return them to the regular list.|
+|Bring a native OMP conversation into OMP Pilot|Use **Resume omp Transcript in Background…**, then choose the original folder and a transcript. It creates a new Pilot record, even if another record already uses that transcript. Exit any other writer first. Native transcripts archived by `omp gc` are restored before resume.|
+|Remove OMP Pilot's record|Stop the session, then confirm **Remove Session**. This deletes the Pilot record, including its queue and snapshots, and closes its chats in this window. External transcripts stay in place. If native history is at risk, Pilot refuses removal; [protect the transcripts](how-it-works.md#where-data-lives) before retrying.|
+
+**Archive** hides the entry by default and prevents the scheduler from
+automatically starting that stopped session, even when its work is due. It
+does not stop a live host or pause its queue, cancel a scheduled start, or
+archive native history. You can still resume it manually; unarchiving makes
+its due work eligible for automatic launch again. Use **Pause Queue** to stop
+dispatch rather than relying on Archive.
+
+**Resume omp Transcript in Background…** and chat’s **Switch to earlier
+transcript…** (`/resume`) both look in the OMP profile and session storage
+currently configured for the window, including `--profile` and `--session-dir`
+in `ompPilot.extraArgs`. They match transcripts to the recorded working
+directory and show only the 200 most recently modified eligible transcripts
+before filtering by typed text. If a transcript is missing, [check the original folder and storage settings](troubleshooting.md#upgrade-or-reconnect-a-session).
+If the cutoff hides an intact transcript, try [searching for distinctive saved text](#read-evidence-and-recover-history).
 
 To continue the *same* OMP Pilot session in OMP's terminal UI, use **Continue
 Session in omp's Terminal UI** from the Sessions row, or `/tui` from a live
-chat. The row action also works for a stopped session that has a transcript.
-OMP Pilot waits for any running background host to exit before handing off the
-transcript and resumes background ownership only after terminal exit is verified.
-This handoff is unavailable in Plan mode; the native terminal does not enforce
-OMP Pilot's Plan gate.
+chat. The row action also works for a stopped session with a transcript and a
+known non-Plan mode. A live session needs an acknowledged policy. Pilot blocks
+the handoff in Plan, including inherited Plan, because the native terminal
+cannot enforce Pilot’s gate. If the mode is unknown, resume in Pilot and wait
+for acknowledgement.
+Handoff interrupts a running turn or unanswered chat request; cancelling keeps
+it in chat. The terminal opens saved history only. Pilot waits for the background
+writer to exit first and normally resumes it after verifying terminal exit.
+
+The handoff reservation only prevents another launch of that same Pilot record.
+It does not block a separate import or another native OMP writer from opening
+the transcript. Close other writers before handing off and do not import the
+transcript while the terminal is using it; simultaneous writers can lead to
+divergent histories. If Pilot cannot confirm a writer exited, see
+[terminal handoff recovery](troubleshooting.md#resolve-permission-and-terminal-handoff-errors).
+
 
 ## Give OMP editor context
 
@@ -93,12 +128,15 @@ send:
 |---|---|---|
 |**@Editor Selection**|`@selection`|Selected text from the current or most recently used editor.|
 |**@Active File**|`@file`|The contents of that editor’s file, including unsaved text.|
-|**@Problems**|`@problems`|Diagnostic errors and warnings in the session folder.|
+|**@Problems**|`@problems`|Errors and warnings for files Pilot can attribute to the session folder on the same host. Sibling folders and untitled resources are excluded. Without a session folder, no diagnostics are sent.|
 |**@Git Changes**|`@git`|The session repository’s uncommitted diff and untracked filenames.|
 |**@Terminal Output**|`@terminal`|The terminal selection or recent command output captured through VS Code shell integration.|
 
-Review what you intend to send: unsaved editor text and terminal output can
-contain secrets.
+**@Active File** takes up to 60,000 characters, within a shared
+150,000-character budget for expanded shortcuts. The sent context marks what
+was truncated. For a relevant passage near the end of a large file, send an
+**@Editor Selection** rather than relying on **@Active File**. Review what you
+intend to send: unsaved editor text and terminal output can contain secrets.
 
 ![OMP Pilot chat with the context menu open, @File… listed first, and an Editor Selection pill beside the forecast-notes.txt attachment.](screenshots/chat-context.png)
 
@@ -109,14 +147,19 @@ contain secrets.
   choose **Send Terminal Selection to omp**. OMP Pilot inserts the text in the
   draft and preserves your clipboard. If nothing is selected, it shows a hint
   and leaves the draft unchanged. **Ask omp about this…** adds selected code
-  for a question you write yourself.
-- **Explain with omp**, **Fix with omp** and the Source Control actions send
-  prepared prompts rather than merely filling a draft. **Fix Failed Command
-  with omp** needs VS Code shell integration in a terminal associated with a
-  running session. Check which chat and working directory you are targeting,
-  especially when several sessions are open.
-- **Focus Chat** uses `Ctrl+Alt+O` (`Cmd+Alt+O` on macOS). **Send Selection to
-  omp** uses `Ctrl+Alt+K` (`Cmd+Alt+K` on macOS).
+  to a live chat’s draft; it does not send a prompt or change a stopped chat.
+- **Explain with omp** and **Fix with omp** send prepared prompts rather than
+  filling a draft. The Source Control prompts for commit, review, and PR
+  descriptions go only to a running session in the selected Git checkout. If
+  none is running there, start one there; a different worktree is not a match.
+  **Fix Failed Command with omp** sends the invoked terminal’s captured command,
+  exit code and output directly to the live session associated with that failure.
+  It requires shell integration. If that terminal has no captured failure or its
+  session is no longer live, nothing is sent to another chat. To review or trim
+  the output first, use **Send Terminal Selection to omp** instead.
+- **Focus Chat** returns to the chat you last used, including a stopped chat
+  you were reading. Use `Ctrl+Alt+O` (`Cmd+Alt+O` on macOS). **Send Selection
+  to omp** uses `Ctrl+Alt+K` (`Cmd+Alt+K` on macOS).
 
 To insert an inline path instead of attaching a file, choose an `@path` result
 from completion or type it directly. If the path contains spaces, quote it after
@@ -134,9 +177,9 @@ all its occurrences. The separate **×** removes those references or removes an
 attachment without editing the message text. Cancelling replacement leaves
 the original and the rest of the draft unchanged. Neither replacing nor removing
 sends the draft. The **Active File** pill cannot be replaced: it uses the
-editor’s contents when you send.
-Pasted and dropped file pills also support replacement. Image previews have
-only a remove button.
+editor’s text when you send, subject to the shortcut limits above.
+Pasted and dropped file pills also support replacement. Open an image preview
+to inspect it, or use its separate remove button to take it out of the draft.
 
 By default, `ompPilot.attachDirtyBuffers` includes labelled unsaved text and
 notebook content from the session folder in prompts. The capture is bounded to
@@ -163,30 +206,54 @@ or switching modes. Open **Session actions → Help** for **Composer shortcuts**
 without sending anything; `/help` posts command help in the chat.
 **Session actions → Advisor…** and **Session actions → Skillful…** each open
 an **On**, **Off**, and **Status** menu. **Status** checks the current setting
-without changing it.
+without changing it. Plan denies these menu commands, even when they are visible.
+
+The composer shows **Sending…** while it waits for OMP Pilot to confirm your
+submission. On success, the label disappears without a visible success banner
+in the composer. Screen readers announce the delivery once, for example
+“Message sent.” or “Follow-up queued.” Confirmation does not mean the agent has
+finished. Check the message queue or **Tasks** for queued work.
 
 - `/new` starts a fresh conversation in the same session; **New Session** starts
   a separate background session. `/resume` switches a running session to an
   earlier transcript for its folder; **Resume Session** restarts a stopped host.
-- `/tree` navigates within a transcript. `/branch` branches from an earlier user
-  message into a new transcript and puts the selected prompt back in the composer.
-  `/fork` continues in a new copy. None of these reverses external side effects.
+- `/tree` selects the point in the conversation that OMP uses for the next turn.
+  After navigation, the chat marks that point. Later turns remain available to
+  read; their presence does not mean they are part of the selected context.
+  `/branch` starts a new transcript from an earlier user message and puts the
+  selected prompt back in the composer. `/fork` continues in a new copy. None
+  of these commands reverses external side effects.
   For file checkpoints and recorded reviews, see [Tasks and reviews](tasks-and-reviews.md).
 - `/goal` manages a goal, `/btw` asks a side question without interrupting the
   current turn, and `/agents` opens subagent controls. Use `/p:<name>` for
-  configured prompt snippets; see the [reference](reference.md).
+  prompt snippets. Choose a snippet from completion to expand it into the draft
+  for review. Sending a typed `/p:<name>` expands and submits it without that
+  preview. `{{file}}` and `{{selection}}` use the active editor or, when chat
+  has focus, the last tracked open editor or a visible editor. That editor can
+  be outside the session folder. See the [snippet settings](reference.md#vs-code-settings).
 - `!command` runs a shell command in the session. `!!command` excludes output
   from model context only if the runtime advertises that capability. OMP Pilot does
   not fall back to sharing the output. Both are subject to session policy.
-- **Share Session…** and `/share` require explicit confirmation. OMP uploads a
-  snapshot that may contain prompts, tool output and source code. Anyone with
-  the link may be able to read it; redaction is not guaranteed.
+- `/login` signs in to a provider for the running session when its policy
+  permits. Plan blocks chat login even if you can open the provider picker.
+  The separate **OMP Pilot: Log In to a Model Provider** palette command uses
+  OMP’s terminal defaults, not the chat’s named profile. If using a named
+  profile, sign in through that session in a permitting mode or explicitly
+  select the profile in native OMP on the workspace host. See [provider setup](getting-started.md#connect-omp-and-a-provider).
+- **Share Session…** and `/share` in Pilot chat ask before publishing. Plan
+  blocks `/share` in chat, but the palette action is separate and still asks
+  for confirmation. The snapshot can contain prompts, tool output and source
+  code. If OMP cannot create a secret GitHub Gist, it can use its configured
+  share server without a second prompt. Cancel if that fallback is not
+  acceptable. Anyone with the link may be able to read the snapshot; redaction
+  is not guaranteed.
 
 ### Arm a model handoff with Prewalk
 
 Open the top-right three-dot **Session actions** menu and choose **Prewalk…**
 next to **Fast mode**. The entry is available only in a connected live session
-whose OMP command registry advertises the native `/prewalk` command.
+whose OMP command registry advertises the native `/prewalk` command. Plan
+denies both actions even if the menu is visible.
 
 - **Arm Prewalk** (`/prewalk`) prepares a one-shot handoff to the model selected
   by OMP’s `prewalk.into` setting. Arming does not switch the active model.
@@ -215,20 +282,46 @@ default, or `followUp`). Slash, shell and snippet drafts keep their own parsing.
 |**Queue background task**|Adds a separate text-only task. `Alt+Enter` or `Ctrl/Cmd+Shift+Enter` also queues the draft as a task. See [Tasks and reviews](tasks-and-reviews.md).|
 |**Interrupt and send**|Makes the new prompt's admission depend on aborting the current turn. It is not a hard kill or proof that the earlier work completed.|
 
-A rejected send keeps the draft and attachments and does not try another delivery.
+An explicit rejection leaves a visible error and keeps the draft and attachments;
+OMP Pilot does not try another delivery. Acceptance clears only the submitted
+draft and attachments that still match; newer text and files you added or
+replaced while waiting stay in the composer. If the acknowledgement times out or
+the connection drops after sending, the warning stays visible and admission is
+unknown even if the draft stays visible. Before retrying a background task,
+check **Tasks**: the task may already be saved even if chat never showed it.
+Before resending a prompt, check the conversation, message queue and any effects
+of the earlier attempt. OMP Pilot does not replay the send
+automatically. [Host timeout overrides](reference.md#host-environment-variables)
+do not extend the editor’s separate acknowledgement deadline.
+
 **Delivery settings…** changes the current session's **Steering queue** and
 **Follow-up queue** (`all` or `one-at-a-time`), or **Cooperative interruption**
 (`immediate` or `wait`). It doesn't send the draft, change the selected Enter
 action or edit global settings. These settings require compatible live state and
 are unavailable in Plan mode.
 
+Expand a queued message to read its full text. **Remove** requests retraction;
+its presence does not mean OMP removed the message. Plan denies removal, and a
+steering message that OMP already picked up can no longer be retracted. If
+removal is not confirmed, check the queue and conversation before resending,
+reconnecting first if needed.
+
 **Stop current turn** requests interruption without closing or stopping the
-session. `Escape` dismisses completion or the delivery chooser first; otherwise,
-from the busy composer it requests interruption. Output and unfinished **Todos**
-remain while OMP Pilot waits for the outcome. Acknowledgement is not proof that work
-stopped. A reported provider failure leaves retained partial output visible and
-no longer streaming; it is not a disconnection and OMP Pilot does not retry it
-implicitly. Inspect the transcript before resending if the connection was lost.
+session. `Escape` dismisses an open menu, completion list, or delivery chooser
+first. With none open, `Escape` in the busy composer requests interruption.
+Output and unfinished **Todos** remain while OMP Pilot waits for the outcome.
+Acknowledgement is not proof that work stopped.
+
+While the main conversation is working, the purple **Working** activity shows
+any provider summary lines for that conversation with spinners and trailing
+dots. It does not use the transcript’s **Thinking ·** label.
+
+When OMP schedules a retry for the same failed attempt, the transcript shows
+one amber notice such as **Retrying (1/10) in 30s: HTTP 429: Rate limit exceeded**,
+instead of showing the same error twice. Standalone failures and exhausted
+retries appear in red. Any partial output stays visible but is no longer
+streaming. A provider failure is not a disconnection, and OMP Pilot does not
+start retries on its own.
 
 ## Attach files or use voice
 
@@ -236,7 +329,10 @@ Choose [**@File…** from the context menu](#give-omp-editor-context), or paste 
 drop a file. PNG, JPEG, GIF and WebP can be sent as model vision input and show a
 preview in the attachment tray. Other pasted or dropped files are staged beside
 the session on the workspace host and listed in the prompt for OMP to read.
-Files selected in the picker can be attached by their existing host path.
+Wait for pasted or dropped files to finish loading, then choose **Send**.
+Nothing is sent automatically. Files selected in the picker can be attached by
+their existing host path, even when the path cannot be written as an inline
+`@` reference.
 Replacing an attachment with a supported image can show an image preview;
 replacing an inline path with that image leaves only a path in the draft.
 An Explorer drag can add an inline `@` path without attaching the file. A
@@ -245,18 +341,33 @@ attachment and 40 MiB total.
 Attachments cannot go through the background task queue. Review what you attach:
 inline images and anything OMP reads may reach your provider.
 
-The microphone button or `/voice start` starts OMP's realtime voice. Use
-`/voice stop`, `/voice mute` or `/voice unmute` to control it. Voice needs a
-running session, a compatible OMP runtime and an OpenAI (ChatGPT) login through
-`/login`. It uses the microphone and speaker on the **OMP machine**, not an
-audio tunnel to your desktop. Remote windows ask before starting; a headless
-host may have no usable audio devices. A nonempty `ompPilot.voice.name`
-overrides OMP's `live.voice`.
+To inspect an image in a draft or conversation, focus its preview and press
+`Enter`. Press `Escape` to close it. A remote image does not load until you
+choose to load it from the displayed address.
 
-If OMP cannot open an audio device, OMP Pilot clears the microphone highlight and
-hides **Mute** and **End**. Expand the failed **Voice conversation** record for
-the error. Check the audio devices on the OMP machine, then select the
-microphone again to retry. Text chat remains available.
+The microphone button or `/voice start` requests OMP’s realtime voice. An
+active, unmuted voice conversation streams audio from the microphone on the
+**workspace host** to OMP’s configured realtime service, which can differ from
+the chat model’s provider. In a remote workspace, voice uses the remote
+machine’s microphone and speakers, not your desktop’s. Use **Mute** or
+`/voice mute` to pause sending microphone audio, and **End** or `/voice stop`
+to finish. `/voice unmute` resumes microphone input.
+
+Plan blocks voice startup even if the microphone button is visible; it still
+allows stopping voice. Ordinary text chat with a usable model does not need
+voice. In a permitting mode, voice needs a compatible OMP runtime. The default
+OpenAI realtime service requires an OpenAI (ChatGPT) login. A custom
+`live.endpoint` uses that service’s authentication instead (`live.apiKey` when
+configured). Remote windows ask before starting, and a headless workspace host
+may have no usable audio devices. A nonempty `ompPilot.voice.name` overrides
+OMP’s `live.voice`.
+
+If the session refuses voice because of policy, fixing credentials or audio
+will not make it start. If OMP cannot open an audio device, the microphone
+highlight clears and **Mute** and **End** disappear. Expand the failed **Voice
+conversation** record for the error and check the workspace host’s audio
+devices before retrying. For login or provider errors, see
+[voice troubleshooting](troubleshooting.md#diagnose-editor-tools-voice-or-missing-output).
 
 ## Choose settings and permissions
 
@@ -266,28 +377,48 @@ mode, **Max time**, or OMP capabilities such as skills, built-in tools and MCP
 servers, then choose **Apply**. Model and thinking changes can take effect live.
 Changes that need a new OMP process prompt for a restart now or application on
 next resume. Wait for idle where possible. Settings for a stopped session apply
-on resume. **Save as project default** affects future sessions; it does not
-rewrite global OMP configuration.
+on resume. **Save as project default** saves a preset for ordinary new sessions
+in that project; it does not rewrite global OMP configuration.
+
+- **New Session** starts from `ompPilot.extraArgs`. If a project preset applies,
+  its saved launch settings replace the model, thinking, permission, time-limit
+  and capability flags in those arguments. Other arguments are kept, and the
+  preset’s saved capability toggles apply.
+- **New Session with Options…** uses the choices you make and the final
+  **Extra omp arguments** field, prefilled from `ompPilot.extraArgs`. Even with
+  all default choices, it skips the saved project flags and capability toggles.
+  Edit competing flags in that field: a later `--approval-mode` can override
+  the wizard choice, and a flag such as `--yolo` forces **Auto**.
+
+If the resulting arguments do not set a model or permission mode, OMP Pilot
+uses the corresponding per-user default if set, then OMP’s native settings.
+If no Pilot mode applies, native `tools.approvalMode: yolo` or an unset native
+approval mode appears as **Mode: Auto**. See [launch defaults](reference.md#defaults-outside-vs-code-settings).
 
 Use **Permission mode…** in **Session actions**, **OMP Pilot: Set Permission
 Mode…**, or `/mode` in chat to select a mode. With completion closed, `Shift+Tab`
 in the composer cycles modes when one is active. `/plan` selects **Plan**.
 
+These modes describe approvals in the primary session when active:
+
 |Mode|Choose it when…|
 |---|---|
-|**Ask**|You want OMP to ask before edits and commands.|
+|**Ask**|You want OMP to ask by default before edits and commands, subject to native per-tool rules. An already approved tool can proceed without a fresh prompt.|
 |**Ask and remember**|You want OMP to remember eligible file and folder approvals.|
 |**Edits**|You want workspace edits allowed and commands to ask.|
 |**Auto**|You intend to allow automatic approvals. Native safety prompts and absolute denies still apply.|
 |**Plan**|You want an investigation limited to permitted built-in reads and searches. Writes, shell execution, delegation and MCP calls are denied. Some reads, including symlinks, binary and converter-backed inputs, are refused.|
 
-OMP still owns approval requests and restrictions. Plan adds a deny-only tool
-gate to native Ask; it is **not an OS sandbox** and does not constrain arbitrary
-code in loaded extensions. Changing mode can interrupt the current turn and is
-blocked if background or delegated work cannot be verified as settled. Wait for
-the session to acknowledge the policy before sending work; pending or failed
-policy blocks both prompts and queued work. Use the command picker to set the
-mode for a stopped session's next resume.
+OMP still owns approval requests and restrictions. Approval to launch a
+subagent is not approval for each of its actions: an admitted delegate can
+make edits without another prompt from the primary session. Plan denies
+delegation and adds a deny-only tool gate to native Ask. It is **not an OS
+sandbox** and does not constrain arbitrary code in loaded extensions.
+
+Changing mode can interrupt the current turn and is blocked if background or
+delegated work cannot be verified as settled. The live footer shows the
+acknowledged mode; a pending or failed policy blocks prompts and queued work.
+Use the command picker to set the mode for a stopped session’s next resume.
 
 ## Check context usage
 
@@ -317,23 +448,49 @@ pages in both directions. It keeps a rolling set of pages ready as you scroll,
 without moving your reading position. Only the visible rows and some nearby
 rows are rendered, even in very long chats. Where there is still a gap, use
 **Show earlier messages**, **Show later page** or **Show more history** to load
-a page on demand.
+a page on demand. If the transcript for a stopped chat cannot be read, OMP
+Pilot labels the cached messages as an excerpt. There is no earlier page to
+load from that excerpt.
 
 **Find in conversation**, under **Session actions**, checks retained evidence
-beyond the loaded pages, including history on either side of your reading
-position. Use **OMP Pilot: Search Session History…** to search across sessions.
+beyond the loaded pages, including retained tool output and inline diffs. It
+searches the text you read, including a phrase split by bold or italic text,
+rather than Markdown punctuation or a link’s hidden destination. Selecting a
+match in a long inline diff reveals the matching line.
+For provider thinking summaries, Find matches the provider’s text, not the
+**Thinking ·** label or details such as duration. Task labels remain searchable.
 
-- Expand tool cards to inspect results and status. A provisional preview or
-  interrupted partial result is not a final result. **Read** cards show returned
-  ranges, truncation and failures when known. **Open current file** opens the
+Use **OMP Pilot: Search Session History…** for saved user and assistant text
+across sessions. It does not index tool results or thinking. Changing the
+workspace scope changes which sessions are searched, not what text is indexed.
+For a term that appeared only in tool output, use **Find in conversation** in
+the chat that retained it.
+
+- A collapsed tool card identifies a reported error or truncation without
+  requiring you to expand it. Expand the card for the retained result. A
+  provisional preview or interrupted partial result is not a final result.
+  **Read** cards show returned ranges. **Open current file** opens the
   live file, not the retained read snapshot. Optional **Original tool output**,
   **Complete arguments** and **Raw result evidence** disclosures are off by
   default; see [settings in the reference](reference.md). A summary is not the
   whole artifact; follow an available artifact link for more.
+- In a final edit diff, activate a new-side line number to open that line in
+  the current file. A deleted line has no current location; use the recorded
+  comparison to inspect it. An omission without a count means the number of
+  intervening lines is unknown.
+- A provider summary in retained chat or task output starts with
+  **Thinking ·** and the provider’s first nonblank line. The heading wraps in a
+  narrow panel. A chevron opens any additional lines or readable details. If
+  there’s nothing to expand, only a heading with a reported duration receives
+  `Tab` focus. Focus or hover over that heading to see the exact reported value.
+  If the provider marks a passage as narration for you, it appears in the
+  reply instead. **Copy response** includes that narration in order, not the
+  private reasoning.
 - A background bash or eval job can keep updating the original tool card after
   the invocation itself has settled. **Earlier received output** shows distinct
-  prior results when retained. A completed subagent is also not proof that each
-  command it ran succeeded.
+  prior results when retained. A launch receipt describes the child at launch,
+  not its current status. If the child stops without reporting a tool result,
+  the last partial output remains available; it does not establish success.
 - Look for **Task: …** labels to distinguish child messages and tool calls.
   Expand an outbound message to read its text and delivery status. `/agents`
   can open an available transcript, or **Steer…** or **Cancel** a running
@@ -352,14 +509,15 @@ capture control. None of these views can fill gaps in output that was never
 received or saved.
 
 Sending prompts, answering pending requests, steering or cancelling running
-subagents and controlling voice require a live host. For a missing transcript,
-failed reattach or unavailable policy, see [Troubleshooting](troubleshooting.md).
+subagents and controlling voice require a live host. For a missing transcript
+or a failed reattach, see [session recovery](troubleshooting.md#upgrade-or-reconnect-a-session).
+For unavailable policy, see [permission troubleshooting](troubleshooting.md#resolve-permission-and-terminal-handoff-errors).
 For the distinction between the detached host, the editor and saved data, see
 [How it works](how-it-works.md).
 
 ## Answer pending questions
 
-When OMP needs a reply in chat, the **Questions (N)** bar appears below **Todos**
+For inline questions and forms, the **Questions (N)** bar appears below **Todos**
 and above the composer. The count stays visible whether the bar is collapsed or
 expanded. The bar starts collapsed. Select **Questions (N)** to show the current
 question and its answer controls inside the bar. The transcript shows the question
@@ -371,11 +529,14 @@ tool card pairs the question with the actual display answer.
 
 When there is more than one step, use the arrows next to the separate position
 indicator (for example, **2 of 3**) to switch questions without losing drafts.
-Press `Escape` to collapse the bar without dismissing the request. If chat shows
-a waiting banner, **Review request** focuses the **Questions (N)** button without
-opening the bar or answering the question.
+Press `Escape` to collapse the bar without dismissing the request. **Review
+request** in the waiting banner focuses the **Questions (N)** button without
+opening the bar or answering the question. A standalone confirmation is not
+counted in the bar; it has separate **Yes**, **No** and **Dismiss** buttons.
+If there is no inline question, **Review request** focuses the confirmation
+controls instead.
 
-[![OMP Pilot chat showing a read-only transcript summary and the expanded Questions (2) bar with the answer controls for step 2 of 2.](screenshots/chat-questions.png)](screenshots/chat-questions.png)
+[![The expanded Questions (2) bar shows the active first form, 1 of 2, with a dropdown, Submit and Dismiss. The read-only transcript above shows the earlier answer “Celsius only.”](screenshots/chat-questions.png)](screenshots/chat-questions.png)
 
 For a request with several questions, select **Accept answer** to accept the
 current answer and move to the next unanswered question in that request. Accepted
@@ -384,7 +545,8 @@ to an accepted answer and change it; accept it again to keep the edit. OMP Pilot
 the answers together only after every question in that request has been accepted.
 A contextual form counts as one step, even if it has several
 fields, and has its own **Submit** button. Requests settle separately. If a
-submission is rejected, the request and its values stay available so you can retry.
+submission is rejected and you can retry it, ordinary values stay in the form,
+but passwords are cleared on submission. Re-enter them before retrying.
 
 Use **Dismiss** to cancel the current request, including any other questions
 in it. Closing the chat doesn't answer the request. One ready chat presents

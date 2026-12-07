@@ -5,9 +5,14 @@
 // Node-only; no VS Code import.
 import * as net from "node:net";
 import * as readline from "node:readline";
-import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type OmpFrame, type SessionMeta } from "./protocol";
+import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type OmpFrame, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta } from "./protocol";
 
 export type Snapshot = Extract<HostToClient, { t: "snapshot" }>;
+
+export interface OpenHostConnection {
+	conn: HostConnection;
+	snapshot: Snapshot;
+}
 
 export class HostConnection {
 	private seq = 0;
@@ -64,7 +69,7 @@ export class HostConnection {
 	 * `omp-pilot-server…` don't count as people viewing the session (`meta.viewers`).
 	 * Listeners added right after the await see every frame that follows the snapshot.
 	 */
-	static open(socket: string, client: string, timeoutMs = 5000): Promise<{ conn: HostConnection; snapshot: Snapshot }> {
+	static open(socket: string, client: string, timeoutMs = 5000): Promise<OpenHostConnection> {
 		const { promise, resolve, reject } = Promise.withResolvers<{ conn: HostConnection; snapshot: Snapshot }>();
 		const sock = net.createConnection(socket);
 		const conn = new HostConnection(sock);
@@ -119,21 +124,62 @@ export class HostConnection {
 
 	/** Sends an omp RPC command; resolves with its response frame (failure frame on timeout/close). */
 	rpc(cmd: { type: string; [k: string]: unknown }, timeoutMs = 30000): Promise<OmpFrame> {
+		return this.request(id => ({ t: "rpc", cmd: { ...cmd, id } }), cmd.type, timeoutMs);
+	}
+
+	editQueue(ops: QueueOp[]): Promise<OmpFrame> {
+		return this.request(id => ({ t: "queue", requestId: id, ops }), "queue", 5000);
+	}
+
+	/** Uses the queue receipt, never an inferred success from transport delivery alone. */
+	moveQueue(move: QueueMove): Promise<QueueMoveResult> {
+		return this.request(id => ({ t: "queue", requestId: id, move }), "queue", 5000).then(res => {
+			const receipt = res.move as Partial<QueueMoveResult> | undefined;
+			if (res.command === "queue" && receipt && typeof receipt === "object") {
+				if (res.success === false && (receipt.kind === "rejected" || receipt.kind === "unknown") && typeof receipt.message === "string") {
+					return { kind: receipt.kind, message: receipt.message };
+				}
+				if (res.success === true) {
+					switch (move.op) {
+						case "inspect":
+							if (receipt.kind === "inspected" && Array.isArray(receipt.tasks) && receipt.tasks.length === move.ids.length) {
+								const ids = new Set(receipt.tasks.map(task => task?.id));
+								if (ids.size === move.ids.length && move.ids.every(id => ids.has(id))) return { kind: "inspected", tasks: receipt.tasks };
+							}
+							break;
+						case "admitHeld":
+							if (receipt.kind === "admitted" && Array.isArray(receipt.ids) && receipt.ids.length === move.tasks.length && receipt.ids.every(id => typeof id === "string" && id.length > 0) && new Set(receipt.ids).size === receipt.ids.length) {
+								return { kind: "admitted", ids: receipt.ids };
+							}
+							break;
+						case "remove":
+							if (receipt.kind === "removed" && typeof receipt.count === "number" && Number.isInteger(receipt.count) && receipt.count >= 0 && receipt.count <= move.tasks.length) return { kind: "removed", count: receipt.count };
+							break;
+						case "release":
+							if (receipt.kind === "released") return { kind: "released" };
+							break;
+					}
+				}
+			}
+			return { kind: "unknown", message: String(res.error ?? "The session host did not acknowledge the queue operation.") };
+		});
+	}
+	private request(message: (id: string) => ClientToHost, command: string, timeoutMs: number): Promise<OmpFrame> {
 		const id = `s${++this.seq}`;
 		const { promise, resolve } = Promise.withResolvers<OmpFrame>();
 		const timer = setTimeout(() => {
 			if (!this.pending.delete(id)) return;
-			resolve({ type: "response", id, command: cmd.type, success: false, error: "Timed out waiting for OMP" });
+			resolve({ type: "response", id, command, success: false, error: command === "queue" ? "Timed out waiting for the task queue acknowledgement." : "Timed out waiting for OMP" });
 		}, timeoutMs);
 		timer.unref();
 		this.pending.set(id, response => {
 			clearTimeout(timer);
 			resolve(response);
 		});
-		if (!this.write({ t: "rpc", cmd: { ...cmd, id } })) {
+		if (!this.write(message(id))) {
 			this.pending.delete(id);
 			clearTimeout(timer);
-			resolve({ type: "response", id, command: cmd.type, success: false, error: "Not connected to the session host" });
+			resolve({ type: "response", id, command, success: false, error: "Not connected to the session host" });
 		}
 		return promise;
 	}

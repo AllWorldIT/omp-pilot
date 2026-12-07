@@ -136,6 +136,8 @@ export type ToWebview =
 			subagents: OmpFrame[];
 			runtimeEvents?: OmpFrame[];
 			transcriptPage?: ChatTranscriptPage;
+			/** The retained rows are an excerpt; there is no source for further history. */
+			transcriptExcerpt?: true;
 			conversationId?: string;
 			state: SlimState | null;
 			commands: SlashCommand[];
@@ -165,8 +167,10 @@ export type ToWebview =
 	| { type: "fileSuggestions"; reqId: number; files: string[] }
 	/** `starred`: `provider/id` keys the person pinned to the top of the picker. */
 	| { type: "models"; models: ModelOption[]; levels: string[]; starred: string[]; model?: SlimState["model"] }
-	| { type: "insertText"; text: string }
-	| { type: "focusComposer" }
+	| { type: "modelsUnavailable"; reason: "failed" | "invalidated" }
+	/** Deferred host actions must not activate a chat the person has since left. */
+	| { type: "insertText"; text: string; requireFocus?: true }
+	| { type: "focusComposer"; requireFocus?: true }
 	| { type: "followOutput"; id: string }
 	| { type: "bashResult"; command: string; output: string; exitCode?: number; cancelled?: boolean }
 	| { type: "notice"; level: "info" | "warning" | "error"; text: string; markdown?: boolean }
@@ -219,6 +223,7 @@ export type PanelCommand =
 
 export type FromWebview =
 	| { type: "ready"; anchor?: string; followOutputId?: string }
+	| { type: "chatFocused" }
 	| { type: "scaleSample"; id: number; generation?: number; stats: ScaleStats }
 	| { type: "requestTranscriptPage"; generation: number; requestId: number; before: string | null; anchor?: string; direction?: TranscriptPageDirection }
 	| { type: "eventBatchStage"; receipt: number; stage: "received" | "applied"; at: number }

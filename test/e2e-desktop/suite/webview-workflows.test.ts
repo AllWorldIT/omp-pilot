@@ -8,16 +8,23 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { formatCost, formatTokens, summarize } from "../../../src/ext/transcripts";
 import { sessionTranscripts, TranscriptUsage } from "../../../src/shared/cost";
-import { sendToHost } from "../../../src/shared/launch";
+import { findOmp, launchHost, readHostVersion, sendToHost } from "../../../src/shared/launch";
+import { POLICY_SYNC_COMMAND } from "../../../src/shared/native-policy";
+import { ompPaths } from "../../../src/shared/omp-paths";
 import { OrganizeStore } from "../../../src/shared/organize";
-import { type SessionMeta, sessionDir } from "../../../src/shared/protocol";
-import { env, hostPids, joinEditorGroups, readMeta, sessionIds, waitFor } from "./util";
+import { type SessionMeta, type UiRequest, sessionDir } from "../../../src/shared/protocol";
+import { readScheduler, schedulerPath, writeScheduler } from "../../../src/shared/scheduler";
+import { MAX_CONCURRENT } from "../../../src/shared/scheduler-limit";
+import { DevTools } from "./history-probe";
+import { HostClient, env, hostPids, joinEditorGroups, readMeta, readQueue, sessionIds, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
 const board = 'main[aria-label="Sessions board"]';
 const global = vscode.ConfigurationTarget.Global;
-const sessionOverflow = '.pane-header [aria-label="Sessions actions"] .codicon-toolbar-more';
+const workspaceTarget = vscode.ConfigurationTarget.Workspace;
+const sessionHeader = '.pane-header:has([aria-label="Sessions actions"])';
+const sessionOverflow = `${sessionHeader} .action-item:has(.codicon-toolbar-more)`;
 
 function webviewTabs(...labels: string[]): vscode.Tab[] {
 	return vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
@@ -47,7 +54,8 @@ describe("OMP Pilot — Webview workflows", () => {
 
 	async function openFromSessions(label: string): Promise<void> {
 		await vscode.commands.executeCommand("ompPilot.sessions.focus");
-		await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
+		await workbench.waitForNativeListSettled(sessionHeader);
+		await workbench.useNativeControl(sessionHeader, undefined, "hover");
 		await workbench.useNativeControl(sessionOverflow);
 		await workbench.chooseNativeMenu(label);
 	}
@@ -103,6 +111,653 @@ describe("OMP Pilot — Webview workflows", () => {
 		}
 	}
 
+	function fixtureLauncher() {
+		const extension = vscode.extensions.getExtension("allworldit.omp-pilot");
+		const omp = vscode.workspace.getConfiguration("ompPilot").get<string>("path");
+		assert.ok(extension && omp, "the desktop suite must be using the configured fixture executable");
+		const hostScript = path.join(extension.extensionPath, "out", "host.js");
+		return { hostScript, omp, hostVersion: readHostVersion(hostScript), extraArgs: [] };
+	}
+
+	function waitForFixtureHost(id: string): Promise<SessionMeta> {
+		return waitFor(`fixture host ${id} is idle with policy ready`, () => {
+			const meta = readMeta(id);
+			return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
+		});
+	}
+
+	async function stopFixtureHost(id: string): Promise<void> {
+		const meta = readMeta(id);
+		if (meta && meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
+		await waitFor(`fixture host ${id} exited`, () => hostPids(id).length === 0, 15_000);
+		fs.rmSync(sessionDir(id), { recursive: true, force: true });
+	}
+
+	async function withNarrowEditor(run: (desktop: DevTools) => Promise<void>): Promise<void> {
+		const desktop = await DevTools.connect();
+		try {
+			const reply = await desktop.request<{ result: { value: number } }>("Runtime.evaluate", {
+				expression: "document.querySelector('.part.editor').clientWidth", returnByValue: true,
+			});
+			const width = reply.result.value;
+			assert.ok(width > 560, `desktop editor area too small to split: ${width}px`);
+			const size = 320 / width;
+			await vscode.commands.executeCommand("vscode.setEditorLayout", { orientation: 0, groups: [{ size }, { size: 1 - size }] });
+			await vscode.commands.executeCommand("workbench.action.focusFirstEditorGroup");
+			await run(desktop);
+		} finally {
+			desktop.close();
+			await joinEditorGroups();
+		}
+	}
+
+	it("wraps the missing executable path in Doctor and opens Set path with Enter", async () => {
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const original = config.inspect<string>("path")?.globalValue;
+		const missing = path.join(workspace, `${"missing".repeat(30)}-omp-executable`);
+		const picker = ".quick-input-widget .quick-input-title";
+		try {
+			await config.update("path", missing, global);
+			await withNarrowEditor(async () => {
+				await vscode.commands.executeCommand("ompPilot.doctor");
+				await workbench.waitForWebview("the complete missing path wraps inside the narrow Doctor editor", `
+					const detail = [...doc.querySelectorAll('.detail')].find(el => el.textContent === ${JSON.stringify(missing)});
+					const viewport = doc.documentElement;
+					if (!detail?.checkVisibility() || viewport.clientWidth > 322 || viewport.scrollWidth > viewport.clientWidth) return false;
+					const range = doc.createRange();
+					range.selectNodeContents(detail);
+					const lines = [...range.getClientRects()];
+					return lines.length > 1 && lines.every(line => line.left >= 0 && line.right <= viewport.clientWidth);
+				`);
+				await workbench.activateWebviewLink('a[href="command:ompPilot.setOmpPath"]', "Set path…");
+				await workbench.waitForNativeControl(picker, "Select the omp executable");
+				await workbench.dismissNativeOverlay();
+				await workbench.waitForNativeControl(picker, "Select the omp executable", false);
+				assert.equal(config.inspect<string>("path")?.globalValue, missing, "dismissing the picker must leave the configured path unchanged");
+			});
+		} finally {
+			await vscode.window.tabGroups.close(webviewTabs("OMP Pilot Doctor"));
+			await config.update("path", original, global);
+		}
+	});
+
+	it("upgrades only the idle outdated host from Doctor and leaves the busy host on its build", async () => {
+		const launcher = fixtureLauncher();
+		const outdated = { ...launcher, hostVersion: "0.0.0" };
+		assert.notEqual(outdated.hostVersion, launcher.hostVersion);
+		const cwd = fs.mkdtempSync(path.join(workspace, "webview-doctor-"));
+		const ids: string[] = [];
+		let client: HostClient | undefined;
+		try {
+			const idleId = launchHost(outdated, { cwd, title: "Doctor idle host" });
+			ids.push(idleId);
+			const busyId = launchHost(outdated, { cwd, title: "Doctor busy host" });
+			ids.push(busyId);
+			const [idle, busy] = await Promise.all(ids.map(waitForFixtureHost));
+			assert.equal(idle.hostVersion, outdated.hostVersion);
+			assert.equal(busy.hostVersion, outdated.hostVersion);
+			({ client } = await HostClient.connect(busy.socket, "e2e-doctor-idle-upgrade"));
+			const promptId = randomUUID();
+			const gate = path.join(cwd, "busy-turn-gate");
+			client.send({ t: "rpc", cmd: { type: "prompt", id: promptId, message: `benchmark-composer 1 24 ${gate}` } });
+			await client.next("old host produced output and is gated mid-turn", frame => frame.t === "event" && frame.ev.type === "subagent_event");
+			await waitFor("only the second old host is working", () => readMeta(busyId)?.status === "working" && readMeta(idleId)?.status === "idle");
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			await vscode.commands.executeCommand("ompPilot.doctor");
+			await workbench.activateWebviewLink('a[href="command:ompPilot.doctor.upgradeIdleSessions"]', "Upgrade idle sessions");
+			await workbench.waitForNotification(`Upgraded 1 of 1 idle session(s) to host ${launcher.hostVersion}. 1 busy session(s) left as they are.`);
+			const replacement = await waitForFixtureHost(idleId);
+			assert.equal(replacement.hostVersion, launcher.hostVersion);
+			assert.notEqual(replacement.pid, idle.pid);
+			assert.equal(replacement.ompSessionFile, idle.ompSessionFile);
+			assert.equal(readMeta(busyId)?.pid, busy.pid);
+			assert.equal(readMeta(busyId)?.status, "working");
+			fs.writeFileSync(gate, ["24", ""].join("\n"));
+			await client.next("the original busy host completed the gated prompt normally", frame => frame.t === "event" && frame.ev.type === "prompt_result"
+				&& typeof frame.ev.id === "string" && (frame.ev.id === promptId || frame.ev.id.endsWith(`:${promptId}`))
+				&& frame.ev.status === "completed");
+			await client.next("the original busy host reported session settlement", frame => frame.t === "event" && frame.ev.type === "session_settled");
+			await waitForFixtureHost(busyId);
+			// Run the extension's status transition before checking that it hasn't queued a restart.
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			await vscode.commands.executeCommand("ompPilot.doctor");
+			await workbench.waitForWebview("Doctor sees the settled host still idle on the outdated build", `
+				const row = [...doc.querySelectorAll('li .check')].find(item =>
+					item.querySelector('.title')?.textContent === ${JSON.stringify(`${busy.title} (${busyId}): update available`)});
+				return row?.checkVisibility() && row.querySelector('.detail')?.textContent.includes(
+					${JSON.stringify(`Running (idle), host pid ${busy.pid}, host version ${outdated.hostVersion}.`)});
+			`);
+			const probeId = randomUUID();
+			client.send({ t: "rpc", cmd: { type: "get_state", id: probeId } });
+			const probe = await client.next("the original host is still answering requests", frame => frame.t === "response" && frame.res.id === probeId);
+			assert.ok(probe.t === "response" && probe.res.success === true);
+			const settled = readMeta(busyId);
+			assert.equal(settled?.pid, busy.pid);
+			assert.equal(settled?.hostVersion, outdated.hostVersion);
+			assert.deepEqual(hostPids(busyId), [busy.pid]);
+		} finally {
+			client?.close();
+			await vscode.window.tabGroups.close(webviewTabs("OMP Pilot Doctor"));
+			await Promise.all(ids.map(stopFixtureHost));
+			fs.rmSync(cwd, { recursive: true, force: true });
+			await vscode.commands.executeCommand("ompPilot.refresh");
+		}
+	});
+
+	type NativeFixtureRequest = Pick<UiRequest, "method"> & Record<string, unknown>;
+
+	async function withNativeDialogs(requests: Record<string, NativeFixtureRequest>, run: (client: HostClient, session: string) => Promise<void>): Promise<void> {
+		const cwd = fs.mkdtempSync(path.join(workspace, "webview-native-dialog-"));
+		const script = path.join(cwd, "requests.json");
+		const original = process.env.FAKE_OMP_REPLIES;
+		const launch = () => {
+			const plans = Object.fromEntries(Object.entries(requests).map(([prompt, uiRequest]) => [prompt, [{ uiRequest }]]));
+			fs.writeFileSync(script, [JSON.stringify(plans), ""].join("\n"));
+			process.env.FAKE_OMP_REPLIES = script;
+			try {
+				return launchHost(fixtureLauncher(), { cwd, title: "Native dialog fixture" });
+			} finally {
+				if (original === undefined) delete process.env.FAKE_OMP_REPLIES;
+				else process.env.FAKE_OMP_REPLIES = original;
+			}
+		};
+		let session: string | undefined;
+		let client: HostClient | undefined;
+		try {
+			session = launch();
+			const meta = await waitForFixtureHost(session);
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			({ client } = await HostClient.connect(meta.socket, "e2e-native-dialog"));
+			await run(client, session);
+		} finally {
+			client?.close();
+			if (session !== undefined) await stopFixtureHost(session);
+			await vscode.window.tabGroups.close(webviewTabs(...Object.values(requests).flatMap(request => typeof request.title === "string" ? [request.title] : [])));
+			fs.rmSync(cwd, { recursive: true, force: true });
+			await vscode.commands.executeCommand("ompPilot.refresh");
+		}
+	}
+
+	async function requestNativeDialog(client: HostClient, prompt: string, method: string): Promise<string> {
+		client.send({ t: "rpc", cmd: { type: "prompt", id: randomUUID(), message: prompt } });
+		const event = await client.next(`OMP requested native ${method}`, frame => frame.t === "event" && frame.ev.type === "extension_ui_request" && frame.ev.method === method);
+		assert.ok(event.t === "event" && typeof event.ev.id === "string");
+		return event.ev.id;
+	}
+
+	function nativeDialogAnswers(id: string): unknown[] {
+		return fs.readFileSync(env("FAKE_OMP_LOG"), "utf8").split("\n").filter(Boolean).flatMap(line => {
+			const { cmd } = JSON.parse(line) as { cmd?: { type: string; id: string } };
+			return cmd?.type === "extension_ui_response" && cmd.id === id ? [cmd] : [];
+		});
+	}
+
+	async function expectNativeRequestPending(session: string, id: string, method: string): Promise<void> {
+		const socket = readMeta(session)?.socket;
+		assert.ok(socket);
+		const { client, snapshot } = await HostClient.connect(socket, "e2e-inspect-native-request");
+		try {
+			assert.ok(snapshot.pendingUi.some(request => request.id === id && request.method === method), `original ${method} request must still be pending`);
+			assert.deepEqual(nativeDialogAnswers(id), []);
+		} finally {
+			client.close();
+		}
+	}
+
+	async function expectNativeAnswer(session: string, id: string, answer: Record<string, unknown>): Promise<void> {
+		const answers = await waitFor(`OMP received the native answer for ${id}`, () => {
+			const found = nativeDialogAnswers(id);
+			return found.length > 0 ? found : undefined;
+		});
+		assert.deepEqual(answers, [{ type: "extension_ui_response", id, ...answer }]);
+		await waitForFixtureHost(session);
+	}
+
+	async function desktopKey(desktop: DevTools, key: "Backspace" | "End" | "Tab"): Promise<void> {
+		const windowsVirtualKeyCode = { Backspace: 8, End: 35, Tab: 9 }[key];
+		for (const type of ["rawKeyDown", "keyUp"]) {
+			await desktop.request("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode });
+		}
+	}
+
+	it("keeps an ownerless native editor draft through composing Escape and cancels on ordinary Escape", () => {
+		const title = "Edit the standalone note";
+		const draft = "Draft being composed";
+		return withNativeDialogs({ editor: { method: "editor", title, prefill: "" } }, async (client, session) => {
+			const id = await requestNativeDialog(client, "editor", "editor");
+			await workbench.waitForWebview("the native textarea owns keyboard focus", `
+				return doc.querySelector('label[for="content"]')?.textContent === ${JSON.stringify(title)}
+					&& doc.activeElement === doc.querySelector('textarea#content') && doc.hasFocus();
+			`);
+			await workbench.insertText(draft);
+			await workbench.waitForWebview("deliver the Escape some IMEs send during composition", `
+				const field = doc.querySelector('textarea#content');
+				if (field?.value !== ${JSON.stringify(draft)} || !doc.hasFocus() || doc.activeElement !== field) return false;
+				field.dispatchEvent(new doc.defaultView.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing: true }));
+				return true;
+			`);
+			await workbench.waitForWebview("the native textarea retained the draft and focus", `
+				return doc.hasFocus() && doc.activeElement?.id === 'content' && doc.activeElement.value === ${JSON.stringify(draft)};
+			`);
+			await expectNativeRequestPending(session, id, "editor");
+			await workbench.dismissNativeOverlay();
+			await expectNativeAnswer(session, id, { cancelled: true });
+			await waitFor("native editor closed after cancellation", () => webviewTabs(title).length === 0);
+		});
+	});
+
+	it("ignores zero-result Enter in ownerless single-choice pickers but accepts an empty multi-select", () => {
+		const selectTitle = "Choose a fixture color";
+		const askTitle = "Which fixture color?";
+		const multiTitle = "Which fixture colors?";
+		const options = ["Amber", "Indigo"];
+		const question = { id: "color", options: options.map(label => ({ label })) };
+		const filter = "not-a-fixture-color";
+		return withNativeDialogs({
+			select: { method: "select", title: selectTitle, options },
+			ask: { method: "ask", questions: [{ ...question, question: askTitle }] },
+			multi: { method: "ask", questions: [{ ...question, question: multiTitle, multi: true }] },
+		}, async (client, session) => {
+			const desktop = await DevTools.connect();
+			try {
+				async function expectPicker(title: string, value: string, count: string, selectFilter = false): Promise<void> {
+					await waitFor(`native picker “${title}” with ${count} and filter ${JSON.stringify(value)}`, async () => {
+						const observation = await desktop.request<{ result: { value: boolean } }>("Runtime.evaluate", {
+							expression: `(() => {
+								const widget = [...document.querySelectorAll('.quick-input-widget')].find(el =>
+									el.checkVisibility() && el.querySelector('.quick-input-title')?.textContent.trim() === ${JSON.stringify(title)});
+								const input = widget?.querySelector('input');
+								const badge = widget?.querySelector(${JSON.stringify((count.endsWith("Selected") ? ".quick-input-count" : ".quick-input-visible-count") + " .monaco-count-badge")});
+								if (document.activeElement !== input || input?.value !== ${JSON.stringify(value)} || badge?.textContent !== ${JSON.stringify(count)}) return false;
+								if (${selectFilter}) input.setSelectionRange(0, input.value.length);
+								return true;
+							})()`, returnByValue: true,
+						});
+						return observation.result.value === true;
+					});
+				}
+				for (const [method, title, answer] of [
+					["select", selectTitle, { value: "Indigo" }],
+					["ask", askTitle, { answers: [{ id: "color", selectedOptions: ["Indigo"] }] }],
+				] as const) {
+					const id = await requestNativeDialog(client, method, method);
+					await workbench.quickInput(title, { text: filter, accept: false });
+					await expectPicker(title, filter, "0 Results");
+					await workbench.quickInput(title, { key: "Enter" });
+					await expectPicker(title, filter, "0 Results", true);
+					await expectNativeRequestPending(session, id, method);
+					await desktopKey(desktop, "Backspace");
+					await expectPicker(title, "", method === "select" ? "2 Results" : "3 Results");
+					await workbench.quickInput(title, { text: "Indigo", accept: false });
+					await workbench.quickInput(title, { key: "Enter", focusedItem: "Indigo" });
+					await expectNativeAnswer(session, id, answer);
+				}
+				const cancelled = await requestNativeDialog(client, "select", "select");
+				await workbench.quickInput(selectTitle, { text: filter, accept: false });
+				await expectPicker(selectTitle, filter, "0 Results");
+				await workbench.quickInput(selectTitle, { key: "Escape" });
+				await expectNativeAnswer(session, cancelled, { cancelled: true });
+
+				const multi = await requestNativeDialog(client, "multi", "ask");
+				await workbench.quickInput(multiTitle, { text: filter, accept: false });
+				await expectPicker(multiTitle, filter, "0 Selected");
+				await workbench.quickInput(multiTitle, { key: "Enter" });
+				await expectNativeAnswer(session, multi, { answers: [{ id: "color", selectedOptions: [] }] });
+			} finally {
+				desktop.close();
+			}
+		});
+	});
+
+	it("shows the long native confirmation suffix before distinguishing No, Dismiss and OMP withdrawal", () => {
+		const title = "Confirm the exact target";
+		const suffix = "-do-not-delete.txt";
+		const message = path.join(workspace, `${"longpath".repeat(350)}${suffix}`);
+		return withNativeDialogs({ confirm: { method: "confirm", title, message } }, (client, session) => withNarrowEditor(async desktop => {
+			async function openConfirmation(): Promise<string> {
+				await vscode.commands.executeCommand("workbench.action.focusFirstEditorGroup");
+				const id = await requestNativeDialog(client, "confirm", "confirm");
+				await workbench.waitForWebview("confirmation opens on the prompt body rather than on a decision", `
+					const prompt = doc.querySelector('#message');
+					return doc.hasFocus() && prompt === doc.activeElement && prompt.querySelector('h1')?.textContent === ${JSON.stringify(title)};
+				`);
+				return id;
+			}
+			function answerConfirmation(id: string, answer: Record<string, unknown>): Promise<void> {
+				return workbench.pressActivationKey("Enter", async () => {
+					await expectNativeAnswer(session, id, answer);
+					await waitFor(`answered confirmation ${id} closed`, () => webviewTabs(title).length === 0);
+				});
+			}
+			const deny = await openConfirmation();
+			await workbench.pressActivationKey("Enter");
+			await workbench.waitForWebview("Enter before choosing leaves the narrow prompt open and scrollable", `
+				const viewport = doc.documentElement;
+				const prompt = doc.querySelector('#message');
+				return doc.hasFocus() && prompt === doc.activeElement && viewport.clientWidth <= 322 && viewport.scrollWidth <= viewport.clientWidth
+					&& prompt.scrollHeight > prompt.clientHeight && prompt.scrollWidth <= prompt.clientWidth;
+			`);
+			await expectNativeRequestPending(session, deny, "confirm");
+			await desktopKey(desktop, "End");
+			await workbench.waitForWebview("the target suffix is fully visible inside the prompt scrollport", `
+				const prompt = doc.querySelector('#message');
+				const text = prompt?.querySelector('p')?.firstChild;
+				if (!text?.textContent.endsWith(${JSON.stringify(suffix)}) || prompt.scrollTop <= 0) return false;
+				const range = doc.createRange();
+				range.setStart(text, text.length - ${suffix.length});
+				range.setEnd(text, text.length);
+				const bounds = prompt.getBoundingClientRect();
+				const lines = [...range.getClientRects()];
+				return lines.length > 0 && lines.every(line => line.left >= bounds.left && line.right <= bounds.right
+					&& line.top >= bounds.top && line.bottom <= bounds.bottom);
+			`);
+			await desktopKey(desktop, "Tab");
+			await workbench.waitForWebview("Tab reaches Yes", "return doc.hasFocus() && doc.activeElement?.id === 'yes';");
+			await desktopKey(desktop, "Tab");
+			await workbench.waitForWebview("Tab reaches No", "return doc.hasFocus() && doc.activeElement?.id === 'no';");
+			await answerConfirmation(deny, { confirmed: false });
+
+			const dismiss = await openConfirmation();
+			for (let index = 0; index < 3; index++) await desktopKey(desktop, "Tab");
+			await workbench.waitForWebview("Tab reaches Dismiss", "return doc.hasFocus() && doc.activeElement?.id === 'dismiss';");
+			await answerConfirmation(dismiss, { cancelled: true });
+
+			const withdrawn = await openConfirmation();
+			client.send({ t: "rpc", cmd: { type: "abort", id: randomUUID() } });
+			await client.next("OMP withdrew the confirm request", frame => frame.t === "event" && frame.ev.type === "extension_ui_request"
+				&& frame.ev.method === "cancel" && frame.ev.targetId === withdrawn);
+			await waitForFixtureHost(session);
+			await waitFor("withdrawn confirmation closed without answering it", () => webviewTabs(title).length === 0);
+			assert.deepEqual(nativeDialogAnswers(withdrawn), []);
+		}));
+	});
+
+	it("tracks only confirmed real /tree navigation and retains later output after reopening", async function () {
+		this.timeout(90_000);
+		const omp = findOmp();
+		if (!omp) this.skip();
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const originalPath = config.inspect<string>("path")?.globalValue;
+		const originalArgs = config.inspect<string[]>("extraArgs")?.globalValue;
+		const settingsTarget = vscode.ConfigurationTarget.Workspace;
+		const originalLocation = config.inspect<string>("chatLocation")?.workspaceValue;
+		const cwd = fs.mkdtempSync(path.join(workspace, "webview-real-tree-"));
+		const directory = path.join(cwd, "omp-sessions");
+		fs.mkdirSync(directory);
+		const transcriptId = randomUUID();
+		const title = `Local tree fixture ${transcriptId.slice(0, 8)}`;
+		const transcript = path.join(directory, `tree-${transcriptId}.jsonl`);
+		const profile = `pilot-tree-${transcriptId}`;
+		const { agentDir, configRoot } = ompPaths({ profile });
+		const provider = "pilot-tree";
+		const model = "local-tree-fixture";
+		const now = Date.now();
+		const earlierReply = "Earlier assistant branch context";
+		const laterReply = "Later assistant output remains inspectable";
+		const entryId = (index: number) => index.toString(16).padStart(8, "0");
+		const earlierEntry = entryId(2);
+		// Put the selected reply outside the newest 100 rows even before any live history refresh.
+		const rowCount = 106;
+		const journalTip = entryId(rowCount);
+		const messages = Array.from({ length: rowCount }, (_, offset) => {
+			const index = offset + 1;
+			const assistant = index % 2 === 0;
+			const text = index === 2 ? earlierReply : index === rowCount ? laterReply : `Tree fixture ${assistant ? "reply" : "request"} ${index}`;
+			const timestamp = now + offset;
+			return {
+				type: "message", id: entryId(index), parentId: offset ? entryId(offset) : null, timestamp: new Date(timestamp).toISOString(),
+				message: {
+					role: assistant ? "assistant" : "user", content: [{ type: "text", text }], timestamp,
+					...(assistant ? {
+						api: "openai-completions", provider, model,
+						usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { total: 0 } }, stopReason: "stop",
+					} : {}),
+				},
+			};
+		});
+		fs.writeFileSync(transcript, [
+			{ type: "session", version: 3, id: transcriptId, timestamp: new Date(now).toISOString(), cwd, title, titleSource: "user" },
+			...messages,
+		].map(line => JSON.stringify(line)).join("\n") + "\n");
+		const previousSessions = new Set(sessionIds());
+		let id: string | undefined;
+		let observer: HostClient | undefined;
+		const opened = () => sessionIds().filter(value => !previousSessions.has(value)).map(readMeta).find(meta => meta?.ompSessionFile === transcript);
+		const jump = (edge: "start" | "latest") => clickControl(workbench, `Jump to ${edge}`, `.header [aria-label="Jump to ${edge}"]`, true);
+		const waitForReply = (text: string, marked = false) => waitForChatView(`${text} is inspectable ${marked ? "with" : "without"} the active-context marker`, `
+			const transcript = doc.querySelector('.transcript');
+			const row = [...doc.querySelectorAll('.transcript > .msg.assistant:not(.transcript-pinned)')]
+				.find(el => el.textContent.includes(${JSON.stringify(text)}));
+			const view = transcript?.getBoundingClientRect();
+			const box = row?.getBoundingClientRect();
+			const marker = row?.querySelector(':scope > .tree-context-marker');
+			return row?.checkVisibility() && box.bottom > view.top && box.top < view.bottom
+				&& (${marked} ? marker?.checkVisibility() && marker.textContent === 'Active context selected here' : !marker);
+		`);
+		async function observeOmp(meta: SessionMeta): Promise<HostClient> {
+			const { client } = await HostClient.connect(meta.socket, "e2e-real-tree");
+			client.send({ t: "trace", enabled: true });
+			return client;
+		}
+		async function ompLeaf(client: HostClient): Promise<{ leafId: string; messageEntryId?: string }> {
+			client.send({ t: "rpc", cmd: { type: "get_tree", id: "read-leaf" } });
+			const response = await client.next("real OMP get_tree response", frame => frame.t === "response" && frame.res.id === "read-leaf");
+			assert.ok(response.t === "response" && response.res.success === true, "real OMP must answer get_tree");
+			const data = response.res.data;
+			assert.ok(data && typeof data === "object" && "leafId" in data && typeof data.leafId === "string" && "tree" in data && Array.isArray(data.tree));
+			type Node = { entry: { id: string; type: string }; children: Node[] };
+			const stack: { node: Node; messageEntryId?: string }[] = (data.tree as Node[]).map(node => ({ node }));
+			while (stack.length) {
+				const { node, messageEntryId } = stack.pop()!;
+				const message = node.entry.type === "message" ? node.entry.id : messageEntryId;
+				if (node.entry.id === data.leafId) return { leafId: data.leafId, messageEntryId: message };
+				for (const child of node.children) stack.push({ node: child, messageEntryId: message });
+			}
+			assert.fail("OMP's reported leaf must exist in its real conversation tree");
+		}
+		function assertNoModelSubmission(client: HostClient): void {
+			const submissions = client.received.flatMap(message => {
+				if (message.t !== "trace" || message.direction !== "send") return [];
+				const { type, message: text, summarize } = message.frame;
+				// The host's own policy command is local, not a model turn.
+				if (type === "prompt" && text === `/${POLICY_SYNC_COMMAND}`) return [];
+				return type === "prompt" || type === "abort_and_prompt" || (type === "navigate_tree" && summarize !== false) ? [type] : [];
+			});
+			assert.deepEqual(submissions, [], "the tree workflow must not submit a model request");
+		}
+		async function navigateTo(target: string, confirm = false): Promise<void> {
+			const mode = "Preserve context from the branch being left?";
+			await workbench.sendComposerMessage("/tree");
+			await workbench.pickByPlaceholder("Navigate to which conversation entry?", target);
+			if (confirm) await workbench.pickByPlaceholder(mode, "Navigate without a summary");
+			else {
+				const modeInput = `.quick-input-widget input[placeholder$=${JSON.stringify(mode)}]`;
+				await workbench.waitForNativeControl(modeInput, "");
+				await workbench.dismissNativeOverlay();
+				await workbench.waitForNativeControl(modeInput, "", false);
+			}
+			// The composer clears the local command only after the picker handler returns.
+			await workbench.waitForDraft("");
+		}
+		try {
+			// OMP restores the saved model before emitting ready. This isolated profile has no real
+			// service or credential, and no prompt or summary is sent to it.
+			fs.mkdirSync(agentDir, { recursive: true });
+			fs.writeFileSync(path.join(agentDir, "models.yml"), [
+				"providers:",
+				`  ${provider}:`,
+				"    baseUrl: http://127.0.0.1:1/v1",
+				"    apiKey: fixture-only-not-a-credential",
+				"    api: openai-completions",
+				"    models:",
+				`      - id: ${model}`,
+				"",
+			].join("\n"));
+			await config.update("path", omp, global);
+			await config.update("extraArgs", ["--profile", profile, "--session-dir", directory, "--offline"], global);
+			await config.update("chatLocation", "editor", settingsTarget);
+			const resume = vscode.commands.executeCommand("ompPilot.resumeFromHistory", cwd);
+			await Promise.all([workbench.pickByPlaceholder("Resume an omp transcript in the background", title), resume]);
+			const meta = await waitFor("real local OMP opens the prepopulated transcript without a model request", () => {
+				const current = opened();
+				if (current?.status === "stopped") throw new Error(`Local tree OMP failed to open: ${current.exitReason ?? "no reason reported"}`);
+				return current?.status === "idle" && current.permissionState?.status === "ready" && current.ompPid ? current : undefined;
+			});
+			id = meta.id;
+			const tab = await waitFor("editor tab created for the tree fixture", () => webviewTabs(title)[0]);
+			workbench.close();
+			workbench = await Workbench.connect({ cwd });
+			await workbench.waitForRootActivity("ready");
+			observer = await observeOmp(meta);
+			// Real OMP can append activation metadata after the last message at startup.
+			const initial = await ompLeaf(observer);
+			assert.equal(initial.messageEntryId, journalTip);
+			await waitForReply(laterReply);
+			await jump("start");
+			await waitForReply(earlierReply);
+
+			await navigateTo(earlierReply);
+			assert.equal((await ompLeaf(observer)).leafId, initial.leafId, "cancelling the mode picker must not move OMP's leaf");
+			assert.equal(readMeta(meta.id)?.activeTreeEntry, undefined, "cancelling must not mark the earlier branch");
+			await waitForReply(earlierReply);
+			await navigateTo(earlierReply, true);
+			const selected = await waitFor("Pilot records the verified active entry", () => readMeta(meta.id)?.activeTreeEntry);
+			assert.equal(selected.entryId, earlierEntry);
+			assert.equal((await ompLeaf(observer)).leafId, earlierEntry);
+			// Do not request the old page again to observe the marker on this already loaded row.
+			await waitForReply(earlierReply, true);
+			await navigateTo(laterReply);
+			assert.equal((await ompLeaf(observer)).leafId, earlierEntry, "cancelling a later selection must not move OMP's leaf");
+			assert.equal(readMeta(meta.id)?.activeTreeEntry?.entryId, earlierEntry);
+			await waitForReply(earlierReply, true);
+			await jump("latest");
+			await waitForReply(laterReply);
+
+			assert.ok(await vscode.window.tabGroups.close(tab), "the live fixture editor closed");
+			await waitFor("the live fixture editor is gone", () => webviewTabs(title).length === 0);
+			await vscode.commands.executeCommand("ompPilot.openInEditor", meta.id);
+			await waitFor("a new editor tab for the same live fixture", () => webviewTabs(title)[0]);
+			await workbench.waitForRootActivity("ready");
+			const running = readMeta(meta.id);
+			assert.ok(running);
+			assert.equal(running.pid, meta.pid);
+			assert.equal(running.ompPid, meta.ompPid);
+			assert.equal((await ompLeaf(observer)).leafId, earlierEntry);
+			await jump("start");
+			await waitForReply(earlierReply, true);
+			await jump("latest");
+			await waitForReply(laterReply);
+			assertNoModelSubmission(observer);
+			observer.close();
+			observer = undefined;
+
+			assert.equal(await sendToHost(running, { t: "stop" }), true);
+			await waitFor("the old OMP host has stopped", () => readMeta(meta.id)?.status === "stopped" && hostPids(meta.id).length === 0, 15_000);
+			await vscode.commands.executeCommand("ompPilot.resumeSession", meta.id, true);
+			const restarted = await waitFor("a new real OMP process has replayed the same journal", () => {
+				const current = readMeta(meta.id);
+				if (!current || current.pid === running.pid) return;
+				if (current.status === "stopped") throw new Error(`Local tree OMP failed to restart: ${current.exitReason ?? "no reason reported"}`);
+				return current.status === "idle" && current.permissionState?.status === "ready" && current.ompPid ? current : undefined;
+			});
+			assert.notEqual(restarted.ompPid, running.ompPid);
+			assert.equal(restarted.ompSessionFile, transcript);
+			observer = await observeOmp(restarted);
+			const restored = await ompLeaf(observer);
+			const resumedSelectionIsCurrent = restored.leafId === earlierEntry;
+			assert.equal(restarted.activeTreeEntry?.entryId, resumedSelectionIsCurrent ? earlierEntry : undefined,
+				`Pilot selection must agree with the real restarted OMP leaf ${restored.leafId}`);
+			await workbench.waitForRootActivity("ready");
+			await jump("start");
+			await waitForReply(earlierReply, resumedSelectionIsCurrent);
+			await waitForChatView("restart selection marker agrees with OMP's actual leaf", `
+				const marker = !!doc.querySelector('.tree-context-marker');
+				const status = doc.querySelector('.tree-context-status');
+				return ${resumedSelectionIsCurrent}
+					? marker && status?.checkVisibility()
+					: !marker && !status?.checkVisibility();
+			`);
+			await jump("latest");
+			await waitForReply(laterReply);
+			assertNoModelSubmission(observer);
+		} finally {
+			observer?.close();
+			id ??= opened()?.id;
+			try {
+				if (id) {
+					const current = readMeta(id);
+					if (current && current.status !== "stopped") await sendToHost(current, { t: "stop" });
+					await waitFor("local tree OMP host exits", () => hostPids(id!).length === 0, 15_000);
+					fs.rmSync(sessionDir(id), { recursive: true, force: true });
+				}
+				fs.rmSync(configRoot, { recursive: true, force: true });
+				fs.rmSync(cwd, { recursive: true, force: true });
+			} finally {
+				await config.update("path", originalPath, global);
+				await config.update("extraArgs", originalArgs, global);
+				await config.update("chatLocation", originalLocation, settingsTarget);
+				const tabs = webviewTabs(title);
+				if (tabs.length) await vscode.window.tabGroups.close(tabs);
+				await vscode.commands.executeCommand("ompPilot.refresh");
+			}
+		}
+	});
+	it("keeps Find Next and Previous highlights unobstructed in a short narrow editor split", () => withChat(async () => {
+		const token = `FIND-LAYOUT-${randomUUID()}`;
+		for (const suffix of ["first", "middle", "last"]) {
+			await workbench.sendComposerMessage(`echo ${token}-${suffix}`);
+			await workbench.waitForRestoredAssistant(`${token}-${suffix}`);
+			await workbench.waitForRootActivity("ready");
+		}
+		const windowConfig = vscode.workspace.getConfiguration("window");
+		const originalZoom = windowConfig.inspect<number>("zoomLevel")?.globalValue;
+		let terminalOpen = false;
+		try {
+			await windowConfig.update("zoomLevel", 3, global);
+			await vscode.commands.executeCommand("workbench.action.splitEditor");
+			await vscode.commands.executeCommand("workbench.action.splitEditor");
+			await vscode.commands.executeCommand("workbench.action.terminal.toggleTerminal");
+			terminalOpen = true;
+			await waitForChatView("the editor split is both narrow and short", `
+				const viewport = doc.querySelector('.transcript');
+				const box = viewport?.getBoundingClientRect();
+				return !!box && box.width < 600 && box.height < 420;
+			`);
+			await workbench.chooseChatSessionAction("Find in conversation");
+			await waitForChatView("search the retained transcript", `
+				const input = doc.querySelector('.find-input');
+				if (!input?.checkVisibility()) return false;
+				input.value = ${JSON.stringify(token)};
+				input.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
+				return true;
+			`);
+			await waitForChatView("Find indexes every matching prompt and reply", `
+				return /\\d+\\/\\d+/.test(doc.querySelector('.find-status')?.textContent ?? '');
+			`);
+			async function assertVisibleHit(direction: "Next" | "Previous"): Promise<void> {
+				await clickControl(workbench, `Find ${direction}`, `[aria-label="${direction} match"]`, true);
+				await waitForChatView(`${direction} match stays visible inside the scrollport without covering it`, `
+					const bar = doc.querySelector('.find-bar');
+					const viewport = doc.querySelector('.transcript');
+					const mark = doc.querySelector('.find-hit.current');
+					if (!bar?.checkVisibility() || !viewport?.checkVisibility() || !mark?.checkVisibility()) return false;
+					const barBox = bar.getBoundingClientRect();
+					const viewBox = viewport.getBoundingClientRect();
+					const hitBoxes = [...mark.getClientRects()];
+					const top = viewBox.top + viewport.clientTop;
+					const bottom = top + viewport.clientHeight;
+					return viewport.scrollHeight > viewport.clientHeight && getComputedStyle(viewport).overflowY === 'auto'
+						&& barBox.bottom <= viewBox.top && hitBoxes.length > 0 && hitBoxes.every(box => box.top >= top - 1 && box.bottom <= bottom + 1);
+				`);
+			}
+			await assertVisibleHit("Next");
+			await assertVisibleHit("Previous");
+		} finally {
+			if (terminalOpen) await vscode.commands.executeCommand("workbench.action.terminal.toggleTerminal");
+			await vscode.commands.executeCommand("workbench.action.joinAllGroups");
+			await windowConfig.update("zoomLevel", originalZoom, global);
+		}
+	}));
 	it("applies model and thinking choices in fake OMP and uses the chosen model on the next turn", () => withChat(async id => {
 		const ompSessionFile = await waitFor("chat settings transcript is allocated", () => readMeta(id)?.ompSessionFile);
 		await waitForChatView("initial chat model is Fake Model", `
@@ -114,14 +769,28 @@ describe("OMP Pilot — Webview workflows", () => {
 		await waitForChatView("host acknowledged high thinking", `
 			return doc.querySelector('.thinking-setting .setting-value')?.textContent === 'high';
 		`);
-		await clickControl(workbench, "Model control", '.model-setting [aria-haspopup="menu"]', true);
-		await clickControl(workbench, "Star Fake Mini", '.picker [aria-label="Star Fake Mini"]', true);
-		await waitForChatView("favorite list reorders after persistence acknowledgement", `
-			const first = doc.querySelector('.picker .prow');
-			return first?.querySelector('.model-name')?.textContent === 'Fake Mini' &&
-				first.querySelector('[aria-label="Unstar Fake Mini"]')?.getAttribute('aria-pressed') === 'true';
+		const openModel = () => workbench.activateChatControl('.model-setting [aria-haspopup="menu"]', "Model: Fake Model");
+		await openModel();
+		await waitForChatView("opened Model filter owns keyboard focus", `
+			return doc.hasFocus() && doc.activeElement?.matches('.picker vscode-textfield');
 		`);
-		await clickControl(workbench, "Unstar Fake Mini", '.picker [aria-label="Unstar Fake Mini"]', true);
+		await workbench.dismissNativeOverlay();
+		await workbench.waitForComposerFocus("after Escape from the Model filter");
+		await openModel();
+		await waitForChatView("focus Star Fake Mini before pressing Enter", `
+			const star = doc.querySelector('.picker [aria-label="Star Fake Mini"]');
+			if (!star?.checkVisibility()) return false;
+			star.focus();
+			return doc.hasFocus() && doc.activeElement === star;
+		`);
+		await workbench.pressActivationKey("Enter");
+		await waitForChatView("favorite moves to the top with Unstar still focused", `
+			const first = doc.querySelector('.picker .prow');
+			const unstar = first?.querySelector('[aria-label="Unstar Fake Mini"]');
+			return doc.hasFocus() && first?.querySelector('.model-name')?.textContent === 'Fake Mini' &&
+				unstar?.getAttribute('aria-pressed') === 'true' && doc.activeElement === unstar;
+		`);
+		await workbench.pressActivationKey("Enter");
 		await clickControl(workbench, "Choose the confirmed unstarred model", '.picker .prow:has([aria-label="Star Fake Mini"]) [role="menuitemradio"]', true);
 		await waitForChatView("host acknowledged Fake Mini", `
 			return doc.querySelector('.model-setting .setting-value')?.textContent === 'Fake Mini';
@@ -137,6 +806,96 @@ describe("OMP Pilot — Webview workflows", () => {
 				return message?.role === "assistant" && message.provider === "fake" && message.model === "fake-mini" && message.content.some(part => part.text === token);
 			});
 		});
+	}));
+
+	it("drops selected transcript prose at the native composer caret", () => withChat(async () => {
+		const prose = "Selected transcript prose";
+		const draft = ["Before", "", "After"].join("\n");
+		await workbench.sendComposerMessage(`echo ${prose}`);
+		await workbench.waitForDraft("");
+		await workbench.waitForRestoredAssistant(prose);
+		await workbench.waitForRootActivity("ready");
+		await workbench.activateChatControl("vscode-textarea.input", "Message omp");
+		await workbench.waitForComposerFocus();
+		await workbench.insertText(draft);
+		await workbench.waitForDraft(draft);
+
+		const drag = await workbench.dragAssistantProseToDraftLine(prose, 1);
+
+		const expected = ["Before", prose, "After"].join("\n");
+		try {
+			await workbench.waitForDraft(expected);
+			await waitForChatView("the native textarea contains the exact draft after the drop", `
+				return doc.querySelector('vscode-textarea.input')?.shadowRoot?.querySelector('textarea')?.value === ${JSON.stringify(expected)};
+			`);
+		} catch (cause) {
+			throw new Error(`${String(cause)}; drag=${JSON.stringify(drag)}`, { cause });
+		}
+	}));
+
+	it("requires explicit replacement when Enter or Space activates a starter with a draft", () => withChat(async () => {
+		const draft = "Keep my existing draft.";
+		const starter = "Explain this project";
+		const staged = "Explain this project: what it does, how the code is organized, the main entry points, and how to build, run and test it.";
+		async function activateStarter(key: "Enter" | "Space"): Promise<void> {
+			await waitForChatView(`focus starter “${starter}” before pressing ${key}`, `
+				const button = [...doc.querySelectorAll('.starter')].find(el =>
+					el.querySelector('.starter-title')?.textContent === ${JSON.stringify(starter)});
+				if (!button?.checkVisibility()) return false;
+				button.focus();
+				return doc.hasFocus() && doc.activeElement === button;
+			`);
+			await workbench.pressActivationKey(key);
+		}
+		const dialog = "dialog[open]";
+		async function activateDialogButton(label: "Cancel" | "Replace", key: "Enter" | "Space"): Promise<void> {
+			await waitForChatView(`focus ${label} before trusted ${key} activation`, `
+				const button = [...doc.querySelectorAll('dialog[open] vscode-button')].find(el => el.textContent.trim() === ${JSON.stringify(label)});
+				if (!button?.checkVisibility()) return false;
+				button.focus();
+				return doc.hasFocus() && doc.activeElement === button;
+			`);
+			await workbench.pressActivationKey(key);
+		}
+		const confirmationVisible = `
+			const dialog = doc.querySelector(${JSON.stringify(dialog)});
+			return !!dialog?.checkVisibility() && dialog.textContent.includes('Replace draft?');
+		`;
+
+		await workbench.waitForEmptyChatBanner();
+		await workbench.activateChatControl("vscode-textarea.input", "Message omp");
+		await workbench.waitForComposerFocus();
+		await workbench.insertText(draft);
+		await workbench.waitForDraft(draft);
+
+		await activateStarter("Enter");
+		await waitForChatView("Enter opens the draft replacement confirmation", confirmationVisible);
+		await workbench.waitForDraft(draft);
+		await activateDialogButton("Cancel", "Enter");
+		await workbench.waitForComposerFocus();
+		await workbench.waitForDraft(draft);
+
+		const since = Date.now();
+		await vscode.commands.executeCommand("workbench.action.webview.reloadWebviewAction");
+		await waitForChatView("reloaded chat initialized after canceling the starter", `
+			const perf = doc.defaultView.performance;
+			return perf.timeOrigin >= ${since} && perf.getEntriesByName('omp-pilot:webview:init').length > 0;
+		`);
+		await workbench.waitForDraft(draft);
+
+		await activateStarter("Space");
+		await waitForChatView("Space opens the draft replacement confirmation", confirmationVisible);
+		await workbench.waitForDraft(draft);
+		await activateDialogButton("Replace", "Space");
+		await workbench.waitForDraft(staged);
+		await workbench.waitForEmptyChatBanner();
+
+		await workbench.clearDraft();
+		await activateStarter("Enter");
+		await workbench.waitForDraft(staged);
+		await waitForChatView("an empty draft stages the starter without confirmation", `
+			return !doc.querySelector(${JSON.stringify(dialog)});
+		`);
 	}));
 
 	it("sends a file selected through the chat attachment picker", () => withChat(async (id, cwd) => {
@@ -254,6 +1013,8 @@ describe("OMP Pilot — Webview workflows", () => {
 		const file = path.join(cwd, filename);
 		const reference = `${filename}:2:4`;
 		const missing = `missing-${filename}`;
+		const created = path.join(cwd, missing);
+		const anchor = `${missing}#L2`;
 		fs.writeFileSync(file, ["First line", "Target line", ""].join("\n"), { flag: "wx" });
 		try {
 			await workbench.sendComposerMessage(`Open ${reference} or ${missing}`);
@@ -269,13 +1030,85 @@ describe("OMP Pilot — Webview workflows", () => {
 				const editor = vscode.window.activeTextEditor;
 				return editor?.document.uri.fsPath === file && editor.selection.active.isEqual(new vscode.Position(1, 3));
 			});
+			fs.writeFileSync(created, ["First line", "Newly created target", ""].join("\n"), { flag: "wx" });
+			await workbench.sendComposerMessage(`Now open \`${anchor}\``);
+			await waitForChatView("fresh transcript citation rechecks the new file and exposes its whole anchor", `
+				const links = [...doc.querySelectorAll('.msg.user .bubble [role="link"]')];
+				const link = links.find(item => item.textContent === ${JSON.stringify(anchor)});
+				if (!link?.checkVisibility() || links.some(item => item.textContent === ${JSON.stringify(missing)})) return false;
+				link.focus();
+				return doc.activeElement === link && !link.dispatchEvent(new doc.defaultView.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+			`);
+			await waitFor("the rechecked citation selects line 2 in the newly created file", () => {
+				const editor = vscode.window.activeTextEditor;
+				return editor?.document.uri.fsPath === created && editor.selection.isEmpty && editor.selection.active.isEqual(new vscode.Position(1, 0));
+			});
 		} finally {
 			const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
-				tab.input instanceof vscode.TabInputText && tab.input.uri.fsPath === file);
+				tab.input instanceof vscode.TabInputText && [file, created].includes(tab.input.uri.fsPath));
 			await vscode.window.tabGroups.close(tabs);
 			fs.rmSync(file);
+			fs.rmSync(created, { force: true });
 		}
 	}));
+
+	it("requires consent before chat composer sharing reaches fake OMP", async () => {
+		const configuration = vscode.workspace.getConfiguration("ompPilot.chat");
+		const previous = configuration.inspect<unknown[]>("snippets")?.globalValue;
+		const snippet = "/share:from-snippet";
+		try {
+			await configuration.update("snippets", [{ name: "publish-fixture", prompt: snippet }], global);
+			await withChat(async id => {
+				const pid = readMeta(id)?.ompPid;
+				assert.ok(pid);
+				const log = env("FAKE_OMP_LOG");
+				const start = fs.statSync(log).size;
+				const requests = () => fs.readFileSync(log).subarray(start).toString("utf8").split("\n").filter(Boolean).flatMap(line => {
+					const { pid: commandPid, kind, cmd } = JSON.parse(line) as { pid: number; kind: string; cmd?: { type: string; message?: string } };
+					if (commandPid !== pid || kind !== "cmd" || !cmd || cmd.message === `/${POLICY_SYNC_COMMAND}`) return [];
+					return cmd.type === "prompt" || cmd.type === "abort_and_prompt" ? [{ type: cmd.type, message: cmd.message }] : [];
+				});
+				const dialogButtons = ".monaco-dialog-box .monaco-button";
+				const publish = "Publish with OMP";
+				const title = "Publish this conversation outside this machine?";
+				const expected: { type: "prompt"; message: string }[] = [];
+				for (const [draft, forwarded] of [
+					["/share", "/share"],
+					["/share \tignored", "/share \tignored"],
+					["/share:ignored", "/share:ignored"],
+					["/p:publish-fixture extra text", `${snippet}\n\nextra text`],
+				] as const) {
+					await workbench.sendComposerMessage(draft);
+					await workbench.waitForNativeControl(dialogButtons, publish);
+					assert.deepEqual(requests(), expected, `before deciding on ${draft}`);
+					await workbench.confirm("Cancel", title);
+					await waitForChatView("cancelled share leaves the draft ready to submit again", `
+						const input = doc.querySelector('vscode-textarea.input');
+						const send = doc.querySelector('vscode-button[aria-label="Send message"]');
+						return input?.value === ${JSON.stringify(draft)} && !!send?.checkVisibility() && !send.disabled;
+					`);
+					assert.deepEqual(requests(), expected, `after cancelling ${draft}`);
+
+					await workbench.sendComposerMessage(draft);
+					await workbench.waitForNativeControl(dialogButtons, publish);
+					assert.deepEqual(requests(), expected, `before approving ${draft}`);
+					await workbench.confirm(publish, title);
+					await workbench.waitForDraft("");
+					expected.push({ type: "prompt", message: forwarded });
+					assert.deepEqual(requests(), expected, `after approving ${draft}`);
+				}
+
+				for (const ordinary of ["/advisor status", "/shareable"]) {
+					await workbench.sendComposerMessage(ordinary);
+					await workbench.waitForDraft("");
+					expected.push({ type: "prompt", message: ordinary });
+					assert.deepEqual(requests(), expected);
+				}
+			});
+		} finally {
+			await configuration.update("snippets", previous, global);
+		}
+	});
 
 	for (const [menu, command] of [["Advisor…", "advisor"], ["Skillful…", "skillful"]] as const) {
 		it(`runs the On, Off, and Status actions from ${menu}`, () => withChat(async id => {
@@ -363,23 +1196,66 @@ describe("OMP Pilot — Webview workflows", () => {
 		}));
 	}
 
-	it("starts, mutes, unmutes, and ends fixture voice from the chat controls", () => withChat(async () => {
-		await clickControl(workbench, "Start voice mode", '[aria-label="Start voice mode"]', true);
-		await waitForChatView("both spoken turns are rendered and the fixture is listening again", `
-			const voice = doc.querySelector('.voicebar');
-			return voice?.checkVisibility() && voice.querySelector('.vb-phase')?.textContent === 'Listening' &&
-				voice.textContent.includes('fake spoken words') && voice.textContent.includes('fake spoken reply');
-		`);
+	it("starts, mutes, unmutes, and ends fixture voice from the chat controls", () => withChat(async id => {
+		const meta = readMeta(id);
+		assert.ok(meta);
+		const { client } = await HostClient.connect(meta.socket, "e2e-voice-keyboard");
+		const start = '[aria-label="Start voice mode"]';
 		const mute = '.voicebar [title="Mute or unmute the microphone"]';
-		await clickControl(workbench, "Mute microphone", mute, true);
-		await waitForChatView("OMP acknowledged muting", `return doc.querySelector(${JSON.stringify(mute)})?.textContent === 'Unmute';`);
-		await clickControl(workbench, "Unmute microphone", mute, true);
-		await waitForChatView("OMP acknowledged unmuting", `return doc.querySelector(${JSON.stringify(mute)})?.textContent === 'Mute';`);
-		await clickControl(workbench, "End voice mode", '.voicebar [title="End voice mode"]', true);
-		await waitForChatView("voice session ended and the spoken turns remain in chat", `
-			const entry = doc.querySelector('.transcript .pilot-voice');
-			return !doc.querySelector('.voicebar')?.checkVisibility() && entry?.textContent.includes('fake spoken reply');
-		`);
+		const end = '.voicebar [title="End voice mode"]';
+		async function activateAfterUpdates(selector: string, label: string, turn: number): Promise<void> {
+			const button = `doc.querySelector(${JSON.stringify(selector)})`;
+			await waitForChatView(`focus ${label} before the voice updates`, `
+				const button = ${button};
+				if (!button?.checkVisibility()) return false;
+				button.focus();
+				return doc.hasFocus() && doc.activeElement === button;
+			`);
+			client.send({ t: "rpc", cmd: { type: "test_emit", id: `voice-phase-${turn}`, frames: [{ type: "live_phase", phase: "speaking" }] } });
+			await waitForChatView(`${label} retains keyboard focus during the new voice phase`, `
+				return doc.querySelector('.voicebar .vb-phase')?.textContent === 'Speaking'
+					&& doc.hasFocus() && doc.activeElement === ${button};
+			`);
+			const text = `Unfinished voice input ${turn}`;
+			client.send({ t: "rpc", cmd: { type: "test_emit", id: `voice-partial-${turn}`, frames: [
+				{ type: "live_transcript", role: "user", turn, text, final: false },
+			] } });
+			await waitForChatView(`${label} retains keyboard focus while the partial transcript is rendered`, `
+				return doc.querySelector('.voicebar .vb-text')?.textContent.includes(${JSON.stringify(text)})
+					&& doc.hasFocus() && doc.activeElement === ${button};
+			`);
+			await workbench.pressActivationKey("Enter");
+		}
+		try {
+			client.send({ t: "trace", enabled: true });
+			await clickControl(workbench, "Start voice mode", start, true);
+			await waitForChatView("both spoken turns are rendered and the fixture is listening again", `
+				const voice = doc.querySelector('.voicebar');
+				return voice?.checkVisibility() && voice.querySelector('.vb-phase')?.textContent === 'Listening' &&
+					voice.textContent.includes('fake spoken words') && voice.textContent.includes('fake spoken reply');
+			`);
+			await activateAfterUpdates(mute, "Mute", 2);
+			await waitForChatView("OMP acknowledges Mute and the renamed Unmute button keeps focus", `
+				const button = doc.querySelector(${JSON.stringify(mute)});
+				return button?.textContent === 'Unmute' && doc.hasFocus() && doc.activeElement === button;
+			`);
+			await workbench.pressActivationKey("Enter");
+			await waitForChatView("OMP acknowledges Unmute", `return doc.querySelector(${JSON.stringify(mute)})?.textContent === 'Mute';`);
+			await activateAfterUpdates(end, "End", 3);
+			await waitForChatView("ending voice retains the spoken turns and returns focus to Start voice mode", `
+				const entry = doc.querySelector('.transcript .pilot-voice[data-status="completed"]');
+				return !doc.querySelector('.voicebar')?.checkVisibility() && entry?.textContent.includes('fake spoken reply')
+					&& doc.hasFocus() && doc.activeElement === doc.querySelector(${JSON.stringify(start)});
+			`);
+			client.send({ t: "rpc", cmd: { type: "get_state", id: "after-voice-keyboard" } });
+			await client.next("OMP processes the voice controls", message =>
+				message.t === "response" && message.res.id === "after-voice-keyboard" && message.res.success === true, 5_000);
+			const activations = client.received.flatMap(message => message.t === "trace" && message.direction === "send"
+				&& (message.frame.type === "live_mute" || message.frame.type === "live_stop") ? [message.frame.type] : []);
+			assert.deepEqual(activations, ["live_mute", "live_mute", "live_stop"]);
+		} finally {
+			client.close();
+		}
 	}));
 
 	for (const mode of ["alsa-with-end", "alsa-without-end"]) {
@@ -430,20 +1306,74 @@ describe("OMP Pilot — Webview workflows", () => {
 	describe("Sessions Board", () => {
 		const fixtureIds: string[] = [];
 		let laneName: string | undefined;
+		const moreSlots = 'button[aria-label="More concurrent tasks"]';
+		const fewerSlots = 'button[aria-label="Fewer concurrent tasks"]';
 
-		function stoppedSession(title: string): string {
+		async function withScheduler(run: () => Promise<void>): Promise<void> {
+			const file = schedulerPath();
+			const original = fs.existsSync(file) ? readScheduler() : undefined;
+			try {
+				writeScheduler({ maxConcurrent: 2 });
+				await run();
+			} finally {
+				if (original) writeScheduler(original);
+				else fs.rmSync(file, { force: true });
+			}
+		}
+
+		function capacityIs(max: number): string {
+			const limit = max === 0 ? "∞" : String(max);
+			const pattern = JSON.stringify(`^Running \\d+ / ${limit}$`);
+			return `(() => {
+				const panel = doc.querySelector(${JSON.stringify(board)});
+				const toolbar = panel?.parentElement?.querySelector('header.bar');
+				return new RegExp(${pattern}).test(toolbar?.querySelector('.slots-value')?.textContent);
+			})()`;
+		}
+
+		function expectCapacity(max: number): Promise<void> {
+			return workbench.waitForWebview(`capacity ${max} with scheduler controls`, `
+				const panel = doc.querySelector(${JSON.stringify(board)});
+				const toolbar = panel?.parentElement?.querySelector('header.bar');
+				const more = toolbar?.querySelector(${JSON.stringify(moreSlots)});
+				const fewer = toolbar?.querySelector(${JSON.stringify(fewerSlots)});
+				return ${capacityIs(max)} && more?.checkVisibility() && fewer?.checkVisibility()
+					&& more.disabled === ${max === 0 || max >= MAX_CONCURRENT}
+					&& fewer.disabled === ${max === 1};
+			`);
+		}
+
+
+		function stoppedSession(title: string, cwd = workspace): string {
 			const id = randomUUID();
 			fixtureIds.push(id);
 			const dir = sessionDir(id);
 			const now = Date.now();
 			const meta: SessionMeta = {
-				id, title, cwd: workspace, status: "stopped", pid: 0, socket: path.join(dir, "s.sock"),
+				id, title, cwd, status: "stopped", pid: 0, socket: path.join(dir, "s.sock"),
 				createdAt: now, updatedAt: now, changedFiles: 0,
 			};
 			fs.mkdirSync(dir, { recursive: true });
 			fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta));
 			return id;
 		}
+
+		async function openLaneMenu(title: string, action: string): Promise<void> {
+			await workbench.waitForWebview(`open the actions for lane ${title}`, `
+				const header = [...doc.querySelectorAll('${board} .col-head')].find(el => el.querySelector('.col-title')?.textContent === ${JSON.stringify(title)});
+				const control = header?.querySelector('button[aria-label="Lane actions"]');
+				if (!control?.checkVisibility()) return false;
+				control.click();
+				return true;
+			`);
+			await clickControl(workbench, action, `[role="menuitem"][aria-label=${JSON.stringify(action)}]`);
+		}
+
+		function confirmLaneDeletion(action: "Delete Lane" | "Cancel", name: string, count: number): Promise<void> {
+			const assignments = `${count} session${count === 1 ? "" : "s"} will lose this lane assignment.`;
+			return workbench.confirm(action, `Delete lane “${name}”?`, assignments, "The sessions themselves will be kept.");
+		}
+
 
 		afterEach(async () => {
 			try {
@@ -478,6 +1408,261 @@ describe("OMP Pilot — Webview workflows", () => {
 			});
 		}
 
+		it("maximizes and restores the native Board editor group without moving any tab", async () => {
+			const dir = fs.mkdtempSync(path.join(workspace, "board-editor-groups-"));
+			const files = ["left.txt", "right.txt"].map(name => vscode.Uri.file(path.join(dir, name)));
+			const desktop = await DevTools.connect();
+			try {
+				for (const file of files) fs.writeFileSync(file.fsPath, [file.path, ""].join("\n"));
+				await vscode.window.showTextDocument(files[1], { viewColumn: vscode.ViewColumn.Beside, preview: false });
+				await vscode.window.showTextDocument(files[0], { viewColumn: vscode.ViewColumn.One, preview: false });
+				await vscode.commands.executeCommand("ompPilot.board");
+				const boardTab = await waitFor("Board active in the existing right group", () => {
+					const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+					return tab?.label === "OMP Pilot" && tab.input instanceof vscode.TabInputWebview
+						&& tab.group.viewColumn === vscode.ViewColumn.Two ? tab : undefined;
+				});
+				const groups = vscode.window.tabGroups.all.map(group => ({ group, column: group.viewColumn, tabs: group.tabs }));
+				assert.equal(groups.length, 2);
+				const assertUnchangedTabs = () => {
+					const current = vscode.window.tabGroups.all;
+					assert.equal(current.length, groups.length, "native maximize must not create or remove an editor group");
+					for (const { group, column, tabs } of groups) {
+						assert.ok(current.includes(group), "the original editor group still exists");
+						assert.equal(group.viewColumn, column);
+						assert.equal(group.tabs.length, tabs.length);
+						for (const [index, tab] of tabs.entries()) assert.equal(group.tabs[index], tab, "each tab remains in its original group and order");
+					}
+					assert.equal(vscode.window.tabGroups.activeTabGroup.activeTab, boardTab);
+				};
+				const widths = async () => {
+					const reply = await desktop.request<{ result: { value: [number, number] } }>("Runtime.evaluate", {
+						expression: `(() => {
+							const groups = [...document.querySelectorAll('.part.editor .editor-group-container')];
+							const width = group => group?.checkVisibility() ? Math.round(group.getBoundingClientRect().width) : 0;
+							return [width(groups.find(group => group.classList.contains('active'))),
+								width(groups.find(group => !group.classList.contains('active')))];
+						})()`,
+						returnByValue: true,
+					});
+					return reply.result.value;
+				};
+				const [boardWidth, peerWidth] = await waitFor("both native editor groups visibly split", async () => {
+					const size = await widths();
+					return size.every(width => width > 0) ? size : undefined;
+				});
+				const toggle = 'button[aria-label="Toggle full width (maximize editor group)"]';
+				await clickControl(workbench, "maximize from the Board toolbar", toggle);
+				await waitFor("native Board group fills the editor area and hides its sibling", async () => {
+					const [active, sibling] = await widths();
+					return sibling === 0 && Math.abs(active - boardWidth - peerWidth) <= 2;
+				});
+				assertUnchangedTabs();
+				await clickControl(workbench, "restore from the same Board toolbar control", toggle);
+				await waitFor("original native editor split widths restored", async () => {
+					const [active, sibling] = await widths();
+					return active === boardWidth && sibling === peerWidth;
+				});
+				assertUnchangedTabs();
+			} finally {
+				desktop.close();
+				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
+					tab.input instanceof vscode.TabInputText && files.some(file => file.toString() === (tab.input as vscode.TabInputText).uri.toString()),
+				);
+				try {
+					await vscode.window.tabGroups.close(tabs);
+				} finally {
+					fs.rmSync(dir, { recursive: true, force: true });
+				}
+			}
+		});
+
+		it("retains lane selection, card actions, and toolbar keyboard focus through Board pushes", () => withScheduler(async () => {
+			const id = stoppedSession("Board keyboard focus fixture");
+			const background = stoppedSession("Board background redraw fixture");
+			const backgroundMeta = readMeta(background);
+			assert.ok(backgroundMeta);
+			const card = `${board} .card[data-id="${id}"]`;
+			const archive = `${card} button[aria-label="Archive"]`;
+			const archived = 'button[aria-label="Show archived sessions"]';
+			let max = 2;
+			let revision = 0;
+			async function focus(selector: string, before = ""): Promise<void> {
+				await workbench.waitForWebview(`focus ${selector}`, `
+					const control = doc.querySelector(${JSON.stringify(selector)});
+					if (!control?.checkVisibility() || control.disabled) return false;
+					control.focus();
+					${before}
+					return doc.hasFocus() && doc.activeElement === control;
+				`);
+			}
+			async function expectFocusAfterBothPushes(selector: string, state = "true"): Promise<void> {
+				const focused = `const control = doc.querySelector(${JSON.stringify(selector)});
+					if (!control?.checkVisibility() || control.disabled || !doc.hasFocus() || doc.activeElement !== control || !(${state})) return false;`;
+				const title = `Board background redraw ${++revision}`;
+				fs.writeFileSync(path.join(sessionDir(background), "meta.json"), JSON.stringify({ ...backgroundMeta, title }));
+				await workbench.waitForWebview(`${selector} retains focus after the new session title renders`, `
+					${focused}
+					return doc.querySelector(${JSON.stringify(`${board} .card[data-id="${background}"] .title`)})?.textContent === ${JSON.stringify(title)};
+				`);
+				max = max === 2 ? 3 : 2;
+				writeScheduler({ maxConcurrent: max });
+				await workbench.waitForWebview(`${selector} retains focus after capacity changes to ${max}`, `
+					${focused}
+					return ${capacityIs(max)};
+				`);
+			}
+
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			await vscode.commands.executeCommand("ompPilot.board");
+			await expectCapacity(max);
+			await clickControl(workbench, "Lanes mode", 'button[role="tab"][aria-label="Columns by lanes"]');
+			await clickControl(workbench, "Add lane button", `${board} button[aria-label="Add lane"]`);
+			const name = laneName = `Keyboard lane ${randomUUID().slice(0, 8)}`;
+			const laneInput = `${board} input[placeholder="Lane name"]`;
+			await workbench.insertText(name);
+			await focus(laneInput, "control.setSelectionRange(2, 7, 'backward');");
+			await expectFocusAfterBothPushes(laneInput, `control.value === ${JSON.stringify(name)} && control.selectionStart === 2
+				&& control.selectionEnd === 7 && control.selectionDirection === 'backward'`);
+			await workbench.pressActivationKey("Enter");
+			await waitFor("Enter saves the draft lane", () => new OrganizeStore().lanes().some(lane => lane.name === name));
+
+			await focus(archived);
+			await workbench.pressActivationKey("Enter");
+			await expectFocusAfterBothPushes(archived, "control.getAttribute('aria-pressed') === 'true'");
+			assert.equal(vscode.window.tabGroups.activeTabGroup.activeTab?.label, "OMP Pilot", "CDP Tab must target the visible Board workspace");
+			const desktop = await DevTools.connect();
+			try {
+				for (const type of ["rawKeyDown", "keyUp"]) {
+					await desktop.request("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+				}
+			} finally {
+				desktop.close();
+			}
+			await workbench.waitForWebview("Tab advances from Archived to Swimlanes", `
+				return doc.hasFocus() && doc.activeElement?.matches('button[aria-label="One row per project"]') === true;
+			`);
+
+			await focus(card);
+			await workbench.pressActivationKey("Space");
+			await focus(archive);
+			await expectFocusAfterBothPushes(archive, "control.closest('.card').classList.contains('selected') && doc.querySelector('.bulk-count')?.textContent === '1 selected'");
+			await workbench.pressActivationKey("Enter");
+			await waitFor("the retained Archive action archives the selected card", () => new OrganizeStore().session(id).archived === true);
+			assert.notEqual(new OrganizeStore().session(background).archived, true);
+
+			for (const [control, delta] of [[moreSlots, 1], [fewerSlots, -1]] as const) {
+				await focus(control);
+				await expectFocusAfterBothPushes(control);
+				await workbench.pressActivationKey("Enter");
+				max += delta;
+				await expectCapacity(max);
+			}
+			await focus(".slots-value");
+			await expectFocusAfterBothPushes(".slots-value");
+			await workbench.pressActivationKey("Enter");
+			const limitPicker = "Max concurrent queued tasks (0 = unlimited)";
+			const nextMax = max + 1;
+			await workbench.quickInput(limitPicker, { text: String(nextMax), accept: false });
+			const nativeWorkbench = await DevTools.connect();
+			try {
+				const pickerState = async () => {
+					const reply = await nativeWorkbench.request<{ result: { value: { focused: boolean; value: string; start: number | null; end: number | null } | null } }>("Runtime.evaluate", {
+						expression: `(() => {
+							const input = [...document.querySelectorAll('.quick-input-widget input')].find(input => input.checkVisibility());
+						return input ? { focused: document.activeElement === input, value: input.value, start: input.selectionStart, end: input.selectionEnd } : null;
+						})()`,
+						returnByValue: true,
+					});
+					return reply.result.value;
+				};
+				const before = await waitFor("native capacity input retains the entered limit", async () => {
+					const state = await pickerState();
+					return state?.focused && state.value === String(nextMax) ? state : undefined;
+				});
+				const title = `Board redraw while native capacity input is open ${++revision}`;
+				fs.writeFileSync(path.join(sessionDir(background), "meta.json"), JSON.stringify({ ...backgroundMeta, title }));
+				await workbench.waitForWebview("Board receives a session push while the native capacity input owns focus", `
+					return doc.querySelector(${JSON.stringify(`${board} .card[data-id="${background}"] .title`)})?.textContent === ${JSON.stringify(title)};
+				`);
+				assert.deepEqual(await pickerState(), before, "Board redraw must not steal native input focus, text, or selection");
+				await workbench.quickInput(limitPicker, { key: "Enter" });
+				max = nextMax;
+				await expectCapacity(max);
+			} finally {
+				nativeWorkbench.close();
+			}
+
+			const newSession = 'button[aria-label="New session"]';
+			await focus(newSession);
+			await expectFocusAfterBothPushes(newSession);
+			const previous = new Set(sessionIds());
+			const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
+			const launched = () => sessionIds().filter(id => !previous.has(id)).map(readMeta).find(meta => meta?.cwd === workspace);
+			try {
+				await workbench.pressActivationKey("Enter");
+				await waitFor("New opens its own live session from the retained keyboard focus", () => {
+					const meta = launched();
+					return meta?.status === "idle" && meta.ompPid ? meta : undefined;
+				});
+			} finally {
+				const meta = launched();
+				if (meta && meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
+				if (meta) {
+					fixtureIds.push(meta.id);
+					await waitFor("Board New fixture host exited", () => hostPids(meta.id).length === 0, 15_000);
+				}
+				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview);
+				if (tabs.length) await vscode.window.tabGroups.close(tabs);
+			}
+		}));
+
+		it("shows scheduler failure, then restores capacity without restarting the failed queue", () => withScheduler(() => withChat(async id => {
+			const meta = readMeta(id);
+			assert.ok(meta);
+			const { client } = await HostClient.connect(meta.socket, "e2e-board-scheduler-failure");
+			const error = "Queue paused: scheduler error";
+			const task = "echo board-scheduler-repaired";
+			try {
+				await vscode.commands.executeCommand("ompPilot.board");
+				await expectCapacity(2);
+				fs.writeFileSync(schedulerPath(), ["{broken", ""].join("\n"));
+				await workbench.waitForWebview("scheduler error and its repair detail replace the capacity controls", `
+					const panel = doc.querySelector(${JSON.stringify(board)});
+					const toolbar = panel?.parentElement?.querySelector('header.bar');
+					const warning = [...(toolbar?.querySelectorAll('*') ?? [])].find(element => element.textContent === ${JSON.stringify(error)});
+					return warning?.checkVisibility() && toolbar?.textContent.includes('Cannot read scheduler configuration')
+						&& !toolbar.querySelector('.slots-value, ' + ${JSON.stringify(moreSlots)} + ', ' + ${JSON.stringify(fewerSlots)});
+				`);
+				client.send({ t: "queue", ops: [{ op: "add", title: task }, { op: "run" }] });
+				const blocked = await waitFor("live queue reports scheduler failure without starting its pending task", () => {
+					if (!readMeta(id)?.queueError?.includes("Cannot read scheduler configuration")) return;
+					const queue = readQueue(id);
+					return queue?.autoRun === false && queue.tasks[0]?.status === "pending" ? queue : undefined;
+				});
+				assert.equal(blocked.tasks[0].startedAt, undefined);
+
+				writeScheduler({ maxConcurrent: 4 });
+				await expectCapacity(4);
+				await workbench.waitForWebview("scheduler error disappears once capacity is repaired", `
+					const panel = doc.querySelector(${JSON.stringify(board)});
+					const toolbar = panel?.parentElement?.querySelector('header.bar');
+					return !!toolbar && !toolbar.textContent.includes(${JSON.stringify(error)});
+				`);
+				assert.deepEqual(readQueue(id), blocked, "repairing scheduler configuration must not start a failed queue");
+				assert.match(readMeta(id)?.queueError ?? "", /explicitly restart the queue/);
+				client.send({ t: "queue", ops: [{ op: "run" }] });
+				const done = await waitFor("the task runs only after an explicit queue restart", () => {
+					const current = readQueue(id)?.tasks[0];
+					return current?.status === "done" ? current : undefined;
+				});
+				assert.equal(done.id, blocked.tasks[0].id);
+				assert.equal(done.summary, "board-scheduler-repaired");
+			} finally {
+				client.close();
+			}
+		})));
+
 		it("archives only the selected session through its card action", async () => {
 			const selectedId = stoppedSession("Board archive fixture");
 			const comparisonId = stoppedSession("Board comparison fixture");
@@ -488,14 +1673,14 @@ describe("OMP Pilot — Webview workflows", () => {
 			await workbench.waitForWebview("two unselected fixture cards in the Sessions Board", `
 				const card = doc.querySelector(${selected});
 				const other = doc.querySelector(${comparison});
-				if (!card?.checkVisibility() || !other?.checkVisibility() || card.ariaSelected !== 'false' || other.ariaSelected !== 'false') return false;
+				if (!card?.checkVisibility() || !other?.checkVisibility() || card.getAttribute('aria-label')?.endsWith(', selected') || other.getAttribute('aria-label')?.endsWith(', selected')) return false;
 				card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 				card.dispatchEvent(new doc.defaultView.MouseEvent('click', { bubbles: true, ctrlKey: true }));
 				return true;
 			`);
 			await workbench.waitForWebview("Archive action on the selected fixture card", `
 				const card = doc.querySelector(${selected});
-				if (card?.ariaSelected !== 'true' || doc.querySelector(${comparison})?.ariaSelected !== 'false') return false;
+				if (!card?.getAttribute('aria-label')?.endsWith(', selected') || doc.querySelector(${comparison})?.getAttribute('aria-label')?.endsWith(', selected')) return false;
 				card.focus(); // The card reveals its controls on focus as well as on hover.
 				const archive = card.querySelector('button[aria-label="Archive"]');
 				if (!archive?.checkVisibility()) return false;
@@ -548,16 +1733,6 @@ describe("OMP Pilot — Webview workflows", () => {
 			await workbench.waitForWebview("the selected session moves into the new board lane", `
 				return doc.querySelector(${JSON.stringify(assignedCard)})?.checkVisibility() === true;
 			`);
-			async function openLaneMenu(title: string, action: string): Promise<void> {
-				await workbench.waitForWebview(`open the actions for lane ${title}`, `
-					const header = [...doc.querySelectorAll('${board} .col-head')].find(el => el.querySelector('.col-title')?.textContent === ${JSON.stringify(title)});
-					const control = header?.querySelector('button[aria-label="Lane actions"]');
-					if (!control?.checkVisibility()) return false;
-					control.click();
-					return true;
-				`);
-				await clickControl(workbench, action, `[role="menuitem"][aria-label=${JSON.stringify(action)}]`);
-			}
 			const renamed = `${name} renamed`;
 			await openLaneMenu(name, "Rename…");
 			await workbench.waitForWebview("rename the assigned lane", `
@@ -594,6 +1769,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			await moveCard(lane.id, previousLane.id, "ArrowLeft");
 			await moveCard(previousLane.id, lane.id, "ArrowRight");
 			await openLaneMenu(renamed, "Delete lane…");
+			await confirmLaneDeletion("Delete Lane", renamed, 1);
 			await waitFor("deleting the lane clears the session's assignment", () => {
 				const store = new OrganizeStore();
 				return !store.lanes().some(entry => entry.id === lane.id) && store.session(id).lane === undefined;
@@ -603,6 +1779,42 @@ describe("OMP Pilot — Webview workflows", () => {
 				return !doc.querySelector(${JSON.stringify(`${board} .zone[data-column="lane:${lane.id}"]`)}) && doc.querySelector(${JSON.stringify(fallbackCard)})?.checkVisibility();
 			`);
 			assert.ok(fs.existsSync(path.join(sessionDir(id), "meta.json")));
+		});
+
+		it("cancels deletion of a zero-card lane assigned outside the workspace", async () => {
+			const config = vscode.workspace.getConfiguration("ompPilot");
+			const previousScope = config.inspect<string>("sessionScope")?.globalValue;
+			const externalProject = fs.mkdtempSync(path.join(path.dirname(workspace), "board-project-"));
+			try {
+				const id = stoppedSession("External board lane assignment fixture", externalProject);
+				const name = laneName = `External lane ${randomUUID().slice(0, 8)}`;
+				const store = new OrganizeStore();
+				const lane = store.createLane(name);
+				store.setLane([id], lane.id);
+				await config.update("sessionScope", "all", global);
+				await vscode.commands.executeCommand("ompPilot.refresh");
+				await vscode.commands.executeCommand("ompPilot.board");
+				await clickControl(workbench, "Lanes mode", 'button[role="tab"][aria-label="Columns by lanes"]');
+				const assignedCard = JSON.stringify(`${board} .zone[data-column="lane:${lane.id}"] .card[data-id="${id}"]`);
+				await workbench.waitForWebview("external card visible in the lane with all-session scope", `
+					return doc.querySelector(${assignedCard})?.checkVisibility() === true;
+				`);
+				await config.update("sessionScope", "workspace", global);
+				await workbench.waitForWebview("the same lane shows zero cards in workspace scope", `
+					const header = [...doc.querySelectorAll('${board} .col-head')].find(el => el.querySelector('.col-title')?.textContent === ${JSON.stringify(name)});
+					return header?.checkVisibility() && header.querySelector('.badge')?.textContent === '0' && !doc.querySelector(${assignedCard});
+				`);
+				await openLaneMenu(name, "Delete lane…");
+				await confirmLaneDeletion("Cancel", name, 1);
+				await workbench.waitForNativeControl(".monaco-dialog-box .monaco-button", "Delete Lane", false);
+				const persisted = new OrganizeStore();
+				assert.ok(persisted.lanes().some(entry => entry.id === lane.id));
+				assert.equal(persisted.session(id).lane, lane.id);
+				assert.ok(readMeta(id));
+			} finally {
+				fs.rmSync(externalProject, { recursive: true, force: true });
+				await config.update("sessionScope", previousScope, global);
+			}
 		});
 
 		for (const [source, open] of [["Command Palette", openFromPalette], ["Command Center", openFromCommandCenter]] as const) {
@@ -618,7 +1830,22 @@ describe("OMP Pilot — Webview workflows", () => {
 				const card = (session: string, lane: string) => JSON.stringify(`${board} .zone[data-column="lane:${lane}"] .card[data-id="${session}"]`);
 				async function chooseLane(label: string): Promise<void> {
 					await open("Set Board Lane…");
-					await workbench.pickByPlaceholder("Move which session to a board lane?", title);
+					const sessionPicker = "Move which session to a board lane?";
+					if (source === "Command Center") {
+						const focusedPicker = `.quick-input-widget input:focus[placeholder=${JSON.stringify(sessionPicker)}]`;
+						await workbench.waitForNativeControl(focusedPicker, "");
+						const comparison = readMeta(other);
+						assert.ok(comparison);
+						const refreshedTitle = `${comparison.title} updated`;
+						// Simulate a background session update while the native picker owns focus.
+						fs.writeFileSync(path.join(sessionDir(other), "meta.json"), JSON.stringify({ ...comparison, title: refreshedTitle }));
+						await workbench.waitForWebview(`comparison card reflects the background update before choosing “${label}”`, `
+							const title = doc.querySelector(${card(other, first.id)})?.querySelector('.title');
+							return title?.checkVisibility() && title.textContent === ${JSON.stringify(refreshedTitle)};
+						`);
+						await workbench.waitForNativeControl(focusedPicker, "");
+					}
+					await workbench.pickByPlaceholder(sessionPicker, title);
 					await workbench.pickByPlaceholder("Board lane", label);
 				}
 				async function expectCards(lane: string): Promise<void> {
@@ -634,7 +1861,10 @@ describe("OMP Pilot — Webview workflows", () => {
 				});
 				await expectCards(target.id);
 				await chooseLane("No Lane");
-				await waitFor("the selected session's lane assignment is cleared", () => new OrganizeStore().session(id).lane === undefined);
+				await waitFor("neither session has an assigned lane after clearing", () => {
+					const store = new OrganizeStore();
+					return store.session(id).lane === undefined && store.session(other).lane === undefined;
+				});
 				await expectCards(first.id);
 			});
 		}
@@ -650,6 +1880,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			const config = vscode.workspace.getConfiguration("ompPilot");
 			const includeTerminal = "dashboard.includeTerminalSessions";
 			const originalInclude = config.inspect<boolean>(includeTerminal)?.globalValue;
+			const originalWorkspaceInclude = config.inspect<boolean>(includeTerminal)?.workspaceValue;
 			const originalArgs = config.inspect<string[]>("extraArgs")?.globalValue;
 			const directory = fs.mkdtempSync(path.join(env("HOME"), "dashboard-transcripts-"));
 			const file = path.join(directory, `${transcriptId}.jsonl`);
@@ -657,6 +1888,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			const findTerminalRow = `const row = [...doc.querySelectorAll('#sessions tbody tr')].find(row =>
 				row.querySelector('.title')?.textContent === ${JSON.stringify(title)});`;
 			const findResumed = () => sessionIds().map(readMeta).find(meta => meta?.ompSessionFile === file);
+			let comparisonId: string | undefined;
 			try {
 				const transcript = [
 					{ type: "session", version: 3, id: transcriptId, timestamp, cwd: workspace, title },
@@ -675,7 +1907,7 @@ describe("OMP Pilot — Webview workflows", () => {
 				];
 				fs.writeFileSync(file, [...transcript.map(line => JSON.stringify(line)), ""].join("\n"));
 				await config.update("extraArgs", ["--session-dir", directory], global);
-				await config.update(includeTerminal, false, global);
+				await config.update(includeTerminal, source === "Usage Dashboard", global);
 				if (source !== "Usage Dashboard") {
 					const label = "Resume omp Transcript in Background…";
 					if (source === "Sessions toolbar") {
@@ -685,8 +1917,24 @@ describe("OMP Pilot — Webview workflows", () => {
 					else await openFromCommandCenter(label);
 					await workbench.pickByPlaceholder("Resume an omp transcript in the background", title);
 				} else {
+					await config.update(includeTerminal, false, workspaceTarget);
+					comparisonId = launchHost(fixtureLauncher(), { cwd: workspace, title: "Dashboard comparison host" });
+					const comparison = await waitForFixtureHost(comparisonId);
+					async function refreshComparison(status: "working" | "stopped", shadowedGlobal: boolean): Promise<void> {
+						await waitFor(`comparison host really is ${status}`, () => readMeta(comparison.id)?.status === status);
+						await vscode.commands.executeCommand("ompPilot.refresh");
+						// A real config event can trigger an immediate collection without touching keyboard focus.
+						// Workspace=true still overrides Global, so the existing terminal Resume stays visible.
+						await config.update(includeTerminal, shadowedGlobal, global);
+						const setting = vscode.workspace.getConfiguration("ompPilot").inspect<boolean>(includeTerminal);
+						assert.equal(setting?.workspaceValue, true);
+						assert.equal(setting?.globalValue, shadowedGlobal);
+					}
+					const comparisonButton = JSON.stringify(`button[data-act="open"][data-key="s:${comparison.id}"]`);
+					const comparisonRow = `const other = doc.querySelector(${comparisonButton})?.closest('tr');`;
+					await vscode.commands.executeCommand("ompPilot.refresh");
 					await openFromSessions("Usage Dashboard");
-					// Exercise both settings values, then leave terminal rows visible for Resume.
+					// The initial Workspace value overrides Global. Only that Workspace value may change.
 					for (const include of [true, false, true]) {
 						await workbench.waitForWebview(`${include ? "enable" : "disable"} Include terminal sessions`, `
 							${findTerminalRow}
@@ -695,9 +1943,16 @@ describe("OMP Pilot — Webview workflows", () => {
 							checkbox.click();
 							return true;
 						`);
-						await waitFor(`Include terminal sessions saved as ${include} in user settings`, () =>
-							vscode.workspace.getConfiguration("ompPilot").inspect<boolean>(includeTerminal)?.globalValue === include,
+						await waitFor(`Include terminal sessions saved as ${include} in Workspace settings`, () =>
+							vscode.workspace.getConfiguration("ompPilot").inspect<boolean>(includeTerminal)?.workspaceValue === include,
 						);
+						await workbench.waitForWebview(`dashboard checkbox and terminal row reflect ${include}`, `
+							${findTerminalRow}
+							const checkbox = doc.querySelector('input#all[type="checkbox"]');
+							return checkbox?.checkVisibility() && checkbox.checked === ${include}
+								&& Boolean(row?.checkVisibility()) === ${include};
+						`);
+						assert.equal(config.inspect<boolean>(includeTerminal)?.globalValue, true, "Global preference stays unchanged");
 					}
 					await workbench.waitForWebview("dashboard reads seven tokens from the terminal transcript", `
 						${findTerminalRow}
@@ -714,24 +1969,55 @@ describe("OMP Pilot — Webview workflows", () => {
 						${findTerminalRow}
 						return row?.cells[4]?.dataset.v === '2' && row.cells[5]?.dataset.v === '14';
 					`);
-					await clickControl(workbench, "Dashboard Search history", "#search");
-					await workbench.useNativeControl('.quick-input-widget input[placeholder^="Search omp transcripts"]');
-					await workbench.dismissNativeOverlay();
-					await workbench.waitForWebview("Resume in the rendered terminal fixture row", `
-						${findTerminalRow}
-						const resume = row?.querySelector(${resumeButton});
-						if (!doc.querySelector('input#all')?.checked || !resume?.checkVisibility() || resume.textContent !== 'Resume'
-							|| row.querySelector('.badge')?.textContent !== 'terminal') return false;
-						resume.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-						resume.click();
-						return true;
+					await workbench.waitForWebview("the comparison row starts idle before opening Search history", `
+						${comparisonRow}
+						return other?.checkVisibility() && other.querySelector('.badge')?.textContent === 'idle';
 					`);
+					await clickControl(workbench, "Dashboard Search history", "#search");
+					const searchInput = '.quick-input-widget input[placeholder^="Search omp transcripts"]';
+					await workbench.useNativeControl(searchInput);
+					await workbench.waitForNativeControl(`${searchInput}:focus`, "");
+					const { client: comparisonClient } = await HostClient.connect(comparison.socket, "e2e-dashboard-comparison");
+					try {
+						// Hold the comparison turn at its first chunk until we stop that host below.
+						const gate = path.join(directory, "comparison-gate");
+						comparisonClient.send({ t: "rpc", cmd: { type: "prompt", id: randomUUID(), message: `benchmark-composer 1 24 ${gate}` } });
+						await refreshComparison("working", false);
+						await workbench.waitForWebview("the comparison row refreshes while Search history owns focus", `
+							${comparisonRow}
+							return other?.querySelector('.badge')?.textContent === 'working' && !doc.hasFocus();
+						`);
+						await workbench.waitForNativeControl(`${searchInput}:focus`, "");
+					} finally {
+						comparisonClient.close();
+					}
+					await workbench.dismissNativeOverlay();
+					await workbench.waitForWebview("focus the original Resume while the comparison host is working", `
+						${findTerminalRow}
+						${comparisonRow}
+						const resume = row?.querySelector(${resumeButton});
+						if (!resume?.checkVisibility() || resume.textContent !== 'Resume' || resume.ariaLabel !== ${JSON.stringify(`Resume ${title}`)}
+							|| row.querySelector('.badge')?.textContent !== 'terminal' || other?.querySelector('.badge')?.textContent !== 'working') return false;
+						resume.focus();
+						return doc.hasFocus() && doc.activeElement === resume;
+					`);
+					assert.equal(await sendToHost(comparison, { t: "stop" }), true);
+					await refreshComparison("stopped", true);
+					await workbench.waitForWebview("the comparison row refreshes without losing focus from the original Resume", `
+						${findTerminalRow}
+						${comparisonRow}
+						const resume = row?.querySelector(${resumeButton});
+						return other?.querySelector('.badge')?.textContent === 'stopped' && resume?.checkVisibility()
+							&& doc.hasFocus() && doc.activeElement === resume;
+					`);
+					await workbench.pressActivationKey("Enter");
 				}
 				const resumed = await waitFor("resumed fixture host is ready", () => {
 					const meta = findResumed();
 					return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
 				});
 				assert.equal(resumed.ompSessionId, transcriptId);
+				if (comparisonId !== undefined) assert.equal(readMeta(comparisonId)?.status, "stopped");
 				await waitFor("resumed fixture chat is active", () => webviewTabs(title).some(tab => tab.isActive));
 				await workbench.waitForWebview("the resumed terminal answer in chat", `
 					return doc.querySelector('.header > .title')?.textContent === ${JSON.stringify(title)}
@@ -749,14 +2035,12 @@ describe("OMP Pilot — Webview workflows", () => {
 			} finally {
 				try {
 					const meta = findResumed();
-					if (meta) {
-						if (meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
-						await waitFor("dashboard fixture host exited", () => hostPids(meta.id).length === 0, 15_000);
-						fs.rmSync(sessionDir(meta.id), { recursive: true, force: true });
-					}
+					if (meta) await stopFixtureHost(meta.id);
+					if (comparisonId !== undefined) await stopFixtureHost(comparisonId);
 					await vscode.window.tabGroups.close(webviewTabs("omp Usage", title));
 				} finally {
 					fs.rmSync(directory, { recursive: true, force: true });
+					if (source === "Usage Dashboard") await config.update(includeTerminal, originalWorkspaceInclude, workspaceTarget);
 					await config.update(includeTerminal, originalInclude, global);
 					await config.update("extraArgs", originalArgs, global);
 					await vscode.commands.executeCommand("ompPilot.refresh");

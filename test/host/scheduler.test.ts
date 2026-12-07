@@ -11,7 +11,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type TestContext, test } from "node:test";
-import { emptyOrgData } from "../../src/shared/organize";
+import { type BoardCard, buildColumns, planDrop, planQueuedDrop, stepTarget } from "../../src/kanban/board";
+import { OrganizeStore, emptyOrgData, schedulingOrder } from "../../src/shared/organize";
 import type { QueueTask, TaskQueue } from "../../src/shared/protocol";
 import { type Client, type Host, launch, tempDir, until } from "./harness";
 
@@ -101,6 +102,66 @@ test("waiting sessions start in the user's order (organize.json priority), re-re
 	const [tb, tc] = await Promise.all([doneTask(b.c), doneTask(c.c)]);
 	assert.equal(tb.status, "done");
 	assert.equal(tc.status, "done");
+});
+
+test("reordering untouched queued sessions on the board changes which waiter dispatches first", async t => {
+	const home = sharedHome(t, { maxConcurrent: 1 });
+	const [holder, first, second, third, fourth] = await hosts(t, home, 5);
+	queueTask(holder, "ask");
+	const release = await askOpen(holder);
+	const sessions = [first, second, third, fourth];
+	const cards: BoardCard[] = [];
+	for (const [i, session] of sessions.entries()) {
+		queueTask(session, "ask");
+		const { meta } = await session.c.waitFor("meta", m => m.meta.queue?.waiting?.position === i + 1);
+		// Only the two moved waiters are visible on the board.
+		if (i >= 2) continue;
+		cards.push({
+			id: meta.id,
+			title: meta.title,
+			cwd: meta.cwd,
+			project: path.basename(meta.cwd),
+			projectRoot: meta.cwd,
+			status: meta.status,
+			createdAt: meta.createdAt,
+			updatedAt: meta.updatedAt,
+			waiting: meta.queue?.waiting,
+			unread: false,
+			priority: "normal",
+			rank: -meta.createdAt,
+			pinned: false,
+			archived: false,
+			tags: [],
+		});
+	}
+	const columns = buildColumns("status", { lanes: [], groups: [] }, cards);
+	const target = stepTarget(columns, first.h.id, 1);
+	assert.ok(target);
+	const move = planDrop("status", columns, [first.h.id], target);
+	assert.ok(move && !Array.isArray(move));
+	const store = new OrganizeStore(path.join(home, "organize.json"));
+	store.update(org => {
+		const arrival = sessions.map(({ h }) => h.id);
+		assert.ok(arrival.every(id => org.sessions[id] === undefined), "the waiters have never been organized");
+		const waiters = schedulingOrder(org, arrival).map(id => ({
+			id,
+			organized: org.sessions[id] !== undefined,
+			priority: org.sessions[id]?.priority ?? "normal",
+			rank: org.sessions[id]?.rank,
+		}));
+		const updates = planQueuedDrop(waiters, move);
+		assert.ok(updates);
+		for (const { id, patch } of updates) Object.assign((org.sessions[id] ??= {}), patch);
+	});
+	const starting = new Map(sessions.map(session => [session, askOpen(session).then(answer => ({ session, answer }))]));
+	release();
+	for (const expected of [second, first, third, fourth]) {
+		const { session, answer } = await Promise.race(starting.values());
+		assert.equal(session.h.id, expected.h.id, "the next waiter took the sole available slot");
+		starting.delete(session);
+		answer();
+	}
+	await Promise.all(sessions.map(session => doneTask(session.c)));
 });
 
 test("a stale lease of a dead process doesn't take a slot", async t => {

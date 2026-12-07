@@ -10,9 +10,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import * as readline from "node:readline";
-import { claimTerminalHandoff, launchHost, releaseTerminalHandoff, sendToHost, terminalHandoffActive, terminalLockPath, terminalResumeArgs, transferTerminalHandoff } from "../../src/shared/launch";
+import { claimTerminalHandoff, launchHost, releaseTerminalHandoff, sendToHost, setSessionPermissionMode, terminalHandoffActive, terminalLockPath, terminalResumeArgs, transferTerminalHandoff, writeMetaFile } from "../../src/shared/launch";
 import { lockOwner, processStamp } from "../../src/shared/process-lock";
-import { HOST_PROTOCOL_VERSION, type SessionMeta } from "../../src/shared/protocol";
+import { HOST_PROTOCOL_VERSION, type SessionMeta, sessionDir } from "../../src/shared/protocol";
 import { writeLaunchArgs, writeSessionToggles } from "../../src/shared/session-config";
 
 function isolatedHome(t: { after(fn: () => void): void }): string {
@@ -25,6 +25,16 @@ function isolatedHome(t: { after(fn: () => void): void }): string {
 		fs.rmSync(home, { recursive: true, force: true });
 	});
 	return home;
+}
+
+function savedSession(home: string, policy: Partial<SessionMeta> = {}): SessionMeta {
+	const meta: SessionMeta = {
+		id: "session", cwd: home, title: "test", status: "stopped", pid: 0, socket: path.join(home, "host.sock"),
+		createdAt: Date.now(), updatedAt: Date.now(), changedFiles: 0, ...policy,
+	};
+	fs.mkdirSync(sessionDir(meta.id), { recursive: true });
+	writeMetaFile(meta.id, meta);
+	return meta;
 }
 
 test("terminal resume preserves saved flags and loads the session capability overlay without host RPC defaults", t => {
@@ -48,22 +58,60 @@ test("terminal resume preserves saved flags and loads the session capability ove
 
 test("terminal resume removes an obsolete capability overlay when no session overrides remain", t => {
 	const home = isolatedHome(t);
-	writeLaunchArgs("session", ["--model", "provider/model"]);
+	writeLaunchArgs("session", ["--model", "provider/model", "--approval-mode", "always-ask"]);
 	writeSessionToggles("session", { disabled: [], tools: { "bash.enabled": false } });
 	const transcript = path.join(home, "canonical.jsonl");
 	const overlay = path.join(path.dirname(terminalLockPath("session")), "session-overlay.yml");
 	terminalResumeArgs("session", transcript, process.execPath, home);
 	assert.equal(fs.existsSync(overlay), true);
 	writeSessionToggles("session", { disabled: [], tools: {} });
-	assert.deepEqual(terminalResumeArgs("session", transcript, process.execPath, home), ["--model", "provider/model", "--resume", transcript]);
+	assert.deepEqual(terminalResumeArgs("session", transcript, process.execPath, home), ["--model", "provider/model", "--approval-mode", "always-ask", "--resume", transcript]);
 	assert.equal(fs.existsSync(overlay), false);
 });
 
-test("terminal handoff refuses Plan rather than dropping the mandatory read-only gate", t => {
+test("terminal handoff refuses explicitly selected stopped Plan", t => {
 	const home = isolatedHome(t);
+	savedSession(home, { permissionMode: "ask", permissionState: { status: "ready", revision: 1 } });
 	writeLaunchArgs("session", ["--approval-mode", "plan"]);
 	assert.throws(() => terminalResumeArgs("session", path.join(home, "canonical.jsonl"), process.execPath, home), /unavailable in Plan mode/);
 });
+
+test("terminal handoff refuses inherited stopped Plan until a later explicit non-Plan selection", async t => {
+	const home = isolatedHome(t);
+	const transcript = path.join(home, "canonical.jsonl");
+	const meta = savedSession(home, { permissionMode: "plan", permissionState: { status: "ready", revision: 1 } });
+	writeLaunchArgs(meta.id, ["--model", "provider/model"]);
+	assert.throws(() => terminalResumeArgs(meta.id, transcript, process.execPath, home), /unavailable in Plan mode/);
+	writeLaunchArgs(meta.id, ["--model", "provider/model", "--approval-mode", "always-ask"]);
+	assert.throws(() => terminalResumeArgs(meta.id, transcript, process.execPath, home), /unavailable in Plan mode/);
+
+	assert.equal(await setSessionPermissionMode(meta, "ask"), true);
+	assert.deepEqual(terminalResumeArgs(meta.id, transcript, process.execPath, home), ["--model", "provider/model", "--approval-mode", "always-ask", "--resume", transcript]);
+});
+
+test("terminal handoff applies a known inherited non-Plan policy to the native terminal", t => {
+	const home = isolatedHome(t);
+	const meta = savedSession(home, { permissionMode: "ask", permissionState: { status: "ready", revision: 1 } });
+	const transcript = path.join(home, "canonical.jsonl");
+	assert.deepEqual(terminalResumeArgs(meta.id, transcript, process.execPath, home), ["--approval-mode", "always-ask", "--resume", transcript]);
+});
+
+test("terminal handoff asks for a Pilot acknowledgement when the stopped policy is unknown", t => {
+	const home = isolatedHome(t);
+	const meta = savedSession(home);
+	assert.throws(() => terminalResumeArgs(meta.id, path.join(home, "canonical.jsonl"), process.execPath, home), /resume.*Pilot.*acknowledg/i);
+});
+
+for (const status of ["initializing", "error"] as const) {
+	test(`terminal handoff blocks a live ${status === "initializing" ? "pending" : "failed"} policy transition despite saved non-Plan flags`, t => {
+		const home = isolatedHome(t);
+		const meta = savedSession(home, {
+			status: "idle", pid: process.pid, permissionMode: "ask", permissionState: { status, requested: "plan", revision: 2 },
+		});
+		writeLaunchArgs(meta.id, ["--approval-mode", "always-ask"]);
+		assert.throws(() => terminalResumeArgs(meta.id, path.join(home, "canonical.jsonl"), process.execPath, home), /acknowledg/i);
+	});
+}
 
 test("terminal reservation blocks duplicate handoffs and host launch before launch state is written", t => {
 	isolatedHome(t);

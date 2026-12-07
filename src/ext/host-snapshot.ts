@@ -5,6 +5,7 @@ import { DIALOG_METHODS, type HostToClient, type OmpFrame, type UiRequest } from
 import { reducePresentation, SubagentPresentationStore } from "../shared/presentation";
 import { retainHostRow, RuntimeEventStore } from "../shared/host-events";
 import { assistantStreamAttempt, toolPreviewStream } from "../shared/assistant-stream";
+import { matchesAssistantRetry, retryStatus } from "../shared/assistant-retry";
 
 type Snapshot = Extract<HostToClient, { t: "snapshot" }>;
 const record = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -16,7 +17,7 @@ export class HostSnapshot {
 	private childCapture?: OmpFrame[];
 	private captured?: Snapshot;
 	resetGeneration = 0;
-	private completedMessages = new Set<string>();
+	private readonly completedMessages = new Map<string, number>();
 	private endedTools = new Set<string>();
 	private runtime = new RuntimeEventStore();
 
@@ -33,6 +34,10 @@ export class HostSnapshot {
 			subagents: snapshot.transcriptPage ? snapshot.subagents : this.childCapture ??= this.subagents.capture(),
 			runtimeEvents: this.runtime.capture(),
 		};
+	}
+
+	get meta(): Snapshot["meta"] | undefined {
+		return this.state?.meta;
 	}
 
 	get pendingUi(): UiRequest[] {
@@ -74,8 +79,12 @@ export class HostSnapshot {
 		this.subagents = new SubagentPresentationStore(transcriptPage ? undefined : message.subagents);
 		this.runtime = new RuntimeEventStore(transcriptPage ? undefined : message.runtimeEvents);
 		this.childCapture = undefined;
-		this.completedMessages = new Set(transcriptPage ? [] : message.messages.flatMap(value => typeof record(value)?.messageId === "string" ? [record(value)!.messageId as string] : []));
+		this.completedMessages.clear();
 		this.endedTools = new Set((transcriptPage?.runtimeEvents ?? message.runtimeEvents ?? []).filter(event => event.type === "tool_execution_end").map(event => String(event.toolCallId)));
+		if (!transcriptPage) for (let index = 0; index < message.messages.length; index++) {
+			const id = record(message.messages[index])?.messageId;
+			if (typeof id === "string") this.completedMessages.set(id, index);
+		}
 	}
 
 	accept(message: HostToClient): void {
@@ -142,10 +151,23 @@ export class HostSnapshot {
 				const id = typeof event.messageId === "string" ? event.messageId : undefined;
 				if (!paged) {
 					if (this.runtime.wrongBackgroundResult(event.message) || id && this.completedMessages.has(id)) return;
-					if (id) this.completedMessages.add(id);
+					const retainedId = id ?? record(event.message)?.messageId;
+					if (typeof retainedId === "string") this.completedMessages.set(retainedId, snapshot.messages.length);
 					snapshot.messages.push(id && record(event.message) ? { ...record(event.message), messageId: id } : event.message);
 				}
 				if (!snapshot.inflight || id === undefined || snapshot.inflight.messageId === id) snapshot.inflight = null;
+				return;
+			}
+			case "auto_retry_start": {
+				const id = event.pilotRetryMessageId;
+				if (!paged && typeof id === "string") {
+					const index = this.completedMessages.get(id);
+					if (index === undefined) return;
+					const message = record(snapshot.messages[index]);
+					if (message && matchesAssistantRetry(message, event)) {
+						snapshot.messages[index] = { ...message, pilotRetryStatus: retryStatus(event) };
+					}
+				}
 				return;
 			}
 			case "tool_execution_start":

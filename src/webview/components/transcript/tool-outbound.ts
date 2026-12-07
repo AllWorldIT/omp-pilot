@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { h, rec } from "../../dom";
-import { renderMarkdownInto } from "./content-blocks";
+import { markdownSearchText, renderMarkdownInto } from "./content-blocks";
 import { setStatusPill } from "./received-text";
 
 export interface DirectWriteTarget {
@@ -87,8 +87,8 @@ export function directOutboundPayload(target: DirectWriteTarget, text: unknown, 
 
 export function outboundSearchText(direct: DirectPayload | undefined, replies: readonly string[] | undefined): readonly string[] {
 	if (direct?.kind === "message") return ["Message", payloadStatus[direct.status][0], direct.text];
-	if (direct) return [payloadStatus[direct.status][0], direct.text];
-	return replies?.length ? [payloadStatus.acceptedReply[0], ...replies] : [];
+	if (direct) return [payloadStatus[direct.status][0], markdownSearchText(direct.text)];
+	return replies?.length ? [payloadStatus.acceptedReply[0], ...replies.map(markdownSearchText)] : [];
 }
 
 const rendered = new WeakMap<HTMLElement, { host: HTMLElement; direct?: DirectPayload; count: number }>();

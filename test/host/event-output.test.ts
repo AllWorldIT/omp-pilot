@@ -306,6 +306,61 @@ test("host message_start/message_update/message_end reject stale terminal regres
 	assert.match(String(snapshot.messages[0].messageId), /:unique$/);
 });
 
+test("host links an ID-less terminal assistant failure to its exact retry through paged and fresh snapshots", async t => {
+	const h = await launch(t);
+	const { client } = await h.connect();
+	const failed = { role: "assistant", timestamp: 170, stopReason: "error", errorMessage: "rate limited", errorId: 9, content: [{ type: "text", text: "partial output" }] };
+	const from = client.mark();
+	await client.rpc({ id: "linked-retry", type: "test_emit", frames: [
+		{ type: "message_start", message: { role: "assistant", timestamp: 170, content: [] } },
+		{ type: "message_end", message: failed },
+		{ type: "agent_end", messages: [failed], isTerminal: true },
+		{ type: "auto_retry_start", attempt: 2, maxAttempts: 4, delayMs: 1500, errorMessage: "rate limited", errorId: 9 },
+	] });
+	const retry = await client.event("auto_retry_start", () => true, from);
+	assert.equal(retry.errorMessage, "rate limited");
+	assert.equal(typeof retry.pilotRetryMessageId, "string");
+	const id = String(retry.pilotRetryMessageId);
+	const { snapshot } = await h.connect("fresh-panel");
+	const retained = snapshot.messages.find(message => isRecord(message) && message.messageId === id);
+	assert.ok(isRecord(retained));
+	assert.equal(retained.pilotRetryStatus, "Retrying (2/4) in 1.5s");
+	assert.equal(retained.errorMessage, "rate limited");
+	assert.deepEqual(retained.content, failed.content);
+	assert.equal(snapshot.inflight, null, "the ID-less message completion closed the original stream");
+	const paged = await Client.open(h.socket);
+	t.after(() => paged.close());
+	paged.send({ t: "hello", client: "paged-retry", protocolVersion: HOST_PROTOCOL_VERSION, pagedTranscript: true });
+	const pageSnapshot = await paged.waitFor("snapshot", value => value.meta.status !== "starting");
+	const pageMessage = pageSnapshot.transcriptPage?.messages.find(message => isRecord(message) && message.messageId === id);
+	assert.ok(isRecord(pageMessage));
+	assert.equal(pageMessage.pilotRetryStatus, "Retrying (2/4) in 1.5s");
+	assert.ok(pageSnapshot.transcriptPage?.runtimeEvents.some(event => event.type === "auto_retry_start" && event.pilotRetryMessageId === id));
+});
+
+test("host never links a prior root error, a child failure, a different diagnostic, or a conflicting error ID", async t => {
+	const h = await launch(t);
+	const { client } = await h.connect();
+	const failed = { role: "assistant", stopReason: "error", errorMessage: "same diagnostic", errorId: 9, content: "partial" };
+	const from = client.mark();
+	await client.rpc({ id: "unlinked-retries", type: "test_emit", frames: [
+		{ type: "message_end", message: failed },
+		{ type: "agent_start" },
+		{ type: "subagent_event", payload: { id: "worker", event: { type: "message_end", messageId: "child-error", message: failed } } },
+		{ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 1000, errorMessage: "same diagnostic", errorId: 9 },
+		{ type: "message_end", message: { ...failed, timestamp: 1 } },
+		{ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 1000, errorMessage: "different diagnostic", errorId: 9 },
+		{ type: "message_end", message: { ...failed, timestamp: 2 } },
+		{ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 1000, errorMessage: "same diagnostic", errorId: 17 },
+		{ type: "message_end", message: { ...failed, timestamp: 3 } },
+		{ type: "turn_start" },
+		{ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 1000, errorMessage: "same diagnostic", errorId: 9 },
+	] });
+	const retries = client.msgs.slice(from).flatMap(message => message.t === "event" && message.ev.type === "auto_retry_start" ? [message.ev] : []);
+	assert.equal(retries.length, 4);
+	assert.ok(retries.every(event => event.pilotRetryMessageId === undefined));
+});
+
 test("host logs subtask status changes and the whole active-conversation roster at Info", async t => {
 	const h = await launch(t);
 	const { client } = await h.connect("info");
@@ -409,11 +464,11 @@ test("host suppresses only repeated nested assistant snapshots, not raw frames o
 	const forwarded = live(from);
 	assert.deepEqual(traced, burst);
 	assert.equal(forwarded.length, 1);
-	const projected = (frame: { payload: { id: string; event: OmpFrame } }) => {
+	const projected = (frame: { payload: { id: string; event: OmpFrame } }, headerReceipt: number) => {
 		const { assistantMessageEvent: _delta, ...event } = frame.payload.event;
-		return { ...frame.payload, event, transcriptIndex: 0 };
+		return { ...frame.payload, event, transcriptIndex: 0, headerPlacement: { transcriptIndex: 0, receipt: headerReceipt } };
 	};
-	assert.deepEqual(withoutChildPlacement(forwarded[0]).payload, projected(a));
+	assert.deepEqual(withoutChildPlacement(forwarded[0]).payload, projected(a, 1));
 
 	const b = nested("worker", { ...a.payload.event, message: { ...message, usage: { output: 2 } } });
 	const lifecycle = { type: "subagent_lifecycle", payload: { id: "worker", status: "started" } };
@@ -423,12 +478,14 @@ test("host suppresses only repeated nested assistant snapshots, not raw frames o
 	const tool = nested("worker", receipt);
 	from = client.mark();
 	assert.equal((await client.rpc({ id: "boundaries", type: "get_test_emit", frames: [b, a, other, a, lifecycle, a, metadata, end, tool, tool] })).success, true);
-	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload), [b, a, other, a, metadata, end, tool, tool].map(projected));
+	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload),
+		[b, a, other, a, metadata, end, tool, tool].map(frame => projected(frame, frame.payload.id === "other" ? 4 : 1)));
 
 	const { snapshot } = await h.connect();
 	assert.equal(snapshot.conversationId, session);
 	const worker = snapshot.subagents.find(frame => isRecord(frame.payload) && frame.payload.id === "worker");
 	assert.ok(isRecord(worker?.payload));
+	assert.deepEqual(worker.payload.headerPlacement, { transcriptIndex: 0, receipt: 1 });
 	const entries = subagentTranscript(worker.payload.transcript).entries.filter(entry => entry.kind === "message");
 	assert.deepEqual(entries.map(entry => ({ message: entry.message, done: entry.done })), [{ message, done: true }]);
 
@@ -440,14 +497,14 @@ test("host suppresses only repeated nested assistant snapshots, not raw frames o
 	}) === true, from);
 	from = client.mark();
 	assert.equal((await client.rpc({ id: "after-registry", type: "get_test_emit", frames: [other, other] })).success, true);
-	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload), [projected(other)]);
+	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload), [projected(other, 4)]);
 
 	from = client.mark();
 	assert.equal((await client.rpc({ id: "bind-other", type: "new_session" })).success, true);
 	await client.waitFor("reset", value => !!value.conversationId && value.conversationId !== session, from);
 	from = client.mark();
 	assert.equal((await client.rpc({ id: "after-rebind", type: "get_test_emit", frames: [other, other] })).success, true);
-	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload), [projected(other)]);
+	assert.deepEqual(live(from).map(frame => withoutChildPlacement(frame).payload), [projected(other, 1)]);
 });
 
 test("host keeps the child frame separating root tool updates for panel batching", async t => {
@@ -460,7 +517,7 @@ test("host keeps the child frame separating root tool updates for panel batching
 	const from = client.mark();
 	assert.equal((await client.rpc({ id: "interleave", type: "get_test_emit", frames: [nested, longer, nested, shorter] })).success, true);
 	const events = client.msgs.slice(from).flatMap(value => value.t === "event" && (value.ev.type === "subagent_event" || value.ev.toolCallId === "root-tool") ? [value.ev] : []);
-	const forwarded = { ...nested, payload: { ...nested.payload, transcriptIndex: 0 } };
+	const forwarded = { ...nested, payload: { ...nested.payload, transcriptIndex: 0, headerPlacement: { transcriptIndex: 0, receipt: 1 } } };
 	const placement = events[1]?.pilotPlacement;
 	assert.ok(isRecord(placement) && typeof placement.receipt === "number");
 	assert.deepEqual(events.map(withoutChildPlacement), [forwarded, { ...longer, pilotPlacement: placement }, forwarded, { ...shorter, pilotPlacement: placement }]);
@@ -1012,11 +1069,13 @@ test("host voice history updates stable running records and keeps separate conve
 		{ type: "live_end", sessionId: "first", error: "microphone disconnected" },
 		{ type: "live_phase", sessionId: "second", phase: "listening" },
 		{ type: "live_transcript", sessionId: "second", role: "user", turn: 1, text: "second conversation partial", final: false },
+		{ type: "live_phase", sessionId: "second", phase: "muted" },
 		{ type: "dictation_state", captureId: "dictation-one", state: "recording" },
 		{ type: "dictation_transcript", captureId: "dictation-one", text: "complete dictated text", final: true },
 		{ type: "dictation_end", captureId: "dictation-one", text: "complete dictated text" },
 	] });
-	const { snapshot: running } = await h.connect();
+	const { client: observer, snapshot: running } = await h.connect();
+	assert.equal(running.presentation.voicePhase, "muted");
 	const records = running.messages.filter(isRecord).filter(message => message.customType === "pilot-voice");
 	assert.equal(records.length, 2);
 	assert.ok(isRecord(records[0].record));
@@ -1026,6 +1085,12 @@ test("host voice history updates stable running records and keeps separate conve
 	assert.ok(isRecord(records[1].record) && records[1].record.status === "running");
 	assert.ok(!running.runtimeEvents?.some(event => event.type.startsWith("live_") || event.type.startsWith("dictation_")));
 	assert.ok(!JSON.stringify(running.messages).includes("complete dictated text"));
+	await observer.close();
+	await client.rpc({ id: "end-while-detached", type: "test_emit", frames: [{ type: "live_end", sessionId: "second" }] });
+	const { snapshot: afterEnd } = await h.connect();
+	assert.equal(afterEnd.presentation.voicePhase, null);
+	const lastRecord = afterEnd.messages.filter(isRecord).filter(message => message.customType === "pilot-voice").at(-1)?.record;
+	assert.ok(isRecord(lastRecord) && lastRecord.status === "completed");
 });
 
 for (const mode of ["alsa-with-end", "alsa-without-end"] as const) {

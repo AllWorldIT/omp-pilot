@@ -4,6 +4,7 @@
 import { assistantStreamAttempt, toolPreviewStream } from "./assistant-stream";
 import { ircEventMessage, ircMessageKey } from "./irc";
 import { mergeToolResult, receivedKey, sameReceived, type DiagnosticHistory } from "./tool-result";
+import { thinkingSummaryText } from "./transcript-presentation";
 
 type Data = Record<string, unknown>;
 
@@ -103,6 +104,8 @@ export interface SubagentEntry {
 	background?: Data;
 	asyncUpdated?: boolean;
 	text?: string;
+	deliveryRole?: "preview" | "diagnostic" | "raw";
+	fullOutput?: string;
 	/** Only complete output can make a structured payload redundant, not previews or diagnostics. */
 	completeOutput?: true;
 	structuredOutput?: unknown;
@@ -166,10 +169,11 @@ export type SubagentRowChange = { before?: SubagentEntry; after?: SubagentEntry 
 type TranscriptMetadata = Omit<SubagentTranscript, "entries">;
 
 /** Match the owned assistant renderer's visibility rules for an ordinary content block. */
-export function assistantBlockHasOutput(raw: unknown): boolean {
+export function assistantBlockHasOutput(raw: unknown, taskOwned = false): boolean {
 	const block = record(raw);
 	if (block?.type === "redactedThinking" || block?.type === "fallback") return false;
-	if (block?.type === "thinking") return typeof block.thinking === "string" && block.thinking.length > 0;
+	if (block?.type === "thinking") return typeof block.thinking === "string"
+		&& (taskOwned && block.summary === true ? thinkingSummaryText(block.thinking) : block.thinking).length > 0;
 	if (block?.type === "text") return typeof block.text === "string" && block.text.length > 0;
 	return true;
 }
@@ -248,7 +252,23 @@ class TranscriptRows {
 	byDiagnostic(type: string, value: Data): number | undefined {
 		return this.evidence.first(`diagnostic:${receivedKey([type, value])}`, slot => sameReceived(this.slots.get(slot)?.message?.details, value));
 	}
-	byOutput(text: string): number | undefined { return this.evidence.first(`output:${text}`); }
+	byOutput(text: string, role?: SubagentEntry["deliveryRole"]): number | undefined { return this.evidence.first(`${role === "diagnostic" || role === "raw" ? role : "output"}:${text}`); }
+	mergeDelivery(entry: SubagentEntry, prefix = "delivery"): boolean {
+		const slot = this.byOutput(entry.text!, entry.deliveryRole);
+		const previous = this.at(slot);
+		if (previous) {
+			const completeOutput = previous.completeOutput ?? entry.completeOutput;
+			const deliveryRole = completeOutput ? undefined : previous.deliveryRole ?? entry.deliveryRole;
+			const fullOutput = previous.fullOutput ?? entry.fullOutput;
+			const placement = previous.placement ?? entry.placement;
+			if (completeOutput === previous.completeOutput && deliveryRole === previous.deliveryRole && fullOutput === previous.fullOutput && placement === previous.placement) return false;
+			this.write(slot, { ...previous, completeOutput, deliveryRole, fullOutput, placement });
+		} else {
+			const id = !entry.id || this.byId(entry.id) !== undefined ? this.availableId(prefix) : entry.id;
+			this.write(undefined, id === entry.id ? entry : { ...entry, id });
+		}
+		return true;
+	}
 	hasStructuredOutput(value: unknown): boolean {
 		return this.evidence.first(`structured:${receivedKey(value)}`, slot => sameReceived(this.slots.get(slot)?.structuredOutput, value)) !== undefined;
 	}
@@ -300,7 +320,7 @@ class TranscriptRows {
 					if (visible) place();
 					visible = false;
 					segment++;
-				} else if (!visible) visible = assistantBlockHasOutput(raw);
+				} else if (!visible) visible = assistantBlockHasOutput(raw, true);
 			}
 		} else visible ||= content !== undefined && content !== "";
 		if (visible || message.stopReason === "error" || message.stopReason === "aborted") place();
@@ -319,7 +339,7 @@ class TranscriptRows {
 		if (entry.toolPlacements) {
 			for (const id of Object.keys(entry.toolPlacements)) this.assistantTools.update(id, slot, add);
 		}
-		if (entry.kind === "delivery" && entry.text !== undefined) this.evidence.update(`output:${entry.text}`, slot, add);
+		if (entry.kind === "delivery" && entry.text !== undefined) this.evidence.update(`${entry.deliveryRole === "diagnostic" || entry.deliveryRole === "raw" ? entry.deliveryRole : "output"}:${entry.text}`, slot, add);
 		if (entry.kind === "structured-delivery") this.evidence.update(`structured:${receivedKey(entry.structuredOutput)}`, slot, add);
 		if (entry.kind === "snapshot") add ? this.snapshots.add(slot) : this.snapshots.delete(slot);
 		if (entry.previewOnly) {
@@ -432,7 +452,10 @@ function mergeEntryPlacements(previous: SubagentEntry, incoming: SubagentEntry):
 function mergeTranscript(current: TranscriptMetadata, snapshot: SubagentTranscript, rows: TranscriptRows): TranscriptMetadata {
 	const { entries, ...metadata } = snapshot;
 	if (!rows.size && !current.activity) {
-		for (const entry of entries) rows.write(undefined, entry);
+		for (const entry of entries) {
+			if (entry.kind === "delivery" && entry.text !== undefined) rows.mergeDelivery(entry);
+			else rows.write(undefined, entry);
+		}
 		return metadata;
 	}
 	const activity = { ...snapshot.activity, ...current.activity };
@@ -446,6 +469,10 @@ function mergeTranscript(current: TranscriptMetadata, snapshot: SubagentTranscri
 	let changed = loopPaused !== current.loopPaused || Object.keys(activity).length !== Object.keys(current.activity ?? {}).length || !!newerThinking && !sameReceived(current.thinking, snapshot.thinking);
 	let restartedActiveCompleted = false;
 	for (const entry of entries) {
+		if (entry.kind === "delivery" && entry.text !== undefined) {
+			if (rows.mergeDelivery(entry)) changed = true;
+			continue;
+		}
 		const owner = entry.previewOnly ? entry.previewOwner : undefined;
 		if (owner && assistantStreamAttempt(rows.at(rows.byId(owner.id))?.message) > owner.attempt) continue;
 		const ircKey = entry.message && ircMessageKey(entry.message);
@@ -530,6 +557,10 @@ function mergeTranscript(current: TranscriptMetadata, snapshot: SubagentTranscri
 /** Older pages may add evidence, never overwrite the current receipt for the same row. */
 function mergeOlderEntries(entries: readonly SubagentEntry[], rows: TranscriptRows): void {
 	for (const entry of entries) {
+		if (entry.kind === "delivery" && entry.text !== undefined) {
+			rows.mergeDelivery(entry);
+			continue;
+		}
 		const owner = entry.previewOnly ? entry.previewOwner : undefined;
 		if (owner && assistantStreamAttempt(rows.at(rows.byId(owner.id))?.message) > owner.attempt) continue;
 		const ircKey = entry.message && ircMessageKey(entry.message);
@@ -647,8 +678,8 @@ function mergeResult(previous: Data | undefined, incoming: Data | undefined): Da
 }
 
 /** Retain native full-message snapshots, not message deltas or the lossy progress tail. */
-export function reduceSubagentEvent(current: SubagentTranscript, event: Data): SubagentTranscript {
-	return reducePure(current, (state, rows) => reduceEvent(state, event, rows));
+export function reduceSubagentEvent(current: SubagentTranscript, event: Data, placement?: SubagentPlacement): SubagentTranscript {
+	return reducePure(current, (state, rows) => reduceEvent(state, event, rows, placement));
 }
 
 function reduceEvent(current: TranscriptMetadata, event: Data, getRows: Rows, placement?: SubagentPlacement): TranscriptMetadata {
@@ -850,20 +881,13 @@ function reduceSnapshot(current: TranscriptMetadata, progress: Data, getRows: Ro
 }
 
 /** Preserve distinct final deliveries while replaying an identical wait/notice only once. */
-export function appendSubagentOutput(current: SubagentTranscript, text: string, completeOutput = false): SubagentTranscript {
-	return reducePure(current, (state, rows) => appendOutput(state, text, completeOutput, rows));
+	export function appendSubagentOutput(current: SubagentTranscript, text: string, completeOutput = false): SubagentTranscript {
+	return reducePure(current, (state, rows) => appendOutput(state, { text, ...(completeOutput ? { completeOutput: true } : {}) }, rows));
 }
 
-function appendOutput(state: TranscriptMetadata, text: string, completeOutput: boolean, getRows: Rows, placement?: SubagentPlacement, idPrefix = ""): TranscriptMetadata {
-	if (!text) return state;
-	const rows = getRows();
-	const index = rows.byOutput(text);
-	const previous = rows.at(index);
-	if (previous) {
-		if (!completeOutput || previous.completeOutput) return state;
-		rows.write(index, { ...previous, completeOutput: true });
-	} else rows.write(undefined, { id: rows.availableId(`${idPrefix}delivery`), kind: "delivery", text, ...(completeOutput ? { completeOutput: true } : {}), done: true }, placement);
-	return { ...state };
+function appendOutput(state: TranscriptMetadata, evidence: Pick<SubagentEntry, "text" | "completeOutput" | "deliveryRole" | "fullOutput">, getRows: Rows, placement?: SubagentPlacement, idPrefix = ""): TranscriptMetadata {
+	if (!evidence.text) return state;
+	return getRows().mergeDelivery({ id: "", kind: "delivery", ...evidence, placement, done: true }, `${idPrefix}delivery`) ? { ...state } : state;
 }
 
 /** Keep exact structured wrappers independently of which payload is projected. */
@@ -927,8 +951,8 @@ export class SubagentTranscriptStore {
 	}
 	mergeOlder(entries: readonly SubagentEntry[]): void { mergeOlderEntries(entries, this.rows); }
 	restart(): void { this.apply(restartTranscript(this.state)); }
-	appendOutput(text: string, completeOutput = false, placement?: SubagentPlacement): void {
-		this.apply(appendOutput(this.state, text, completeOutput, this.getRows, placement, this.outputIdPrefix));
+	appendOutput(evidence: Pick<SubagentEntry, "text" | "completeOutput" | "deliveryRole" | "fullOutput">, placement?: SubagentPlacement): void {
+		this.apply(appendOutput(this.state, evidence, this.getRows, placement, this.outputIdPrefix));
 	}
 	appendStructuredOutput(value: unknown, placement?: SubagentPlacement): void {
 		this.apply(appendStructuredOutput(this.state, value, this.getRows, placement, this.outputIdPrefix));

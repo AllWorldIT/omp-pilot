@@ -1,7 +1,7 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
-import type { OmpFrame } from "./protocol";
+import type { OmpFrame, SessionMeta } from "./protocol";
 import { ircEventMessage, ircMessageKey } from "./irc";
 import { mergeToolResult, sameReceived, type ToolResultState } from "./tool-result";
 import { effectiveTool, rebasePlacement } from "./subagent-transcript";
@@ -272,6 +272,70 @@ function mergeIrcHistoryRecord(historical: Record<string, unknown>, received: Re
 	const details = record(historical.details);
 	const oldDetails = record(received.details);
 	return { ...historical, ...received, ...(details && oldDetails ? { details: { ...details, ...oldDetails } } : {}), ...(received.display === false || historical.display === false ? { display: false } : {}) };
+}
+
+function treeEntryMessage(entry: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+	if (entry?.type === "message") return record(entry.message);
+	if (typeof entry?.timestamp !== "string") return;
+	const timestamp = Date.parse(entry.timestamp);
+	if (!Number.isFinite(timestamp)) return;
+	switch (entry.type) {
+		case "branch_summary": return { role: "branchSummary", timestamp, summary: entry.summary, fromId: entry.fromId };
+		case "compaction": return { role: "compactionSummary", timestamp, summary: entry.summary, tokensBefore: entry.tokensBefore };
+		case "custom_message": return { role: "custom", timestamp, customType: entry.customType, content: entry.content, display: entry.display };
+	}
+}
+
+export function treeMessageId(message: Record<string, unknown> | undefined): string | undefined {
+	if (typeof message?.role !== "string") return;
+	const timestamp = message.timestamp;
+	if ((typeof timestamp === "number" && Number.isFinite(timestamp)) || (typeof timestamp === "string" && timestamp.length > 0)) return `${message.role}:${String(timestamp)}`;
+	return;
+}
+/** Prove the active leaf from OMP's journal, independently of any composer draft. */
+export function recordedTreeLeaf(data: unknown): { entryId: string | null; messageId?: string } | undefined {
+	const result = record(data);
+	if (!Array.isArray(result?.entries)) return;
+	const { entries, leafId } = result;
+	if (leafId === null) return { entryId: null };
+	if (typeof leafId !== "string" || !leafId) return;
+	const entry = record(entries.find(value => record(value)?.id === leafId));
+	if (!entry) return;
+	const messageId = treeMessageId(treeEntryMessage(entry));
+	// The transcript's canonical root key is role:timestamp. Never resolve a duplicate journal identity.
+	if (!messageId || entries.some(value => value !== entry && treeMessageId(treeEntryMessage(record(value))) === messageId)) return { entryId: leafId };
+	return { entryId: leafId, messageId };
+}
+
+export interface TreeLeafPlacement {
+	index?: number;
+	activeTreeEntry: NonNullable<SessionMeta["activeTreeEntry"]>;
+}
+
+/** Stamp a uniquely resolved host row and return its current verified tree metadata. */
+export function markTreeLeaf(messages: unknown[], activeTreeEntry: NonNullable<SessionMeta["activeTreeEntry"]>, messageId: string): TreeLeafPlacement {
+	const entryId = activeTreeEntry.entryId;
+	if (entryId === null) return { activeTreeEntry: { entryId } };
+	let matches = 0;
+	let verifiedIndex: number | undefined;
+	let unmarkedIndex: number | undefined;
+	for (let i = 0; i < messages.length; i++) {
+		const candidate = record(messages[i]);
+		if (treeMessageId(candidate) !== messageId) continue;
+		matches++;
+		if (candidate?.pilotTreeEntryId === entryId) verifiedIndex ??= i;
+		else if (candidate?.pilotTreeEntryId === undefined) unmarkedIndex ??= i;
+	}
+	if (verifiedIndex !== undefined) return { index: verifiedIndex, activeTreeEntry: { entryId, ...(matches === 1 ? { messageId } : {}) } };
+	if (matches !== 1 || unmarkedIndex === undefined) return { activeTreeEntry: { entryId } };
+	messages[unmarkedIndex] = { ...record(messages[unmarkedIndex]), pilotTreeEntryId: entryId };
+	return { index: unmarkedIndex, activeTreeEntry: { entryId, messageId } };
+}
+
+/** Scan retained rows only when a newly appended root message collides with the active temporal ID. */
+export function revalidateTreeLeafAfterAppend(messages: unknown[], activeTreeEntry: SessionMeta["activeTreeEntry"], activeMessageId: string | undefined, appended: unknown): TreeLeafPlacement | undefined {
+	if (!activeTreeEntry || activeTreeEntry.entryId === null || !activeMessageId || treeMessageId(record(appended)) !== activeMessageId) return;
+	return markTreeLeaf(messages, activeTreeEntry, activeMessageId);
 }
 
 /** Rebase a retained root message or detached tool frame without changing its receipt. */

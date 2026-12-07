@@ -237,7 +237,7 @@ export function buildReport(f: DoctorFacts, join: (...parts: string[]) => string
 	const sessions = [...f.sessions].sort((a, b) => b.meta.updatedAt - a.meta.updatedAt).map(s => assessSession(s, f.extensionVersion));
 	sessions.sort((a, b) => SEVERITY[b.level] - SEVERITY[a.level]);
 	const outdated = f.sessions.filter(s => s.hostAlive && isOutdated(s.meta, f.extensionVersion));
-	if (outdated.length > 1) sessions.unshift({ level: "warn", title: `${outdated.length} sessions run an older host`, fixes: [{ label: "Upgrade idle sessions", command: "ompPilot.upgradeAllSessions" }] });
+	if (outdated.length > 1) sessions.unshift({ level: "warn", title: `${outdated.length} sessions run an older host`, fixes: [{ label: "Upgrade idle sessions", command: "ompPilot.doctor.upgradeIdleSessions" }] });
 	if (sessions.length === 0) sessions.push({ level: "info", title: "No sessions yet" });
 
 	const total = f.sessions.reduce((n, s) => n + s.blobBytes, 0);

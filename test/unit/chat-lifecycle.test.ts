@@ -180,7 +180,7 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 		window: {
 			state: { focused: true }, activeTextEditor, visibleTextEditors: [], terminals,
 			tabGroups: { all: [], onDidChangeTabs: event(), onDidChangeTabGroups: event() },
-			createTreeView: () => ({ selection: [], dispose() {}, onDidChangeSelection: event(), onDidExpandElement: event(), onDidCollapseElement: event(), onDidChangeCheckboxState: event() }),
+			createTreeView: () => ({ visible: false, selection: [], dispose() {}, onDidChangeVisibility: event(), onDidChangeSelection: event(), onDidExpandElement: event(), onDidCollapseElement: event(), onDidChangeCheckboxState: event() }),
 			createStatusBarItem: status,
 			createOutputChannel: (name: string) => ({ name, logLevel: 3, onDidChangeLogLevel: event(), dispose() {}, append() {}, appendLine() {}, replace() {}, clear() {}, show() {}, hide() {}, trace() {}, debug() {}, info: (message: string) => logs.fire(message), warn() {}, error() {} }),
 			registerWebviewViewProvider(_name: string, value: typeof provider) { provider = value; return disposable(); },

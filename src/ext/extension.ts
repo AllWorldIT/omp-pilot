@@ -107,7 +107,7 @@ class SessionHosts implements vscode.Disposable {
 				const dispatchStartedAt = scale.startTiming();
 				messages.fire(message);
 				scale.finishTiming("panelDispatch", dispatchStartedAt);
-				if (message.t === "recorded_review") this.sessions.refresh(true);
+				if (message.t === "recorded_review") this.sessions.refreshSession(id);
 			}), client.onConnection(connected => { scale.hostChanged(); if (!connected) dialogs.update(mirror.pendingUi, false); connections.fire(connected); })];
 		};
 		// Registration precedes the next asynchronous socket frame, including startup questions.
@@ -166,13 +166,15 @@ export function activate(context: vscode.ExtensionContext): void {
 	context.subscriptions.push(hosts, capture, pilotLog);
 	// Sessions that finished or asked something while their chat was not in view.
 	const unread = new Set<string>(context.globalState.get<string[]>("ompPilot.unread") ?? []);
-	const setUnread = (id: string, value: boolean) => {
+	const setUnread = (id: string, value: boolean, refreshNow = true) => {
 		if (unread.has(id) === value) return;
 		if (value) unread.add(id);
 		else unread.delete(id);
 		void context.globalState.update("ompPilot.unread", [...unread]);
-		tree.refresh();
-		updateStatus();
+		if (refreshNow) {
+			tree.refresh(id);
+			updateStatus();
+		}
 	};
 	// User organization (groups, colors, pins, priorities); shared with other windows through the file.
 	const organize = new OrganizeStore(organizeFile(), id => sessions.get(id)?.createdAt);
@@ -181,6 +183,8 @@ export function activate(context: vscode.ExtensionContext): void {
 	const tree = new SessionTree(sessions, id => unread.has(id), organize);
 	const treeView = vscode.window.createTreeView("ompPilot.sessions", { treeDataProvider: tree, dragAndDropController: tree, canSelectMany: true, showCollapseAll: true });
 	context.subscriptions.push(sessions, treeView, vscode.workspace.registerTextDocumentContentProvider(SNAPSHOT_SCHEME, snapshots));
+	tree.setVisible(treeView.visible);
+	context.subscriptions.push(treeView.onDidChangeVisibility(({ visible }) => tree.setVisible(visible)));
 
 	// ---------- panels ----------
 	const chatIcon = vscode.Uri.joinPath(context.extensionUri, "media", "pilot.svg");
@@ -716,7 +720,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
 	context.subscriptions.push(
 		vscode.workspace.onDidChangeConfiguration(e => {
-			if (e.affectsConfiguration("ompPilot.groupBy") || e.affectsConfiguration("ompPilot.sortBy") || e.affectsConfiguration("ompPilot.sessionScope")) tree.refresh();
+			if (e.affectsConfiguration("ompPilot.groupBy") || e.affectsConfiguration("ompPilot.sortBy")) tree.refresh();
 		}),
 	);
 
@@ -886,7 +890,8 @@ export function activate(context: vscode.ExtensionContext): void {
 				!!panels.get(meta.id)?.isVisible || (sideChat?.sessionId === meta.id && sideChat.isVisible)
 			);
 			pilotLog.info(`[lifecycle] [${meta.id}] window status=${from}->${meta.status} attended=${attended}`);
-			if (!attended && (meta.status === "waiting" || (meta.status === "idle" && from === "working"))) setUnread(meta.id, true);
+			// The change event after this transition will refresh the row and its unread state together.
+			if (!attended && (meta.status === "waiting" || (meta.status === "idle" && from === "working"))) setUnread(meta.id, true, false);
 			if (!vscode.workspace.getConfiguration("ompPilot").get<boolean>("notifications", true)) return;
 			if (!sessions.notifies(meta)) return;
 			if (attended) return;

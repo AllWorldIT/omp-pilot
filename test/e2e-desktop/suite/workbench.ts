@@ -632,6 +632,23 @@ export class Workbench {
 		return { workbench: result?.result?.value, chatView };
 	}
 
+	async focusedNativeDiff(): Promise<{ title: string; original: string; modified: string } | undefined> {
+		const result = await this.request("Runtime.evaluate", {
+			expression: `(() => {
+				if (!document.hasFocus()) return;
+				const diff = document.activeElement?.closest('.monaco-diff-editor');
+				if (!diff?.checkVisibility()) return;
+				const group = diff.closest('.part.editor .editor-group-container');
+				const title = group?.querySelector('.tabs-container .tab.active .label-name')?.textContent;
+				const original = diff.querySelector('.editor.original [data-uri]')?.getAttribute('data-uri');
+				const modified = diff.querySelector('.editor.modified [data-uri]')?.getAttribute('data-uri');
+				if (title && original && modified) return { title, original, modified };
+			})()`,
+			returnByValue: true,
+		});
+		return result?.result?.value as { title: string; original: string; modified: string } | undefined;
+	}
+
 	async pressPilotShortcut(key: "e" | "k" | "o" | "p"): Promise<void> {
 		await this.request("Page.bringToFront", {});
 		if (key === "p") {

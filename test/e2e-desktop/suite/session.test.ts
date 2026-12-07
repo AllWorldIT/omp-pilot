@@ -44,16 +44,28 @@ function writeNativeReviewFixture(sessionFile: string, file: string): void {
 	fs.renameSync(pending, path.join(artifacts, "changes.jsonl"));
 }
 
-async function assertActiveSnapshotDiff(file: string, title: RegExp, expected: [string, string], labels: [string, string]): Promise<void> {
-	const tab = await waitFor(`active native diff ${title}`, () => {
-		const active = vscode.window.tabGroups.activeTabGroup.activeTab;
-		return active?.input instanceof vscode.TabInputTextDiff && title.test(active.label) ? active : undefined;
+async function assertActiveSnapshotDiff(workbench: Workbench, file: string, title: string, expected: [string, string], labels: [string, string], open: () => Promise<void>): Promise<void> {
+	const filePath = vscode.Uri.file(file).path;
+	// An earlier comparison can still be selected when a picker closes. Require the new snapshot pair.
+	const previous = new Set<string>();
+	for (const group of vscode.window.tabGroups.all) {
+		for (const { input } of group.tabs) {
+			if (!(input instanceof vscode.TabInputTextDiff) || input.modified.path !== filePath) continue;
+			previous.add(input.original.toString());
+			previous.add(input.modified.toString());
+		}
+	}
+	await open();
+	const diff = await waitFor(`focused native diff ${title}`, async () => {
+		// The extension-host tab group can still point to the chat split despite native editor focus.
+		const current = await workbench.focusedNativeDiff();
+		if (current?.title === title && !previous.has(current.original) && !previous.has(current.modified) &&
+			vscode.window.activeTextEditor?.document.uri.toString() === current.modified) return current;
 	});
-	assert.ok(tab.input instanceof vscode.TabInputTextDiff);
-	const sides = [tab.input.original, tab.input.modified];
+	const sides = [vscode.Uri.parse(diff.original), vscode.Uri.parse(diff.modified)];
 	for (const [index, uri] of sides.entries()) {
 		assert.equal(uri.scheme, "omp-pilot-snapshot");
-		assert.equal(uri.path, vscode.Uri.file(file).path);
+		assert.equal(uri.path, filePath);
 		assert.equal(new URLSearchParams(uri.query).get("l"), labels[index]);
 		assert.equal((await vscode.workspace.openTextDocument(uri)).getText(), expected[index]);
 	}
@@ -2137,10 +2149,17 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await command;
 		}
 		let createdId: string | undefined;
+		let anchorUri: vscode.Uri | undefined;
 		let fileUri: vscode.Uri | undefined;
 		let live: vscode.TextDocument | undefined;
 		let stage = "new worktree wizard and review import";
 		try {
+			await joinEditorGroups();
+			// An empty group is reused for Beside; keep it occupied without replacing an existing preview.
+			if (!vscode.window.tabGroups.activeTabGroup.tabs.length) {
+				anchorUri = vscode.Uri.file(existingFile);
+				await vscode.window.showTextDocument(anchorUri, { viewColumn: vscode.ViewColumn.One, preview: false });
+			}
 			if (recordedRestorePlatformSupported) {
 				await runWizard(false);
 				assert.deepEqual(sessionIds().sort(), existing, "canceling opt-in started a session");
@@ -2160,8 +2179,9 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await waitFor("review panel attached", () => (readMeta(reviewId)?.viewers ?? 0) === 1);
 			stage = "new worktree chat initialization";
 			await waitFor("new worktree chat tab is active", () => {
-				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
-				return active?.input instanceof vscode.TabInputWebview && active.label === meta.title ? active : undefined;
+				const group = vscode.window.tabGroups.activeTabGroup;
+				const active = group.activeTab;
+				return group.viewColumn === vscode.ViewColumn.Two && active?.input instanceof vscode.TabInputWebview && active.label === meta.title;
 			});
 			await workbench.waitForWebview("new worktree chat renders the ready composer", `
 				const title = doc.querySelector('.header > .title');
@@ -2180,23 +2200,28 @@ describe("OMP Pilot — local desktop extension host", () => {
 			};
 			const chooseRecordedAction = (label: string, restoreAvailable = true) =>
 				workbench.pickByPlaceholder(restoreAvailable ? "Choose a file or hunk action" : "Recorded evidence — restore unavailable", label);
+			const snapshotTitle = (kind: string) => `${path.basename(file)} — ${kind} · ${row.id}`;
+			const compare = (open: () => Promise<void>) => assertActiveSnapshotDiff(workbench, file, snapshotTitle("Recorded Change"),
+				[reviewBefore, reviewAfter], ["recorded-before", "recorded-after"], open);
 			stage = "command palette recorded compare";
-			await vscode.commands.executeCommand("workbench.action.showCommands");
-			await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: Review Recorded Changes…");
-			await workbench.pickByPlaceholder("Review recorded changes from which session?", meta.title);
-			await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
-			await chooseRecordedAction("Compare Recorded Change", recordedRestorePlatformSupported);
-			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			await compare(async () => {
+				await vscode.commands.executeCommand("workbench.action.showCommands");
+				await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: Review Recorded Changes…");
+				await workbench.pickByPlaceholder("Review recorded changes from which session?", meta.title);
+				await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
+				await chooseRecordedAction("Compare Recorded Change", recordedRestorePlatformSupported);
+			});
 			stage = "Sessions context menu recorded compare";
 			const sessionRows = '.customview-tree [role="tree"][aria-label="Sessions"]';
-			await vscode.commands.executeCommand("ompPilot.sessions.focus");
-			await workbench.waitForNativeControl(`${sessionRows} [role="treeitem"] .monaco-icon-name-container`, meta.title);
-			await workbench.waitForNativeListSettled(sessionRows);
-			await workbench.useNativeControl(`${sessionRows} [role="treeitem"] .monaco-icon-name-container`, meta.title, "right");
-			await workbench.chooseNativeMenu("Review Recorded Changes…");
-			await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
-			await chooseRecordedAction("Compare Recorded Change", recordedRestorePlatformSupported);
-			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			await compare(async () => {
+				await vscode.commands.executeCommand("ompPilot.sessions.focus");
+				await workbench.waitForNativeControl(`${sessionRows} [role="treeitem"] .monaco-icon-name-container`, meta.title);
+				await workbench.waitForNativeListSettled(sessionRows);
+				await workbench.useNativeControl(`${sessionRows} [role="treeitem"] .monaco-icon-name-container`, meta.title, "right");
+				await workbench.chooseNativeMenu("Review Recorded Changes…");
+				await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
+				await chooseRecordedAction("Compare Recorded Change", recordedRestorePlatformSupported);
+			});
 			stage = "open the recorded file at the first hunk";
 			await pickActions("Open File");
 			const editor = await waitFor("active normal editor at the first recorded hunk", () => {
@@ -2223,13 +2248,13 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.equal(document.getText(), reviewAfter);
 			assert.equal(document.isDirty, false);
 
-			const restore = async (title: RegExp, next: string, detail: string, restoredLabel: string, ...actions: string[]) => {
+			const restore = async (title: string, next: string, detail: string, restoredLabel: string, ...actions: string[]) => {
 				stage = `restore preview ${title}`;
 				const previous = document.getText();
 				const version = document.version;
 				const dirty = document.isDirty;
-				await pickActions(...actions);
-				await assertActiveSnapshotDiff(file, title, [previous, next], ["restore-preview-current", "restore-preview-proposed"]);
+				await assertActiveSnapshotDiff(workbench, file, snapshotTitle(title), [previous, next],
+					["restore-preview-current", "restore-preview-proposed"], () => pickActions(...actions));
 				assert.equal(document.getText(), previous, "preview changed the live text before confirmation");
 				assert.equal(document.version, version);
 				assert.equal(document.isDirty, dirty);
@@ -2245,9 +2270,9 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const afterOne = reviewAfter.replace("one new\n", "one old\none returned\n");
 			const afterTwo = afterOne.replace("two new\n", "two old\n");
 			const hunkScope = "only this hunk; other hunks will be left unchanged";
-			await restore(/Preview Restore Hunk 1 \(line 2\)/, afterOne, hunkScope, "Hunk 1 (line 2)", "Hunk 1 of 3 — Replacement", "Restore Hunk…");
+			await restore("Preview Restore Hunk 1 (line 2)", afterOne, hunkScope, "Hunk 1 (line 2)", "Hunk 1 of 3 — Replacement", "Restore Hunk…");
 			// The first edit added a line; the second hunk must now resolve one line later in the same dirty model.
-			await restore(/Preview Restore Hunk 2 \(line 5\)/, afterTwo, hunkScope, "Hunk 2 (line 5)", "Hunk 2 of 3 — Replacement", "Restore Hunk…");
+			await restore("Preview Restore Hunk 2 (line 5)", afterTwo, hunkScope, "Hunk 2 (line 5)", "Hunk 2 of 3 — Replacement", "Restore Hunk…");
 			stage = "mark the third hunk reviewed";
 			const markedAt = document.version;
 			await pickActions("Hunk 3 of 3 — Replacement", "Mark Hunk Reviewed");
@@ -2256,13 +2281,14 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.equal(document.getText(), afterTwo);
 			assert.equal(fs.readFileSync(file, "utf8"), reviewAfter, "Reviewed wrote to disk");
 
-			await restore(/Preview Restore File/, reviewBefore, "the entire recorded before, including Reviewed hunks", "File", "Restore File…");
+			await restore("Preview Restore File", reviewBefore, "the entire recorded before, including Reviewed hunks", "File", "Restore File…");
 			stage = "recorded compare with a dirty restored editor";
-			const dirtyCompare = vscode.commands.executeCommand("ompPilot.reviewRecordedChanges", reviewId);
-			await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
-			await chooseRecordedAction("Compare Recorded Change", false);
-			await dirtyCompare;
-			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			await compare(async () => {
+				const dirtyCompare = vscode.commands.executeCommand("ompPilot.reviewRecordedChanges", reviewId);
+				await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
+				await chooseRecordedAction("Compare Recorded Change", false);
+				await dirtyCompare;
+			});
 			assert.equal(document.getText(), reviewBefore, "recorded compare used or changed the dirty editor");
 			assert.equal(document.isDirty, true);
 			assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
@@ -2271,14 +2297,15 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await workbench.pickByPlaceholder("Disable recorded restore in which session?", meta.title);
 			await workbench.confirm("Disable Recorded Restore", "Permanently disable recorded restore for this session?");
 			await workbench.waitForNotification("Recorded restore disabled for this session. Recorded evidence is unchanged.");
-			const review = vscode.commands.executeCommand("ompPilot.reviewRecordedChanges", reviewId);
-			await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
-			const options = '.quick-input-widget .quick-input-list .label-name';
-			await workbench.waitForNativeControl(options, "Compare Recorded Change");
-			await workbench.waitForNativeControl(options, "Restore File…", false);
-			await chooseRecordedAction("Compare Recorded Change", false);
-			await review;
-			await assertActiveSnapshotDiff(file, /Recorded Change ·/, [reviewBefore, reviewAfter], ["recorded-before", "recorded-after"]);
+			await compare(async () => {
+				const review = vscode.commands.executeCommand("ompPilot.reviewRecordedChanges", reviewId);
+				await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
+				const options = '.quick-input-widget .quick-input-list .label-name';
+				await workbench.waitForNativeControl(options, "Compare Recorded Change");
+				await workbench.waitForNativeControl(options, "Restore File…", false);
+				await chooseRecordedAction("Compare Recorded Change", false);
+				await review;
+			});
 			assert.equal(document.getText(), reviewBefore);
 			assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
 		} catch (error) {
@@ -2302,6 +2329,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				const title = createdId ? readMeta(createdId)?.title : undefined;
 				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => {
 					const input = tab.input;
+					if (anchorUri && input instanceof vscode.TabInputText && input.uri.toString() === anchorUri.toString()) return true;
 					return (input instanceof vscode.TabInputWebview && tab.label === title) || !!uri && (
 						(input instanceof vscode.TabInputText && input.uri.toString() === uri.toString()) || (input instanceof vscode.TabInputTextDiff && input.modified.path === uri.path)
 					);

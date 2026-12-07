@@ -48,6 +48,10 @@ the line OMP replaced; **Diff** opens the change from that tool call.
 Select **Context** below the composer to see remaining tokens, **Compact now**,
 or change **Auto-compaction**. [Check and manage context usage](docs/sessions-and-chat.md#check-context-usage).
 
+The [Working indicator](docs/sessions-and-chat.md#while-omp-is-working) at the
+end of the transcript shows one spinner with the latest nonblank provider
+summary line when available.
+
 Select the session title or path beside the status dot to jump to your last
 prompt and pause **Follow output**. **Jump to latest** still goes to the last
 output. With the transcript focused, use `Home` or `End` to reach either edge.

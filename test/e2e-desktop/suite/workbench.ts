@@ -1025,8 +1025,8 @@ export class Workbench {
 		`);
 	}
 
-	waitForWorkingTranscriptTail(...expectedLabels: [string, ...string[]]): Promise<void> {
-		return this.waitForChat(`visible stack (${expectedLabels.join("; ")}) below the live tool at the Pilot transcript tail and elapsed time only in the footer`, `
+	waitForWorkingTranscriptTail(expectedLabel: string): Promise<void> {
+		return this.waitForChat(`one visible Working spinner (${expectedLabel}) below the live tool at the Pilot transcript tail and elapsed time only in the footer`, `
 			const transcript = doc.querySelector('.transcript[aria-label="Conversation"]');
 			if (!transcript?.checkVisibility()) return false;
 			const tool = transcript.querySelector('.tool[data-tool-call-id][data-status="running"]');
@@ -1034,24 +1034,18 @@ export class Workbench {
 			if (!tool || !activity?.matches('.transcript-activity') || !activity.checkVisibility()) return false;
 			const { top, bottom } = activity.getBoundingClientRect();
 			const card = tool.getBoundingClientRect();
-			const labels = ${JSON.stringify(expectedLabels)};
-			const spinners = [...activity.querySelectorAll('.pilot-spinner')];
-			if (spinners.length !== labels.length || activity.textContent.includes('·')) return false;
+			const expected = ${JSON.stringify(expectedLabel)};
+			const spinners = activity.querySelectorAll('.pilot-spinner');
+			if (spinners.length !== 1) return false;
+			const glyph = spinners[0].querySelector('.pilot-spinner-frame');
+			const label = glyph?.nextElementSibling;
+			if (!glyph?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || !glyph.textContent.trim()
+				|| !label?.checkVisibility() || label.textContent !== expected) return false;
+			const glyphBox = glyph.getBoundingClientRect();
+			if (glyphBox.width <= 0 || glyphBox.height <= 0 || glyphBox.right > label.getBoundingClientRect().left) return false;
+			if (Math.abs(glyphBox.left - card.left) >= 1) return false;
 			const activityFontSize = parseFloat(getComputedStyle(transcript).fontSize);
-			let previousBottom = top;
-			for (const [index, spinner] of spinners.entries()) {
-				const glyph = spinner.querySelector('.pilot-spinner-frame');
-				const label = glyph?.nextElementSibling;
-				if (!glyph?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || !glyph.textContent.trim()
-					|| !label?.checkVisibility() || label.textContent !== labels[index]) return false;
-				const glyphBox = glyph.getBoundingClientRect();
-				if (glyphBox.width <= 0 || glyphBox.height <= 0 || glyphBox.right > label.getBoundingClientRect().left) return false;
-				if (Math.abs(glyphBox.left - card.left) >= 1) return false;
-				if (Math.abs(parseFloat(getComputedStyle(label).fontSize) / activityFontSize - 1.15) >= 0.01) return false;
-				const bounds = spinner.getBoundingClientRect();
-				if (bounds.top < previousBottom - 1) return false;
-				previousBottom = bounds.bottom;
-			}
+			if (Math.abs(parseFloat(getComputedStyle(label).fontSize) / activityFontSize - 1.15) >= 0.01) return false;
 			const viewport = transcript.getBoundingClientRect();
 			const elapsed = doc.querySelector('.footer .elapsed');
 			return top >= viewport.top && bottom <= viewport.bottom + 1 && card.bottom <= top
@@ -1059,7 +1053,7 @@ export class Workbench {
 				&& !transcript.querySelector('.elapsed')
 				&& elapsed?.checkVisibility() && /^[0-9]+s$/.test(elapsed.textContent)
 				&& !doc.querySelector('.footer .pilot-spinner')
-				&& !labels.some(label => doc.querySelector('.footer').textContent.includes(label));
+				&& !doc.querySelector('.footer').textContent.includes(expected);
 		`);
 	}
 
@@ -1443,9 +1437,9 @@ export class Workbench {
 		`);
 	}
 
-	waitForRetainedThinkingSummaries(): Promise<void> {
+	waitForRetainedThinkingSummaries(expected: readonly (readonly string[])[]): Promise<void> {
 		return this.waitForTranscriptRows("retained provider headlines preserve punctuation and disclose only subsequent lines", `
-			const expected = [['Checking the live tool……', 'Comparing its status…'], ['Reading tool output.']];
+			const expected = ${JSON.stringify(expected)};
 			const cards = [];
 			if (!(yield* scan(row => {
 				if (!row.matches('.msg.assistant:not(.sa-entry)')) return;

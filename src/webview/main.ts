@@ -27,7 +27,7 @@ import { createPermissionMenu } from "./components/session/permission-menu";
 import { createSessionFooter } from "./components/session/session-footer";
 import { createSessionHeader } from "./components/session/session-header";
 import { bindImageInteractions } from "./components/transcript/content-blocks";
-import { thinkingSummaryLines } from "./components/transcript/received-text";
+import { latestThinkingSummaryLine } from "./components/transcript/received-text";
 import { createTranscript } from "./components/transcript/transcript";
 import type { FindSearchEntry } from "./components/transcript/find";
 import { createTranscriptViewport } from "./components/transcript/transcript-viewport";
@@ -72,24 +72,23 @@ let scaleGeneration = 0;
 let settingDefaults: ChatSettingDefaults = {};
 
 let turnStartedAt: number | undefined;
-const workingActivity = ["Working..."];
-const compactingActivity = ["Compacting..."];
 const awaitingBackgroundLabel = "Awaiting background work";
-let workingSummaries: string[] | undefined;
+let workingSummary: string | undefined;
 
 function updateWorkingSummary(value: unknown): boolean {
 	const message = rec(value);
 	const content = message?.content;
 	if (message?.role !== "assistant" || !Array.isArray(content)) return false;
-	const summaries: string[] = [];
-	for (const value of content) {
-		const block = rec(value);
+	for (let i = content.length - 1; i >= 0; i--) {
+		const block = rec(content[i]);
 		if (block?.type !== "thinking" || block.summary !== true) continue;
-		for (const line of thinkingSummaryLines(str(block.thinking))) summaries.push(line);
+		const line = latestThinkingSummaryLine(str(block.thinking));
+		if (!line) continue;
+		if (line === workingSummary) return false;
+		workingSummary = line;
+		return true;
 	}
-	if (!summaries.length || (workingSummaries?.length === summaries.length && summaries.every((summary, i) => summary === workingSummaries?.[i]))) return false;
-	workingSummaries = summaries;
-	return true;
+	return false;
 }
 
 const session: SessionState = {
@@ -248,7 +247,7 @@ function settleTailTurn(): void {
 function renderWorkingActivity(busy: boolean): void {
 	const show = connected && !composer.interruptRequested && !composer.providerFailed && busy;
 	const compacting = isCompacting();
-	viewport.renderActivity(show ? (compacting ? compactingActivity : workingSummaries ?? workingActivity) : undefined, show && compacting);
+	viewport.renderActivity(show ? (compacting ? "Compacting..." : workingSummary ?? "Working...") : undefined, show && compacting);
 	const phase = compacting ? "Compacting…" : awaitingAsyncWork ? awaitingBackgroundLabel :
 		runtimeStatuses.get("retry") || runtimeStatuses.get("agent") || "";
 	activeTasks.setRootActivity(phase);
@@ -258,7 +257,7 @@ function renderFooter(): void {
 	if (restoringTranscript) return;
 	footer.setToolCount(connected ? inFlightTools.size : undefined);
 	const busy = isBusy();
-	if (!busy) workingSummaries = undefined;
+	if (!busy) workingSummary = undefined;
 	const ready = footer.render(busy || awaitingAsyncWork, busy ? turnStartedAt : undefined, awaitingAsyncWork && !busy ? awaitingBackgroundLabel : undefined);
 	activeTasks.setAvailable(connected && activeTaskSnapshotReady && meta?.status !== "stopped");
 	renderWorkingActivity(busy);
@@ -299,7 +298,7 @@ function applyPresentation(presentation: SessionPresentation): void {
 
 // ---------- events from omp ----------
 function resetTranscript(): void {
-	workingSummaries = undefined;
+	workingSummary = undefined;
 	tailTurn = undefined;
 	setAwaitingAsyncWork(false);
 	activeTasks.resetRootActivity();
@@ -464,7 +463,7 @@ function handleEvent(ev: OmpFrame, replayingRuntime = false, snapshotFrame = fal
 				const restarted = projected === "restarted";
 				activeTasks.rootEvent(ev, restarted);
 				transcript.replayForVisibleMessage(ev.message);
-				if (restarted) workingSummaries = undefined;
+				if (restarted) workingSummary = undefined;
 				if (isBusy() && (updateWorkingSummary(ev.message) || restarted)) renderWorkingActivity(true);
 			}
 			return projected === "ignored" ? "message-not-projected" : undefined;
@@ -485,12 +484,12 @@ function handleEvent(ev: OmpFrame, replayingRuntime = false, snapshotFrame = fal
 			const restarted = projected === "restarted";
 			if (!replayingRuntime) {
 				activeTasks.rootEvent(ev, restarted);
-				if (restarted) workingSummaries = undefined;
+				if (restarted) workingSummary = undefined;
 			}
 			if (!replayingRuntime && canonical?.role === "assistant") {
 				if (canonical.stopReason === "error" || canonical.stopReason === "aborted") {
 					dialogView.clearAskPreviews();
-					workingSummaries = undefined;
+					workingSummary = undefined;
 					tailTurn = undefined;
 					agentBusy = false; state = { ...state, isStreaming: false };
 					composer.onProviderStopped(canonical.stopReason);
@@ -554,7 +553,7 @@ function handleEvent(ev: OmpFrame, replayingRuntime = false, snapshotFrame = fal
 		case "session_settled":
 			if (!replayingRuntime) {
 				dialogView.clearAskPreviews();
-				workingSummaries = undefined;
+				workingSummary = undefined;
 				settleTailTurn();
 			}
 			agentBusy = false;
@@ -564,7 +563,7 @@ function handleEvent(ev: OmpFrame, replayingRuntime = false, snapshotFrame = fal
 			renderFooter();
 			return;
 		case "prompt_result": {
-			if (!replayingRuntime && (ev.sessionSettled || ev.status === "aborted")) workingSummaries = undefined;
+			if (!replayingRuntime && (ev.sessionSettled || ev.status === "aborted")) workingSummary = undefined;
 			if (!replayingRuntime) {
 				if (ev.sessionSettled || ev.status === "aborted" || ev.status === "error") dialogView.clearAskPreviews();
 				if (ev.status === "aborted" || ev.status === "error") tailTurn = undefined;
@@ -815,7 +814,7 @@ function resolveDialog(id: string): void {
 /** Set connection chrome before any transcript replay, without touching existing rows. */
 function bindSession(msg: Extract<ToWebview, { type: "bootstrap" | "init" }>): void {
 	if (meta?.id !== msg.meta.id) {
-		workingSummaries = undefined;
+		workingSummary = undefined;
 		tailTurn = undefined;
 		usage.close();
 		contextActions.update();
@@ -1391,14 +1390,14 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 		agentBusy = msg.meta.status === "working";
 		if (tailTurn === undefined && agentBusy) tailTurn = "running";
 		restoreActivityPhase(msg.meta);
-		if (!staleInflight) workingSummaries = undefined;
+		if (!staleInflight) workingSummary = undefined;
 		turnStartedAt = agentBusy && !awaitingAsyncWork ? (turnStartedAt ?? Date.now()) : undefined;
 	}
 	if (connected && meta?.status !== "stopped") restoreAskPreviews(msg.runningTools, root, events);
 	activeTasks.restoreSubagents(msg.transcriptPage?.activeSubagents ?? msg.subagents, sameConversation);
 	if (msg.type === "init") activeTasks.queue(msg.queue);
 	activeTasks.restoreRootActivity(msg.inflight?.message, msg.runningTools, msg.transcriptPage?.messages ?? msg.messages, staleInflight ? "stale" : assistantRestarted ? "restarted" : undefined);
-	if (assistantRestarted) workingSummaries = undefined;
+	if (assistantRestarted) workingSummary = undefined;
 	if (!staleInflight && isBusy()) updateWorkingSummary(msg.inflight?.message);
 	renderHeader();
 	renderFooter();
@@ -1631,7 +1630,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 				lastPromptLookup = undefined;
 				beginTranscriptNavigation();
 				updatePromptNavigation();
-				workingSummaries = undefined;
+				workingSummary = undefined;
 				tailTurn = undefined;
 			}
 			state = msg.state;
@@ -1652,7 +1651,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 				transcriptReady = false;
 				contextActions.update();
 			}
-			if (meta?.id !== msg.meta.id || msg.meta.status === "stopped") workingSummaries = undefined;
+			if (meta?.id !== msg.meta.id || msg.meta.status === "stopped") workingSummary = undefined;
 			if (meta?.id !== msg.meta.id) usage.close();
 			meta = msg.meta;
 			setPathResolutionScope(meta.id, meta.cwd);
@@ -1722,7 +1721,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 				dialogView.replace([]);
 				transcript.replaceLiveFormQuestions([]);
 				cancelTranscriptPages();
-				workingSummaries = undefined;
+				workingSummary = undefined;
 				tailTurn = undefined;
 				activeTaskSnapshotReady = false;
 			}

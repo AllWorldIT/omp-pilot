@@ -149,7 +149,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .follow-output[aria-
 }
 .transcript-activity { display: flex; flex-direction: column; inline-size: 100%; padding-block: 4px; color: var(--activity); font-size: 1.15em; text-align: start; overflow-wrap: anywhere; }
 .transcript-activity .pilot-spinner { align-items: baseline; }
-.transcript-activity-item { display: flex; align-items: baseline; min-width: 0; max-width: 100%; }
 
 .empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; min-height: 60%; text-align: center; color: var(--muted); padding-top: 12vh; }
 .empty-banner-art { position: relative; width: min(100%, 640px); }

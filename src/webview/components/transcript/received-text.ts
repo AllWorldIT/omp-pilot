@@ -31,14 +31,16 @@ export function retainedThinkingSummaryLines(text: string): string[] {
 	return thinkingSummaryText(text).split(/\r\n?|\n/).map(line => line.trim()).filter(Boolean);
 }
 
-/** Format the provider's lines for the purple live Working indicator only. */
-export function thinkingSummaryLines(text: string): string[] {
-	const lines: string[] = [];
-	for (const line of text.replace(/\*\*(.*?)\*\*/gs, "$1").split(/\r\n?|\n/)) {
-		const label = line.trim().replace(/[.…]+$/, "").trimEnd();
-		if (label) lines.push(`${label}...`);
+/** Only the latest displayable line belongs in the live Working indicator. */
+export function latestThinkingSummaryLine(text: string): string | undefined {
+	const source = thinkingSummaryText(text);
+	let end = source.length;
+	for (let i = end - 1; i >= -1; i--) {
+		if (i >= 0 && source[i] !== "\n" && source[i] !== "\r") continue;
+		const label = source.slice(i + 1, end).trim().replace(/[.…]+$/, "").trimEnd();
+		if (label) return `${label}...`;
+		end = i;
 	}
-	return lines;
 }
 
 type StatusTone = "success" | "warning" | "error" | "neutral";

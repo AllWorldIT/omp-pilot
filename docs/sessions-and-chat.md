@@ -312,9 +312,12 @@ first. With none open, `Escape` in the busy composer requests interruption.
 Output and unfinished **Todos** remain while OMP Pilot waits for the outcome.
 Acknowledgement is not proof that work stopped.
 
-While the main conversation is working, the purple **Working** activity shows
-any provider summary lines for that conversation with spinners and trailing
-dots. It does not use the transcript’s **Thinking ·** label.
+While the main conversation is working, one spinner at the end of the transcript
+shows **Working...** until the provider supplies a nonblank summary line. The
+purple label then shows only the last nonblank line of the latest summary that
+has one. A new line replaces the old label instead of adding another, and a long
+line wraps beside the spinner. This live label is separate from the transcript’s
+retained **Thinking ·** entries and does not appear in Find results.
 
 When OMP schedules a retry for the same failed attempt, the transcript shows
 one amber notice such as **Retrying (1/10) in 30s: HTTP 429: Rate limit exceeded**,

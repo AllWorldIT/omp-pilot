@@ -1078,10 +1078,13 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	}
 
 	const activityRow = ".transcript > .transcript-activity";
-	const workingLabel = `${activityRow} .pilot-spinner > span:last-child`;
-	function workingLabelsAre(...expected: string[]): boolean {
-		const labels = document.querySelectorAll(workingLabel);
-		return labels.length === expected.length && expected.every((label, index) => labels[index].textContent === label);
+	const workingSpinner = `${activityRow} .pilot-spinner`;
+	const workingLabel = `${workingSpinner} > span:last-child`;
+	function workingLabelIs(expected: string): boolean {
+		const spinners = document.querySelectorAll(workingSpinner);
+		const label = spinners[0]?.querySelector(":scope > span:last-child");
+		return spinners.length === 1 && label?.checkVisibility() === true && label.textContent === expected
+			&& spinners[0].querySelector(".pilot-spinner-frame")?.checkVisibility() === true;
 	}
 	const thinkingMessage = (thinking: string) => ({ role: "assistant", content: [{ type: "thinking", summary: true, thinking }] });
 	run("agent_start: Working stays at the transcript tail and elapsed appears in the footer only after a start time", () => {
@@ -1930,44 +1933,79 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			element<VscodeTextfield>(".find-input").value = "";
 		}
 	}, false);
-	run("Working stacks all qualifying summary lines from the latest live snapshot until Ready", () => {
+	run("Working shows only the latest qualifying summary line without replacing its spinner", async () => {
 		const update = (content: unknown[]) => event({ type: "message_update", messageId: "live", message: { role: "assistant", content } });
 		event({ type: "agent_start" });
+		const transcript = element(".transcript");
+		const activity = element(activityRow);
+		const spinner = element(workingSpinner);
+		const assertWorking = (expected: string) => {
+			check(workingLabelIs(expected), `Expected one visible Working spinner labelled ${expected}`);
+			check(element(workingSpinner) === spinner && transcript.lastElementChild === activity, "The Working spinner was replaced or moved from the transcript tail");
+		};
 		const blank = { type: "thinking", summary: true, thinking: " " };
 		const markupOnly = { ...blank, thinking: "** **" };
-		update([{ type: "thinking", thinking: "Unmarked reasoning" }, { type: "thinking", summary: false, thinking: "Raw reasoning" }, blank, markupOnly]);
-		check(text(workingLabel) === "Working...", "Raw, blank or markup-only thinking replaced the working label");
-		const reasoning = "  **Checking** <files>......  ";
-		const expected = ["Planning. Checking scope...", "Reading the prompt...", "Choosing a tool...", "Checking <files>..."];
-		update([{ ...blank, thinking: "Planning. Checking scope…\r\n \nReading the prompt.\rChoosing a tool.." }, { type: "thinking", thinking: "Unmarked" }, { ...blank, thinking: reasoning, providerNote: "Do not show this metadata" }, blank, markupOnly]);
-		check(workingLabelsAre(...expected) && [...document.querySelectorAll(workingLabel)].every(node => !node.childElementCount), "Working must show every nonblank provider summary line as literal text, without a Thinking prefix or metadata");
-		const glyphs = [...document.querySelectorAll(`${activityRow} .pilot-spinner-frame`)];
-		check(glyphs.length === expected.length && glyphs.every(node => node.checkVisibility() && node.nextElementSibling?.matches(workingLabel)), "Each summary line must have its own visible spinner");
-		check(glyphs.every(glyph => getComputedStyle(glyph).color === "rgb(191, 154, 255)"), "Working must retain its purple spinner");
-		check(matchMedia("(prefers-reduced-motion: reduce)").matches || glyphs.every(glyph => glyph.getAnimations({ subtree: true }).some(animation => animation.playState === "running")), "Every Working spinner must animate unless reduced motion is enabled");
-		check(glyphs.slice(1).every((glyph, index) => glyphs[index].getBoundingClientRect().bottom <= glyph.getBoundingClientRect().top), "Live summary lines did not stack vertically");
-		check(!text(activityRow).includes("·"), "Stacked summary lines must not have middle dots between them");
+		const unmarked = { type: "thinking", thinking: "Unmarked reasoning" };
+		const ignoredTail = [blank, markupOnly, unmarked, { ...unmarked, summary: false, thinking: "Raw reasoning" }];
+		update(ignoredTail);
+		assertWorking("Working...");
+
+		const first = ["Planning. Checking scope…", ...Array.from({ length: 15 }, (_, i) => `Provider evidence ${i + 1}.`)];
+		const second = [...Array.from({ length: 15 }, (_, i) => `Checking source ${i + 1}.`), "Checking <files>......"];
+		const reasoning = [...second.slice(0, -1), "  **Checking** <files>......  ", " "].join("\r");
+		const content = [{ ...blank, thinking: first.join("\n") }, { ...blank, thinking: reasoning, providerNote: "Do not show this metadata" }, ...ignoredTail];
+		const expected = "Checking <files>...";
+		update(content);
+		assertWorking(expected);
+		check(!element(workingLabel).childElementCount, "The Working label must be literal text, without markup");
+		const glyph = element(".pilot-spinner-frame", spinner);
+		check(glyph.checkVisibility() && getComputedStyle(glyph).color === "rgb(191, 154, 255)", "Working must retain its visible purple spinner");
+		check(matchMedia("(prefers-reduced-motion: reduce)").matches || glyph.getAnimations({ subtree: true }).some(animation => animation.playState === "running"), "The Working spinner must animate unless reduced motion is enabled");
 		const evidence = [...document.querySelectorAll<HTMLElement>(".transcript .thinking:not(.thinking-summary) > .md")].find(body => body.dataset.src === reasoning);
 		check(evidence?.parentElement instanceof HTMLDetailsElement && !evidence.parentElement.open && evidence.querySelector("strong")?.textContent === "Checking" && evidence.textContent?.includes("......"), "Live root reasoning must keep its ordinary collapsed disclosure and unmodified Markdown evidence");
-		update([blank, markupOnly]);
-		check(workingLabelsAre(...expected), "A blank or markup-only update displaced the last nonblank summary lines");
+		update(content);
+		assertWorking(expected);
+		update(thinkingMessage("Abandoned preceding line\r\n**Reviewing** the result…").content);
+		assertWorking("Reviewing the result...");
+		update(ignoredTail);
+		assertWorking("Reviewing the result...");
 
 		const tool = { toolCallId: "check-file", toolName: "read", args: { path: "src/example.ts" } };
-		event({ type: "message_end", messageId: "live", message: { role: "assistant", content: [{ type: "toolCall", id: tool.toolCallId, name: tool.toolName, arguments: tool.args }] } });
-		check(workingLabelsAre(...expected), "Finishing the assistant message cleared the summaries while still busy");
+		event({ type: "message_end", messageId: "live", message: { role: "assistant", content: [...content, { type: "toolCall", id: tool.toolCallId, name: tool.toolName, arguments: tool.args }] } });
+		assertWorking(expected);
+		const summaries = [...document.querySelectorAll(".transcript > .msg.assistant .thinking-summary")];
+		check(summaries.length === 2, "Finalizing the snapshot did not retain both summary blocks");
+		for (const [index, lines] of [first, second].entries()) {
+			const displayed = [...summaries[index].querySelectorAll(".thinking-summary-headline, .thinking-summary-line")];
+			check(displayed.length === lines.length && displayed.every((line, i) => line.textContent === lines[i]), "A finalized summary lost provider lines or punctuation");
+		}
 		event({ type: "tool_execution_start", ...tool });
-		check(workingLabelsAre(...expected), "Starting the tool cleared the summaries");
+		assertWorking(expected);
 		event({ type: "tool_execution_end", ...tool, result: { content: [{ type: "text", text: "File contents" }] } });
 		event({ type: "agent_end", isTerminal: false });
-		check(workingLabelsAre(...expected), "Tool completion or a nonterminal agent end cleared the summaries");
+		assertWorking(expected);
 		event({ type: "agent_start" });
 		event({ type: "message_start", messageId: "next", message: { role: "assistant", content: [] } });
-		check(workingLabelsAre(...expected), "A busy continuation without a summary cleared the previous ones");
-		event({ type: "message_update", messageId: "next", message: thinkingMessage("Reviewing **the result**…") });
-		check(workingLabelsAre("Reviewing the result...") && glyphs.slice(1).every(glyph => !glyph.isConnected), "A single newer summary line did not replace the stack and remove the extra spinners");
+		assertWorking(expected);
+		event({ type: "message_update", messageId: "next", message: thinkingMessage("Planning next step\nVerifying **the result**..") });
+		assertWorking("Verifying the result...");
+		event({ type: "message_end", messageId: "next", message: { role: "assistant", content: [{ type: "text", text: "Checked the result." }] } });
+		assertWorking("Verifying the result...");
 
 		event({ type: "session_settled" });
 		check(!document.querySelector(activityRow) && text('.footer [data-activity="ready"]') === "Ready", "Settling did not remove activity and return the footer to Ready");
+		const findInput = element<VscodeTextfield>(".find-input");
+		const previousQuery = findInput.value;
+		try {
+			for (const [index, query] of [first[1], second.at(-1)!].entries()) {
+				await searchTranscript(query);
+				const match = summaries[index].querySelector(".thinking-summary-line mark.current");
+				check(text(".find-status") === "1/1" && match?.checkVisibility() && match.textContent === query, `Find did not reveal the retained provider line: ${query}`);
+			}
+		} finally {
+			element('.find-bar [aria-label="Close find"]').click();
+			findInput.value = previousQuery;
+		}
 		event({ type: "message_update", messageId: "late", message: thinkingMessage("Late summary while idle") });
 		event({ type: "agent_start" });
 		check(text(workingLabel) === "Working...", "The next turn inherited a settled or idle summary");
@@ -1998,7 +2036,6 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			{ type: "thinking", summary: true, thinking: ["", "Retained **plan**…", " \t", ...remainder].join("\r\n"), signature },
 			{ type: "thinking", summary: false, thinking: "Raw reasoning" },
 		] };
-		const workingHistory = ["Retained plan...", "Continuing the review...", `${remainder[1]}...`];
 		const snapshot = { conversationId: `${currentId}-restored`, meta: { ...meta, id: currentId, status: "working" }, messages: [retained], inflight: { messageId: "live", message: thinkingMessage(inFlight) } };
 		const replay = [{ type: "agent_start" }, { type: "message_update", messageId: "older", message: thinkingMessage("Replayed") }];
 		function retainedSummary(): HTMLDetailsElement {
@@ -2017,11 +2054,11 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 
 		event({ type: "agent_start" });
 		event({ type: "message_end", messageId: "completion-only", message: retained });
-		check(workingLabelsAre(...workingHistory), "A summary received only on message_end did not update Working while still busy");
+		check(workingLabelIs(`${remainder[1]}...`), "A summary received only on message_end did not update Working while still busy");
 		retainedSummary();
 
 		init(replay, snapshot);
-		check(workingLabelsAre("Checking https://example.com/status..."), "Historical updates displaced the formatted current summary");
+		check(workingLabelIs("Checking https://example.com/status..."), "Historical updates displaced the formatted current summary");
 		check(!element(workingLabel).querySelector("a"), "Restoring a summary turned the activity label into a link");
 		const restored = retainedSummary();
 		const retainedHeading = restored.querySelector<HTMLElement>(":scope > summary.thinking-summary-heading")!;
@@ -2061,14 +2098,14 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			findInput.value = previousQuery;
 		}
 		event({ type: "message_update", messageId: "live", message: thinkingMessage("Verifying returned status") });
-		check(workingLabelsAre("Verifying returned status..."), "The restored URL label prevented subsequent live summary updates");
+		check(workingLabelIs("Verifying returned status..."), "The restored URL label prevented subsequent live summary updates");
 		check(restored.isConnected && retainedSummary() === restored, "Live activity replaced the visible retained summary");
 		init(replay, { ...snapshot, inflight: null });
-		check(workingLabelsAre("Working..."), "A reconnect without an in-flight message showed a stale or replayed summary");
+		check(workingLabelIs("Working..."), "A reconnect without an in-flight message showed a stale or replayed summary");
 		event({ type: "message_update", messageId: "live", message: thinkingMessage("Previous conversation") });
-		check(workingLabelsAre("Previous conversation..."), "Missing live summary before conversation replacement");
+		check(workingLabelIs("Previous conversation..."), "Missing live summary before conversation replacement");
 		send({ type: "reset", conversationId: `${currentId}-replacement`, messages: snapshot.messages, subagents: [], state: { ...baseState, isStreaming: true }, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, runtimeEvents: replay });
-		check(workingLabelsAre("Working..."), "The replacement conversation inherited a previous summary");
+		check(workingLabelIs("Working..."), "The replacement conversation inherited a previous summary");
 	});
 	function spinnerCase(name: string, body: (fixture: {
 		spinner: Spinner;
@@ -2168,11 +2205,11 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		init([], { meta: waitingMeta });
 		assertAwaiting();
 		event({ type: "auto_compaction_start" });
-		check(workingLabelsAre("Compacting...") && !document.querySelector(waitingPill), "Background wait hid active compaction");
+		check(workingLabelIs("Compacting...") && !document.querySelector(waitingPill), "Background wait hid active compaction");
 		event({ type: "auto_compaction_end" });
 		assertAwaiting();
 		event({ type: "agent_start" });
-		check(workingLabelsAre("Working...") && element(".footer .elapsed").checkVisibility() && !document.querySelector(waitingPill), "Resumed work did not restore active execution");
+		check(workingLabelIs("Working...") && element(".footer .elapsed").checkVisibility() && !document.querySelector(waitingPill), "Resumed work did not restore active execution");
 		event({ type: "agent_end", isTerminal: false, yielded: true, awaitingAsyncWork: true });
 		event({ type: "session_settled" });
 		check(text('.footer [data-activity="ready"]') === "Ready" && !document.querySelector(waitingPill), "Settlement left stale background activity");

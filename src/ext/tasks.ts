@@ -52,16 +52,35 @@ export function parseTaskInput(text: string): { title: string; subtasks: string[
 }
 
 export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.TreeDragAndDropController<TaskNode> {
-	private readonly emitter = new vscode.EventEmitter<TaskNode | undefined>();
+	private readonly emitter = new vscode.EventEmitter<TaskNode | TaskNode[] | undefined>();
 	readonly onDidChangeTreeData = this.emitter.event;
 	readonly dragMimeTypes = [MIME];
 	readonly dropMimeTypes = [MIME];
+	private sessionRows?: Extract<TaskNode, { kind: "session" }>[];
 
 	constructor(private readonly sessions: SessionManager) {
-		sessions.onDidChange(() => this.emitter.fire(undefined));
+		sessions.onDidChange(change => {
+			const rows = this.sessionRows;
+			if (!rows) return;
+			const metas = this.roots();
+			if (rows.length !== metas.length || metas.some((meta, i) => meta.id !== rows[i].meta.id)) {
+				this.refresh();
+				return;
+			}
+			// An open row menu still targets the rendered node. Don't invalidate its handle
+			// with a root refresh when only the session's metadata or children changed.
+			const changed: TaskNode[] = [];
+			for (const [i, meta] of metas.entries()) {
+				const row = rows[i];
+				row.meta = meta;
+				if ("ids" in change ? change.force || change.ids.has(meta.id) : change.recordedReviewId === meta.id) changed.push(row);
+			}
+			if (changed.length) this.emitter.fire(changed);
+		});
 	}
 
 	refresh(): void {
+		this.sessionRows = undefined;
 		this.emitter.fire(undefined);
 	}
 
@@ -71,7 +90,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 	}
 
 	getChildren(node?: TaskNode): TaskNode[] {
-		if (!node) return this.roots().map(meta => ({ kind: "session", meta }));
+		if (!node) return this.sessionRows ??= this.roots().map(meta => ({ kind: "session", meta }));
 		if (node.kind === "session") {
 			try {
 				const q = this.sessions.queue(node.meta.id);

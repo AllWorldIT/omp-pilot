@@ -267,7 +267,7 @@ function getState() {
 		model,
 		thinkingLevel,
 		isStreaming: streaming,
-		isCompacting: heldCompact?.type === "prompt",
+		isCompacting: heldCompact?.type === "prompt" || heldCompact?.testHoldAfterStart === true,
 		...(DEMO ? { tokensPerSecond: 84.6 } : {}),
 		isSettled: process.env.FAKE_OMP_UNSETTLED_STARTUP !== "1" && !streaming && queue.length === 0,
 		hasPendingAsyncWork: process.env.FAKE_OMP_UNSETTLED_STARTUP === "1",
@@ -925,9 +925,17 @@ let holdNextState = false;
 let heldState;
 
 function compact(cmd) {
+	out({ type: "manual_compaction_start" });
+	if (cmd.testHoldAfterStart) {
+		heldCompact = cmd;
+		return;
+	}
+	finishCompact(cmd);
+}
+
+function finishCompact(cmd) {
 	const tokensBefore = contextUsage().tokens;
 	const summary = `Fake summary of ${messages.length} messages`;
-	out({ type: "manual_compaction_start" });
 	messages = [{ role: "compactionSummary", summary, tokensBefore, timestamp: Date.now() }];
 	entryIds = [newId()];
 	appendEntry({ type: "compaction", id: entryIds[0], summary, tokensBefore, timestamp: new Date().toISOString() });
@@ -967,8 +975,10 @@ function handle(cmd) {
 			const request = heldCompact;
 			if (!request) return fail(cmd, "No compaction request held");
 			heldCompact = undefined;
-			if (cmd.error && request.type === "prompt") out({ type: "manual_compaction_end", aborted: false, errorMessage: cmd.error });
-			else if (cmd.error) fail(request, cmd.error);
+			if (cmd.error) {
+				if (request.type === "compact") fail(request, cmd.error);
+				if (request.type === "prompt" || request.testHoldAfterStart) out({ type: "manual_compaction_end", aborted: false, errorMessage: cmd.error });
+			} else if (request.testHoldAfterStart) finishCompact(request);
 			else compact(request);
 			return respond(cmd);
 		}
@@ -1174,7 +1184,7 @@ function handle(cmd) {
 			return respond(cmd, { text: last ? textOfMessage(last) : null });
 		}
 		case "compact":
-			if (process.env.FAKE_OMP_HOLD_COMPACT === "1") {
+			if (process.env.FAKE_OMP_HOLD_COMPACT === "1" && !cmd.testHoldAfterStart) {
 				heldCompact = cmd;
 				return;
 			}

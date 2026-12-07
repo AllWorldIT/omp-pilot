@@ -1220,10 +1220,14 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await source.next("composer prompt settled", m => m.t === "event" && m.ev.type === "session_settled");
 			await workbench.waitForTranscriptReady(true);
 
-			// The fixture's actual compact RPC finishes immediately; surface its start first to inspect the progress divider.
-			source.send({ t: "rpc", cmd: { type: "test_emit", id: "divider-start", frames: [{ type: "manual_compaction_start" }] } });
+			const compactId = "divider-compact";
+			source.send({ t: "rpc", cmd: { type: "compact", id: compactId, testHoldAfterStart: true } });
+			const start = await source.next("compaction start or refusal", m => m.t === "event" && m.ev.type === "manual_compaction_start" || m.t === "response" && m.res.id === compactId);
+			assert.ok(start.t === "event", `Expected compaction to start: ${JSON.stringify(start)}`);
 			await workbench.waitForCompactionProgress();
-			source.send({ t: "rpc", cmd: { type: "compact", id: "divider-compact" } });
+			source.send({ t: "rpc", cmd: { type: "get_test_release_compact", id: "divider-release" } });
+			const result = await source.next("compaction result", m => m.t === "response" && m.res.id === compactId);
+			assert.ok(result.t === "response" && result.res.success, `Expected compaction to succeed: ${JSON.stringify(result)}`);
 			await workbench.waitForCompactionSummary();
 
 			const tab = await waitFor("active divider session chat tab", () => {

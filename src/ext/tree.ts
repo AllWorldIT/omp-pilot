@@ -27,12 +27,22 @@ export function isNode(v: unknown): v is Node {
 	return !!v && typeof v === "object" && "kind" in v && typeof v.kind === "string";
 }
 
-function relTime(ts: number): string {
-	const s = Math.max(0, (Date.now() - ts) / 1000);
-	if (s < 60) return "just now";
-	if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-	if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-	return `${Math.floor(s / 86400)}d ago`;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
+/** Compare displayed ages without formatting every row on each update. */
+function ageBucket(ts: number, now: number): number {
+	const elapsed = Math.max(0, now - ts);
+	const unit = elapsed < HOUR_MS ? MINUTE_MS : elapsed < DAY_MS ? HOUR_MS : DAY_MS;
+	return Math.floor(elapsed / unit) * unit;
+}
+
+function relTime(age: number): string {
+	if (age === 0) return "just now";
+	if (age < HOUR_MS) return `${age / MINUTE_MS}m ago`;
+	if (age < DAY_MS) return `${age / HOUR_MS}h ago`;
+	return `${age / DAY_MS}d ago`;
 }
 
 const STATUS_ICON: Record<SessionMeta["status"], vscode.ThemeIcon> = {
@@ -51,11 +61,26 @@ const STATUS_LABEL: Record<SessionMeta["status"], string> = {
 	stopped: "stopped",
 };
 
+function sessionActivity(sessions: readonly SessionMeta[]): { active: boolean; working: number; waiting: number } {
+	let active = false;
+	let working = 0;
+	let waiting = 0;
+	for (const { status } of sessions) {
+		if (status !== "stopped") active = true;
+		if (status === "working" || status === "starting") working++;
+		if (status === "waiting") waiting++;
+	}
+	return { active, working, waiting };
+}
+
 /** "3 · 1 working · 1 needs input" for a container. */
 function groupSummary(sessions: readonly SessionMeta[]): string {
-	const working = sessions.filter(m => m.status === "working" || m.status === "starting").length;
-	const waiting = sessions.filter(m => m.status === "waiting").length;
+	const { working, waiting } = sessionActivity(sessions);
 	return [`${sessions.length}`, working ? `${working} working` : "", waiting ? `${waiting} needs input` : ""].filter(Boolean).join(" · ");
+}
+
+function layoutKey(node: ViewNode): string {
+	return node.kind === "session" ? `session:${node.meta.id}` : node.key;
 }
 
 /** Session state shapes for colored session icons (the color is the user's label, the shape the status). */
@@ -79,7 +104,7 @@ const SECTION_ICON: Record<string, vscode.ThemeIcon> = {
 };
 
 export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDragAndDropController<Node> {
-	private readonly emitter = new vscode.EventEmitter<Node | undefined>();
+	private readonly emitter = new vscode.EventEmitter<Node | Node[] | undefined>();
 	readonly onDidChangeTreeData = this.emitter.event;
 	readonly dragMimeTypes = [DND_MIME];
 	readonly dropMimeTypes = [DND_MIME];
@@ -93,12 +118,15 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 	hiddenFinished = 0;
 	/** Root nodes the last render produced. */
 	rootCount = 0;
-	/** Called after each root render, e.g. to refresh the view description (organize.ts). */
+	/** Called after building or updating the layout, e.g. to refresh the view description (organize.ts). */
 	onRender: (() => void) | undefined;
 	/** Handles drops of sessions/groups (organize.ts). */
 	onDrop: ((target: Node | undefined, dragged: Node[]) => Promise<void> | void) | undefined;
-	/** Root nodes of the last render. */
-	private layout: ViewNode[] = [];
+	/** Cached layout; node objects are also VS Code's keys for rendered rows. */
+	private layout: ViewNode[] | undefined;
+	private readonly renderedAges = new WeakMap<ViewNode, number>();
+	private visible = true;
+	private refreshOnReveal = false;
 
 	constructor(
 		private readonly sessions: SessionManager,
@@ -106,25 +134,100 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 		private readonly isUnread: (id: string) => boolean,
 		readonly organize: OrganizeStore,
 	) {
-		sessions.onDidChange(() => this.emitter.fire(undefined));
-		organize.onDidChange(() => this.emitter.fire(undefined));
+		sessions.onDidChange(change => {
+			if ("recordedReviewId" in change) this.refreshRow(change.recordedReviewId);
+			else this.updateLayout(change.ids, change.force);
+		});
+		organize.onDidChange(() => this.refresh());
 	}
 
-	refresh(): void {
-		this.emitter.fire(undefined);
+	/** Coalesce hidden changes and reconcile against the layout VS Code last saw. */
+	setVisible(visible: boolean): void {
+		this.visible = visible;
+		if (visible && this.refreshOnReveal) {
+			this.refreshOnReveal = false;
+			this.refresh();
+		}
+	}
+
+	private deferWhileHidden(): boolean {
+		if (!this.visible) this.refreshOnReveal = true;
+		return !this.visible;
+	}
+
+	/** Refresh all view settings, or one session whose unread flag changed. */
+	refresh(sessionId?: string): void {
+		if (sessionId !== undefined && !this.hideFinished) this.refreshRow(sessionId);
+		else this.updateLayout(sessionId);
+	}
+
+	private refreshRow(id: string): void {
+		if (!this.layout || this.deferWhileHidden()) return;
+		const node = this.findSession(id);
+		if (node) this.emitter.fire(node);
+	}
+
+	private updateLayout(ids?: ReadonlySet<string> | string, all = false): void {
+		if (!this.layout || this.deferWhileHidden()) return;
+		const affectsRow = ids === undefined ? undefined : (id: string) => all || (typeof ids === "string" ? ids === id : ids.has(id));
+		const next = this.buildLayout();
+		const targets: ViewNode[] = [];
+		const reordered = this.reconcile(this.layout, next, targets, Date.now(), affectsRow);
+		this.layout = next;
+		this.onRender?.();
+		if (!affectsRow || reordered) this.emitter.fire(undefined);
+		else if (targets.length) this.emitter.fire(targets.length === 1 ? targets[0] : targets);
+	}
+
+	/** Keep existing objects for siblings that survived. A changed ancestor covers all its descendants. */
+	private reconcile(previous: ViewNode[], next: ViewNode[], targets: ViewNode[], now: number, affectsRow?: (id: string) => boolean): boolean {
+		const reordered = previous.length !== next.length || next.some((node, i) => {
+			const existing = previous[i];
+			return node.kind === "session"
+				? existing.kind !== "session" || node.meta.id !== existing.meta.id
+				: existing.kind === "session" || node.key !== existing.key;
+		});
+		const previousByKey = reordered ? new Map(previous.map(node => [layoutKey(node), node])) : undefined;
+		const collect = reordered ? undefined : affectsRow;
+		for (const [i, node] of next.entries()) {
+			const existing = previousByKey ? previousByKey.get(layoutKey(node)) : previous[i];
+			if (!existing) continue;
+			if (existing.kind === "session" && node.kind === "session") {
+				const renderedAge = this.renderedAges.get(existing);
+				if (collect && (collect(node.meta.id) || (renderedAge !== undefined && renderedAge !== ageBucket(node.meta.updatedAt, now)))) {
+					targets.push(existing);
+				}
+			} else if (existing.kind !== "session" && node.kind !== "session") {
+				const presentationChanged = !!collect && this.containerPresentationChanged(existing, node);
+				const childrenReordered = this.reconcile(existing.children, node.children, targets, now, presentationChanged ? undefined : collect);
+				if (collect && (presentationChanged || childrenReordered)) targets.push(existing);
+			}
+			next[i] = Object.assign(existing, node);
+		}
+		return reordered;
+	}
+
+	private containerPresentationChanged(previous: ContainerNode, next: ContainerNode): boolean {
+		if (previous.sessions.length !== next.sessions.length) return true;
+		if (next.kind === "section" && next.section === "status") return false;
+		const before = sessionActivity(previous.sessions);
+		const after = sessionActivity(next.sessions);
+		if (before.working !== after.working || before.waiting !== after.waiting) return true;
+		return previous.kind === "project" && next.kind === "project" && (
+			previous.isRepo !== next.isRepo || previous.inWorkspace !== next.inWorkspace ||
+			this.collapsible(previous, previous.inWorkspace || before.active) !== this.collapsible(next, next.inWorkspace || after.active)
+		);
 	}
 
 	/** Ids of the sessions directly inside the container `key`, in display order (organize.ts drop/move). */
 	sessionIdsIn(key: string): string[] {
-		return siblingIds(this.layout, key);
+		return siblingIds(this.layout ?? [], key);
 	}
 
 	getTreeItem(node: Node): vscode.TreeItem {
 		if (node.kind === "project") {
-			const active = node.sessions.filter(m => m.status !== "stopped");
-			const waiting = node.sessions.filter(m => m.status === "waiting").length;
-			const working = node.sessions.filter(m => m.status === "working" || m.status === "starting").length;
-			const item = new vscode.TreeItem(path.basename(node.root) || node.root, this.collapsible(node, node.inWorkspace || active.length > 0));
+			const { active, waiting, working } = sessionActivity(node.sessions);
+			const item = new vscode.TreeItem(path.basename(node.root) || node.root, this.collapsible(node, node.inWorkspace || active));
 			item.id = this.containerId(node);
 			item.iconPath = new vscode.ThemeIcon(node.isRepo ? "repo" : "folder", waiting ? new vscode.ThemeColor("charts.yellow") : working ? new vscode.ThemeColor("charts.blue") : undefined);
 			const parts = [working ? `${working} working` : "", waiting ? `${waiting} needs input` : "", `${node.sessions.length} session${node.sessions.length === 1 ? "" : "s"}`].filter(Boolean);
@@ -182,7 +285,9 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 		const branch = worktree && headOf(worktree.gitDir);
 		const where = worktree ? `⎇ ${branch ?? path.basename(worktree.root)}` : node.project ? path.relative(node.project, m.cwd) : inWs ? "" : path.basename(m.cwd);
 		const outdated = isOutdated(m, this.sessions.version);
-		item.description = [unread ? "● new" : "", STATUS_LABEL[m.status], outdated ? "⟳ update available" : "", where, relTime(m.updatedAt)].filter(Boolean).join(" · ");
+		const age = ageBucket(m.updatedAt, Date.now());
+		this.renderedAges.set(node, age);
+		item.description = [unread ? "● new" : "", STATUS_LABEL[m.status], outdated ? "⟳ update available" : "", where, relTime(age)].filter(Boolean).join(" · ");
 		const tip = new vscode.MarkdownString(undefined, true);
 		tip.appendMarkdown(`**${m.title.replace(/[*_`[\]]/g, "\\$&")}**\n\n`);
 		tip.appendMarkdown(`$(folder) \`${m.cwd}\`  \n$(pulse) ${STATUS_LABEL[m.status]}${m.exitReason && m.status === "stopped" ? ` (${m.exitReason})` : ""}  \n`);
@@ -246,7 +351,7 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 
 	/** Session ids shown next to `node` in its container (display order). */
 	siblingsOf(node: Extract<Node, { kind: "session" }>): string[] {
-		return siblingIds(this.layout, node.parent);
+		return siblingIds(this.layout ?? [], node.parent);
 	}
 
 	/** The rendered node of a session (first match), e.g. for keyboard commands. */
@@ -262,7 +367,7 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 			}
 			return undefined;
 		};
-		return walk(this.layout);
+		return this.layout && walk(this.layout);
 	}
 
 	handleDrag(source: readonly Node[], data: vscode.DataTransfer): void {
@@ -291,39 +396,46 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 			}
 			return null;
 		};
-		return walk(this.layout, undefined) ?? undefined;
+		return this.layout ? walk(this.layout, undefined) ?? undefined : undefined;
+	}
+
+	private buildLayout(): ViewNode[] {
+		const cfg = vscode.workspace.getConfiguration("ompPilot");
+		const noWorkspace = (vscode.workspace.workspaceFolders ?? []).length === 0;
+		const groupBy = cfg.get<string>("groupBy");
+		const sortBy = cfg.get<string>("sortBy");
+		let hidden = 0;
+		const layout = buildView({
+			sessions: this.sessions.all(),
+			data: this.organize.data,
+			groupBy: isGroupMode(groupBy) ? groupBy : "project",
+			sortBy: isSortMode(sortBy) ? sortBy : "auto",
+			filter: this.filter,
+			showArchived: this.showArchived,
+			visible: m => {
+				if (!this.sessions.inScope(m)) return false;
+				// Finished = nothing ahead: scheduled, queued and interrupted sessions stay (their meta.queue is kept current).
+				if (this.hideFinished && agentState({ meta: m, queue: m.queue ?? NO_QUEUE }) === "stopped" && !this.isUnread(m.id)) {
+					hidden++;
+					return false;
+				}
+				return true;
+			},
+			inWorkspace: m => this.sessions.inWorkspace(m),
+			project: m => projectRoot(m.cwd),
+			noWorkspace,
+		});
+		this.hiddenFinished = hidden;
+		this.rootCount = layout.length;
+		return layout;
 	}
 
 	getChildren(node?: Node): Node[] {
 		if (!node) {
-			const cfg = vscode.workspace.getConfiguration("ompPilot");
-			const noWorkspace = (vscode.workspace.workspaceFolders ?? []).length === 0;
-			const groupBy = cfg.get<string>("groupBy");
-			const sortBy = cfg.get<string>("sortBy");
-			let hidden = 0;
-			this.layout = buildView({
-				sessions: this.sessions.all(),
-				data: this.organize.data,
-				groupBy: isGroupMode(groupBy) ? groupBy : "project",
-				sortBy: isSortMode(sortBy) ? sortBy : "auto",
-				filter: this.filter,
-				showArchived: this.showArchived,
-				visible: m => {
-					if (!this.sessions.inScope(m)) return false;
-					// Finished = nothing ahead: scheduled, queued and interrupted sessions stay (their meta.queue is kept current).
-					if (this.hideFinished && agentState({ meta: m, queue: m.queue ?? NO_QUEUE }) === "stopped" && !this.isUnread(m.id)) {
-						hidden++;
-						return false;
-					}
-					return true;
-				},
-				inWorkspace: m => this.sessions.inWorkspace(m),
-				project: m => projectRoot(m.cwd),
-				noWorkspace,
-			});
-			this.hiddenFinished = hidden;
-			this.rootCount = this.layout.length;
-			this.onRender?.();
+			if (!this.layout) {
+				this.layout = this.buildLayout();
+				this.onRender?.();
+			}
 			return this.layout;
 		}
 		if (node.kind !== "session" && node.kind !== "file") return node.children;

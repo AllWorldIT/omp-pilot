@@ -61,9 +61,26 @@ export class OmpMissingError extends Error {
 	}
 }
 
+type SessionChange = { ids: ReadonlySet<string>; force: boolean } | { recordedReviewId: string };
+
+/** Host activity stamps `updatedAt`, but deferred cost and queue writes need not. */
+function metadataChanged(previous: SessionMeta | undefined, next: SessionMeta): boolean {
+	if (!previous) return true;
+	const beforeQueue = previous.queue;
+	const afterQueue = next.queue;
+	return previous.updatedAt !== next.updatedAt || previous.status !== next.status || previous.title !== next.title ||
+		previous.cwd !== next.cwd || previous.createdAt !== next.createdAt || previous.cost !== next.cost ||
+		previous.lastText !== next.lastText || previous.model !== next.model || previous.changedFiles !== next.changedFiles ||
+		previous.exitCode !== next.exitCode || previous.exitReason !== next.exitReason || previous.hostVersion !== next.hostVersion ||
+		previous.authProblem !== next.authProblem || previous.ompSessionFile !== next.ompSessionFile ||
+		beforeQueue?.autoRun !== afterQueue?.autoRun || beforeQueue?.pending !== afterQueue?.pending ||
+		beforeQueue?.running !== afterQueue?.running || beforeQueue?.startAt !== afterQueue?.startAt ||
+		beforeQueue?.interrupted !== afterQueue?.interrupted;
+}
+
 export class SessionManager implements vscode.Disposable {
 	private sessions = new Map<string, SessionMeta>();
-	private readonly emitter = new vscode.EventEmitter<void>();
+	private readonly emitter = new vscode.EventEmitter<SessionChange>();
 	readonly onDidChange = this.emitter.event;
 	private readonly transitionEmitter = new vscode.EventEmitter<{ meta: SessionMeta; from: SessionMeta["status"] }>();
 	/** Fires when a known session changes status (not on first observation). */
@@ -114,14 +131,26 @@ export class SessionManager implements vscode.Disposable {
 			const meta = readMeta(id);
 			if (meta) next.set(id, meta);
 		}
-		let changed = next.size !== this.sessions.size;
+		const ids = new Set<string>();
 		for (const [id, meta] of next) {
 			const prev = this.sessions.get(id);
-			if (!prev || prev.updatedAt !== meta.updatedAt || prev.status !== meta.status || prev.title !== meta.title) changed = true;
+			if (metadataChanged(prev, meta)) ids.add(id);
 			if (prev && prev.status !== meta.status) this.transitionEmitter.fire({ meta, from: prev.status });
 		}
+		for (const id of this.sessions.keys()) if (!next.has(id)) ids.add(id);
 		this.sessions = next;
-		if (changed || force) this.emitter.fire();
+		if (ids.size || force) this.emitter.fire({ ids, force });
+	}
+
+	/** A recorded-review frame can change the file children without changing metadata. */
+	refreshSession(id: string): void {
+		const prev = this.sessions.get(id);
+		const meta = readMeta(id);
+		if (prev && meta && prev.status !== meta.status) this.transitionEmitter.fire({ meta, from: prev.status });
+		if (meta) this.sessions.set(id, meta);
+		else this.sessions.delete(id);
+		if (meta ? metadataChanged(prev, meta) : prev) this.emitter.fire({ ids: new Set([id]), force: false });
+		else this.emitter.fire({ recordedReviewId: id });
 	}
 
 	get(id: string): SessionMeta | undefined {

@@ -188,8 +188,12 @@ export class Workbench {
 		ws.addEventListener("error", () => reject(new Error("Could not connect to the isolated workbench")), { once: true });
 		await promise;
 		const workbench = new Workbench(ws, chatTarget);
-		await workbench.request("Page.bringToFront", {});
+		await workbench.bringToFront();
 		return workbench;
+	}
+
+	async bringToFront(): Promise<void> {
+		await this.request("Page.bringToFront", {});
 	}
 
 	private request(method: string, params: Record<string, unknown>, sessionId?: string): Promise<Reply["result"]> {
@@ -650,7 +654,7 @@ export class Workbench {
 	}
 
 	async pressPilotShortcut(key: "e" | "k" | "o" | "p"): Promise<void> {
-		await this.request("Page.bringToFront", {});
+		await this.bringToFront();
 		if (key === "p") {
 			const focus = await this.request("Runtime.evaluate", {
 				expression: "!!document.activeElement?.closest('.integrated-terminal, iframe.webview')", returnByValue: true,

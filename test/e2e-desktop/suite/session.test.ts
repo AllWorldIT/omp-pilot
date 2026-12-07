@@ -1631,33 +1631,37 @@ describe("OMP Pilot — local desktop extension host", () => {
 				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
 			});
 			const title = "Native changed-files menu fixture";
+			const initialTitle = `${title} before rename`;
+			const tree = '.customview-tree [role="tree"][aria-label="Sessions"]';
+			const rows = `${tree} [role="treeitem"]`;
+			const labels = `${rows} .monaco-icon-name-container`;
+			async function focusChangesRow(rowTitle = title): Promise<void> {
+				await vscode.commands.executeCommand("ompPilot.sessions.focus");
+				await workbench.waitForNativeControl(labels, rowTitle);
+				await workbench.waitForNativeListSettled(tree);
+			}
+			async function openChangesMenu(rowTitle: string): Promise<void> {
+				await focusChangesRow(rowTitle);
+				await workbench.useNativeControl(labels, rowTitle, "right");
+			}
 			const { client } = await HostClient.connect(meta.socket, "e2e-native-changes");
 			try {
-				client.send({ t: "rename", title });
-				await client.next("fixture named", frame => frame.t === "meta" && frame.meta.title === title);
 				const changes = [["edit changed.txt original => edited", first], ["write added.txt created", second]] as const;
 				for (const [message, file] of changes) {
 					client.send({ t: "rpc", cmd: { id: `native-changes-${path.basename(file)}`, type: "prompt", message } });
 					await client.next(`captured change for ${file}`, frame => frame.t === "change" && frame.change.files.some(change => change.path === file));
 					await client.next("turn settled", frame => frame.t === "event" && frame.ev.type === "session_settled");
 				}
+				client.send({ t: "rename", title: initialTitle });
+				await openChangesMenu(initialTitle);
+				await workbench.waitForNativeControl(".monaco-menu .action-label", "Show Changed Files…");
+				// Update the clicked row while its menu is open. The action must still carry this session's identity.
+				client.send({ t: "rename", title });
+				await workbench.waitForNativeControl(labels, title);
+				await workbench.chooseNativeMenu("Show Changed Files…");
 			} finally {
 				client.close();
 			}
-			const tree = '.customview-tree [role="tree"][aria-label="Sessions"]';
-			const rows = `${tree} [role="treeitem"]`;
-			const labels = `${rows} .label-name`;
-			async function focusChangesRow(): Promise<void> {
-				await vscode.commands.executeCommand("ompPilot.sessions.focus");
-				await workbench.waitForNativeControl(labels, title);
-				await workbench.waitForNativeListSettled(tree);
-			}
-			async function useChangesMenu(label: string): Promise<void> {
-				await focusChangesRow();
-				await workbench.useNativeControl(labels, title, "right");
-				await workbench.chooseNativeMenu(label);
-			}
-			await useChangesMenu("Show Changed Files…");
 			await workbench.pickByPlaceholder(`2 file(s) changed by "${title}"`, path.basename(first));
 			const diff = await waitFor("selected file's start-versus-current diff", () => {
 				const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
@@ -1725,7 +1729,8 @@ describe("OMP Pilot — local desktop extension host", () => {
 					desktop.close();
 				}
 			}
-			await useChangesMenu("Review Changes");
+			await openChangesMenu(title);
+			await workbench.chooseNativeMenu("Review Changes");
 			await assertAndCloseAggregateDiff("row context menu");
 
 			await focusChangesRow();
@@ -2135,11 +2140,12 @@ describe("OMP Pilot — local desktop extension host", () => {
 		this.timeout(160_000);
 		const existing = sessionIds().sort();
 		const worktrees = await gitOk(workspace, ["worktree", "list", "--porcelain"]);
-		const workbench = await Workbench.connect();
+		const chatTitle = "Desktop recorded review";
+		const workbench = await Workbench.connect(chatTitle);
 		const step = (n: number) => `New session in a git worktree (${n}/${recordedRestorePlatformSupported ? 4 : 3})`;
 		async function runWizard(optIn: boolean): Promise<void> {
 			const command = vscode.commands.executeCommand("ompPilot.newWorktreeSession", workspace);
-			await workbench.quickInput(step(1), { text: "Desktop recorded review" });
+			await workbench.quickInput(step(1), { text: chatTitle });
 			await workbench.quickInput(step(2), { key: "Enter" });
 			await workbench.pick("Just open the chat");
 			if (recordedRestorePlatformSupported) {
@@ -2178,18 +2184,19 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const uri = fileUri = vscode.Uri.file(file);
 			await waitFor("review panel attached", () => (readMeta(reviewId)?.viewers ?? 0) === 1);
 			stage = "new worktree chat initialization";
-			await waitFor("new worktree chat tab is active", () => {
-				const group = vscode.window.tabGroups.activeTabGroup;
-				const active = group.activeTab;
-				return group.viewColumn === vscode.ViewColumn.Two && active?.input instanceof vscode.TabInputWebview && active.label === meta.title;
+			await waitFor("new worktree chat selected in the second split", () => {
+				const tab = vscode.window.tabGroups.all.find(group => group.viewColumn === vscode.ViewColumn.Two)?.activeTab;
+				return tab?.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat") && tab.label === chatTitle;
 			});
+			// The wizard can leave the other split active. Exercise that layout rather than depending on autofocus.
+			await vscode.commands.executeCommand("workbench.action.focusFirstEditorGroup");
 			await workbench.waitForWebview("new worktree chat renders the ready composer", `
 				const title = doc.querySelector('.header > .title');
 				const input = doc.querySelector('vscode-textarea.input');
-				return title?.textContent === ${JSON.stringify(meta.title)} && input?.checkVisibility()
+				return title?.getAttribute('title') === ${JSON.stringify(checkout)} && input?.checkVisibility()
 					&& input.shadowRoot?.querySelector('textarea')?.disabled === false
 					&& !!doc.querySelector('.footer [data-activity="ready"]')?.checkVisibility();
-			`);
+			`, true);
 			writeNativeReviewFixture(meta.ompSessionFile, file);
 			const row = await waitFor("native journal fixture imported", () => new ReviewJournal(sessionDir(reviewId), checkout).update().entries.find(entry => entry.path === file && entry.available));
 
@@ -2204,6 +2211,9 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const compare = (open: () => Promise<void>) => assertActiveSnapshotDiff(workbench, file, snapshotTitle("Recorded Change"),
 				[reviewBefore, reviewAfter], ["recorded-before", "recorded-after"], open);
 			stage = "command palette recorded compare";
+			await workbench.bringToFront();
+			await workbench.activateChatControl("vscode-textarea.input", "Message omp");
+			await workbench.waitForComposerFocus();
 			await compare(async () => {
 				await vscode.commands.executeCommand("workbench.action.showCommands");
 				await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: Review Recorded Changes…");

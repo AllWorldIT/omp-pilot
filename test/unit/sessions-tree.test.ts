@@ -1,0 +1,261 @@
+// Copyright 2026, AllWorldIT
+// SPDX-License-Identifier: MIT
+
+import assert from "node:assert/strict";
+import type * as Esbuild from "esbuild";
+import * as fs from "node:fs";
+import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test, type TestContext } from "node:test";
+import { gzipSync } from "node:zlib";
+import type { SessionManager } from "../../src/ext/sessions";
+import type { Node, SessionTree } from "../../src/ext/tree";
+import { ReviewJournal } from "../../src/host/review-journal";
+import { writeMetaFile } from "../../src/shared/launch";
+import { OrganizeStore } from "../../src/shared/organize";
+import { type SessionMeta, sessionDir } from "../../src/shared/protocol";
+
+interface SessionsTreeProvider {
+	SessionManager: typeof SessionManager;
+	SessionTree: typeof SessionTree;
+}
+
+// Bundle the real provider and manager, substituting only the VS Code API unavailable to node:test.
+async function loadProvider(t: TestContext): Promise<SessionsTreeProvider> {
+	class EventEmitter<T> {
+		private readonly listeners = new Set<(value: T) => void>();
+		readonly event = (listener: (value: T) => void) => {
+			this.listeners.add(listener);
+			return { dispose: () => this.listeners.delete(listener) };
+		};
+		fire(value: T) { for (const listener of this.listeners) listener(value); }
+		dispose() { this.listeners.clear(); }
+	}
+	const vscode = {
+		EventEmitter,
+		MarkdownString: class {
+			value = "";
+			appendMarkdown(text: string) { this.value += text; }
+		},
+		ThemeIcon: class { constructor(readonly id: string, readonly color?: unknown) {} },
+		ThemeColor: class { constructor(readonly id: string) {} },
+		TreeItem: class { constructor(readonly label: unknown, readonly collapsibleState: number) {} },
+		TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+		Uri: { file: (fsPath: string) => ({ fsPath }), from: (uri: { scheme: string; path: string }) => uri },
+		workspace: { getConfiguration: () => ({ get: () => undefined }) },
+	};
+	Reflect.set(globalThis, "sessionsTreeVscode", vscode);
+	t.after(() => { Reflect.deleteProperty(globalThis, "sessionsTreeVscode"); });
+	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
+	const result = await build({
+		stdin: {
+			contents: [
+				'export { SessionManager } from "./src/ext/sessions";',
+				'export { SessionTree } from "./src/ext/tree";',
+			].join("\n"),
+			resolveDir: path.resolve("."),
+		},
+		bundle: true, write: false, platform: "node", format: "esm",
+		plugins: [{ name: "sessions-tree-vscode", setup(build) {
+			build.onResolve({ filter: /^\.\/organize$/ }, args => args.importer.endsWith("/ext/tree.ts") ? { path: "organize", namespace: "sessions-tree" } : undefined);
+			build.onLoad({ filter: /.*/, namespace: "sessions-tree" }, args => args.path === "organize" ? { contents: "export const orgThemeColor = color => color;" } : undefined);
+			build.onResolve({ filter: /^vscode$/ }, () => ({ path: "vscode", namespace: "sessions-tree" }));
+			build.onLoad({ filter: /.*/, namespace: "sessions-tree" }, () => ({
+				contents: [
+					'const api = Reflect.get(globalThis, "sessionsTreeVscode");',
+					...Object.keys(vscode).map(name => `export const ${name} = api.${name};`),
+				].join("\n"),
+			}));
+		} }],
+	});
+	// This generated bundle needs a data URL so its VS Code adapter is isolated from other test bundles.
+	return await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`) as SessionsTreeProvider;
+}
+
+function fixture(t: TestContext, provider: SessionsTreeProvider) {
+	const previous = process.env.OMP_PILOT_HOME;
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-sessions-tree-"));
+	process.env.OMP_PILOT_HOME = home;
+	t.after(() => {
+		if (previous === undefined) delete process.env.OMP_PILOT_HOME;
+		else process.env.OMP_PILOT_HOME = previous;
+		fs.rmSync(home, { recursive: true, force: true });
+	});
+	const cwd = path.join(home, "project");
+	fs.mkdirSync(cwd);
+	const now = Date.now();
+	const a: SessionMeta = { id: "a", title: "Alpha", cwd, pid: process.pid, socket: "unused", createdAt: now, updatedAt: now + 2, changedFiles: 0, status: "idle" };
+	const b: SessionMeta = { ...a, id: "b", title: "Bravo", updatedAt: now + 1 };
+	const write = (meta: SessionMeta) => {
+		fs.mkdirSync(sessionDir(meta.id), { recursive: true });
+		writeMetaFile(meta.id, meta);
+	};
+	write(a);
+	write(b);
+	const sessions = new provider.SessionManager(path.join(home, "host.js"), () => undefined);
+	t.after(() => sessions.dispose());
+	const tree = new provider.SessionTree(sessions, () => false, new OrganizeStore());
+	const targets: (Node | undefined)[] = [];
+	const subscription = tree.onDidChangeTreeData(target => targets.push(...(target === undefined || "kind" in target ? [target] : target)));
+	t.after(() => subscription.dispose());
+	const render = () => {
+		const [project] = tree.getChildren();
+		assert.equal(project?.kind, "project");
+		const rows = tree.getChildren(project);
+		assert.deepEqual(rows.map(row => tree.getTreeItem(row).command?.arguments?.[0]), [a.id, b.id]);
+		return { project, row: rows[1] };
+	};
+	const update = (meta: SessionMeta) => { write(meta); sessions.refresh(); };
+	return { home, a, b, tree, targets, render, update, sessions };
+}
+
+// Only the label wording changes; layout, order and project counts stay the same.
+const B_RENAMED = "Bravo revised";
+
+test("Sessions tree provider", async t => {
+	const provider = await loadProvider(t);
+
+	await t.test("refreshes the rendered Bravo command row without invalidating its project", t => {
+		const { b, tree, targets, render, update } = fixture(t, provider);
+		const { project, row } = render();
+		const initial = tree.getTreeItem(row);
+		assert.equal(typeof initial.label === "object" ? initial.label.label : initial.label, b.title);
+		update({ ...b, title: B_RENAMED });
+
+		assert.equal(targets.length, 1);
+		assert.strictEqual(targets[0], row);
+		const renamed = tree.getTreeItem(row);
+		assert.equal(typeof renamed.label === "object" ? renamed.label.label : renamed.label, B_RENAMED);
+		assert.equal(renamed.id, initial.id);
+		assert.equal(renamed.command?.command, "ompPilot.openSession");
+		assert.deepEqual(renamed.command?.arguments, [b.id]);
+		assert.strictEqual(tree.getChildren()[0], project);
+		assert.strictEqual(tree.getChildren(project)[1], row);
+	});
+	await t.test("refreshes a cost-only update on the retained row tooltip", t => {
+		const { b, tree, targets, render, update } = fixture(t, provider);
+		const { row } = render();
+		update({ ...b, cost: 12.34 });
+
+		assert.deepEqual(targets, [row]);
+		const tooltip = tree.getTreeItem(row).tooltip;
+		const text = typeof tooltip === "object" && tooltip !== null && "value" in tooltip && typeof tooltip.value === "string" ? tooltip.value : "";
+		assert.match(text, /\$12\.34/);
+	});
+
+	await t.test("refreshes a rendered row's relative age when another session changes", t => {
+		let now = Date.now();
+		t.mock.method(Date, "now", () => now);
+		const { a, b, tree, targets, render, update } = fixture(t, provider);
+		now = b.updatedAt + 59_999;
+		const { row } = render();
+		assert.match(String(tree.getTreeItem(row).description), / · just now$/);
+
+		now += 1;
+		update({ ...a, cost: 1 });
+
+		assert.ok(targets.includes(row));
+		assert.match(String(tree.getTreeItem(row).description), / · 1m ago$/);
+	});
+
+	await t.test("shows the latest session on first expand after an update", t => {
+		const { b, tree, render, update } = fixture(t, provider);
+		update({ ...b, title: B_RENAMED });
+		const { row } = render();
+		const { label } = tree.getTreeItem(row);
+		assert.equal(typeof label === "object" ? label.label : label, B_RENAMED);
+	});
+
+	await t.test("coalesces updates while hidden after rendering and reveals the latest layout", t => {
+		const { a, b, tree, targets, render, update } = fixture(t, provider);
+		render();
+		let layouts = 0;
+		tree.onRender = () => { layouts += 1; };
+		tree.setVisible(false);
+		update({ ...a, title: "Alpha revised" });
+		update({ ...b, updatedAt: a.updatedAt + 1 });
+		assert.deepEqual(targets, []);
+		assert.equal(layouts, 0);
+
+		tree.setVisible(true);
+		assert.equal(targets.length, 1);
+		const [project] = tree.getChildren();
+		assert.equal(project?.kind, "project");
+		const rows = tree.getChildren(project).map(row => tree.getTreeItem(row));
+		assert.deepEqual(rows.map(row => row.command?.arguments?.[0]), [b.id, a.id]);
+		const { label } = rows[1];
+		assert.equal(typeof label === "object" ? label.label : label, "Alpha revised");
+		assert.equal(layouts, 1);
+	});
+
+	await t.test("refreshes the rendered project when its sessions reorder", t => {
+		const { a, b, tree, targets, render, update } = fixture(t, provider);
+		const { project } = render();
+		update({ ...b, updatedAt: a.updatedAt + 1 });
+
+		assert.ok(targets.includes(project));
+		assert.ok(!targets.includes(undefined));
+		assert.deepEqual(tree.getChildren(project).map(row => tree.getTreeItem(row).command?.arguments?.[0]), [b.id, a.id]);
+	});
+
+	await t.test("refreshes the root when a new project appears", t => {
+		const { home, a, tree, targets, render, update } = fixture(t, provider);
+		render();
+		const cwd = path.join(home, "other-project");
+		fs.mkdirSync(cwd);
+		update({ ...a, id: "c", cwd, updatedAt: a.updatedAt + 10 });
+
+		assert.ok(targets.includes(undefined));
+		assert.deepEqual(tree.getChildren().map(project => tree.getTreeItem(project).label), ["other-project", "project"]);
+	});
+
+	await t.test("updates the rendered project summary when a session needs input", t => {
+		const { b, tree, targets, render, update } = fixture(t, provider);
+		const { project } = render();
+		assert.equal(tree.getTreeItem(project).description, "2 sessions");
+		update({ ...b, status: "waiting" });
+
+		assert.ok(targets.includes(project));
+		assert.ok(!targets.includes(undefined));
+		assert.equal(tree.getTreeItem(project).description, "1 needs input · 2 sessions");
+	});
+
+	await t.test("reloads recorded-file children on a forced refresh without invalidating their project", t => {
+		const { home, b, tree, targets, render, sessions } = fixture(t, provider);
+		const { row } = render();
+		assert.deepEqual(tree.getChildren(row), []);
+		const artifacts = path.join(home, "native-session");
+		const transcript = `${artifacts}.jsonl`;
+		const file = path.join(b.cwd, "notes.txt");
+		fs.writeFileSync(transcript, JSON.stringify({ type: "session", version: 3, id: "native-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: b.cwd }) + "\n");
+		const before = { key: "v-1wybgxhyybuig", text: [" anchor ", "  café old  ", "tail", ""].join("\r\n") };
+		const after = { key: "v-282kzdrip1n74", text: [" anchor ", "  café new  ", "tail", ""].join("\r\n") };
+		fs.mkdirSync(path.join(artifacts, "blobs"), { recursive: true });
+		fs.writeFileSync(file, after.text);
+		fs.writeFileSync(path.join(artifacts, "blobs", before.key), gzipSync(before.text));
+		fs.writeFileSync(path.join(artifacts, "blobs", after.key), gzipSync(after.text));
+		const changes = path.join(artifacts, "changes.jsonl");
+		fs.writeFileSync(changes, [JSON.stringify({ type: "change", agent: "Main", tool: "edit", at: 200, path: file, before: before.key, after: after.key }), ""].join("\n"));
+		const imported = new ReviewJournal(sessionDir(b.id), b.cwd).update(transcript);
+		assert.equal(imported.entries.length, 1);
+		sessions.refresh(true);
+
+		assert.ok(targets.includes(row));
+		assert.ok(targets.every(target => target?.kind === "session"));
+		const files = tree.getChildren(row).map(child => tree.getTreeItem(child));
+		assert.deepEqual(files.map(item => typeof item.label === "object" && item.label !== null && "fsPath" in item.label ? item.label.fsPath : undefined), [file]);
+		assert.equal(files[0].command?.command, "ompPilot.recordedReviewAction");
+		assert.equal(files[0].command?.arguments?.[0], b.id);
+
+		const secondFile = path.join(b.cwd, "second.txt");
+		fs.writeFileSync(secondFile, after.text);
+		fs.appendFileSync(changes, `${JSON.stringify({ type: "change", agent: "Main", tool: "edit", at: 201, path: secondFile, before: before.key, after: after.key })}\n`);
+		new ReviewJournal(sessionDir(b.id), b.cwd).update(transcript);
+		targets.length = 0;
+		sessions.refreshSession(b.id);
+
+		assert.deepEqual(targets, [row]);
+		assert.deepEqual(tree.getChildren(row).map(child => child.kind === "file" ? child.file : "unexpected"), [file, secondFile]);
+	});
+});

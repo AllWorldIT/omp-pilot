@@ -44,6 +44,10 @@ export class HostSnapshot {
 		return this.state?.conversationId;
 	}
 
+	get contextActionGuards(): boolean {
+		return this.state?.contextActionGuards === true;
+	}
+
 	get pendingUi(): UiRequest[] {
 		return this.state?.pendingUi ?? [];
 	}

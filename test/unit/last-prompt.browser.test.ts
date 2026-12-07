@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type * as Esbuild from "esbuild";
 import type { ChatTranscriptPage } from "../../src/shared/protocol";
-import type { VscodeTextarea } from "../../src/webview/controls";
+import type { VscodeButton, VscodeTextarea } from "../../src/webview/controls";
 import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 
 type CaseResult = { name: string; error?: string };
@@ -204,6 +204,45 @@ async function checkLastPrompt(): Promise<CaseResult[]> {
 		check(!posted.slice(mark).some(msg => msg.type === "command" || msg.type === "requestTranscriptPage"), "Reading a locally retained transcript must not ask OMP to resume or fetch");
 	});
 
+	await step("stopped prompt identity does not collapse recorded entries with the same timestamp", () => {
+		const recorded = (pilotTreeEntryId: string, content: string) => ({ role: "user", timestamp: 50, content, pilotTreeEntryId });
+		snapshot("stopped-recorded", { status: "stopped", transcriptPage: page(0, [recorded("older", "Older recorded prompt"),
+			recorded("newer", "Newer recorded prompt"), ...laterOutput("recorded-tail")], null, null) });
+		button.click();
+		const prompt = Array.from(reader.querySelectorAll<HTMLElement>(".msg.user")).find(row => row.textContent?.includes("Newer recorded prompt"));
+		check(prompt && prompt.getBoundingClientRect().top < reader.getBoundingClientRect().bottom && !following(), "The jump must reveal the newer recorded prompt rather than its timestamp twin");
+	});
+
+	await step("stopping enriches the existing live prompt rather than inserting a duplicate", () => {
+		const messages = [user("before-stop", 50, "Prompt before stopping"), ...laterOutput("stop-tail")];
+		snapshot("stopping", { transcriptPage: page(0, messages, null, null) });
+		button.click();
+		const liveRow = visible("before-stop");
+		check(liveRow, "The live prompt must be visible before stopping");
+		snapshot("stopping", { status: "stopped", transcriptPage: page(0, [
+			{ role: "user", timestamp: 50, content: "Prompt before stopping", pilotTreeEntryId: "recorded-before-stop" }, ...messages.slice(1),
+		], null, null) });
+		button.click();
+		check(visible("before-stop") === liveRow && reader.querySelectorAll(".msg.user").length === 1 && !following(),
+			"Recording the prompt must preserve its live row and not add a duplicate");
+	});
+
+	await step("stopping preserves both live rows when their text and timestamps are identical", () => {
+		const prompts = [user("live-first", 50), user("live-second", 50)];
+		const recorded = prompts.map(({ messageId, ...message }) => ({ ...message, pilotTreeEntryId: `disk-${messageId}` }));
+		for (const offset of [0, 1]) {
+			const id = `recorded-twins-${offset}`;
+			snapshot(id, { transcriptPage: page(0, prompts, null, null) });
+			const liveRows = [...reader.querySelectorAll<HTMLElement>(".msg.user")];
+			check(liveRows.length === 2, "Both live prompts must be mounted");
+			snapshot(id, { status: "stopped", transcriptPage: page(offset, recorded.slice(offset), offset ? token(offset) : null, null) });
+			button.click();
+			const stoppedRows = [...reader.querySelectorAll<HTMLElement>(".msg.user")];
+			check(stoppedRows.length === 2 && stoppedRows[0] === liveRows[0] && stoppedRows[1] === liveRows[1] && visible("live-second") && !following(),
+				`Recorded page at ${offset} must keep both original rows and reveal the second`);
+		}
+	});
+
 	await step("loading, empty and stopped excerpts without a prompt do not move the reader", () => {
 		snapshot("loading", { status: "starting" });
 		check(button.disabled && following(), "Loading must disable the jump without pausing Follow");
@@ -260,6 +299,50 @@ async function checkLastPrompt(): Promise<CaseResult[]> {
 				button.click();
 				check(visible("new-root") && !following(), "The newer live human prompt must win over the old page result");
 			}
+		}
+	});
+
+	await step("keyboard navigation to a virtual row supersedes a pending prompt lookup", async () => {
+		const agents = Array.from({ length: 100 }, (_, i) => ({ ...user(`agent-row-${i}`, i), attribution: "agent" }));
+		snapshot("keyboard-navigation-race", { transcriptPage: page(101, agents, beforeTail, null) });
+		const source = el<HTMLElement>('.transcript > .msg.user[data-row-key]');
+		const destinationId = `agent-row-${Number(source.dataset.rowKey?.split("-").at(-1)) - 1}`;
+		check(!reader.querySelector(`[data-row-key="root:${destinationId}"]`), "The keyboard destination must start outside the mounted range");
+		const mark = posted.length;
+		button.click();
+		const late = requestFrom(mark, beforeTail);
+		const copy = el<VscodeButton>(`[data-row-key="${source.dataset.rowKey}"] [title="Copy message"]`);
+		await copy.updateComplete;
+		copy.focus({ preventScroll: true });
+		check(document.activeElement === copy, "The starting row's Copy control must have focus");
+		await nativeKey("Shift+Tab");
+		const focusedRow = document.activeElement?.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey;
+		check(visible(destinationId)?.contains(document.activeElement) && !following(),
+			`Shift+Tab did not navigate to root:${destinationId}; focused ${focusedRow ?? document.activeElement?.tagName}, Follow ${following()}, scroll ${reader.scrollTop}`);
+		const scroll = reader.scrollTop;
+		await reply(late, targetPage);
+		check(reader.scrollTop === scroll && visible(destinationId)?.contains(document.activeElement) && !visible("paged-human"), "The late prompt page replaced a newer keyboard navigation");
+	});
+
+	await step("Find input and match navigation supersede a pending prompt lookup before Find returns", async () => {
+		for (const action of ["input", "Next match", "Previous match"]) {
+			snapshot(`find-race-${action}`, { transcriptPage: page(101, laterOutput("find-race-tail"), beforeTail, null) });
+			const find = el<HTMLElement & { value: string }>(".find-input");
+			find.value = action === "input" ? "" : "A match in older history";
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			await settle();
+			const scroll = reader.scrollTop;
+			const mark = posted.length;
+			button.click();
+			const late = requestFrom(mark, beforeTail);
+			if (action === "input") {
+				find.value = "A match in older history";
+				find.dispatchEvent(new Event("input", { bubbles: true }));
+			} else el(`[aria-label="${action}"]`).click();
+			await reply(late, targetPage);
+			check(reader.scrollTop === scroll && following() && !visible("paged-human"), `${action} let the superseded prompt result change the reader`);
+			el('[aria-label="Close find"]').click();
+			await settle();
 		}
 	});
 

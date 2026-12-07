@@ -90,7 +90,7 @@ async function harness() {
 		async editQueue(ops: QueueOp[], guard?: DispatchGuard) { queueEdits.push({ ops, guard }); return queueAdmission; },
 		write() { return true; },
 	};
-	const mirror = { meta, conversationId: meta.ompSessionId, current: { meta } };
+	const mirror = { meta, conversationId: meta.ompSessionId, current: { meta }, contextActionGuards: true };
 	const panel = Object.create(module.ChatPanel.prototype) as Panel.ChatPanel;
 	Object.assign(panel, { sessionId: "pilot", composerGeneration: 3, resetGeneration: 0, modelOptionsGeneration: 0, modelChangeGeneration: 0, modelStateGeneration: 0, modelChange: Promise.resolve(), disposed: false, snippets: [], pickedAttachments: new Set<string>(), state, connection: { client, mirror }, sessions: { get: () => indexedMeta }, globalState: { get: () => starredModels, async update(_key: string, value: string[]) { starredModels = value; } }, checkpoints: { clearRedo() {} }, post: (message: ToWebview) => posts.push(message) });
 	return {
@@ -100,10 +100,11 @@ async function harness() {
 		setAdmission(next: OmpFrame) { admission = next; },
 		setRpc(handler: NonNullable<typeof rpc>) { rpc = handler; },
 		setQueueAdmission(next: OmpFrame) { queueAdmission = next; },
-		showContext(next: Record<string, unknown>, nextMeta = meta) {
+		showContext(next: Record<string, unknown>, nextMeta = meta, contextActionGuards = true) {
 			mirror.meta = nextMeta;
 			mirror.conversationId = nextMeta.ompSessionId;
 			mirror.current.meta = nextMeta;
+			mirror.contextActionGuards = contextActionGuards;
 			Object.assign(panel, { webviewReady: true, contextHostReady: true, transcriptConversation: mirror.conversationId });
 			this.receive({ t: "state", state: { sessionId: nextMeta.ompSessionId, ...next } });
 		},
@@ -267,6 +268,29 @@ test("a cached stopped page is excerpt-only and clears stale reader cursors", { 
 	assert.equal(result.page.after, null);
 	assert.equal(result.page.anchor, null);
 	assert.equal(result.page.supportsOldest, undefined);
+});
+
+test("stopped chat initialization retains usage only for its own conversation", async () => {
+	const h = await harness();
+	const contextUsage = { tokens: 321, contextWindow: 2048, percent: 15.7 };
+	const responseUsage = { coverage: "complete", unavailableFiles: 0, responseCount: 1, missingUsageResponses: 1,
+		totals: { input: 20, output: 5, cacheRead: null, cacheWrite: null, cacheReadPercent: null, cacheWritePercent: null, cacheSavingsPercent: null } } as const;
+	const usage = { contextUsage, responseUsage };
+	const stopped: SessionMeta = { ...h.meta, status: "stopped" };
+	Object.assign(h.panel, { diffGeneration: 0, diffQueue: new Map(), inlineDiffSources: new Map(), changesByTool: new Map(), editTexts: new Map(), settingDefaultsCwd: stopped.cwd });
+	const sendInit: unknown = Reflect.get(h.panel, "sendInit");
+	assert.ok(typeof sendInit === "function");
+	const stoppedState = (meta: SessionMeta) => {
+		Reflect.apply(sendInit, h.panel, [meta, [], [], null, []]);
+		const init = h.posts.findLast(post => post.type === "init");
+		assert.ok(init && !init.connected);
+		return init.state;
+	};
+	h.showContext(usage);
+	assert.deepEqual(stoppedState(stopped), { sessionId: stopped.ompSessionId, ...usage });
+	h.showContext(usage);
+	assert.equal(stoppedState({ ...stopped, ompSessionId: "another" }), null);
+	assert.deepEqual(stoppedState({ ...stopped, stoppedUsage: usage }), { sessionId: stopped.ompSessionId, ...usage });
 });
 
 test("a stopped JSONL transcript restores visible summaries and skill prompts in journal order", { timeout: 3000 }, async t => {
@@ -838,6 +862,29 @@ test("Context actions reject unavailable or read-only conversations and do not g
 	assert.deepEqual(h.calls, []);
 });
 
+test("an older host without Context action guards remains readable and rejects Context mutations", async () => {
+	const h = await harness();
+	h.showContext({ autoCompactionEnabled: true }, h.meta, false);
+	assert.equal(h.contextActions().writable, false);
+	assert.equal(h.contextActions().hostUpgradeRequired, true);
+	assert.equal(h.contextActions().autoCompactionEnabled, true);
+	for (const name of ["compact", "toggleAutoCompact"] as const) {
+		await h.send({ type: "command", name, contextGeneration: context.generation });
+		const report = h.posts.at(-1);
+		assert.match(report?.type === "error" ? report.message : report?.type === "notice" ? report.text : "", /Upgrade Session Host/);
+	}
+	for (const text of ["/compact", "/compact snapcompact", "/compact:snapcompact"]) {
+		await h.send({ type: "prompt", text, requestId: 17, context });
+		const result = h.posts.at(-1);
+		assert.ok(result?.type === "promptResult" && !result.accepted);
+		assert.match(result.message ?? "", /Upgrade Session Host/);
+	}
+	assert.equal(h.calls.length, 0);
+	await h.send({ type: "prompt", text: "ordinary chat", requestId: 18, context });
+	assert.ok(h.calls.some(({ command }) => command.type === "prompt" && command.message === "ordinary chat"));
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 18, accepted: true });
+});
+
 test("Context toggle waits for native confirmation, retains state on refusal, and drops duplicate setters", async () => {
 	const h = await harness();
 	h.showContext({ autoCompactionEnabled: true });
@@ -854,11 +901,12 @@ test("Context toggle waits for native confirmation, retains state on refusal, an
 	assert.equal(h.contextActions().autoCompactionPending, false);
 	assert.equal(h.contextActions().autoCompactionEnabled, true);
 	assert.ok(h.posts.some(post => post.type === "notice" && post.level === "error" && post.text === "Auto-compaction override refused"));
-	// An existing host forwards the native empty setter response; only get_state can confirm it.
-	h.setRpc(command => command.type === "get_state"
-		? { type: "response", success: true, data: { sessionId: h.meta.ompSessionId, autoCompactionEnabled: false } }
-		: { type: "response", success: true });
+	h.setRpc(() => {
+		h.receive({ t: "state", state: { sessionId: h.meta.ompSessionId, autoCompactionEnabled: false } });
+		return { type: "response", success: true, data: { enabled: false } };
+	});
 	await h.send(action);
+	assert.deepEqual(h.calls.map(call => call.command.type), ["set_auto_compaction", "set_auto_compaction"]);
 	assert.equal(h.contextActions().autoCompactionEnabled, false);
 	assert.ok(h.posts.some(post => post.type === "notice" && post.level === "info" && post.text === "Auto-compaction off."));
 });

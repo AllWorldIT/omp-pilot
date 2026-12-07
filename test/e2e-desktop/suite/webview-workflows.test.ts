@@ -150,6 +150,34 @@ describe("OMP Pilot — Webview workflows", () => {
 			await joinEditorGroups();
 		}
 	}
+	it("keeps the last reported context usage readable after the chat stops", () => withChat(async id => {
+		const meta = readMeta(id);
+		assert.ok(meta);
+		const { client } = await HostClient.connect(meta.socket, "e2e-stopped-context");
+		try {
+			client.send({ t: "rpc", cmd: { id: "known-usage", type: "get_test_emit",
+				state: { contextUsage: { tokens: 73, contextWindow: 100, percent: 73 } }, frames: [{ type: "config_update" }] } });
+			const openAndRead = `
+				const popup = doc.querySelector('#usage-details');
+				if (popup?.hidden) doc.querySelector('.footer .context-pill')?.click();
+				const metrics = popup?.querySelector('[data-usage-section="context"] dl');
+				const known = metrics?.checkVisibility() && [...metrics.querySelectorAll('dd')].map(dd => dd.textContent).join('/') === '73/100/27/73.0%';`;
+			await waitForChatView("live popup shows the reported usage", `${openAndRead}
+				if (!known) return false;
+				doc.defaultView.performance.mark('fixture:before-context-stop');
+				return true;`);
+			client.send({ t: "stop" });
+			await waitForChatView("restored stopped popup retains the counts with both actions disabled", `
+				const perf = doc.defaultView.performance;
+				const init = perf.getEntriesByName('omp-pilot:webview:init').at(-1);
+				if (!init || init.startTime <= perf.getEntriesByName('fixture:before-context-stop')[0].startTime) return false;
+				${openAndRead}
+				return known && popup.querySelector('[data-context-compact]')?.getAttribute('aria-disabled') === 'true'
+					&& popup.querySelector('[data-context-auto-compaction]')?.getAttribute('aria-disabled') === 'true'
+					&& popup.innerText.includes('Session stopped');`);
+		} finally { client.close(); }
+	}));
+
 	it("jumps from the header title and path to the latest human prompt without sending the draft", () => withChat(async (id, cwd) => {
 		const meta = readMeta(id);
 		assert.ok(meta);

@@ -109,7 +109,7 @@ const app = document.getElementById("app") as HTMLElement;
 const menus = createPanelMenu(app);
 const modelPicker = createModelPicker(session, menus);
 const permissions = createPermissionMenu(session, menus);
-const viewport = createTranscriptViewport(document.body.dataset.emptyBanner ?? "", document.body.dataset.pilotVersion, text => composer.fillComposer(text));
+const viewport = createTranscriptViewport(document.body.dataset.emptyBanner ?? "", document.body.dataset.pilotVersion, text => composer.fillComposer(text), beginTranscriptNavigation);
 const tasks = createTaskSurfaces(session, () => input.focus());
 const voice = createLiveVoice(() => {
 	if (meta?.status !== "stopped") input.focus();
@@ -169,6 +169,7 @@ const transcript = createTranscript({
 	},
 
 	replayToolFrame: (event, retainedSnapshot) => reportEventDrop(handleEvent(event, true, retainedSnapshot)),
+	onFindIntent: () => { promptJump?.abort(); },
 	onFindNavigate: beginTranscriptNavigation,
 });
 const { tools, subagentIngestion, sideQuestions, addMessage } = transcript;

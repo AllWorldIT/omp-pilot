@@ -14,7 +14,7 @@ import { planCommandProblem } from "../shared/native-policy";
 import { isNativeSharePrompt } from "../shared/native-share";
 import { PLAN_PROMPT_PREFIX, permissionModeInArgs, permissionModeOf } from "../shared/permissions";
 import type { ChatTranscriptPage, FileChange, HostToClient, OmpFrame, SessionMeta, TaskQueue } from "../shared/protocol";
-import { DIALOG_METHODS, EMPTY_BLOB, blobPath, sessionDir } from "../shared/protocol";
+import { DIALOG_METHODS, EMPTY_BLOB, blobPath, isManualCompactionPrompt, sessionDir } from "../shared/protocol";
 import { loadRecordedSubagents } from "../shared/recorded-subagents";
 import { newSessionLaunch, readFlags } from "../shared/session-config";
 import { parseConfigList, runOmp } from "../shared/session-discovery";
@@ -22,6 +22,7 @@ import { type PromptSnippet, expandPlaceholders, matchSnippetCommand } from "../
 import { TranscriptPageIndex } from "../shared/transcript-page";
 import { parseTranscriptLine, scanLines } from "../shared/transcript-files";
 import type { ChatSettingDefaults, ComposerContext, ContextActionsState, DiffsByPath, FileAttachment, FromWebview, ImageAttachment, InlineDiffSource, ModelOption, PanelCommand, SlashCommand, SlimState, ToolEvidenceSettings, ToWebview, TranscriptReceipt, WebviewEventBatch } from "../shared/webview";
+import { CONTEXT_HOST_UPGRADE } from "../shared/webview";
 import { modelDefaultThinkingLevel, THINKING_LEVELS } from "../shared/thinking";
 import { expandContextMentions, placeholderValues } from "./chat-context";
 import type { HostClient } from "./client";
@@ -1143,7 +1144,12 @@ export class ChatPanel implements vscode.Disposable {
 
 	private sendInit(meta: SessionMeta, messages: unknown[], changes: readonly FileChange[], queue: TaskQueue | null, subagents: OmpFrame[], snap?: NonNullable<ChatPanel["snapshot"]>, transcriptPage?: ChatTranscriptPage, transcriptExcerpt?: true): void {
 		const start = performance.now();
-		this.state = (snap?.state as SlimState) ?? null;
+		const liveState = (snap?.state as SlimState) ?? null;
+		if (meta.status === "stopped") {
+			const last = liveState ?? this.state;
+			const usage = meta.stoppedUsage ?? (meta.ompSessionId && last?.sessionId === meta.ompSessionId ? last : undefined);
+			this.state = usage ? { sessionId: meta.ompSessionId, contextUsage: usage.contextUsage, responseUsage: usage.responseUsage } : null;
+		} else this.state = liveState;
 		this.contextHostReady = !!snap && meta.status !== "starting" && meta.status !== "stopped" && this.client?.connected === true;
 		this.serverCommands = (snap?.commands as SlashCommand[]) ?? [];
 		const conversationId = snap?.conversationId ?? meta.ompSessionId;
@@ -1241,9 +1247,11 @@ export class ChatPanel implements vscode.Disposable {
 	private contextActions(meta: SessionMeta | undefined): ContextActionsState {
 		const state = meta ? this.state : undefined;
 		const enabled = state?.autoCompactionEnabled;
+		const hostUpgradeRequired = !!meta && this.connection.mirror.contextActionGuards !== true;
 		return {
 			generation: this.composerGeneration,
-			writable: meta?.permissionState?.status === "ready" && meta.permissionMode !== "plan",
+			writable: !hostUpgradeRequired && meta?.permissionState?.status === "ready" && meta.permissionMode !== "plan",
+			...(hostUpgradeRequired ? { hostUpgradeRequired: true } : {}),
 			compacting: state?.contextCompacting === true || state?.isCompacting === true,
 			compactPending: !!meta && (!!this.contextOperations?.compact || state?.manualCompactionPending === true),
 			autoCompactionPending: !!meta && (!!this.contextOperations?.toggleAutoCompact || state?.autoCompactionPending === true),
@@ -1254,7 +1262,7 @@ export class ChatPanel implements vscode.Disposable {
 	private postContextActions(force = false): void {
 		const state = this.contextActions(this.contextMeta());
 		const last = this.lastContextActions;
-		if (!force && last && state.generation === last.generation && state.writable === last.writable && state.compacting === last.compacting &&
+		if (!force && last && state.generation === last.generation && state.writable === last.writable && state.hostUpgradeRequired === last.hostUpgradeRequired && state.compacting === last.compacting &&
 			state.compactPending === last.compactPending && state.autoCompactionPending === last.autoCompactionPending && state.autoCompactionEnabled === last.autoCompactionEnabled) return;
 		this.lastContextActions = state;
 		this.post({ type: "contextActions", state });
@@ -1272,6 +1280,7 @@ export class ChatPanel implements vscode.Disposable {
 		if (!actions.writable || !meta || !client) {
 			if (this.stoppedMeta || this.meta?.status === "stopped") return refuse("Session is stopped. Resume it first.");
 			if (meta?.permissionMode === "plan") return refuse("Context changes are unavailable in read-only Plan mode.");
+			if (actions.hostUpgradeRequired) return refuse(CONTEXT_HOST_UPGRADE);
 			return refuse("Context changes are unavailable until the session is connected and writable.");
 		}
 		if (name === "compact" && (actions.compactPending || actions.compacting)) return refuse("Compaction is already in progress.");
@@ -1291,10 +1300,6 @@ export class ChatPanel implements vscode.Disposable {
 		};
 		return {
 			client, guard, autoCompactionEnabled: actions.autoCompactionEnabled, current,
-			confirmAutoCompaction: enabled => {
-				this.state = { ...this.state, autoCompactionEnabled: enabled };
-				this.postContextActions();
-			},
 			release: () => {
 				if (this.contextOperations?.[name] !== token) return;
 				delete this.contextOperations[name];
@@ -1396,6 +1401,7 @@ export class ChatPanel implements vscode.Disposable {
 					for (const u of expansion.unavailable) this.post({ type: "notice", level: "warning", text: `@${u.kind}: ${u.reason}` });
 					let message = expansion.text;
 					if (dirtyContext) message += `${message ? "\n\n" : ""}${dirtyContext}`;
+					if (isManualCompactionPrompt(message) && this.connection.mirror.contextActionGuards !== true) throw new Error(CONTEXT_HOST_UPGRADE);
 					let { state, meta } = await this.deliveryState(context, client, m.delivery !== undefined);
 					const type = m.delivery === "interrupt" ? "abort_and_prompt" : "prompt";
 					if (meta.permissionMode === "plan") {

@@ -18,7 +18,7 @@ const STARTERS: Array<{ title: string; detail: string; prompt: string }> = [
 	{ title: "Plan a feature", detail: "Questions first, then a step-by-step plan", prompt: "Plan this feature before writing any code. Ask me clarifying questions first, then propose a step-by-step plan: " },
 ];
 
-export function createTranscriptViewport(bannerUrl: string, version: string | undefined, fillComposer: (text: string) => void) {
+export function createTranscriptViewport(bannerUrl: string, version: string | undefined, fillComposer: (text: string) => void, onRowNavigate?: () => void) {
 	const transcript = h("div", { class: "transcript", role: "region", "aria-label": "Conversation", tabindex: "0" });
 	const starters = h(
 		"div",
@@ -67,7 +67,7 @@ export function createTranscriptViewport(bannerUrl: string, version: string | un
 	const end = h("div", { class: "transcript-marker", "aria-hidden": "true" });
 	let onPromotion: (() => void) | undefined;
 	let onMount: ((row: HTMLElement) => void) | undefined;
-	const rows = createTranscriptRows(transcript, start, end, queueScroll, () => stickToBottom, () => setFollowing(false), () => onPromotion?.(), row => onMount?.(row));
+	const rows = createTranscriptRows(transcript, start, end, queueScroll, () => stickToBottom, () => setFollowing(false), () => onPromotion?.(), row => onMount?.(row), onRowNavigate);
 
 	function setFollowing(following: boolean): void {
 		if (stickToBottom === following) return;

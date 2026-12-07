@@ -14,12 +14,15 @@ test("host admits a single compact across clients before OMP reports progress an
 	await client.waitFor("state", ({ state }) => isRecord(state) && state.manualCompactionPending === true && state.isCompacting === false, from);
 
 	const { client: other, snapshot } = await host.connect("other-window");
+	assert.equal(snapshot.contextActionGuards, true);
 	assert.ok(isRecord(snapshot.state) && snapshot.state.manualCompactionPending === true);
 	assert.match(String((await other.rpc({ id: "duplicate", type: "compact" })).error), /already in progress/);
-	assert.match(String((await other.rpc({ id: "slash", type: "prompt", message: "/compact snapcompact" })).error), /already in progress/);
+	for (const message of ["/compact snapcompact", "/compact:snapcompact"]) {
+		assert.match(String((await other.rpc({ id: `slash-${message}`, type: "prompt", message })).error), /already in progress/);
+	}
 	assert.match(String((await other.rpc({ id: "switch", type: "new_session" })).error), /before changing conversations/);
 	assert.equal(host.fakeCommands("compact").length, 1);
-	assert.equal(host.fakeCommands("prompt").filter(command => command.message === "/compact snapcompact").length, 0);
+	assert.deepEqual(host.fakeCommands("prompt").map(command => command.message), ["Include this history in the summary."]);
 	assert.equal(host.fakeCommands("new_session").length, 0);
 	assert.equal((await other.rpc({ id: "abort", type: "abort" })).success, true);
 
@@ -126,4 +129,19 @@ test("host preserves the native setting when OMP refuses a toggle and rejects ol
 	await client.waitFor("state", ({ state }) => isRecord(state) && typeof state.autoCompactionEnabled !== "boolean", unknown);
 	assert.match(String((await client.rpc({ id: "unknown", type: "set_auto_compaction", enabled: false })).error), /has not reported/);
 	assert.equal(host.fakeCommands("set_auto_compaction").length, 1);
+});
+
+test("the stopped host preserves the last reported Context usage for reopening", async t => {
+	const host = await launch(t);
+	const { client } = await host.connect();
+	const from = client.mark();
+	await client.prompt("Include this history in the usage totals.");
+	const { state } = await client.waitFor("state", ({ state }) => isRecord(state) && isRecord(state.contextUsage) &&
+		typeof state.contextUsage.tokens === "number" && state.contextUsage.tokens > 0 && isRecord(state.responseUsage) && state.responseUsage.responseCount === 1, from);
+	assert.ok(isRecord(state));
+	client.send({ t: "stop" });
+	const { meta } = await client.waitFor("meta", ({ meta }) => meta.status === "stopped", from);
+	const expected = { contextUsage: state.contextUsage, responseUsage: state.responseUsage };
+	assert.deepEqual(meta.stoppedUsage, expected);
+	assert.deepEqual(host.meta().stoppedUsage, expected);
 });

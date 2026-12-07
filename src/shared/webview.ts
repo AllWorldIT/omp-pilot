@@ -5,10 +5,10 @@
 import type { FileDiff } from "./diff";
 import type { PermissionMode } from "./permissions";
 import type { ChatTranscriptPage, FileChange, OmpFrame, RunningTool, SessionMeta, SessionPresentation, TaskQueue, TranscriptPageDirection, TranscriptReceipt, UiRequest } from "./protocol";
-import type { ResponseUsageSummary } from "./response-usage";
+import type { SessionUsage } from "./response-usage";
 import type { ScaleStats } from "./scale-stats";
 
-export interface SlimState {
+export interface SlimState extends SessionUsage {
 	model?: { provider: string; id: string; name?: string; contextWindow?: number; reasoning?: boolean; thinkingDefaultLevel?: string };
 	/** Configured selector retained from OMP events or successful set_thinking_level responses. */
 	thinkingLevel?: string;
@@ -23,9 +23,6 @@ export interface SlimState {
 	contextCompacting?: boolean;
 	manualCompactionPending?: boolean;
 	autoCompactionPending?: boolean;
-	contextUsage?: { tokens: number; contextWindow: number; percent: number };
-	/** Canonical root assistant responses across every transcript this Pilot session used. */
-	responseUsage?: ResponseUsageSummary;
 	queuedMessages?: { steering: string[]; followUp: string[]; liveSteered?: number };
 	todoPhases?: Array<{ name: string; tasks: Array<{ content: string; status: string }> }>;
 	goal?: { objective?: string; status?: string; [key: string]: unknown } | null;
@@ -34,10 +31,13 @@ export interface SlimState {
 	[key: string]: unknown;
 }
 
+export const CONTEXT_HOST_UPGRADE = "Use Upgrade Session Host before changing context.";
+
 /** Host-confirmed values and admission state for both Context action placements. */
 export interface ContextActionsState {
 	generation: number;
 	writable: boolean;
+	hostUpgradeRequired?: true;
 	compacting: boolean;
 	compactPending: boolean;
 	autoCompactionPending: boolean;

@@ -16,7 +16,7 @@ import { StringDecoder } from "node:string_decoder";
 import { TranscriptUsage, sessionTranscripts, totalCost } from "../shared/cost";
 import { diagnosticEvent } from "../shared/event-diagnostics";
 import { TranscriptResponses } from "../shared/response-transcripts";
-import { summarizeResponseUsage } from "../shared/response-usage";
+import { type SessionUsage, summarizeResponseUsage } from "../shared/response-usage";
 import { HOST_CRASHED, isAuthError, settleDeadHost } from "../shared/health";
 import { hostLockPath, readLauncherSettings, terminalHandoffActive } from "../shared/launch";
 import { prepareResume } from "../shared/omp-paths";
@@ -36,6 +36,7 @@ import {
 	type QueueMoveResult,
 	type RunningTool,
 	type SessionMeta,
+	isManualCompactionPrompt,
 	type TranscriptInflight,
 	type TranscriptPageDirection,
 	type UiRequest,
@@ -1130,7 +1131,7 @@ function failTransport(detail: string): void {
 function contextOperationKind(cmd: Record<string, unknown>): ContextOperationKind | undefined {
 	if (cmd.type === "set_auto_compaction") return "autoCompactionPending";
 	if (cmd.type === "compact" || ((cmd.type === "prompt" || cmd.type === "abort_and_prompt") &&
-		typeof cmd.message === "string" && /^\s*\/compact(?:\s|$)/i.test(cmd.message))) return "manualCompactionPending";
+		isManualCompactionPrompt(cmd.message))) return "manualCompactionPending";
 }
 
 function contextOperationPending(kind?: ContextOperationKind): boolean {
@@ -2792,6 +2793,7 @@ function sendCurrentSnapshot(c: Client): void {
 			queue: queueRunner.snapshotQueue,
 			queueMoves: true,
 			queueReplayGuards: true,
+			contextActionGuards: true,
 			review: refreshRecordedReview(),
 		});
 	} finally {
@@ -3186,6 +3188,10 @@ function finish(code: number | null, reason: string): void {
 	pendingContextOperations.clear();
 	activeCompactionReceipts.clear();
 	if (state) state = projectContextActivity({ ...state });
+	if (meta.ompSessionId && state?.sessionId === meta.ompSessionId) {
+		const { contextUsage, responseUsage } = state as SessionUsage;
+		if (contextUsage || responseUsage) meta.stoppedUsage = { contextUsage, responseUsage };
+	}
 	for (const [id, resolve] of hostPending) resolve({ type: "response", id, success: false, error: `OMP stopped: ${reason}` });
 	meta.status = "stopped";
 	delete meta.awaitingAsyncWork;

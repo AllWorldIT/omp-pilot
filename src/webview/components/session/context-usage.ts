@@ -1,7 +1,7 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
-import type { ContextActionsState, SlimState } from "../../../shared/webview";
+import { CONTEXT_HOST_UPGRADE, type ContextActionsState, type SlimState } from "../../../shared/webview";
 import { h, post } from "../../dom";
 import type { SessionState } from "../../session-state";
 
@@ -29,6 +29,7 @@ export function createContextActions(session: SessionState, onChange: () => void
 		else if (session.meta?.permissionMode === "plan") unavailable = "Session is in read-only Plan mode";
 		else if (session.meta?.permissionState && session.meta.permissionState.status !== "ready") unavailable = "Session permission policy is not ready";
 		else if (!state) unavailable = "Session command state unavailable";
+		else if (state.hostUpgradeRequired) unavailable = CONTEXT_HOST_UPGRADE;
 		else if (!state.writable) unavailable = "Session does not accept context changes";
 		return {
 			compactUnavailable: unavailable ?? (state?.compacting ? "Compaction in progress…" : compactRequested || state?.compactPending ? "Compaction requested…" : undefined),

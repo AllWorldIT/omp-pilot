@@ -429,9 +429,12 @@ tokens, response usage, and estimated session cost.
 
 **Compact now** asks OMP to summarize earlier conversation context. It does not
 start a new chat. Use **Auto-compaction** to change whether OMP does this
-automatically. These actions are next to the token counts. When an action is
-unavailable, you can still inspect the available statistics. Press `Esc`,
-select **Context** again, or click outside to dismiss the popup.
+automatically. These actions are next to the token counts. When the chat
+stops, you can still read the usage it last reported. Figures it never
+reported remain unavailable. If compaction requires a newer host, wait until
+the session is idle, then right-click it in **Sessions** and choose **Upgrade
+Session Host**, or stop and resume it. Press `Esc`, select **Context** again,
+or click outside to dismiss the popup.
 
 ![Usage details in a running chat, with Compact now and Auto-compaction next to the current token counts.](screenshots/context-usage.png)
 

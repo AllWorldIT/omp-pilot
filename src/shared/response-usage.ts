@@ -23,6 +23,13 @@ export interface ResponseUsageSummary {
 	latest?: ResponseUsageTotals;
 }
 
+/** Observed usage can be displayed without a live OMP session. */
+export interface SessionUsage {
+	contextUsage?: { tokens: number; contextWindow: number; percent: number };
+	/** Canonical root assistant responses across every transcript this Pilot session used. */
+	responseUsage?: ResponseUsageSummary;
+}
+
 /** Unrounded accounting inputs, including costs needed for weighted savings. */
 export interface ResponseUsage {
 	input: number | null;

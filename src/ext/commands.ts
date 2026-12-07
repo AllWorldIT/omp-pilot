@@ -23,7 +23,6 @@ export interface ContextActionRequest {
 	guard: DispatchGuard;
 	autoCompactionEnabled?: boolean;
 	current(): boolean;
-	confirmAutoCompaction(enabled: boolean): void;
 	release(): void;
 }
 
@@ -438,19 +437,7 @@ export async function runSessionAction(name: PanelCommand, ctx: CommandContext):
 				const result = await client.rpc({ type: "set_auto_compaction", enabled: requested }, undefined,
 					{ ...guard, expectedAutoCompactionEnabled: request.autoCompactionEnabled });
 				if (!request.current() || fail(ctx, result)) return true;
-				let enabled = rec(result.data)?.enabled;
-				// Hosts already running at upgrade time return the native empty setter response.
-				if (typeof enabled !== "boolean") {
-					const state = await client.rpc({ type: "get_state" }, undefined, guard);
-					if (!request.current() || fail(ctx, state)) return true;
-					const data = rec(state.data);
-					if (data?.sessionId === guard.sessionId) enabled = data?.autoCompactionEnabled;
-					if (typeof enabled !== "boolean") {
-						ctx.post({ type: "notice", level: "error", text: "OMP did not confirm the requested auto-compaction setting." });
-						return true;
-					}
-					request.confirmAutoCompaction(enabled);
-				}
+				const enabled = rec(result.data)?.enabled;
 				if (enabled !== requested) {
 					ctx.post({ type: "notice", level: "error", text: "OMP did not confirm the requested auto-compaction setting." });
 					return true;

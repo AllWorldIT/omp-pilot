@@ -4798,6 +4798,10 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		contextActions({ generation: 2, writable: false, autoCompactionEnabled: undefined });
 		assertUnavailable(compact, "Session does not accept context changes");
 		assertUnavailable(auto, "Session does not accept context changes");
+		contextActions({ generation: 2, writable: false, hostUpgradeRequired: true });
+		assertUnavailable(compact, "Upgrade Session Host");
+		assertUnavailable(auto, "Upgrade Session Host");
+		compact.click(); auto.click();
 		send({ type: "meta", meta: { ...meta, id: currentId, permissionMode: "plan" } });
 		contextActions({ generation: 2 }); // A queued writable snapshot cannot override a newer read-only lifecycle.
 		assertUnavailable(compact, "read-only Plan mode");

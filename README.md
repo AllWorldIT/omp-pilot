@@ -45,12 +45,12 @@ the line OMP replaced; **Diff** opens the change from that tool call.
 
 [![OMP Pilot chat with Jump to start, Jump to latest and Follow output controls above a README edit and its inline diff.](docs/screenshots/session-chat.png)](docs/screenshots/session-chat.png)
 
-The **Context** pill fills as the context window is used. Select it for
-[context and usage details](docs/sessions-and-chat.md#check-context-usage).
+Select **Context** below the composer to see remaining tokens, **Compact now**,
+or change **Auto-compaction**. [Check and manage context usage](docs/sessions-and-chat.md#check-context-usage).
 
-Jump to the first retained item or straight back to the latest output from the
-chat header. With the transcript focused, use `Home` or `End`. OMP Pilot fetches
-nearby history in both directions without rendering the whole conversation.
+Select the session title or path beside the status dot to jump to your last
+prompt and pause **Follow output**. **Jump to latest** still goes to the last
+output. With the transcript focused, use `Home` or `End` to reach either edge.
 [Navigate the transcript and search its history](docs/sessions-and-chat.md#read-evidence-and-recover-history).
 
 [Editor context and chat controls](docs/sessions-and-chat.md#give-omp-editor-context) · [Permission modes](docs/how-it-works.md#workspace-trust-and-permissions)

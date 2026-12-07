@@ -8,10 +8,11 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { gitOk, readWorktreeInfo } from "../../../src/ext/worktree-git";
 import { sendToHost } from "../../../src/shared/launch";
+import { sessionDir } from "../../../src/shared/protocol";
 import { recordedRestorePlatformSupported } from "../../../src/shared/review-platform";
 import { readLaunchArgs } from "../../../src/shared/session-config";
 import type { SlimState } from "../../../src/shared/webview";
-import { DevTools } from "./history-probe";
+import { ChatProbe, DevTools } from "./history-probe";
 import { HostClient, env, pidAlive, readMeta, readQueue, sessionIds, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
@@ -158,8 +159,9 @@ describe("OMP Pilot — Live AI", function () {
 				if (!details.checkVisibility() || !percent || pill.textContent !== 'Context: ' + percent.textContent) return false;
 				const occupied = Number(used.textContent.replaceAll(/[^0-9]/g, '')) / Number(capacity.textContent.replaceAll(/[^0-9]/g, '')) * 100;
 				if (!(occupied > 0) || Math.abs(100 - remainingWidth - Math.min(100, occupied)) > 0.051) return false;
-				details.querySelector('.usage-details-close').click();
-				return details.hidden;
+				if (details.querySelector('.usage-details-close') || doc.activeElement !== details.querySelector('.usage-details-content')) return false;
+				pill.click();
+				return details.hidden && pill.getAttribute('aria-expanded') === 'false';
 			`);
 			const original = fs.readFileSync(transcript, "utf8");
 			assert.ok(original.includes(token) && original.includes(queuedToken));
@@ -979,131 +981,208 @@ describe("OMP Pilot — Live AI", function () {
 		}
 	});
 
-	it("jumps to retained endpoints in real OMP with transcript controls and focused keys", async function () {
-		this.timeout(120_000);
+	it("jumps to the last sent prompt from both real OMP header labels without changing the draft", async function () {
+		this.timeout(150_000);
 		const workspace = env("OMP_E2E_WORKSPACE");
-		const title = "Live transcript navigation";
-		const oldest = "Synthetic retained transcript row 1.";
-		const newest = `PILOT-TAIL-${randomUUID()}`;
+		const title = `Live last prompt ${randomUUID().slice(0, 8)}`;
+		const token = `PILOT-LAST-PROMPT-${randomUUID()}`;
+		const draft = "Keep this live navigation draft unsent.";
 		const previous = new Set(sessionIds());
 		const driver = await DevTools.connect();
 		let id: string | undefined;
+		let client: HostClient | undefined;
+		let panel: ChatProbe | undefined;
 		try {
 			await vscode.commands.executeCommand("ompPilot.newSession", workspace);
-			const session = id = await waitFor("new isolated real OMP session", () => sessionIds().find(candidate => !previous.has(candidate)));
-			const ready = () => {
-				const meta = readMeta(session);
-				return meta?.status === "idle" && meta.permissionState?.status === "ready" && pidAlive(meta.ompPid) ? meta : undefined;
-			};
-			const initial = await waitFor("real OMP before the navigation fixture", ready);
-			const { client } = await HostClient.connect(initial.socket, "e2e-live-transcript-navigation");
-			const attach = () => waitFor(`visible chat: ${title}`, () => driver.findChat(title));
-			try {
-				client.send({ t: "rename", title });
-				const panel = await attach();
-				await Promise.all([
-					client.next("real OMP settles the synthetic reply", frame => frame.t === "event" && frame.ev.type === "agent_end", 90_000),
-					panel.sendPrompt(`Reply with exactly this string and no other words or punctuation: ${newest}`),
-				]);
-				await panel.detach();
-			} finally { client.close(); }
-			const file = await waitFor("disposable native transcript recorded by real OMP", () => ready()?.ompSessionFile);
-			const home = fs.realpathSync(env("HOME"));
-			const relative = path.relative(home, fs.realpathSync(file));
-			assert.ok(relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative),
-				"Refuse to modify a transcript outside the disposable runner home");
-			await sendToHost(initial, { t: "stop" });
-			await waitFor("original real OMP is stopped before extending its recording", () =>
-				readMeta(session)?.status === "stopped" && !pidAlive(initial.pid) && !pidAlive(initial.ompPid));
-			await closeNewChatTabs(previousTabs);
-			const lines = fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean);
-			const headerIndex = lines.findIndex(line => JSON.parse(line).type === "session");
-			assert.ok(headerIndex >= 0, "Expected a native recording header after optional title metadata");
-			const header = lines.splice(0, headerIndex + 1);
-			const entries = lines.map(line => JSON.parse(line) as { id?: string; parentId?: string | null });
-			const roots = entries.filter(entry => entry.parentId === null);
-			assert.equal(roots.length, 1, "Expected a single native recording branch for the synthetic turn");
-			const ids = new Set(entries.map(entry => entry.id));
-			const count = 900;
-			let parentId: string | null = null;
-			const retained = Array.from({ length: count }, (_, i) => {
-				const id = (0xf000_0000 + i).toString(16);
-				assert.ok(!ids.has(id), `Synthetic entry ID collides with the native recording: ${id}`);
-				const time = initial.createdAt - (count - i) * 1_000;
-				const entry = { type: "message", id, parentId, timestamp: new Date(time).toISOString(),
-					message: { role: "user", content: [{ type: "text", text: `Synthetic retained transcript row ${i + 1}.` }], timestamp: time } };
-				parentId = id;
-				return JSON.stringify(entry);
+			const session = id = await waitFor("isolated live navigation session", () => sessionIds().find(candidate => !previous.has(candidate)));
+			const meta = await waitFor("live navigation session is ready", () => {
+				const current = readMeta(session);
+				if (current?.status === "stopped") throw new Error(`Live navigation session stopped: ${current.exitReason ?? "no reason reported"}`);
+				return current?.status === "idle" && current.permissionState?.status === "ready" && pidAlive(current.ompPid) ? current : undefined;
 			});
-			roots[0].parentId = parentId;
-			fs.writeFileSync(file, [...header, ...retained, ...entries.map(entry => JSON.stringify(entry)), ""].join("\n"));
-			await vscode.commands.executeCommand("ompPilot.resumeSession", session);
-			const resumed = await waitFor("new real OMP host resumes the extended native recording", () => {
-				const current = ready();
-				return current && current.pid !== initial.pid ? current : undefined;
-			});
-			assert.equal(resumed.ompSessionFile, file);
-			let panel = await attach();
-			const expectEndpoint = async (text: string, follow: boolean, edge: "start" | "latest", placement: string) => {
-				let last: { visible: boolean; position: number; follow: string; rows: number; first: string } | undefined;
-				await waitFor(`${placement}: visible ${edge} evidence; Follow output ${follow ? "on" : "off"}`, async () => {
-					last = await panel.evaluate<NonNullable<typeof last>>(`
-						const transcript = doc.querySelector('.transcript');
-						const rows = [...transcript.querySelectorAll(':scope > [data-row-key]:not(.transcript-pinned)')];
-						const bounds = transcript.getBoundingClientRect();
-						const evidence = rows.find(row => row.matches(${JSON.stringify(edge === "start" ? ".msg.user" : ".msg.assistant")}) && row.textContent.includes(${JSON.stringify(text)}));
-						const box = evidence?.getBoundingClientRect();
-						return { visible: !!box && box.bottom > bounds.top && box.top < bounds.bottom, rows: rows.length,
-							first: rows.find(row => row.matches('.msg'))?.textContent.slice(0, 100) ?? '',
-							follow: doc.querySelector('.follow-output').ariaPressed,
-							position: ${edge === "start" ? "transcript.scrollTop" : "transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop"} };
-					`);
-					return last?.visible && last.rows <= 164 && last.follow === String(follow) && last.position <= 1;
-				}).catch(error => { throw new Error(`${error.message}; last=${JSON.stringify(last)}`, { cause: error }); });
-			};
-			const exerciseHeader = async (placement: string) => {
-				await expectEndpoint(newest, true, "latest", placement);
-				for (const [name, text, edge] of [["Jump to start", oldest, "start"], ["Jump to latest", newest, "latest"]] as const) {
-					assert.ok(await panel.evaluate<boolean>(`
-						const button = doc.querySelector(${JSON.stringify(`.header [aria-label="${name}"]`)});
-						if (!button?.checkVisibility() || button.disabled || !button.querySelector('svg')) return false;
-						button.click();
-						return true;
-					`));
-					await expectEndpoint(text, false, edge, placement);
-				}
-			};
-			await exerciseHeader("editor header");
-			for (const [key, keyCode] of [["Home", 36], ["End", 35]] as const) {
+			({ client } = await HostClient.connect(meta.socket, "e2e-live-last-prompt"));
+			client.send({ t: "rename", title });
+			panel = await waitFor(`visible live chat ${title}`, () => driver.findChat(title));
+			const livePanel = panel;
+			assert.ok(livePanel);
+			await Promise.all([
+				client.next("real OMP settles the sent navigation prompt", frame => frame.t === "event" && frame.ev.type === "agent_end", 120_000),
+				livePanel.sendPrompt(`Reply with exactly this string and no other words or punctuation: ${token}`),
+			]);
+			const transcript = await waitFor("live OMP transcript path after the response", () => readMeta(session)?.ompSessionFile);
+			await waitFor("the live model rendered the unique reply token", () => livePanel.evaluate<boolean>(`
+				return [...doc.querySelectorAll('.transcript .msg.assistant')].some(row => row.textContent.includes(${JSON.stringify(token)}));
+			`));
+			await waitFor("real OMP settles the live chat", () => readMeta(session)?.status === "idle");
+			const lastPrompt = (placement: string) => waitFor(`${placement} reveals the real human prompt and preserves the unsent draft`, () => livePanel.evaluate<boolean>(`
+				const transcript = doc.querySelector('.transcript');
+				const bounds = transcript.getBoundingClientRect();
+				const prompt = [...transcript.querySelectorAll('.msg.user:not(.transcript-pinned)')]
+					.find(row => row.querySelector('.bubble')?.textContent.includes(${JSON.stringify(token)}));
+				const box = prompt?.getBoundingClientRect();
+				return prompt?.checkVisibility() && box.bottom > bounds.top && box.top < bounds.bottom
+					&& doc.querySelector('.follow-output').ariaPressed === 'false'
+					&& doc.querySelector('vscode-textarea.input')?.value === ${JSON.stringify(draft)};
+			`));
+			assert.ok(await panel.evaluate<boolean>(`
+				const input = doc.querySelector('vscode-textarea.input');
+				const field = input?.wrappedElement;
+				if (!field || field.disabled) return false;
+				field.value = ${JSON.stringify(draft)};
+				field.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true, composed: true }));
+				return input.value === ${JSON.stringify(draft)};
+			`));
+			const before = fs.readFileSync(transcript, "utf8");
+			const beforeNavigation = client.received.length;
+			for (const label of [".title", ".cwd"]) {
 				assert.ok(await panel.evaluate<boolean>(`
-					const transcript = doc.querySelector('.transcript');
-					transcript.focus({ preventScroll: true });
-					return doc.hasFocus() && doc.activeElement === transcript;
+					const follow = doc.querySelector('.follow-output');
+					if (follow?.ariaPressed === 'false') follow.click();
+					if (follow?.ariaPressed !== 'true') return false;
+					const button = doc.querySelector('.header > button.jump-last-prompt');
+					const target = button?.querySelector(${JSON.stringify(label)});
+					if (!target?.checkVisibility() || button.disabled) return false;
+					target.click();
+					return true;
 				`));
-				for (const type of ["rawKeyDown", "keyUp"]) {
-					await driver.request("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: keyCode });
-				}
-				await (key === "End" ? expectEndpoint(newest, false, "latest", "End key") : expectEndpoint(oldest, false, "start", "Home key"));
+				await lastPrompt(label);
 			}
-			await panel.detach();
-			await closeNewChatTabs(previousTabs);
-			await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
-			const workbench = await Workbench.connect();
-			try {
-				await workbench.withRoomForSidebarChat(async () => {
-					panel = await attach();
-					try { await exerciseHeader("sidebar header"); }
-					finally { await panel.detach(); }
-				});
-			} finally { workbench.close(); }
+			assert.equal(readMeta(session)?.cwd, workspace, "Header navigation leaves the workspace unchanged");
+			assert.equal(readMeta(session)?.ompSessionFile, meta.ompSessionFile, "Header navigation leaves the real OMP conversation unchanged");
+			assert.equal(fs.readFileSync(transcript, "utf8"), before, "Header navigation does not submit the draft or mutate the OMP transcript");
+			assert.ok(!client.received.slice(beforeNavigation).some(frame => frame.t === "event" && frame.ev.type === "agent_start"), "Header navigation does not start a model turn");
 		} finally {
+			await panel?.detach();
+			client?.close();
 			driver.close();
 			const current = id ? readMeta(id) : undefined;
 			if (current && current.status !== "stopped") await sendToHost(current, { t: "stop" });
-			if (current) await waitFor("live transcript navigation host and OMP exited", () => !pidAlive(current.pid) && !pidAlive(current.ompPid));
+			if (current) await waitFor("live navigation OMP and host exit", () => !pidAlive(current.pid) && !pidAlive(current.ompPid));
 		}
 	});
 
+	it("changes real OMP auto-compaction state and compacts through popup, menu and slash placements", async function () {
+		this.timeout(300_000);
+		const root = env("OMP_E2E_WORKSPACE");
+		const cwd = fs.mkdtempSync(path.join(root, "context-actions-"));
+		const configDir = path.join(cwd, ".omp");
+		fs.mkdirSync(configDir);
+		fs.writeFileSync(path.join(configDir, "config.yml"), ["compaction:", "  keepRecentTokens: 0", ""].join("\n"));
+		const previous = new Set(sessionIds());
+		let id: string | undefined;
+		let client: HostClient | undefined;
+		let workbench: Workbench | undefined;
+		const tabs = openTabs();
+		async function state(label: string): Promise<SlimState> {
+			const request = `live-context-${label}-${randomUUID()}`;
+			client!.send({ t: "rpc", cmd: { id: request, type: "get_state" } });
+			const frame = await client!.next(`${label} real OMP state`, response => response.t === "response" && response.res.id === request);
+			assert.ok(frame.t === "response" && frame.res.success, `${label} must have an OMP-confirmed response`);
+			return frame.res.data as SlimState;
+		}
+		async function expectAutoState(label: string, enabled: boolean): Promise<void> {
+			await waitFor(`${label} confirmed by real OMP`, async () => {
+				const current = await state(`${label}-${randomUUID()}`);
+				return current.autoCompactionEnabled === enabled ? current : undefined;
+			}, 15_000);
+		}
+		async function turn(label: string): Promise<void> {
+			const prompt = `Reply with exactly this string and no other words or punctuation: ${label}`;
+			await Promise.all([
+				client!.next(`${label} settles in real OMP`, frame => frame.t === "event" && frame.ev.type === "agent_end", 120_000),
+				workbench!.sendComposerMessage(prompt),
+			]);
+			await workbench!.waitForRestoredAssistant(label);
+		}
+		async function compact(placement: string, activate: () => Promise<void>): Promise<void> {
+			const previousEnds = client!.received.filter(frame => frame.t === "event" && frame.ev.type === "manual_compaction_end").length;
+			await activate();
+			const event = await waitFor(`${placement} receives a real OMP compaction result`, () => {
+				const ends = client!.received.filter(frame => frame.t === "event" && frame.ev.type === "manual_compaction_end");
+				if (ends.length <= previousEnds) return undefined;
+				const end = ends.at(-1);
+				return end?.t === "event" && end.ev.type === "manual_compaction_end" ? end.ev : undefined;
+			}, 150_000);
+			assert.equal(event.aborted, false, `${placement} compaction must not be aborted`);
+			const result = event.result;
+			assert.ok(result && typeof result === "object", `${placement} compaction did not commit: ${event.errorMessage ?? "no result"}`);
+			const committed = result as { summary?: unknown; firstKeptEntryId?: unknown; tokensBefore?: unknown };
+			const summary = committed.summary;
+			assert.ok(typeof summary === "string" && typeof committed.firstKeptEntryId === "string"
+				&& typeof committed.tokensBefore === "number" && committed.tokensBefore > 0,
+				`${placement} needs the backend's committed compaction result`);
+			await workbench!.waitForCommittedCompaction(placement, summary);
+		}
+		try {
+			await vscode.commands.executeCommand("ompPilot.newSession", cwd);
+			const session = id = await waitFor("disposable live context session", () => sessionIds().find(candidate => !previous.has(candidate)));
+			const meta = await waitFor("real OMP context session ready", () => {
+				const current = readMeta(session);
+				if (current?.status === "stopped") throw new Error(`Real context session stopped: ${current.exitReason ?? "no reason reported"}`);
+				return current?.status === "idle" && current.permissionState?.status === "ready" && pidAlive(current.ompPid) ? current : undefined;
+			});
+			({ client } = await HostClient.connect(meta.socket, "e2e-live-context-actions"));
+			workbench = await Workbench.connect({ cwd });
+			await workbench.waitForRootActivity("ready");
+			assert.equal((await state("initial")).autoCompactionEnabled, true, "new OMP session reports auto-compaction on");
+			await workbench.waitForWebview("open live Context usage actions", `
+				const pill = doc.querySelector('.footer .context-pill');
+				if (!pill?.checkVisibility()) return false;
+				const popup = doc.querySelector('#usage-details');
+				if (popup?.hidden) pill.click();
+				const content = popup?.querySelector('.usage-details-content');
+				const toggle = popup?.querySelector('[data-context-auto-compaction]');
+				return !popup.hidden && content?.checkVisibility() && toggle?.getAttribute('aria-pressed') === 'true';
+			`, true);
+			await workbench.waitForWebview("turn off real auto-compaction in the popup", `
+				const toggle = doc.querySelector('#usage-details [data-context-auto-compaction]');
+				if (!toggle?.checkVisibility() || toggle.getAttribute('aria-disabled') === 'true') return false;
+				toggle.click();
+				return true;
+			`, true);
+			await expectAutoState("popup disables auto-compaction", false);
+			await workbench.chooseChatSessionAction("Auto-compaction: off");
+			await expectAutoState("session menu enables auto-compaction", true);
+			await workbench.waitForWebview("reopen popup and confirm menu state from OMP", `
+				const pill = doc.querySelector('.footer .context-pill');
+				const popup = doc.querySelector('#usage-details');
+				if (popup.hidden) pill.click();
+				const toggle = popup.querySelector('[data-context-auto-compaction]');
+				return !popup.hidden && toggle.getAttribute('aria-pressed') === 'true';
+			`, true);
+			await workbench.waitForWebview("enable real usage compaction control", `
+				const button = doc.querySelector('#usage-details [data-context-compact]');
+				return button?.checkVisibility() && button.getAttribute('aria-disabled') !== 'true';
+			`, true);
+			await turn(`PILOT-CONTEXT-POPUP-${randomUUID()}`);
+			await turn(`PILOT-CONTEXT-POPUP-SECOND-${randomUUID()}`);
+			await compact("Context popup", () => workbench!.waitForWebview("activate live Compact now", `
+				const pill = doc.querySelector('.footer .context-pill');
+				const popup = doc.querySelector('#usage-details');
+				if (popup.hidden) pill.click();
+				const button = popup.querySelector('[data-context-compact]');
+				if (!button?.checkVisibility() || button.getAttribute('aria-disabled') === 'true') return false;
+				button.click();
+				return true;
+			`, true));
+			await turn(`PILOT-CONTEXT-MENU-${randomUUID()}`);
+			await turn(`PILOT-CONTEXT-MENU-SECOND-${randomUUID()}`);
+			await compact("session menu", () => workbench!.chooseChatSessionAction("Compact context"));
+			await turn(`PILOT-CONTEXT-SLASH-${randomUUID()}`);
+			await turn(`PILOT-CONTEXT-SLASH-SECOND-${randomUUID()}`);
+			await compact("bare /compact", () => workbench!.sendComposerMessage("/compact"));
+		} finally {
+			workbench?.close();
+			client?.close();
+			for (const tab of [...openTabs()].filter(tab => !tabs.has(tab) && tab.input instanceof vscode.TabInputWebview)) await vscode.window.tabGroups.close(tab);
+			const current = id ? readMeta(id) : undefined;
+			if (current && current.status !== "stopped") await sendToHost(current, { t: "stop" });
+			if (current) await waitFor("real context OMP and host exit", () => !pidAlive(current.pid) && !pidAlive(current.ompPid));
+			if (id) fs.rmSync(sessionDir(id), { recursive: true, force: true });
+			fs.rmSync(cwd, { recursive: true, force: true });
+			await vscode.commands.executeCommand("ompPilot.refresh");
+		}
+	});
 	it("launches real OMP with model and permission options and manages a goal from chat", async function () {
 		this.timeout(150_000);
 		const model = env("PI_SLOW_MODEL").replace(/:(?:off|minimal|low|medium|high|xhigh|max|auto)$/, "");

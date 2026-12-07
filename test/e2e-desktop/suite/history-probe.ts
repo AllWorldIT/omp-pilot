@@ -129,7 +129,7 @@ export class ChatProbe {
 			const frame = document.querySelector('#active-frame');
 			const doc = frame?.contentDocument;
 			if (!frame?.checkVisibility() || !doc?.defaultView) return;
-			if (doc.querySelector('.header > .title')?.textContent !== ${JSON.stringify(this.title)}) return;
+			if (doc.querySelector('.header .title')?.textContent !== ${JSON.stringify(this.title)}) return;
 			${body}
 		})()`;
 		const reply = await this.devtools.request<{ result: { value?: T }; exceptionDetails?: { text: string; exception?: { description?: string } } }>(

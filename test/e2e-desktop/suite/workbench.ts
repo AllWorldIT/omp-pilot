@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 import * as fs from "node:fs";
+import { homedir } from "node:os";
+import { marked } from "marked";
 import * as vscode from "vscode";
 import { env, waitFor } from "./util";
 
@@ -583,7 +585,7 @@ export class Workbench {
 		let chatView: unknown;
 		if (chat) {
 			try {
-				chatView = await chat.evaluate(`return { title: doc.querySelector('.header > .title')?.textContent, composer: doc.querySelector('vscode-textarea.input')?.checkVisibility(), activeWidth: frame.clientWidth, activeHeight: frame.clientHeight };`);
+				chatView = await chat.evaluate(`return { title: doc.querySelector('.header .title')?.textContent, composer: doc.querySelector('vscode-textarea.input')?.checkVisibility(), activeWidth: frame.clientWidth, activeHeight: frame.clientHeight };`);
 			} finally {
 				await chat.detach?.();
 			}
@@ -696,12 +698,12 @@ export class Workbench {
 			try {
 				const state = await chat.evaluate(`
 					const describe = ${describeElement};
-					const title = doc?.querySelector('.header > .title');
+					const title = doc?.querySelector('.header .title');
 					const input = doc?.querySelector('vscode-textarea.input');
 					const shadow = input?.shadowRoot;
 					const field = shadow?.querySelector('textarea');
 					${stopClickProbe}
-					return { title: title?.textContent, cwd: title?.getAttribute('title'), titleMatches: ${this.chatTitleMatch()},
+					return { title: title?.textContent, cwd: doc?.querySelector('.header .cwd')?.textContent, titleMatches: ${this.chatTitleMatch()},
 						activeFrameVisible: frame?.checkVisibility() ?? false, documentHidden: doc?.hidden ?? null,
 						documentHasFocus: doc?.hasFocus() ?? false, documentActive: describe(doc?.activeElement),
 						documentActiveIsComposer: !!input && doc.activeElement === input,
@@ -986,8 +988,9 @@ export class Workbench {
 			if (!context?.checkVisibility() || !context.textContent.startsWith('Context: ') || !details) return false;
 			if (details.hidden) context.click();
 			if (!details.checkVisibility() || details.querySelector('[data-usage-section="cost"] dd')?.textContent !== ${JSON.stringify(amount)}) return false;
-			details.querySelector('.usage-details-close').click();
-			return true;
+			if (details.querySelector('.usage-details-close') || doc.activeElement !== details.querySelector('.usage-details-content')) return false;
+			context.click();
+			return details.hidden && context.getAttribute('aria-expanded') === 'false';
 		`);
 	}
 
@@ -1922,6 +1925,26 @@ export class Workbench {
 		}
 	}
 
+	waitForCommittedCompaction(placement: string, summary: string): Promise<void> {
+		// A resync can leave the Markdown disclosure outside the mounted transcript window.
+		return this.waitForTranscriptRows(`${placement} shows the real committed summary`, `
+			const expected = doc.createElement('template');
+			expected.innerHTML = ${JSON.stringify(marked.parse(summary, { async: false }))};
+			const blocks = [...expected.content.children].map(el => el.textContent.replace(/\\s+/g, ' ').trim()).filter(Boolean);
+			let found = false;
+			const observed = [];
+			const traversed = yield* scan(row => {
+				if (!row.matches('.compaction-summary')) return;
+				const body = row.querySelector('details.note .md');
+				const rendered = body?.textContent.replace(/\\s+/g, ' ').trim();
+				const missing = blocks.find(block => !rendered?.includes(block));
+				if (row.querySelector('.divider-context')?.checkVisibility() && rendered && blocks.length && !missing) found = true;
+				observed.push({ row: row.dataset.rowKey, length: rendered?.length, missing: missing?.slice(0, 100) });
+			});
+			return traversed && found || { traversed, observed };
+		`);
+	}
+
 	private async waitForTranscriptRows(what: string, body: string): Promise<void> {
 		const visibleTranscript = `
 			const transcript = doc.querySelector('.transcript');
@@ -2266,7 +2289,7 @@ export class Workbench {
 
 	private chatTitleMatch(): string {
 		if (typeof this.chatTarget === "string") return `title?.textContent === ${JSON.stringify(this.chatTarget)}`;
-		if (typeof this.chatTarget === "object") return `title?.getAttribute('title') === ${JSON.stringify(this.chatTarget.cwd)}`;
+		if (typeof this.chatTarget === "object") return `doc?.querySelector('.header .cwd')?.textContent === ${JSON.stringify(this.chatTarget.cwd.replace(homedir(), "~"))}`;
 		return "true";
 	}
 
@@ -2277,7 +2300,7 @@ export class Workbench {
 	private async findChatFrame(accept: (chat: ChatFrame) => Promise<boolean>, matchTitle: boolean, inspectAll = false): Promise<ChatFrame | undefined> {
 		const visibilityGuard = `if (!frame?.checkVisibility() || !doc || doc.hidden) return false;`;
 		const titleGuard = matchTitle && this.chatTarget !== undefined ? `{
-			const title = doc.querySelector('.header > .title');
+			const title = doc.querySelector('.header .title');
 			if (!(${this.chatTitleMatch()})) return false;
 		}` : "";
 		const evaluate = async (body: string, sessionId?: string, contextId?: number): Promise<unknown> => {

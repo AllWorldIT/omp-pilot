@@ -186,7 +186,13 @@ export type QueueMoveResult =
 export const HOST_PROTOCOL_VERSION = 7;
 
 /** Checked by the host immediately before dispatch, never forwarded to OMP. */
-export interface DispatchGuard { sessionId?: string; sessionFile?: string; busy?: boolean }
+export interface DispatchGuard {
+	sessionId?: string;
+	sessionFile?: string;
+	busy?: boolean;
+	/** Reject a toggle computed from a superseded OMP state. */
+	expectedAutoCompactionEnabled?: boolean;
+}
 
 /** Retained evidence at one receipt boundary. Cursors are opaque and generation-local. */
 export interface ChatTranscriptPage {

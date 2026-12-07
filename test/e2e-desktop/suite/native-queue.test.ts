@@ -555,7 +555,7 @@ describe("OMP Pilot — Native queue", () => {
 				return tab?.label === title && tab.input instanceof vscode.TabInputWebview;
 			});
 			await workbench.waitForWebview(`the saved transcript for ${title}`, `
-				return doc.querySelector('.header > .title')?.textContent === ${JSON.stringify(title)}
+				return doc.querySelector('.header .title')?.textContent === ${JSON.stringify(title)}
 					&& [...doc.querySelectorAll('.transcript .msg.assistant')].some(row =>
 						row.checkVisibility() && row.textContent.includes(${JSON.stringify(reply)}));
 			`);

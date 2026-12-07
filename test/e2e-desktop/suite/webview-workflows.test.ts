@@ -150,6 +150,92 @@ describe("OMP Pilot — Webview workflows", () => {
 			await joinEditorGroups();
 		}
 	}
+	it("jumps from the header title and path to the latest human prompt without sending the draft", () => withChat(async (id, cwd) => {
+		const meta = readMeta(id);
+		assert.ok(meta);
+		const { client } = await HostClient.connect(meta.socket, "e2e-last-human-prompt");
+		const desktop = await DevTools.connect();
+		const repeated = "Review the synthetic example again.";
+		const draft = "Leave this draft unsent.";
+		const tail = "Last synthetic assistant output";
+		const target = '[data-row-key$=":second-human-prompt"]';
+		let sequence = 0;
+		const human = (messageId: string, attribution?: "agent") => ({
+			type: "message_end", messageId, message: { role: "user", timestamp: Date.now() + sequence++, content: repeated, attribution },
+		});
+		const output = (messageId: string, text: string) => ({
+			type: "message_end", messageId, message: { role: "assistant", timestamp: Date.now() + sequence++, content: [{ type: "text", text }] },
+		});
+		const visible = `function visible(row) {
+			const view = doc.querySelector('.transcript').getBoundingClientRect();
+			const box = row?.getBoundingClientRect();
+			return row?.checkVisibility() && box.bottom > view.top && box.top < view.bottom;
+		}`;
+		const atTail = `visible([...doc.querySelectorAll('[data-row-key]')].find(row => row.dataset.rowKey.endsWith(':last-prompt-output')))`;
+		try {
+			await waitForChatView("the empty chat has no prompt shortcut target", `
+				return doc.querySelector('button.jump-last-prompt')?.disabled === true;
+			`);
+			const fixtureId = "last-prompt-fixture";
+			client.send({ t: "rpc", cmd: { id: fixtureId, type: "test_emit", frames: [
+				human("first-human-prompt"), output("earlier-answer", "Earlier synthetic answer"), human("second-human-prompt"),
+				human("agent-attributed-prompt", "agent"),
+				...Array.from({ length: 80 }, (_, i) => output(`prompt-output-${i}`, `Synthetic output ${i}`)),
+				output("last-prompt-output", tail),
+			] } });
+			await client.next("synthetic transcript event frames are acknowledged", frame => frame.t === "response" && frame.res.id === fixtureId);
+			await waitForChatView("the transcript follows the fixture output, not the latest human prompt", `
+				${visible}
+				return ${atTail} && !visible(doc.querySelector(${JSON.stringify(target)}))
+					&& doc.querySelector('.follow-output').ariaPressed === 'true';
+			`);
+			await waitForChatView("focus the composer for an unsent draft", `
+				const field = doc.querySelector('vscode-textarea.input')?.wrappedElement;
+				if (!field || field.disabled) return false;
+				field.focus();
+				return doc.hasFocus() && field.getRootNode().activeElement === field;
+			`);
+			await desktop.request("Input.insertText", { text: draft });
+			await workbench.waitForDraft(draft);
+			const startsBeforeNavigation = client.received.filter(frame => frame.t === "event" && frame.ev.type === "agent_start").length;
+			for (const activation of ["title", "cwd", "Enter", "Space"] as const) {
+				const keyboard = activation === "Enter" || activation === "Space";
+				await waitForChatView(`activate last prompt through ${activation}`, `
+					const button = doc.querySelector('.header > button.jump-last-prompt');
+					const targetText = button?.querySelector(${JSON.stringify(`.${activation === "title" ? "title" : "cwd"}`)});
+					if (!button?.checkVisibility() || button.disabled || !button.querySelector('.title')?.checkVisibility() || !button.querySelector('.cwd')?.checkVisibility()
+						|| button.querySelector('.title').tabIndex >= 0 || button.querySelector('.cwd').tabIndex >= 0
+						|| !button.previousElementSibling.matches('.dot') || !button.nextElementSibling.matches('.header-actions')) return false;
+					button.focus({ preventScroll: true });
+					if (!doc.hasFocus() || doc.activeElement !== button) return false;
+					if (!${keyboard}) targetText.click();
+					return true;
+				`);
+				if (keyboard) await workbench.pressActivationKey(activation);
+				await waitForChatView(`${activation} reveals the second authored row and pauses Follow`, `
+					${visible}
+					const row = doc.querySelector(${JSON.stringify(target)});
+					const button = doc.querySelector('.jump-last-prompt');
+					return visible(row) && row.textContent.includes(${JSON.stringify(repeated)}) && !${atTail}
+						&& doc.activeElement === button && doc.querySelector('.follow-output').ariaPressed === 'false'
+						&& (!${keyboard} || (button.matches(':focus-visible') && parseFloat(getComputedStyle(button).outlineWidth) > 0));
+				`);
+				await workbench.waitForDraft(draft);
+				await clickControl(workbench, "Jump to latest", '.header [aria-label="Jump to latest"]', true);
+				await waitForChatView("Jump to latest still reaches the final assistant row", `${visible} return ${atTail};`);
+				await clickControl(workbench, "resume following output", '.header .follow-output[aria-pressed="false"]', true);
+				await waitForChatView("Follow output explicitly resumes", `return doc.querySelector('.follow-output').ariaPressed === 'true';`);
+			}
+			assert.equal(readMeta(id)?.cwd, cwd);
+			assert.equal(readMeta(id)?.ompSessionFile, meta.ompSessionFile);
+			assert.equal(client.received.filter(frame => frame.t === "event" && frame.ev.type === "agent_start").length,
+				startsBeforeNavigation, "Reader navigation must not send another prompt");
+		} finally {
+			desktop.close();
+			client.close();
+		}
+	}));
+
 
 	it("wraps the missing executable path in Doctor and opens Set path with Enter", async () => {
 		const config = vscode.workspace.getConfiguration("ompPilot");
@@ -2020,7 +2106,7 @@ describe("OMP Pilot — Webview workflows", () => {
 				if (comparisonId !== undefined) assert.equal(readMeta(comparisonId)?.status, "stopped");
 				await waitFor("resumed fixture chat is active", () => webviewTabs(title).some(tab => tab.isActive));
 				await workbench.waitForWebview("the resumed terminal answer in chat", `
-					return doc.querySelector('.header > .title')?.textContent === ${JSON.stringify(title)}
+					return doc.querySelector('.header .title')?.textContent === ${JSON.stringify(title)}
 						&& [...doc.querySelectorAll('.transcript .msg.assistant')].some(row =>
 							row.checkVisibility() && row.textContent.includes(${JSON.stringify(response)}));
 				`);

@@ -2191,9 +2191,9 @@ describe("OMP Pilot — local desktop extension host", () => {
 			// The wizard can leave the other split active. Exercise that layout rather than depending on autofocus.
 			await vscode.commands.executeCommand("workbench.action.focusFirstEditorGroup");
 			await workbench.waitForWebview("new worktree chat renders the ready composer", `
-				const title = doc.querySelector('.header > .title');
+				const cwd = doc.querySelector('.header .cwd');
 				const input = doc.querySelector('vscode-textarea.input');
-				return title?.getAttribute('title') === ${JSON.stringify(checkout)} && input?.checkVisibility()
+				return cwd?.textContent === ${JSON.stringify(checkout.replace(os.homedir(), "~"))} && input?.checkVisibility()
 					&& input.shadowRoot?.querySelector('textarea')?.disabled === false
 					&& !!doc.querySelector('.footer [data-activity="ready"]')?.checkVisibility();
 			`, true);

@@ -123,7 +123,8 @@ export function parseFromWebview(raw: unknown): FromWebview | undefined {
 		case "advisor": valid = shape(["action"]) && oneOf(v.action, ["on", "off", "status"]); break;
 		case "prewalk": valid = shape(["action"]) && oneOf(v.action, ["arm", "disarm"]); break;
 		case "removeQueued": valid = shape(["text", "queue"]) && text(v.text) && oneOf(v.queue, ["steering", "followUp"]); break;
-		case "command": valid = shape(["name"]) && oneOf(v.name, commands); break;
+		case "command": valid = oneOf(v.name, commands) && (v.name === "compact" || v.name === "toggleAutoCompact"
+			? shape(["name", "contextGeneration"]) && integer(v.contextGeneration) : shape(["name"])); break;
 		case "copy": case "rewindTo": case "forkFrom": case "restoreCheckpoint": valid = shape(["text"]) && text(v.text); break;
 		case "setMode": valid = shape(["mode"]) && oneOf(v.mode, ["ask", "cached", "edits", "plan", "auto"]); break;
 	}

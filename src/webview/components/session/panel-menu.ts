@@ -4,7 +4,8 @@
 import { h } from "../../dom";
 import type { VscodeButton, VscodeTextfield } from "../../controls";
 
-export type MenuItem = [string | (() => string), () => void, string?] | { heading: string } | { wrap: true } | null;
+type MenuAction = [string | (() => string), () => void, string?, (() => string | undefined)?];
+export type MenuItem = MenuAction | { when: () => boolean; action: MenuAction } | { heading: string } | { wrap: true } | null;
 
 type OpenMenu = HTMLElement & { refill?: () => void };
 
@@ -36,7 +37,8 @@ export function createPanelMenu(app: HTMLElement) {
 		});
 	}
 
-	function openMenu(anchor: HTMLElement, groups: MenuItem[]): void {
+	function openMenu(anchor: HTMLElement, groups: MenuItem[], available?: () => boolean): void {
+		if (available && !available()) return;
 		closeMenus();
 		const menu: OpenMenu = h("div", { class: "menu", role: "menu" });
 		const updates: Array<() => void> = [];
@@ -52,16 +54,60 @@ export function createPanelMenu(app: HTMLElement) {
 				} }, `Wrap lines: ${wrapRawRecords ? "on" : "off"}`);
 				menu.append(toggle);
 			} else {
-				const [label, action, shortcut] = it;
+				const when = "when" in it ? it.when : undefined;
+				const [label, action, shortcut, unavailable] = "action" in it ? it.action : it;
 				const text = h("span", {}, typeof label === "function" ? label() : label);
 				if (typeof label === "function") updates.push(() => {
 					const next = label();
 					if (text.textContent !== next) text.textContent = next;
 				});
-				menu.append(h("button", { role: "menuitem", onclick: () => (closeMenus(), action()) }, text, shortcut ? h("span", { class: "kbd" }, shortcut) : ""));
+				const button = h("button", { role: "menuitem", onclick: () => {
+					if ((available && !available()) || (when && !when()) || unavailable?.()) return;
+					closeMenus();
+					action();
+				} }, text, shortcut ? h("span", { class: "kbd" }, shortcut) : "");
+				if (unavailable) {
+					const update = () => {
+						const reason = unavailable();
+						if (reason) {
+							button.title = reason;
+							button.setAttribute("aria-disabled", "true");
+							button.setAttribute("aria-description", reason);
+						} else {
+							button.removeAttribute("title");
+							button.removeAttribute("aria-disabled");
+							button.removeAttribute("aria-description");
+						}
+					};
+					update();
+					updates.push(update);
+				}
+				if (when) {
+					// Keep the item's position without replacing its keyboard-focused neighbours.
+					const slot = document.createComment("");
+					menu.append(slot);
+					const update = () => {
+						if (when()) {
+							if (!button.parentNode) slot.before(button);
+						} else if (button.parentNode) {
+							if (document.activeElement === button) anchor.focus({ preventScroll: true });
+							button.remove();
+						}
+					};
+					update();
+					updates.push(update);
+				} else menu.append(button);
 			}
 		}
-		if (updates.length) menu.refill = () => { for (const update of updates) update(); };
+		if (updates.length || available) menu.refill = () => {
+			if (available && !available()) {
+				const focused = menu.contains(document.activeElement);
+				closeMenus();
+				if (focused) anchor.focus({ preventScroll: true });
+				return;
+			}
+			for (const update of updates) update();
+		};
 		const disclosure = anchor.parentElement;
 		if (disclosure instanceof HTMLDetailsElement && disclosure.classList.contains("session-menu")) { disclosure.append(menu); disclosure.open = true; }
 		else document.body.append(menu);

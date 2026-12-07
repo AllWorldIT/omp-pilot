@@ -229,12 +229,12 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		queue();
 	}
 
-	function moveBefore(key: string, before: string): void {
+	function moveBefore(key: string, before?: string): void {
 		const row = keys.get(key);
-		const next = keys.get(before);
-		if (!row || !next || row === next) return;
+		const next = before === undefined ? undefined : keys.get(before);
+		if (!row || before !== undefined && !next || row === next) return;
 		const from = rows.indexOf(row);
-		const to = rows.indexOf(next);
+		const to = next ? rows.indexOf(next) : rows.length;
 		if (from + 1 === to) return;
 		rows.splice(from, 1);
 		rows.splice(from < to ? to - 1 : to, 0, row);
@@ -442,9 +442,14 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		const row = keys.get(key);
 		if (!row || row.options.hidden) return;
 		if (row.element && offset === undefined && !row.element.classList.contains("transcript-pinned")) return row.element;
+		if (!row.element && !draw(row)) return;
 		pause();
 		anchor = { row, offset: offset ?? 0 };
 		refresh();
+		if (anchor?.row === row && row.element && !row.element.classList.contains("transcript-pinned")) {
+			const viewportTop = host.getBoundingClientRect().top + host.clientTop;
+			anchor = { row, offset: viewportTop - rowBounds(row.element).top };
+		}
 		return row.element;
 	}
 

@@ -20,7 +20,7 @@ import { createAnnouncementRegion, mountChatShell } from "./components/chat/chat
 import { createComposer } from "./components/composer/composer";
 import { createActiveTasks } from "./components/queue/active-tasks";
 import { createTaskSurfaces } from "./components/queue/task-surfaces";
-import { createContextUsage } from "./components/session/context-usage";
+import { createContextActions, createContextUsage } from "./components/session/context-usage";
 import { createModelPicker } from "./components/session/model-picker";
 import { createPanelMenu } from "./components/session/panel-menu";
 import { createPermissionMenu } from "./components/session/permission-menu";
@@ -118,7 +118,8 @@ const voice = createLiveVoice(() => {
 		if (meta?.status === "stopped" && document.activeElement === document.body) header.banner.querySelector<HTMLElement>("vscode-button")?.focus();
 	});
 });
-const usage = createContextUsage(session);
+const contextActions = createContextActions(session, () => { renderFooter(); menus.refill(); });
+const usage = createContextUsage(session, contextActions);
 const liveRegion = createAnnouncementRegion();
 
 const composer = createComposer({
@@ -168,15 +169,17 @@ const transcript = createTranscript({
 	},
 
 	replayToolFrame: (event, retainedSnapshot) => reportEventDrop(handleEvent(event, true, retainedSnapshot)),
+	onFindNavigate: beginTranscriptNavigation,
 });
 const { tools, subagentIngestion, sideQuestions, addMessage } = transcript;
 subagentIngestion.liveTasks = activeTasks;
 const { renderQueue, renderWidgets, renderTodos, widgets } = tasks;
 const dictation = createDictation({ input, setComposer: composer.setComposer, runtimeStatuses, renderFooter });
 const header = createSessionHeader({
-	session, dialogs: dialogView, menus, permissions, getRedoCount: () => redoCount, getTitle: () => runtimeTitle,
+	session, contextActions, dialogs: dialogView, menus, permissions, getRedoCount: () => redoCount, getTitle: () => runtimeTitle,
 	hasNativePrewalk: () => commands.some(command => command.name === "prewalk" && command.source === "builtin"),
-	openFind: opener => { findOpener = opener; transcript.findBar.open(opener); }, transcriptExcerpt: () => transcriptExcerpt,
+	openFind: opener => { beginTranscriptNavigation(); findOpener = opener; transcript.findBar.open(opener); }, transcriptExcerpt: () => transcriptExcerpt,
+	jumpLastPrompt: () => { void jumpLastPrompt(); },
 	toggleAllCards: tools.toggleAllCards, openComposerHelp: composer.help.open,
 	followButton: viewport.followButton,
 	jumpButtons: [viewport.jumpStart, viewport.jumpLatest],
@@ -198,18 +201,18 @@ mountChatShell(app, {
 	dialogs: dialogView.el, todos: tasks.todoBox, questions: dialogView.questions, composer: composer.el, help: composer.help.el, liveRegion: liveRegion.el,
 });
 
-// Keep global listener order: usage dismissal is installed above, before link routing and shortcuts.
 composer.connectInput();
 installLinkHandler();
 composer.bindDeliveryDismissal();
 bindImageInteractions();
 viewport.bindScrolling(onTranscriptScroll, edge => { void jumpTranscript(edge); }, queuePrefetch);
 menus.bindDismissal();
-composer.bindInput({ transcript: viewport.el, closeOpenMenu: menus.closeOnEscape, openFind: () => { findOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null; transcript.findBar.open(findOpener ?? undefined); }, toggleAllCards: tools.toggleAllCards });
+composer.bindInput({ transcript: viewport.el, closeOpenMenu: menus.closeOnEscape, openFind: () => { beginTranscriptNavigation(); findOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null; transcript.findBar.open(findOpener ?? undefined); }, toggleAllCards: tools.toggleAllCards });
 
 function renderHeader(): void {
 	header.render();
 	viewport.setNavigationReady(transcriptReady && !restoringTranscript);
+	updatePromptNavigation();
 }
 
 function isCompacting(): boolean {
@@ -453,7 +456,9 @@ function handleEvent(ev: OmpFrame, replayingRuntime = false, snapshotFrame = fal
 		case "message_start":
 		case "message_update": {
 			if (!replayingRuntime && ev.type === "message_start" && rec(ev.message)?.role === "user") clearReadyDivider();
+			const previousPrompt = transcript.lastLivePrompt;
 			const projected = addMessage(ev.message, str(ev.messageId), true);
+			if (previousPrompt !== transcript.lastLivePrompt) onNewLivePrompt();
 			if (!replayingRuntime && projected !== "ignored") {
 				const restarted = projected === "restarted";
 				activeTasks.rootEvent(ev, restarted);
@@ -472,7 +477,9 @@ function handleEvent(ev: OmpFrame, replayingRuntime = false, snapshotFrame = fal
 				canonicalVoiceMessages = [...canonicalVoiceMessages, canonical];
 				for (const [id, message] of rawVoiceMessages) if (rec(message.record)?.voiceSegment === segment) { transcript.removeMessage(id); rawVoiceMessages.delete(id); }
 			}
+			const previousPrompt = transcript.lastLivePrompt;
 			const projected = addMessage(ev.message, str(ev.messageId), false, replayingRuntime ? undefined : "live");
+			if (previousPrompt !== transcript.lastLivePrompt) onNewLivePrompt();
 			if (projected === "ignored") return "message-not-projected";
 			const restarted = projected === "restarted";
 			if (!replayingRuntime) {
@@ -810,6 +817,8 @@ function bindSession(msg: Extract<ToWebview, { type: "bootstrap" | "init" }>): v
 		workingSummaries = undefined;
 		tailTurn = undefined;
 		usage.close();
+		contextActions.update();
+		cancelTranscriptPages();
 		hasConnected = false;
 		transcriptReady = false;
 		activeTaskSnapshotReady = false;
@@ -859,6 +868,8 @@ let pageRequest = 0;
 let loadingStart: Promise<boolean> | undefined;
 let loadingTail: Promise<ChatTranscriptPage | undefined> | undefined;
 let navigationId = 0;
+let promptJump: AbortController | undefined;
+let lastPromptLookup: string | null | undefined;
 let prefetchFrame: number | undefined;
 let prefetched: Promise<PageLoadResult> | undefined;
 
@@ -926,8 +937,9 @@ function cancelTranscriptPages(): void {
 	prefetched = undefined;
 	if (prefetchFrame !== undefined) cancelAnimationFrame(prefetchFrame);
 	prefetchFrame = undefined;
+	lastPromptLookup = undefined;
+	beginTranscriptNavigation();
 	scrollSample = undefined;
-	navigationId++;
 }
 
 function updatePageNavigation(): void {
@@ -1018,6 +1030,7 @@ function updateGaps(): void {
 	if (edges.newer.cursor || edges.tailOlder.cursor) viewport.rows.set(tailKey, () => undefined, { hidden: true });
 	else viewport.rows.remove(tailKey);
 	updatePageNavigation();
+	updatePromptNavigation();
 }
 
 function fillCurrentTail(): Promise<ChatTranscriptPage | undefined> | undefined {
@@ -1052,9 +1065,89 @@ function loadStartPage(): Promise<boolean> {
 	return work;
 }
 
+function beginTranscriptNavigation(): number {
+	promptJump?.abort();
+	return ++navigationId;
+}
+
+function onNewLivePrompt(): void {
+	promptJump?.abort();
+	lastPromptLookup = undefined;
+	updatePromptNavigation();
+}
+
+function hasPromptHistoryGap(): boolean {
+	return pageGeneration !== undefined && !transcriptExcerpt && !!(edges.older.cursor || edges.newer.cursor || edges.startNewer.cursor || edges.tailOlder.cursor);
+}
+
+function updatePromptNavigation(): void {
+	header.setPromptNavigationEnabled(transcriptReady && !restoringTranscript && meta?.status !== "starting" && lastPromptLookup !== null &&
+		(transcript.hasRetainedPrompt() || hasPromptHistoryGap()));
+}
+
+async function jumpLastPrompt(): Promise<void> {
+	if (!transcriptReady || restoringTranscript || meta?.status === "starting") return;
+	beginTranscriptNavigation();
+	transcript.findBar.interrupt();
+	if (pageGeneration === undefined || transcriptExcerpt) {
+		finishPromptJump(transcript.revealRetainedPrompt());
+		return;
+	}
+
+	const tailUnknown = edges.newer.cursor !== null && edges.tailOlder.cursor === null;
+	const gap = edges.tailOlder.cursor ? gapKey : viewport.rows.has(headGapKey) ? headGapKey : undefined;
+	if (lastPromptLookup === null) return;
+	const known = transcript.lastLivePrompt ?? lastPromptLookup ?? (!tailUnknown ? transcript.latestLoadedPrompt(gap) : undefined);
+	if (known) { finishPromptJump(known); return; }
+	if (!hasPromptHistoryGap()) { finishPromptJump(transcript.latestLoadedPrompt()); return; }
+
+	const work = new AbortController();
+	promptJump = work;
+	try {
+		let before = tailUnknown ? null : edges.tailOlder.cursor ?? edges.older.cursor;
+		let watermark = pageWatermark;
+		const seen = new Set<string>();
+		do {
+			if (before !== null) seen.add(before);
+			const page = await requestTranscriptPage(before, "read", work.signal);
+			if (work.signal.aborted) return;
+			if (!page || page.watermark < watermark || (before === null ? page.after !== null :
+				page.before !== null && (seen.has(page.before) || (compareTranscriptCursors(page.before, before) ?? -1) >= 0))) {
+				liveRegion.announce("Transcript history is unavailable. Try again.");
+				return;
+			}
+			watermark = page.watermark;
+			const target = transcript.latestPromptOnPage(page);
+			if (target) {
+				transcript.installPrompt(target);
+				lastPromptLookup = target.key;
+				finishPromptJump(target.key);
+				return;
+			}
+			before = page.before;
+		} while (before !== null);
+		lastPromptLookup = null;
+		updatePromptNavigation();
+		finishPromptJump(undefined);
+	} finally {
+		if (promptJump === work) {
+			promptJump = undefined;
+			queuePrefetch();
+		}
+	}
+}
+
+function finishPromptJump(key: string | undefined): void {
+	if (!key) { liveRegion.announce("No user prompt in the available transcript."); return; }
+	if (!viewport.rows.reveal(key, 0)) { liveRegion.announce("Transcript history is unavailable. Try again."); return; }
+	scrollSample = undefined;
+	queueReaderSave();
+	queuePrefetch();
+}
+
 async function jumpTranscript(edge: "start" | "latest"): Promise<void> {
 	if (!transcriptReady || restoringTranscript || !viewport.rows.size) return;
-	const navigation = ++navigationId;
+	const navigation = beginTranscriptNavigation();
 	if (edge === "start") {
 		if (pageGeneration === undefined) transcript.showAllEarlier();
 		else {
@@ -1086,6 +1179,7 @@ async function jumpTranscript(edge: "start" | "latest"): Promise<void> {
 }
 
 function onTranscriptScroll(delta: number): void {
+	promptJump?.abort();
 	const at = performance.now();
 	const elapsed = scrollSample ? Math.max(8, Math.min(80, at - scrollSample.at)) : 16;
 	scrollSample = { at, speed: delta / elapsed };
@@ -1093,7 +1187,7 @@ function onTranscriptScroll(delta: number): void {
 }
 
 function queuePrefetch(): void {
-	if (prefetchFrame !== undefined || prefetched || document.hidden || !transcriptReady || restoringTranscript || pageGeneration === undefined) return;
+	if (prefetchFrame !== undefined || prefetched || promptJump && !promptJump.signal.aborted || document.hidden || !transcriptReady || restoringTranscript || pageGeneration === undefined) return;
 	prefetchFrame = requestAnimationFrame(() => {
 		// Let the initial viewport and each merged page paint before issuing more work.
 		prefetchFrame = requestAnimationFrame(prefetchTranscript);
@@ -1102,7 +1196,7 @@ function queuePrefetch(): void {
 
 function prefetchTranscript(): void {
 	prefetchFrame = undefined;
-	if (document.hidden || restoringTranscript || loadingStart) return;
+	if (document.hidden || restoringTranscript || loadingStart || promptJump && !promptJump.signal.aborted) return;
 	const { top, height, position } = viewport.rows.pagingViewport();
 	if (!height) return;
 	const bottom = top + height;
@@ -1220,8 +1314,12 @@ function* restoreSnapshot(msg: SnapshotMessage): Generator<void> {
 	if (msg.type === "init") {
 		bindSession(msg);
 		dialogView.replace(msg.pendingUi);
-	} else usage.close();
+	} else {
+		usage.close();
+		contextActions.update();
+	}
 	cancelTranscriptPages();
+	transcript.clearLivePrompt();
 	const page = msg.transcriptPage;
 	const previousAnchor = snapshotPageAnchor;
 	pageGeneration = page?.generation;
@@ -1461,6 +1559,8 @@ function drainMessages(): void {
 
 window.addEventListener("message", (event: MessageEvent<IncomingMessage>) => {
 	const msg = event.data;
+	if (msg.type === "init" || msg.type === "reset" || (msg.type === "meta" || msg.type === "bootstrap") &&
+		(meta?.id !== msg.meta.id || msg.meta.status === "stopped") || msg.type === "connection" && !msg.connected) promptJump?.abort();
 	// Diagnostics must be observable even while the ordered transcript stream is backlogged.
 	if (msg.type === "eventDiagnostics") {
 		debugEvents = msg.enabled;
@@ -1526,6 +1626,10 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 		case "state":
 			if (state?.sessionId !== msg.state?.sessionId) {
 				usage.close();
+				contextActions.update();
+				lastPromptLookup = undefined;
+				beginTranscriptNavigation();
+				updatePromptNavigation();
 				workingSummaries = undefined;
 				tailTurn = undefined;
 			}
@@ -1542,6 +1646,11 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			return;
 		case "meta": {
 			const sessionChanged = meta !== null && meta.id !== msg.meta.id;
+			if (sessionChanged) {
+				cancelTranscriptPages();
+				transcriptReady = false;
+				contextActions.update();
+			}
 			if (meta?.id !== msg.meta.id || msg.meta.status === "stopped") workingSummaries = undefined;
 			if (meta?.id !== msg.meta.id) usage.close();
 			meta = msg.meta;
@@ -1559,6 +1668,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 				transcript.replaceLiveFormQuestions([]);
 			}
 			if (meta.status === "stopped") {
+				contextActions.update();
 				setConnected(false);
 				hasConnected = false;
 				activeTaskSnapshotReady = false;
@@ -1569,6 +1679,9 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			menus.refill();
 			return;
 		}
+		case "contextActions":
+			contextActions.update(msg.state);
+			return;
 		case "change": {
 			changesByTool.set(msg.change.toolCallId, msg.change);
 			updateDiffSource(msg.source);
@@ -1603,6 +1716,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			return;
 		case "connection":
 			if (!msg.connected) {
+				contextActions.update();
 				dialogView.clearAskPreviews();
 				dialogView.replace([]);
 				transcript.replaceLiveFormQuestions([]);
@@ -1630,7 +1744,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			return;
 		case "commands":
 			commands = msg.commands;
-			header.closeUnavailablePrewalk();
+			menus.refill();
 			return;
 		case "composerContext":
 			composer.onContext(msg);
@@ -1678,6 +1792,7 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			if (storage.followOutputId === msg.id) return;
 			const { transcriptReader: _previous, ...remaining } = storage;
 			vscode.setState({ ...remaining, followOutputId: msg.id });
+			beginTranscriptNavigation();
 			if (initialSnapshotPending) initialTranscriptReader = null;
 			viewport.followNewConversation();
 			fillCurrentTail();
@@ -1722,6 +1837,7 @@ renderFooter();
 document.addEventListener("visibilitychange", queuePrefetch);
 viewport.el.addEventListener("scroll", queueReaderSave);
 viewport.followButton.addEventListener("click", () => {
+	beginTranscriptNavigation();
 	queueReaderSave();
 	if (viewport.followButton.getAttribute("aria-pressed") === "true") fillCurrentTail();
 	queuePrefetch();

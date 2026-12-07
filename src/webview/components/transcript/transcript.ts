@@ -20,7 +20,7 @@ import type { DiffsByPath, InlineDiffSource } from "../../../shared/webview";
 import { supportedLinkKind } from "../../../shared/link-kind";
 import { prepareEvidenceSearch } from "./content-blocks";
 import { contentText } from "./received-text";
-import { authoredPrompt, clearLiveFormQuestions, createOwnedTranscript, retainLiveFormQuestions, updateOwnedTranscript, createMessageRenderer, ownedTranscriptType, renderUser, renderIrcMessage, timeTitle, noticeEl, bashCard } from "./message-content";
+import { authoredPrompt, isAuthoredPrompt, clearLiveFormQuestions, createOwnedTranscript, retainLiveFormQuestions, updateOwnedTranscript, createMessageRenderer, ownedTranscriptType, renderUser, renderIrcMessage, timeTitle, noticeEl, bashCard } from "./message-content";
 import { createTranscriptViewport } from "./transcript-viewport";
 import { createToolCards } from "./tool-cards";
 import { createSubagentView } from "./subagent-view";
@@ -65,6 +65,11 @@ type PageInsertion = "start" | "startNewer" | "older" | "newer" | "tail" | "tail
 type DayBoundary = { key: string; day: string };
 type DayRange = { first?: DayBoundary; last?: DayBoundary };
 type DatedPrompt = DayBoundary & Pick<TranscriptRowOptions, "index" | "pageAnchor"> & { timestamp: number };
+type PagedPrompt = { key: string; message: Record<string, unknown>; index: number; anchor: string | null };
+
+function isReadablePrompt(message: Record<string, unknown>): boolean {
+	return message.display !== false && message.customType !== "async-result" && isAuthoredPrompt(message) && !ownedTranscriptType(message);
+}
 
 function receiptOrder(placement?: SubagentPlacement, atBoundaryStart?: boolean): number {
 	return placement?.receipt ?? (atBoundaryStart ? -Infinity : Infinity);
@@ -86,7 +91,7 @@ type DeferredToolFrame = { event: OmpFrame; order: number };
 type MessageProjection = "accepted" | "ignored" | "restarted";
 type MessageSource = "irc" | "live";
 
-export function createTranscript({ viewport, changesByTool, diffsByTool, inlineDiffSources, requestDiff, session, rememberPrompt, renderFooter, focusComposer, shortPath, absPath, replayToolFrame }: {
+export function createTranscript({ viewport, changesByTool, diffsByTool, inlineDiffSources, requestDiff, session, rememberPrompt, renderFooter, focusComposer, shortPath, absPath, replayToolFrame, onFindNavigate }: {
 	viewport: ReturnType<typeof createTranscriptViewport>;
 	changesByTool: ReadonlyMap<string, FileChange>;
 	diffsByTool: ReadonlyMap<string, DiffsByPath>;
@@ -99,6 +104,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 	shortPath: (path: string) => string;
 	absPath: (path: string) => string;
 	replayToolFrame: (event: OmpFrame, retainedSnapshot?: boolean) => void;
+	onFindNavigate?: () => void;
 }) {
 	const { el: transcript, rows, updateEmpty, queueScroll } = viewport;
 	const getSink = () => sink;
@@ -127,6 +133,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 
 	const messageVersions = new Map<string, { message: Record<string, unknown>; done: boolean; attempt: number; text: string; content: unknown }>();
 	const messageAliases = new Map<string, string>();
+	const promptKeys = new Set<string>();
+	// An isolated prompt in an unloaded interval rejoins its canonical page when that page is read.
+	const promptLandmarks = new Map<string, number>();
+	let lastLivePrompt: string | undefined;
 	let activeTreeEntry: SessionMeta["activeTreeEntry"];
 	let treeStopped = false;
 	const treeMarker = h("div", { class: "tree-context-marker", role: "note" });
@@ -181,6 +191,13 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		if (explicit) {
 			if (temporal && !message.historyRevision) {
 				const existing = messageAliases.get(temporal) ?? (messageVersions.has(temporal) ? temporal : explicit);
+				if (message.role === "user" && existing !== explicit) {
+					const known = messageVersions.get(existing)?.message;
+					const knownId = str(known?.messageId) || str(known?.id);
+					const id = str(message.messageId) || str(message.id);
+					// An explicit root ID is stronger evidence than a colliding timestamp.
+					if (knownId && id && knownId !== id) return explicit;
+				}
 				if (rememberAlias) {
 					messageAliases.set(temporal, existing);
 					if (existing !== explicit) messageAliases.set(explicit, existing);
@@ -255,6 +272,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 	/** Long transcripts render their last turns first; older turns load on demand so attaching stays fast. */
 	const TAIL_MESSAGES = 160;
 	let hiddenMessages: unknown[] = [];
+	let hiddenPromptIndex = -1;
 	const hiddenIrcKeys = new Set<string>();
 	const hiddenTools = new Map<string, boolean>();
 	const deferredToolFrames = new Map<string, DeferredToolFrame[]>();
@@ -281,8 +299,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		hiddenMessages = messages;
 		hiddenIrcKeys.clear();
 		if (reindexTools) hiddenTools.clear();
-		for (const value of messages) {
-			const message = rec(value);
+		hiddenPromptIndex = -1;
+		for (let i = 0; i < messages.length; i++) {
+			const message = rec(messages[i]);
+			if (message && isReadablePrompt(message)) hiddenPromptIndex = i;
 			const key = message && message.display !== false && ircMessageKey(message);
 			if (key) hiddenIrcKeys.add(key);
 			if (reindexTools) forEachRootTool(message, (id, evidence, call) => {
@@ -509,10 +529,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		};
 	}
 
-	function showEarlier(all = false): boolean {
+	function showEarlier(all = false, through = Infinity): boolean {
 		if (session.restoringTranscript || !hiddenMessages.length) return false;
 		const startedAt = startScaleTiming();
-		const start = all ? 0 : nextEarlierPageStart();
+		const start = all ? 0 : Math.min(nextEarlierPageStart(), through);
 		const chunk = hiddenMessages.slice(start);
 		for (const _ of setHiddenMessages(hiddenMessages.slice(0, start), false)) { /* Drain synchronously. */ }
 		const days: DayRange = {};
@@ -716,6 +736,15 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		}
 		if (previous?.done === !live && sameValue(previous.message, m)) return "accepted";
 		messageVersions.set(key, { message: m, done: !live, attempt, text, content: m.content });
+		if (role === "user") {
+			if (isReadablePrompt(m)) {
+				if (!promptKeys.has(rowKey) && index === undefined && accounting && !session.restoringTranscript) lastLivePrompt = rowKey;
+				promptKeys.add(rowKey);
+			} else {
+				promptKeys.delete(rowKey);
+				if (lastLivePrompt === rowKey) lastLivePrompt = undefined;
+			}
+		}
 		const placement = retainedPlacement(m.pilotPlacement);
 		if (restarted) {
 			const blocks = rows.mounted(rowKey)?.querySelector<HTMLElement>(":scope > .blocks");
@@ -734,7 +763,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 				return current;
 			}, options);
 		} else if (role === "user") {
-			if (!sink.has(rowKey)) {
+			if (!sink.has(rowKey) || promptLandmarks.has(rowKey)) {
 				if (accounting) {
 					const prompt = authoredPrompt(retained);
 					if (prompt) rememberPrompt(prompt);
@@ -835,6 +864,67 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			return id ? sideQuestionKey(id) : undefined;
 		}
 		return `root:${stableMessageKey(value, supplied, index, false)}`;
+	}
+	function latestLoadedPrompt(stopAt?: string): string | undefined {
+		let best: string | undefined;
+		let lastIndex = -1;
+		for (const { key, index, hidden } of rows.entries(true)) {
+			if (key === stopAt) break;
+			if (hidden || !promptKeys.has(key)) continue;
+			if (index === undefined) {
+				if (!best) return key;
+				continue;
+			}
+			if (index > lastIndex) { best = key; lastIndex = index; }
+		}
+		return best;
+	}
+
+	function latestPromptOnPage(page: ChatTranscriptPage): PagedPrompt | undefined {
+		let message: Record<string, unknown> | undefined;
+		let index = -1;
+		for (let i = page.messages.length - 1; i >= 0; i--) {
+			const candidateIndex = page.messageIndices?.[i] ?? page.offset + i;
+			if (candidateIndex <= index) continue;
+			const candidate = rec(page.messages[i]);
+			if (!candidate || !isReadablePrompt(candidate)) continue;
+			message = candidate;
+			index = candidateIndex;
+			if (!page.messageIndices) break;
+		}
+		const key = message && messageRowKey(message, index);
+		if (key && message) return { key, message, index, anchor: page.anchor };
+	}
+
+	function beforePrompt(index: number, exclude: string): string | undefined {
+		let end: string | undefined;
+		for (const row of rows.entries()) {
+			if (row.key === exclude) continue;
+			const position = row.placement?.transcriptIndex ?? row.index;
+			if (position !== undefined) {
+				if (position > index) return row.key;
+				end = undefined;
+			} else end ??= row.key;
+		}
+		return end;
+	}
+
+	function installPrompt(prompt: PagedPrompt): void {
+		const { key, message, index, anchor } = prompt;
+		if (rows.has(key)) return;
+		promptKeys.add(key);
+		promptLandmarks.set(key, index);
+		rows.set(key, current => current ?? renderUser(message), { index, pageAnchor: anchor ?? undefined, text: () => rootSearchText(message, key) }, beforePrompt(index, key));
+		updateEmpty();
+	}
+
+	function revealRetainedPrompt(): string | undefined {
+		const loaded = latestLoadedPrompt();
+		if (loaded || hiddenPromptIndex < 0) return loaded;
+		const message = rec(hiddenMessages[hiddenPromptIndex]);
+		const key = message && messageRowKey(message, hiddenPromptIndex);
+		if (key) showEarlier(false, hiddenPromptIndex);
+		return key;
 	}
 
 	function comparePosition(left: RowPosition, right: RowPosition): number {
@@ -967,7 +1057,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		showEarlier: signal => loadEarlier(false, signal),
 		prepareSearch: (query, row, filter) => prepareEvidenceSearch(row ?? transcript, query, filter),
 		onClose: focusComposer,
-		onNavigate: viewport.noteNavigation,
+		onNavigate: () => { onFindNavigate?.(); viewport.noteNavigation(); },
 	});
 	viewport.onRowMount(row => {
 		markTreeRow(row);
@@ -1119,6 +1209,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		else for (const [key, { render, options }] of ordered) {
 			setRow(key, render, options);
 			yield;
+		}
+		for (const [key, index] of promptLandmarks) {
+			rows.moveBefore(key, beforePrompt(index, key));
+			if (messageVersions.has(key.slice(5))) promptLandmarks.delete(key);
 		}
 		return restarted;
 	}
@@ -1281,6 +1375,9 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 
 	function removeMessage(id: string, forgetVersion = false): void {
 		sink.remove(`root:${id}`);
+		promptKeys.delete(`root:${id}`);
+		promptLandmarks.delete(`root:${id}`);
+		if (lastLivePrompt === `root:${id}`) lastLivePrompt = undefined;
 		if (forgetVersion) messageVersions.delete(id);
 	}
 
@@ -1313,6 +1410,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		if (findRefreshFrame !== undefined) cancelAnimationFrame(findRefreshFrame);
 		findRefreshFrame = undefined;
 		hiddenMessages = [];
+		hiddenPromptIndex = -1;
 		hiddenIrcKeys.clear();
 		hiddenTools.clear();
 		deferredToolFrames.clear();
@@ -1320,6 +1418,9 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		toolFrameOrder = 0;
 		subagents.clear();
 		messageVersions.clear();
+		promptKeys.clear();
+		promptLandmarks.clear();
+		lastLivePrompt = undefined;
 		messageAliases.clear();
 		sideQuestions.clear();
 		centerDays = {};
@@ -1372,6 +1473,10 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 
 	return { findBar, tools, subagentIngestion, sideQuestions, addMessage, addMessageSteps, appendNotice, showRetry, appendBashResult, appendUrlNotice, replaceLiveFormQuestions,
 		scaleStats,
+		latestLoadedPrompt, latestPromptOnPage, installPrompt, revealRetainedPrompt,
+		get lastLivePrompt() { return lastLivePrompt; },
+		clearLivePrompt() { lastLivePrompt = undefined; },
+		hasRetainedPrompt: () => promptKeys.size > 0 || hiddenPromptIndex >= 0,
 		prepareToolReplay, isDeferredToolFrame: (event: OmpFrame) => deferredToolFrames.has(runtimeToolId(event)), shouldMountReplayToolFrame,
 		isPageRuntimeRow: (event: OmpFrame) => pageRuntimeRows.has(event) || event.type === "auto_retry_start" && !!str(event.pilotRetryMessageId),
 		replayBeforeLiveToolFrame, replayForVisibleMessage, finishToolReplay,

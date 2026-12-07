@@ -19,6 +19,10 @@ export interface SlimState {
 	sessionName?: string;
 	fastModeEnabled?: boolean;
 	autoCompactionEnabled?: boolean;
+	/** A native compaction receipt is active even when the work does not block prompts. */
+	contextCompacting?: boolean;
+	manualCompactionPending?: boolean;
+	autoCompactionPending?: boolean;
 	contextUsage?: { tokens: number; contextWindow: number; percent: number };
 	/** Canonical root assistant responses across every transcript this Pilot session used. */
 	responseUsage?: ResponseUsageSummary;
@@ -28,6 +32,16 @@ export interface SlimState {
 	/** Last canonical subagent lookup failed; retained progress may be incomplete. */
 	subagentsUnavailable?: string;
 	[key: string]: unknown;
+}
+
+/** Host-confirmed values and admission state for both Context action placements. */
+export interface ContextActionsState {
+	generation: number;
+	writable: boolean;
+	compacting: boolean;
+	compactPending: boolean;
+	autoCompactionPending: boolean;
+	autoCompactionEnabled?: boolean;
 }
 
 export interface SlashCommand {
@@ -150,6 +164,7 @@ export type ToWebview =
 	  }
 	| { type: "event"; ev: OmpFrame; transcriptReceipt?: TranscriptReceipt }
 	| { type: "state"; state: SlimState | null }
+	| { type: "contextActions"; state: ContextActionsState }
 	| { type: "meta"; meta: SessionMeta }
 	| { type: "change"; change: FileChange; source: InlineDiffSource }
 	| { type: "diffSource"; source: InlineDiffSource }
@@ -248,7 +263,7 @@ export type FromWebview =
 	| { type: "skillful"; action: "on" | "off" | "status" }
 	| { type: "prewalk"; action: "arm" | "disarm" }
 	| { type: "removeQueued"; text: string; queue: "steering" | "followUp" }
-	| { type: "command"; name: PanelCommand }
+	| { type: "command"; name: PanelCommand; contextGeneration?: number }
 	| { type: "copy"; text: string }
 	| ({ type: "pickFiles" } & ({ operationId?: never; target?: never } | { operationId: number; target: "attachment" | "reference" }))
 	/** Insert prompt snippet `name` (without the `p:` prefix) with its placeholders expanded. */

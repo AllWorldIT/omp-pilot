@@ -40,6 +40,10 @@ export class HostSnapshot {
 		return this.state?.meta;
 	}
 
+	get conversationId(): Snapshot["conversationId"] {
+		return this.state?.conversationId;
+	}
+
 	get pendingUi(): UiRequest[] {
 		return this.state?.pendingUi ?? [];
 	}

@@ -12,7 +12,7 @@ import { pathToFileURL } from "node:url";
 import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
 import type * as Esbuild from "esbuild";
 import type { OmpFrame, SessionMeta } from "../../src/shared/protocol";
-import type { FromWebview, PanelCommand, SlimState, ToWebview } from "../../src/shared/webview";
+import type { ContextActionsState, FromWebview, PanelCommand, SlimState, ToWebview } from "../../src/shared/webview";
 import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 
 function chromium(): string {
@@ -117,7 +117,9 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			await openActions();
 			choose(label);
 			menuClosed();
-			expectPosts({ type: "command", name });
+			expectPosts(name === "compact" || name === "toggleAutoCompact"
+				? { type: "command", name, contextGeneration: context.generation }
+				: { type: "command", name });
 		}
 		function setField(field: VscodeTextarea | VscodeTextfield, value: string, caret = value.length): void {
 			field.focus();
@@ -132,7 +134,11 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			createdAt: 0, updatedAt: 0, changedFiles: 0, permissionMode: "ask", permissionState: { status: "ready", revision: 1 },
 		};
 		const original = { provider: "primary", id: "shared", name: "Original" };
-		const state: SlimState = { model: original, isStreaming: false, fastModeEnabled: false, autoCompactionEnabled: true };
+		const state: SlimState = { model: original, isStreaming: false, fastModeEnabled: false };
+		const contextActions: ContextActionsState = {
+			generation: context.generation, writable: true, compacting: false,
+			compactPending: false, autoCompactionPending: false, autoCompactionEnabled: true,
+		};
 		const promptText = "Compare the second result.\n\nKeep the exact text.";
 		const restoredDraft = "Keep this draft.\n  The spacing matters. ";
 		const otherSession = { id: "other-chat-session", draft: "Keep the other session's draft." };
@@ -156,6 +162,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			inflight: null, runningTools: [], pendingUi: [], presentation: { statuses: {}, widgets: {} },
 			subagents: [], changes: [], diffGeneration: 0, inlineDiffSources: [], queue: null,
 		});
+		send({ type: "contextActions", state: contextActions });
 		await updated();
 		posts.length = 0;
 		const input = element<VscodeTextarea>('vscode-textarea[aria-label="Message omp"]');
@@ -254,21 +261,23 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				setField(input, "Unsent draft");
 				await command("Fast mode: off", "toggleFast");
 				await command("Auto-compaction: on", "toggleAutoCompact");
+				send({ type: "contextActions", state: { ...contextActions, autoCompactionPending: true } });
 				await openActions();
 				const fast = menuItem("Fast mode: off");
 				const compaction = menuItem("Auto-compaction: on");
 				check(fast && compaction, "Menu claimed unacknowledged settings were applied");
+				check(compaction.getAttribute("aria-disabled") === "true", "Auto-compaction allowed another activation before acknowledgement");
 				fast.focus();
-				send({ type: "state", state: { ...state, fastModeEnabled: true } });
+				send({ type: "state", state: { ...state, fastModeEnabled: true, autoCompactionEnabled: false } });
 				await updated();
 				check(active() === fast && menuItem("Fast mode: on") === fast && menuItem("Auto-compaction: on") === compaction, "Fast acknowledgement did not refresh the retained action independently or preserve its focus");
 				compaction.focus();
-				send({ type: "state", state: { ...state, fastModeEnabled: true, autoCompactionEnabled: false } });
+				send({ type: "contextActions", state: { ...contextActions, autoCompactionEnabled: false } });
 				await updated();
-				check(active() === compaction && menuItem("Auto-compaction: off") === compaction, "Auto-compaction acknowledgement left a stale action or moved focus");
+				check(active() === compaction && menuItem("Auto-compaction: off") === compaction && compaction.getAttribute("aria-disabled") !== "true", "Auto-compaction acknowledgement left a stale or disabled action, or moved focus");
 				expectPosts();
 				press(compaction, "Enter");
-				menuClosed(); expectPosts({ type: "command", name: "toggleAutoCompact" });
+				menuClosed(); expectPosts({ type: "command", name: "toggleAutoCompact", contextGeneration: context.generation });
 				await command("Fast mode: on", "toggleFast");
 				await openActions();
 				mouseDown(element(".transcript"));
@@ -346,6 +355,25 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				send({ type: "connection", connected: false });
 				await openActions();
 				check(!menuItem("Advisor…") && !menuItem("Skillful…"), "Disconnected chat offered live Advisor or Skillful controls");
+				const find = menuItem("Find in conversation");
+				check(find, "Disconnected chat lost its reading actions");
+				find.focus();
+				send({ type: "connection", connected: true });
+				await updated();
+				check(active() === find && menuItem("Skillful…"), "Connecting did not update the open menu in place");
+				choose("Advisor…");
+				await updated();
+				choose("Status");
+				menuClosed(); expectPosts({ type: "advisor", action: "status" });
+				await openActions();
+				choose("Skillful…");
+				const status = menuItem("Status");
+				check(status, "Missing Skillful status action");
+				await status.updateComplete;
+				status.focus();
+				send({ type: "connection", connected: false });
+				menuClosed(); expectPosts();
+				check(active() === element(".session-menu > summary"), "A disconnected submenu lost keyboard focus");
 				break;
 			}
 			case "prewalk": {
@@ -398,8 +426,11 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				await expectUnavailable("in a stopped session");
 				send({ type: "meta", meta });
 				await expectUnavailable("before the resumed host reconnects");
+				send({ type: "commands", commands: [] });
 				send({ type: "connection", connected: true });
 				await openActions();
+				send({ type: "commands", commands: [{ name: "prewalk", source: "builtin" }] });
+				await updated();
 				choose("Prewalk…");
 				check(menuItem("Arm Prewalk"), "Expected an open Prewalk submenu before the catalog changed");
 				send({ type: "commands", commands: [] });

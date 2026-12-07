@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import type * as Esbuild from "esbuild";
 import type * as Panel from "../../src/ext/panel";
-import type { ChatTranscriptPage, DispatchGuard, OmpFrame, QueueOp, SessionMeta } from "../../src/shared/protocol";
+import type { ChatTranscriptPage, DispatchGuard, HostToClient, OmpFrame, QueueOp, SessionMeta } from "../../src/shared/protocol";
 import { readFlags } from "../../src/shared/session-config";
 import { parseConfigList } from "../../src/shared/session-discovery";
 import { TRANSCRIPT_PAGE_SIZE, TranscriptPageIndex } from "../../src/shared/transcript-page";
@@ -90,8 +90,9 @@ async function harness() {
 		async editQueue(ops: QueueOp[], guard?: DispatchGuard) { queueEdits.push({ ops, guard }); return queueAdmission; },
 		write() { return true; },
 	};
+	const mirror = { meta, conversationId: meta.ompSessionId, current: { meta } };
 	const panel = Object.create(module.ChatPanel.prototype) as Panel.ChatPanel;
-	Object.assign(panel, { sessionId: "pilot", composerGeneration: 3, resetGeneration: 0, modelOptionsGeneration: 0, modelChangeGeneration: 0, modelStateGeneration: 0, modelChange: Promise.resolve(), disposed: false, snippets: [], pickedAttachments: new Set<string>(), state, connection: { client, mirror: { current: { meta } } }, sessions: { get: () => indexedMeta }, globalState: { get: () => starredModels, async update(_key: string, value: string[]) { starredModels = value; } }, checkpoints: { clearRedo() {} }, post: (message: ToWebview) => posts.push(message) });
+	Object.assign(panel, { sessionId: "pilot", composerGeneration: 3, resetGeneration: 0, modelOptionsGeneration: 0, modelChangeGeneration: 0, modelStateGeneration: 0, modelChange: Promise.resolve(), disposed: false, snippets: [], pickedAttachments: new Set<string>(), state, connection: { client, mirror }, sessions: { get: () => indexedMeta }, globalState: { get: () => starredModels, async update(_key: string, value: string[]) { starredModels = value; } }, checkpoints: { clearRedo() {} }, post: (message: ToWebview) => posts.push(message) });
 	return {
 		api, discovery, meta, state, client, calls, queueEdits, posts, panel,
 		setIndexedMeta(next: Partial<SessionMeta>) { indexedMeta = { ...meta, ...next }; },
@@ -99,6 +100,32 @@ async function harness() {
 		setAdmission(next: OmpFrame) { admission = next; },
 		setRpc(handler: NonNullable<typeof rpc>) { rpc = handler; },
 		setQueueAdmission(next: OmpFrame) { queueAdmission = next; },
+		showContext(next: Record<string, unknown>, nextMeta = meta) {
+			mirror.meta = nextMeta;
+			mirror.conversationId = nextMeta.ompSessionId;
+			mirror.current.meta = nextMeta;
+			Object.assign(panel, { webviewReady: true, contextHostReady: true, transcriptConversation: mirror.conversationId });
+			this.receive({ t: "state", state: { sessionId: nextMeta.ompSessionId, ...next } });
+		},
+		receive(message: HostToClient) {
+			Reflect.apply(Reflect.get(panel, "onHostMessage"), panel, [message]);
+		},
+		disconnect() {
+			client.connected = false;
+			Reflect.apply(Reflect.get(panel, "onConnectionChanged"), panel, [false]);
+		},
+		replaceContext(next: SessionMeta, state: Record<string, unknown>) {
+			mirror.meta = next;
+			mirror.conversationId = next.ompSessionId;
+			mirror.current.meta = next;
+			Object.assign(panel, { authoritativeTranscript: true, afterReset: [], changes: [], diffQueue: new Map(), inlineDiffSources: new Map(), changesByTool: new Map(), editTexts: new Map() });
+			this.receive({ t: "reset", conversationId: next.ompSessionId, state: { sessionId: next.ompSessionId, ...state }, messages: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, subagents: [] });
+		},
+		contextActions() {
+			const message = posts.findLast(post => post.type === "contextActions");
+			assert.ok(message);
+			return message.state;
+		},
 		async discoverDefaults() {
 			const load: unknown = Reflect.get(panel, "loadSettingDefaults");
 			assert.equal(typeof load, "function");
@@ -771,5 +798,125 @@ test("Stop correlates request acknowledgement without creating interruption outc
 	await h.send({ type: "abort", requestId: 13, context });
 	assert.deepEqual(h.calls.map(call => call.command.type), ["abort"]);
 	assert.deepEqual(h.posts, [{ type: "abortResult", requestId: 13, accepted: true }]);
+});
+
+test("Context menu and slash compact share one admission before progress and release it after refusal", async () => {
+	const h = await harness();
+	h.showContext({ isCompacting: false });
+	const result = Promise.withResolvers<OmpFrame>();
+	h.setRpc(() => result.promise);
+	const first = h.send({ type: "command", name: "compact", contextGeneration: context.generation });
+	assert.equal(h.contextActions().compactPending, true);
+	await h.send({ type: "prompt", text: "/compact", requestId: 14, context });
+	assert.deepEqual(h.calls, [{ command: { type: "compact" }, guard: { sessionId: h.meta.ompSessionId, sessionFile: h.meta.ompSessionFile } }]);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 14, accepted: false, message: "Compaction is already in progress." });
+	result.resolve({ type: "response", success: false, error: "Not enough history" });
+	await first;
+	assert.equal(h.contextActions().compactPending, false);
+	assert.ok(h.posts.some(post => post.type === "error" && post.message === "Not enough history"));
+	h.setRpc(() => ({ type: "response", success: true }));
+	await h.send({ type: "prompt", text: "/compact", requestId: 15, context });
+	assert.deepEqual(h.calls.map(call => call.command.type), ["compact", "compact"]);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 15, accepted: true });
+});
+
+test("Context actions reject unavailable or read-only conversations and do not guess an unset toggle", async () => {
+	const h = await harness();
+	const manual = { type: "command", name: "compact", contextGeneration: context.generation } as const;
+	const auto = { ...manual, name: "toggleAutoCompact" } as const;
+	h.showContext({ isCompacting: true });
+	assert.equal(h.contextActions().compacting, true);
+	assert.equal(h.contextActions().autoCompactionEnabled, undefined);
+	await h.send(manual);
+	await h.send(auto);
+	for (const mode of ["plan", "stopped"] as const) {
+		h.showContext({ autoCompactionEnabled: true }, mode === "plan" ? { ...h.meta, permissionMode: "plan" } : { ...h.meta, status: "stopped" });
+		assert.equal(h.contextActions().writable, false, mode);
+		await h.send(manual);
+		await h.send(auto);
+	}
+	assert.deepEqual(h.calls, []);
+});
+
+test("Context toggle waits for native confirmation, retains state on refusal, and drops duplicate setters", async () => {
+	const h = await harness();
+	h.showContext({ autoCompactionEnabled: true });
+	const action = { type: "command", name: "toggleAutoCompact", contextGeneration: context.generation } as const;
+	const result = Promise.withResolvers<OmpFrame>();
+	h.setRpc(() => result.promise);
+	const pending = h.send(action);
+	assert.equal(h.contextActions().autoCompactionPending, true);
+	assert.equal(h.contextActions().autoCompactionEnabled, true);
+	await h.send(action);
+	assert.deepEqual(h.calls.map(call => call.command), [{ type: "set_auto_compaction", enabled: false }]);
+	result.resolve({ type: "response", success: false, error: "Auto-compaction override refused" });
+	await pending;
+	assert.equal(h.contextActions().autoCompactionPending, false);
+	assert.equal(h.contextActions().autoCompactionEnabled, true);
+	assert.ok(h.posts.some(post => post.type === "notice" && post.level === "error" && post.text === "Auto-compaction override refused"));
+	// An existing host forwards the native empty setter response; only get_state can confirm it.
+	h.setRpc(command => command.type === "get_state"
+		? { type: "response", success: true, data: { sessionId: h.meta.ompSessionId, autoCompactionEnabled: false } }
+		: { type: "response", success: true });
+	await h.send(action);
+	assert.equal(h.contextActions().autoCompactionEnabled, false);
+	assert.ok(h.posts.some(post => post.type === "notice" && post.level === "info" && post.text === "Auto-compaction off."));
+});
+
+test("Context disconnect and replacement drop stale actions without settling the next conversation's toggle", async () => {
+	const h = await harness();
+	h.showContext({ autoCompactionEnabled: true });
+	const action = { type: "command", name: "toggleAutoCompact", contextGeneration: context.generation } as const;
+	const old = Promise.withResolvers<OmpFrame>();
+	h.setRpc(() => old.promise);
+	const oldAction = h.send(action);
+	h.disconnect();
+	assert.equal(h.contextActions().autoCompactionPending, false);
+	assert.equal(h.contextActions().writable, false);
+	const offlineGeneration = h.contextActions().generation;
+	await h.send({ ...action, contextGeneration: offlineGeneration });
+	await h.send({ ...action, name: "compact", contextGeneration: offlineGeneration });
+	assert.equal(h.calls.length, 1);
+	h.client.connected = true;
+	const next = { ...h.meta, ompSessionId: "next-native", ompSessionFile: "/next.jsonl" };
+	h.showContext({ autoCompactionEnabled: false }, next);
+	await h.send(action);
+	assert.equal(h.calls.length, 1);
+	const successor = Promise.withResolvers<OmpFrame>();
+	h.setRpc(() => successor.promise);
+	const nextAction = h.send({ ...action, contextGeneration: h.contextActions().generation });
+	assert.deepEqual(h.calls.at(-1), { command: { type: "set_auto_compaction", enabled: true }, guard: { sessionId: next.ompSessionId, sessionFile: next.ompSessionFile, expectedAutoCompactionEnabled: false } });
+	old.resolve({ type: "response", success: true });
+	await oldAction;
+	assert.equal(h.calls.length, 2, "Late setter acknowledgement must not query or mutate the new conversation");
+	assert.equal(h.contextActions().autoCompactionPending, true);
+	assert.equal(h.contextActions().autoCompactionEnabled, false);
+	successor.resolve({ type: "response", success: false, error: "Not applied" });
+	await nextAction;
+	assert.equal(h.contextActions().autoCompactionPending, false);
+});
+
+test("Context transcript replacement discards the old slash outcome and keeps the successor's compaction pending", async () => {
+	const h = await harness();
+	h.showContext({ isCompacting: false });
+	const first = Promise.withResolvers<OmpFrame>();
+	h.setRpc(() => first.promise);
+	const old = h.send({ type: "prompt", text: "/compact", requestId: 16, context });
+	assert.equal(h.contextActions().compactPending, true);
+	const successor = { ...h.meta, ompSessionId: "successor-native", ompSessionFile: "/successor.jsonl" };
+	h.replaceContext(successor, { isCompacting: false });
+	assert.equal(h.contextActions().compactPending, false);
+	const latest = Promise.withResolvers<OmpFrame>();
+	h.setRpc(() => latest.promise);
+	const next = h.send({ type: "command", name: "compact", contextGeneration: h.contextActions().generation });
+	assert.deepEqual(h.calls.at(-1), { command: { type: "compact" }, guard: { sessionId: successor.ompSessionId, sessionFile: successor.ompSessionFile } });
+	first.resolve({ type: "response", success: false, error: "Old conversation refusal" });
+	await old;
+	assert.equal(h.contextActions().compactPending, true);
+	assert.ok(!h.posts.some(post => post.type === "promptResult" && post.requestId === 16));
+	assert.ok(!h.posts.some(post => post.type === "error" && post.message === "Old conversation refusal"));
+	latest.resolve({ type: "response", success: true });
+	await next;
+	assert.equal(h.contextActions().compactPending, false);
 });
 

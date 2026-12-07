@@ -253,6 +253,8 @@ let streaming = false;
 let abortCtl = null;
 const queue = [];
 const uiWaiters = new Map();
+let autoCompactionEnabled = true;
+let heldCompact;
 
 function contextUsage() {
 	const tokens = (messages.reduce((n, m) => n + JSON.stringify(m).length / 4, 0) | 0) + (DEMO ? 46_000 : 0);
@@ -265,14 +267,14 @@ function getState() {
 		model,
 		thinkingLevel,
 		isStreaming: streaming,
-		isCompacting: false,
+		isCompacting: heldCompact?.type === "prompt",
 		...(DEMO ? { tokensPerSecond: 84.6 } : {}),
 		isSettled: process.env.FAKE_OMP_UNSETTLED_STARTUP !== "1" && !streaming && queue.length === 0,
 		hasPendingAsyncWork: process.env.FAKE_OMP_UNSETTLED_STARTUP === "1",
 		sessionFile,
 		sessionId,
 		sessionName,
-		autoCompactionEnabled: true,
+		autoCompactionEnabled,
 		fastModeEnabled: false,
 		messageCount: messages.length,
 		queuedMessages: { steering: [], followUp: queue.map(q => q.text) },
@@ -921,6 +923,18 @@ let holdBtwHistory = false;
 const heldBtwReplies = [];
 let holdNextState = false;
 let heldState;
+
+function compact(cmd) {
+	const tokensBefore = contextUsage().tokens;
+	const summary = `Fake summary of ${messages.length} messages`;
+	out({ type: "manual_compaction_start" });
+	messages = [{ role: "compactionSummary", summary, tokensBefore, timestamp: Date.now() }];
+	entryIds = [newId()];
+	appendEntry({ type: "compaction", id: entryIds[0], summary, tokensBefore, timestamp: new Date().toISOString() });
+	if (cmd.type === "compact") respond(cmd, { summary, firstKeptEntryId: entryIds[0], tokensBefore });
+	out({ type: "manual_compaction_end", result: { summary, tokensBefore }, aborted: false });
+}
+
 function handle(cmd) {
 	if (cmd.type === process.env.FAKE_OMP_IGNORE_COMMAND) return;
 	if (startupDialog && cmd.type !== "set_ask_dialog" && cmd.type !== "extension_ui_response") {
@@ -948,6 +962,15 @@ function handle(cmd) {
 			else if (btwHistoryDelay) setTimeout(reply, btwHistoryDelay);
 			else reply();
 			return;
+		}
+		case "get_test_release_compact": {
+			const request = heldCompact;
+			if (!request) return fail(cmd, "No compaction request held");
+			heldCompact = undefined;
+			if (cmd.error && request.type === "prompt") out({ type: "manual_compaction_end", aborted: false, errorMessage: cmd.error });
+			else if (cmd.error) fail(request, cmd.error);
+			else compact(request);
+			return respond(cmd);
 		}
 		case "get_test_hold_state":
 			holdNextState = true;
@@ -1069,12 +1092,21 @@ function handle(cmd) {
 			respond(cmd, model);
 			return out({ type: "model_changed", model });
 		}
+		case "set_auto_compaction":
+			if (process.env.FAKE_OMP_REFUSE_AUTO_COMPACTION === "1") return fail(cmd, "Auto-compaction override refused");
+			if (typeof cmd.enabled !== "boolean") return fail(cmd, "Expected an explicit boolean");
+			autoCompactionEnabled = cmd.enabled;
+			return respond(cmd);
 		case "set_thinking_level":
 			if (cmd.level !== "auto" && !THINKING_LEVELS.includes(cmd.level)) return fail(cmd, `Invalid thinking level: ${cmd.level}`);
 			thinkingLevel = cmd.level === "auto" ? model.id === "fake-mini" ? "off" : "high" : cmd.level;
 			respond(cmd);
 			return out({ type: "thinking_level_changed", thinkingLevel, ...(cmd.level === "auto" ? { configured: "auto", resolved: thinkingLevel } : {}) });
 		case "prompt":
+			if (process.env.FAKE_OMP_HOLD_COMPACT === "1" && cmd.message === "/compact snapcompact") {
+				heldCompact = cmd;
+				return respond(cmd, { agentInvoked: false });
+			}
 			return onPrompt(cmd);
 		case "abort":
 			queue.length = 0;
@@ -1141,16 +1173,12 @@ function handle(cmd) {
 			const last = [...messages].reverse().find(m => m.role === "assistant" && textOfMessage(m));
 			return respond(cmd, { text: last ? textOfMessage(last) : null });
 		}
-		case "compact": {
-			const tokensBefore = contextUsage().tokens;
-			const summary = `Fake summary of ${messages.length} messages`;
-			out({ type: "manual_compaction_start" });
-			messages = [{ role: "compactionSummary", summary, tokensBefore, timestamp: Date.now() }];
-			entryIds = [newId()];
-			appendEntry({ type: "compaction", id: entryIds[0], summary, tokensBefore, timestamp: new Date().toISOString() });
-			respond(cmd, { summary, firstKeptEntryId: entryIds[0], tokensBefore });
-			return out({ type: "manual_compaction_end", result: { summary, tokensBefore }, aborted: false });
-		}
+		case "compact":
+			if (process.env.FAKE_OMP_HOLD_COMPACT === "1") {
+				heldCompact = cmd;
+				return;
+			}
+			return compact(cmd);
 		case "goal":
 			if (cmd.op === "create") {
 				goal = { objective: String(cmd.objective ?? ""), status: "active" };

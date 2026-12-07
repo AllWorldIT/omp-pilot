@@ -427,9 +427,24 @@ window is used, revealing a faint blue-to-red gradient behind the percentage.
 An em dash means usage is unavailable. Select the pill to see used and remaining
 tokens, response usage, and estimated session cost.
 
+**Compact now** asks OMP to summarize earlier conversation context. It does not
+start a new chat. Use **Auto-compaction** to change whether OMP does this
+automatically. These actions are next to the token counts. When an action is
+unavailable, you can still inspect the available statistics. Press `Esc`,
+select **Context** again, or click outside to dismiss the popup.
+
+![Usage details in a running chat, with Compact now and Auto-compaction next to the current token counts.](screenshots/context-usage.png)
+
 ## Read evidence and recover history
 
-![OMP Pilot chat with a completed README edit, an inline diff, and the Context usage pill below the composer.](screenshots/session-chat.png)
+Select the session title or working-directory path just right of the status dot
+to **Jump to last user prompt**. You can also Tab to the title and press `Enter`
+or `Space`. A successful jump pauses **Follow output** so you can read what you
+asked while OMP continues working. It doesn't rewind the session or change your
+draft. In a stopped transcript you can jump through the available history
+without resuming the session.
+
+![Chat header focused after jumping to the last user prompt; the conversation shows the prompt above OMP's README edit.](screenshots/prompt-navigation.png)
 
 Use **Jump to start** in the chat header to reach the oldest retained evidence
 and pause **Follow output**. **Jump to latest** goes straight to the current

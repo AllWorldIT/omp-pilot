@@ -126,6 +126,128 @@ describe("Native context menus", function () {
 		await reader.next("fake model to settle the menu prompt", frame => frame.t === "event" && frame.ev.type === "session_settled");
 		return text;
 	}
+	it("manages context from the usage popup, session menu and slash command", async function () {
+		this.timeout(75_000);
+		async function state(label: string): Promise<{ autoCompactionEnabled?: boolean }> {
+			const request = `context-${label}-${Date.now()}`;
+			client.send({ t: "rpc", cmd: { id: request, type: "get_state" } });
+			const response = await client.next(`${label} backend state`, frame => frame.t === "response" && frame.res.id === request);
+			assert.ok(response.t === "response" && response.res.success, `${label} should receive fixture OMP state`);
+			return response.res.data as { autoCompactionEnabled?: boolean };
+		}
+		let stateSequence = 0;
+		async function expectState(label: string, value: boolean): Promise<void> {
+			await waitFor(`${label} is confirmed by fixture OMP`, async () => {
+				const current = await state(`${label}-${++stateSequence}`);
+				return current.autoCompactionEnabled === value ? current : undefined;
+			});
+		}
+		async function compactAndVerify(placement: string, activate: () => Promise<void>): Promise<void> {
+			await workbench.waitForWebview(`record prior compaction summaries before ${placement}`, `
+				const transcript = doc.querySelector('.transcript');
+				transcript.dataset.testContextRuleCount = String(transcript.querySelectorAll('.divider-context').length);
+				return true;
+			`);
+			await activate();
+			await workbench.waitForWebview(`${placement} adds a retained compaction summary`, `
+				const transcript = doc.querySelector('.transcript');
+				const rules = transcript.querySelectorAll('.divider-context');
+				const previousCount = Number(transcript.dataset.testContextRuleCount);
+				if (rules.length !== previousCount + 1 || transcript.querySelector('.compaction-active')) return false;
+				if (doc.querySelector('.footer')?.textContent.includes('Context compacted')) return false;
+				const rule = rules[rules.length - 1];
+				if (!rule.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || rule.innerText !== 'Context compacted'
+					|| rule.getAttribute('role') !== 'separator' || rule.getAttribute('aria-label') !== 'Context compacted') return false;
+				const card = rule.nextElementSibling;
+				const summary = card?.querySelector(':scope > summary');
+				return card?.matches('details.note') && !card.open && summary?.checkVisibility()
+					&& summary.textContent === 'Context compacted' && card.querySelector('.md')?.textContent.includes('Fake summary of');
+			`);
+		}
+		async function activatePopup(selector: string, label: string): Promise<void> {
+			await workbench.waitForWebview(`activate ${label} in usage details`, `
+				const popup = doc.querySelector('#usage-details');
+				const action = popup?.querySelector(${JSON.stringify(selector)});
+				if (!popup?.checkVisibility() || popup.hidden || !action?.checkVisibility() || action.getAttribute('aria-disabled') === 'true') return false;
+				const context = popup.querySelector('[data-usage-section="context"]');
+				const metrics = context?.querySelector('dl');
+				const actions = context?.querySelector('.usage-details-actions');
+				if (!actions?.contains(action) || !metrics || !(metrics.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+				action.focus();
+				if (doc.activeElement !== action) return false;
+				action.click();
+				return doc.activeElement === action;
+			`);
+		}
+		assert.equal((await state("initial")).autoCompactionEnabled, true, "fixture OMP starts with auto-compaction enabled");
+		await workbench.waitForWebview("focus Context before opening its usage popup", `
+			const pill = doc.querySelector('.footer .context-pill');
+			if (!pill?.checkVisibility()) return false;
+			pill.focus();
+			return doc.hasFocus() && doc.activeElement === pill;
+		`);
+		await workbench.pressActivationKey("Space");
+		await workbench.waitForWebview("usage popup opens focused without a Close action", `
+			const pill = doc.querySelector('.footer .context-pill');
+			const popup = doc.querySelector('#usage-details');
+			const content = popup?.querySelector('.usage-details-content');
+			const context = popup?.querySelector('[data-usage-section="context"]');
+			const actions = context?.querySelector('.usage-details-actions');
+			const metrics = context?.querySelector('dl');
+			return popup?.checkVisibility() && !popup.hidden && pill.getAttribute('aria-expanded') === 'true'
+				&& !popup.querySelector('.usage-details-close') && doc.activeElement === content
+				&& actions?.previousElementSibling?.contains(metrics)
+				&& (actions.compareDocumentPosition(popup.querySelector('[data-usage-section="latest"]')) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+		`);
+		const desktop = await DevTools.connect();
+		try {
+			for (const type of ["rawKeyDown", "keyUp"]) await desktop.request("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+		} finally { desktop.close(); }
+		await workbench.waitForWebview("Escape closes the popup and restores trigger focus", `
+			const popup = doc.querySelector('#usage-details');
+			const pill = doc.querySelector('.footer .context-pill');
+			return popup.hidden && pill.getAttribute('aria-expanded') === 'false' && doc.activeElement === pill;
+		`);
+		await workbench.waitForWebview("pointer activation toggles Context open and restores initial popup focus", `
+			const pill = doc.querySelector('.footer .context-pill');
+			const popup = doc.querySelector('#usage-details');
+			pill.click();
+			return !popup.hidden && pill.getAttribute('aria-expanded') === 'true'
+				&& doc.activeElement === popup.querySelector('.usage-details-content');
+		`);
+		await workbench.waitForWebview("position usage content for scroll retention", `
+			const content = doc.querySelector('.usage-details-content');
+			const maxScroll = Math.max(0, content.scrollHeight - content.clientHeight);
+			content.scrollTop = maxScroll;
+			content.dataset.testScrollTop = String(content.scrollTop);
+			return content.scrollTop === maxScroll;
+		`);
+		await activatePopup('[data-context-auto-compaction]', "Auto-compaction");
+		await expectState("popup disables auto-compaction", false);
+		await workbench.waitForWebview("confirmed popup state and focus survive the refresh", `
+			const popup = doc.querySelector('#usage-details');
+			const content = popup?.querySelector('.usage-details-content');
+			const action = popup?.querySelector('[data-context-auto-compaction]');
+			return !popup.hidden && doc.activeElement === action && action.getAttribute('aria-pressed') === 'false'
+				&& action.textContent.includes('Off') && content.scrollTop === Number(content.dataset.testScrollTop);
+		`);
+		await workbench.chooseChatSessionAction("Auto-compaction: off");
+		await expectState("session menu enables auto-compaction", true);
+		await workbench.waitForWebview("popup reflects confirmed session-menu state after reopening", `
+			const popup = doc.querySelector('#usage-details');
+			if (popup.hidden) doc.querySelector('.footer .context-pill').click();
+			const action = popup.querySelector('[data-context-auto-compaction]');
+			return !popup.hidden && action.getAttribute('aria-pressed') === 'true' && action.textContent.includes('On');
+		`);
+		await compactAndVerify("session menu", () => workbench.chooseChatSessionAction("Compact context"));
+		await workbench.waitForWebview("reopen Context popup for the second manual placement", `
+			const popup = doc.querySelector('#usage-details');
+			if (popup?.hidden) doc.querySelector('.footer .context-pill').click();
+			return !popup.hidden;
+		`);
+		await compactAndVerify("usage popup", () => activatePopup('[data-context-compact]', "Compact now"));
+		await compactAndVerify("slash command", () => workbench.sendComposerMessage("/compact"));
+	});
 
 	describe("Terminal", function () {
 		let terminal: vscode.Terminal;

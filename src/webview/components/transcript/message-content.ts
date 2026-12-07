@@ -19,8 +19,12 @@ import { assistantFailureText, contentText, setStatusPill, updateOwnedText, usag
 import { contextDivider } from "./transcript-viewport";
 import { renderThinkingSummary } from "./thinking-summary";
 
+export function isAuthoredPrompt(message: Record<string, unknown>): boolean {
+	return message.role === "user" && message.attribution !== "agent" && !parentIrcRecord(message);
+}
+
 export function authoredPrompt(m: Record<string, unknown>): string | undefined {
-	if (m.role !== "user" || m.attribution === "agent" || parentIrcRecord(m)) return;
+	if (!isAuthoredPrompt(m)) return;
 	const full = contentText(m.content);
 	const text = splitContext(full.startsWith(PLAN_PROMPT_PREFIX) ? full.slice(PLAN_PROMPT_PREFIX.length) : full).text;
 	return text.trim() ? text : undefined;

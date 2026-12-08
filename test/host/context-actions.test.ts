@@ -42,6 +42,8 @@ test("host admits a single compact across clients before OMP reports progress an
 	assert.match(String((await other.rpc({ id: "blocked-by-handoff", type: "compact" })).error), /already in progress/);
 	assert.equal(host.fakeCommands("compact").length, 1);
 	await other.rpc({ id: "handoff-end", type: "get_test_emit", frames: [{ type: "manual_compaction_end", mode: "handoff", aborted: true }] });
+	// The emitting client's RPC reply does not guarantee delivery on the retrying client's socket.
+	await client.event("manual_compaction_end", ev => ev.mode === "handoff" && ev.aborted === true, from);
 
 	const retryFrom = client.mark();
 	const retry = client.rpc({ id: "retry", type: "compact" });

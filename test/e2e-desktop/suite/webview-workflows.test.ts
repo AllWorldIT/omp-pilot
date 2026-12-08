@@ -454,9 +454,10 @@ describe("OMP Pilot — Webview workflows", () => {
 				return doc.hasFocus() && doc.activeElement?.id === 'content' && doc.activeElement.value === ${JSON.stringify(draft)};
 			`);
 			await expectNativeRequestPending(session, id, "editor");
-			await workbench.dismissNativeOverlay();
-			await expectNativeAnswer(session, id, { cancelled: true });
-			await waitFor("native editor closed after cancellation", () => webviewTabs(title).length === 0);
+			await workbench.dismissNativeOverlay(async () => {
+				await expectNativeAnswer(session, id, { cancelled: true });
+				await waitFor("native editor closed after cancellation", () => webviewTabs(title).length === 0);
+			});
 		});
 	});
 

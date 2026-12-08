@@ -612,6 +612,17 @@ describe("OMP Pilot — Native queue", () => {
 		}
 	});
 
+	it("reorders a task while its session tooltip covers the drag source", async () => {
+		const title = "Queue with a tooltip";
+		const first = pendingTask("Move this task to the end"), second = pendingTask("Keep this task first");
+		const id = await showQueue([first, second], { title });
+		await workbench.waitForNativeListSettled(tasksTree);
+		await workbench.coverNativeChildWithTooltip(taskLabels, title, first.title);
+		await workbench.dragNativeRow(taskLabels, first.title, title);
+		await waitFor("dropping the covered task on its session appends it", () => readQueue(id)?.tasks[0]?.id === second.id);
+		assert.deepEqual(readQueue(id)?.tasks, [second, first]);
+	});
+
 	it("moves an eligible task into a live queue but refuses an interrupted task at the same drop target", async () => {
 		const dropTask = async (from: string, to: string) => {
 			await workbench.waitForNativeListSettled(tasksTree);

@@ -7,7 +7,7 @@ import type { SessionState } from "../../session-state";
 import type { createPanelMenu } from "./panel-menu";
 
 export function createPermissionMenu(session: SessionState, menus: ReturnType<typeof createPanelMenu>) {
-	const { closeMenus, openMenu, menuKeys, focusWhenReady } = menus;
+	const { closeMenus, menuKeys, focusWhenReady } = menus;
 	const value = h("span", { class: "setting-value" });
 	const modeContent = h("span", { class: "setting-content" }, h("span", { class: "setting-label" }, "Mode:"), " ", value);
 	const policyContent = document.createTextNode("");
@@ -80,25 +80,5 @@ export function createPermissionMenu(session: SessionState, menus: ReturnType<ty
 		menu.style.left = `${Math.max(10, Math.min(left, window.innerWidth - menu.offsetWidth - 10))}px`;
 	}
 
-	/** Advisor state is not exposed by RPC; use explicit actions rather than a guessed toggle. */
-	function showAdvisorMenu(anchor: HTMLElement): void {
-		if (!session.connected || session.meta?.status === "stopped") return;
-		openMenu(anchor, [
-			["On", () => post({ type: "advisor", action: "on" })],
-			["Off", () => post({ type: "advisor", action: "off" })],
-			["Status", () => post({ type: "advisor", action: "status" })],
-		]);
-	}
-
-	/** Let OMP report the skill listing state instead of guessing a local toggle. */
-	function showSkillfulMenu(anchor: HTMLElement): void {
-		if (!session.connected || session.meta?.status === "stopped") return;
-		openMenu(anchor, [
-			["On", () => post({ type: "skillful", action: "on" })],
-			["Off", () => post({ type: "skillful", action: "off" })],
-			["Status", () => post({ type: "skillful", action: "status" })],
-		]);
-	}
-
-	return { modeButton, showModeMenu, showAdvisorMenu, showSkillfulMenu, setMode };
+	return { modeButton, showModeMenu, setMode };
 }

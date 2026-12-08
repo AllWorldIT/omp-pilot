@@ -10,7 +10,7 @@ import * as vscode from "vscode";
 import { gitOk } from "../../../src/ext/worktree-git";
 import { launchHost, readHostVersion, readLauncherSettings, sendToHost, sessionPermissionMode, terminalHandoffActive, terminalLockPath, writeLauncherSettings } from "../../../src/shared/launch";
 import { permissionModeInArgs } from "../../../src/shared/permissions";
-import { readOrgFile } from "../../../src/shared/organize";
+import { OrganizeStore, readOrgFile } from "../../../src/shared/organize";
 import { lockOwner } from "../../../src/shared/process-lock";
 import { type SessionMeta, sessionDir } from "../../../src/shared/protocol";
 import { readScheduler, writeScheduler } from "../../../src/shared/scheduler";
@@ -58,6 +58,7 @@ describe("OMP Pilot — Native menus", () => {
 	let workbench: Workbench;
 	let fixture: string;
 	let sessions: string[];
+	let fixtureGroupNames: string[];
 	let outside: string | undefined;
 
 	async function addSession(title: string, cwd = workspace, timestamp = Date.now()): Promise<string> {
@@ -128,6 +129,7 @@ describe("OMP Pilot — Native menus", () => {
 
 	beforeEach(async () => {
 		sessions = [];
+		fixtureGroupNames = [];
 		outside = undefined;
 		const temp = fs.mkdtempSync(path.join(workspace, "native-menu-"));
 		fixture = temp;
@@ -143,6 +145,12 @@ describe("OMP Pilot — Native menus", () => {
 			await vscode.window.tabGroups.close([...subjectTabs(), ...tabs]);
 		} finally {
 			workbench?.close();
+			if (fixtureGroupNames.length) {
+				const store = new OrganizeStore();
+				for (const { id, name } of store.data.groups) {
+					if (fixtureGroupNames.includes(name)) store.deleteGroup(id);
+				}
+			}
 			for (const id of sessions) {
 				const meta = readMeta(id);
 				if (meta && meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
@@ -1075,8 +1083,9 @@ describe("OMP Pilot — Native menus", () => {
 		await vscode.workspace.getConfiguration("ompPilot").update("groupBy", "group", global);
 		const unrelated = await addSession(subject);
 		await showSessions();
-		await create();
 		const name = "Native launch group";
+		fixtureGroupNames.push(name);
+		await create();
 		await workbench.quickInput("New group name", { text: name });
 		const group = await waitFor("new root group saved", () => readOrgFile().groups.find(entry => entry.name === name));
 		assert.equal(group.parentId, undefined);
@@ -1103,10 +1112,6 @@ describe("OMP Pilot — Native menus", () => {
 				await waitFor("group fixture host stopped", () => hostPids(id).length === 0);
 			}
 			await vscode.window.tabGroups.close(vscode.window.tabGroups.all.flatMap(view => view.tabs).filter(tab => !tabs.has(tab) && tab.input instanceof vscode.TabInputWebview));
-			await vscode.commands.executeCommand("ompPilot.sessions.focus");
-			await sessionMenu("Delete Group…", name);
-			await workbench.confirm("Delete Group", name);
-			await waitFor("fixture group removed", () => !readOrgFile().groups.some(entry => entry.id === group.id));
 		}
 	}
 
@@ -1128,6 +1133,9 @@ describe("OMP Pilot — Native menus", () => {
 			const id = await addSession(subject);
 			await showSessions();
 			const name = `Group fixture ${placement}`;
+			const renamed = `${name} renamed`;
+			const childName = `${name} child`;
+			fixtureGroupNames.push(name, renamed, childName);
 			await activate("New Group…");
 			await workbench.quickInput("New group name", { text: name });
 			const group = await waitFor("root group saved", () => readOrgFile().groups.find(entry => entry.name === name));
@@ -1145,24 +1153,31 @@ describe("OMP Pilot — Native menus", () => {
 			await waitFor("selected session detached", () => !readOrgFile().sessions[id]?.groupId);
 			await moveSession();
 
-			const renamed = `${name} renamed`;
 			await select("Rename Group…", "Rename which group?", name);
 			await workbench.quickInput("Group name", { text: renamed });
 			await workbench.waitForNativeControl(sessionLabels, renamed);
 			await select("Change Group Icon…", "Change the icon of which group?", renamed);
 			await workbench.pickByPlaceholder(`Icon of “${renamed}”`, "rocket");
 			await waitFor("selected group name and icon saved", () => readOrgFile().groups.some(entry => entry.id === group.id && entry.name === renamed && entry.icon === "rocket"));
-			const childName = `${name} child`;
 			await select("New Sub-group…", "New sub-group inside which group?", renamed);
 			await workbench.quickInput(`New group inside “${renamed}”`, { text: childName });
 			const child = await waitFor("new subgroup belongs to the selected parent", () => readOrgFile().groups.find(entry => entry.name === childName && entry.parentId === group.id));
 
-			// With a selected group, the command goes straight to its confirmation.
-			await workbench.useNativeControl(sessionLabels, renamed);
-			await workbench.waitForNativeControl(`${treeRows("Sessions")}[aria-selected="true"] .monaco-icon-name-container`, renamed);
-			await activate("Delete Group…");
-			await workbench.confirm("Cancel", renamed);
-			assert.ok(readOrgFile().groups.some(entry => entry.id === group.id));
+			await workbench.waitForNativeChild(sessionLabels, renamed, childName);
+			const tree = vscode.workspace.getConfiguration("workbench.tree");
+			const initialExpandMode = tree.inspect<string>("expandMode")?.globalValue;
+			try {
+				// Select without collapsing the group and refreshing its tree item.
+				await tree.update("expandMode", "doubleClick", global);
+				await workbench.waitForNativeListSettled('.customview-tree [role="tree"][aria-label="Sessions"]');
+				await workbench.useNativeControl(sessionLabels, renamed);
+				await workbench.waitForNativeControl(`${treeRows("Sessions")}[aria-selected="true"] .monaco-icon-name-container`, renamed);
+				await activate("Delete Group…");
+				await workbench.confirm("Cancel", renamed);
+				assert.ok(readOrgFile().groups.some(entry => entry.id === group.id));
+			} finally {
+				await tree.update("expandMode", initialExpandMode, global);
+			}
 
 			// Exercise the separate chooser path without a visible Sessions selection.
 			await vscode.commands.executeCommand("workbench.view.explorer");

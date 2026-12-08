@@ -13,7 +13,7 @@ import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-re
 import type * as Esbuild from "esbuild";
 import type { VscodeButton, VscodeRadio, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
 import type { ChatTranscriptPage, UiRequest } from "../../src/shared/protocol";
-import type { ToolEvidenceSettings } from "../../src/shared/webview";
+import type { ContextActionsState, ToolEvidenceSettings } from "../../src/shared/webview";
 import type { createSpinner as createSpinnerType, Spinner } from "../../src/webview/spinner";
 
 function chromium(): string {
@@ -38,6 +38,20 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		document.addEventListener("test-browser-step", () => resolve(), { once: true });
 		document.documentElement.dataset.browserStep = step;
 		return promise;
+	}
+	async function scrollWithKey(region: HTMLElement, step: "welcome-end" | "welcome-home"): Promise<void> {
+		const { promise: scrolled, resolve, reject } = Promise.withResolvers<void>();
+		const previous = region.scrollTop;
+		const onScrollEnd = () => { if (region.scrollTop !== previous) resolve(); };
+		region.addEventListener("scrollend", onScrollEnd);
+		// Native keyboard scrolling is asynchronous. Use the actual browser event, with a failure deadline.
+		const deadline = window.setTimeout(() => reject(new Error(`${step}: native scroll did not finish`)), 2_000);
+		try {
+			await Promise.all([browserStep(step), scrolled]);
+		} finally {
+			window.clearTimeout(deadline);
+			region.removeEventListener("scrollend", onScrollEnd);
+		}
 	}
 	const frames = Reflect.get(window, "testFrames") as Map<number, FrameRequestCallback>;
 	const posts = Reflect.get(window, "testPosts") as Array<Record<string, unknown>>;
@@ -199,9 +213,9 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		frame.addEventListener("load", () => onLoad(), { once: true });
 		return { frame, loaded };
 	}
-	async function shortChat(body: (doc: Document, sendToChat: typeof send, chatPosts: typeof posts) => void | Promise<void>, height = 340): Promise<void> {
+	async function shortChat(body: (doc: Document, sendToChat: typeof send, chatPosts: typeof posts) => void | Promise<void>, height = 340, width = 320): Promise<void> {
 		const { frame, loaded } = createChatFrame();
-		frame.width = "320";
+		frame.width = String(width);
 		frame.height = String(height);
 		frame.style.border = "0";
 		// Keep the panel inside the outer viewport for real hit testing.
@@ -1064,10 +1078,13 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	}
 
 	const activityRow = ".transcript > .transcript-activity";
-	const workingLabel = `${activityRow} .pilot-spinner > span:last-child`;
-	function workingLabelsAre(...expected: string[]): boolean {
-		const labels = document.querySelectorAll(workingLabel);
-		return labels.length === expected.length && expected.every((label, index) => labels[index].textContent === label);
+	const workingSpinner = `${activityRow} .pilot-spinner`;
+	const workingLabel = `${workingSpinner} > span:last-child`;
+	function workingLabelIs(expected: string): boolean {
+		const spinners = document.querySelectorAll(workingSpinner);
+		const label = spinners[0]?.querySelector(":scope > span:last-child");
+		return spinners.length === 1 && label?.checkVisibility() === true && label.textContent === expected
+			&& spinners[0].querySelector(".pilot-spinner-frame")?.checkVisibility() === true;
 	}
 	const thinkingMessage = (thinking: string) => ({ role: "assistant", content: [{ type: "thinking", summary: true, thinking }] });
 	run("agent_start: Working stays at the transcript tail and elapsed appears in the footer only after a start time", () => {
@@ -1916,44 +1933,79 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			element<VscodeTextfield>(".find-input").value = "";
 		}
 	}, false);
-	run("Working stacks all qualifying summary lines from the latest live snapshot until Ready", () => {
+	run("Working shows only the latest qualifying summary line without replacing its spinner", async () => {
 		const update = (content: unknown[]) => event({ type: "message_update", messageId: "live", message: { role: "assistant", content } });
 		event({ type: "agent_start" });
+		const transcript = element(".transcript");
+		const activity = element(activityRow);
+		const spinner = element(workingSpinner);
+		const assertWorking = (expected: string) => {
+			check(workingLabelIs(expected), `Expected one visible Working spinner labelled ${expected}`);
+			check(element(workingSpinner) === spinner && transcript.lastElementChild === activity, "The Working spinner was replaced or moved from the transcript tail");
+		};
 		const blank = { type: "thinking", summary: true, thinking: " " };
 		const markupOnly = { ...blank, thinking: "** **" };
-		update([{ type: "thinking", thinking: "Unmarked reasoning" }, { type: "thinking", summary: false, thinking: "Raw reasoning" }, blank, markupOnly]);
-		check(text(workingLabel) === "Working...", "Raw, blank or markup-only thinking replaced the working label");
-		const reasoning = "  **Checking** <files>......  ";
-		const expected = ["Planning. Checking scope...", "Reading the prompt...", "Choosing a tool...", "Checking <files>..."];
-		update([{ ...blank, thinking: "Planning. Checking scope…\r\n \nReading the prompt.\rChoosing a tool.." }, { type: "thinking", thinking: "Unmarked" }, { ...blank, thinking: reasoning, providerNote: "Do not show this metadata" }, blank, markupOnly]);
-		check(workingLabelsAre(...expected) && [...document.querySelectorAll(workingLabel)].every(node => !node.childElementCount), "Working must show every nonblank provider summary line as literal text, without a Thinking prefix or metadata");
-		const glyphs = [...document.querySelectorAll(`${activityRow} .pilot-spinner-frame`)];
-		check(glyphs.length === expected.length && glyphs.every(node => node.checkVisibility() && node.nextElementSibling?.matches(workingLabel)), "Each summary line must have its own visible spinner");
-		check(glyphs.every(glyph => getComputedStyle(glyph).color === "rgb(191, 154, 255)"), "Working must retain its purple spinner");
-		check(matchMedia("(prefers-reduced-motion: reduce)").matches || glyphs.every(glyph => glyph.getAnimations({ subtree: true }).some(animation => animation.playState === "running")), "Every Working spinner must animate unless reduced motion is enabled");
-		check(glyphs.slice(1).every((glyph, index) => glyphs[index].getBoundingClientRect().bottom <= glyph.getBoundingClientRect().top), "Live summary lines did not stack vertically");
-		check(!text(activityRow).includes("·"), "Stacked summary lines must not have middle dots between them");
+		const unmarked = { type: "thinking", thinking: "Unmarked reasoning" };
+		const ignoredTail = [blank, markupOnly, unmarked, { ...unmarked, summary: false, thinking: "Raw reasoning" }];
+		update(ignoredTail);
+		assertWorking("Working...");
+
+		const first = ["Planning. Checking scope…", ...Array.from({ length: 15 }, (_, i) => `Provider evidence ${i + 1}.`)];
+		const second = [...Array.from({ length: 15 }, (_, i) => `Checking source ${i + 1}.`), "Checking <files>......"];
+		const reasoning = [...second.slice(0, -1), "  **Checking** <files>......  ", " "].join("\r");
+		const content = [{ ...blank, thinking: first.join("\n") }, { ...blank, thinking: reasoning, providerNote: "Do not show this metadata" }, ...ignoredTail];
+		const expected = "Checking <files>...";
+		update(content);
+		assertWorking(expected);
+		check(!element(workingLabel).childElementCount, "The Working label must be literal text, without markup");
+		const glyph = element(".pilot-spinner-frame", spinner);
+		check(glyph.checkVisibility() && getComputedStyle(glyph).color === "rgb(191, 154, 255)", "Working must retain its visible purple spinner");
+		check(matchMedia("(prefers-reduced-motion: reduce)").matches || glyph.getAnimations({ subtree: true }).some(animation => animation.playState === "running"), "The Working spinner must animate unless reduced motion is enabled");
 		const evidence = [...document.querySelectorAll<HTMLElement>(".transcript .thinking:not(.thinking-summary) > .md")].find(body => body.dataset.src === reasoning);
 		check(evidence?.parentElement instanceof HTMLDetailsElement && !evidence.parentElement.open && evidence.querySelector("strong")?.textContent === "Checking" && evidence.textContent?.includes("......"), "Live root reasoning must keep its ordinary collapsed disclosure and unmodified Markdown evidence");
-		update([blank, markupOnly]);
-		check(workingLabelsAre(...expected), "A blank or markup-only update displaced the last nonblank summary lines");
+		update(content);
+		assertWorking(expected);
+		update(thinkingMessage("Abandoned preceding line\r\n**Reviewing** the result…").content);
+		assertWorking("Reviewing the result...");
+		update(ignoredTail);
+		assertWorking("Reviewing the result...");
 
 		const tool = { toolCallId: "check-file", toolName: "read", args: { path: "src/example.ts" } };
-		event({ type: "message_end", messageId: "live", message: { role: "assistant", content: [{ type: "toolCall", id: tool.toolCallId, name: tool.toolName, arguments: tool.args }] } });
-		check(workingLabelsAre(...expected), "Finishing the assistant message cleared the summaries while still busy");
+		event({ type: "message_end", messageId: "live", message: { role: "assistant", content: [...content, { type: "toolCall", id: tool.toolCallId, name: tool.toolName, arguments: tool.args }] } });
+		assertWorking(expected);
+		const summaries = [...document.querySelectorAll(".transcript > .msg.assistant .thinking-summary")];
+		check(summaries.length === 2, "Finalizing the snapshot did not retain both summary blocks");
+		for (const [index, lines] of [first, second].entries()) {
+			const displayed = [...summaries[index].querySelectorAll(".thinking-summary-headline, .thinking-summary-line")];
+			check(displayed.length === lines.length && displayed.every((line, i) => line.textContent === lines[i]), "A finalized summary lost provider lines or punctuation");
+		}
 		event({ type: "tool_execution_start", ...tool });
-		check(workingLabelsAre(...expected), "Starting the tool cleared the summaries");
+		assertWorking(expected);
 		event({ type: "tool_execution_end", ...tool, result: { content: [{ type: "text", text: "File contents" }] } });
 		event({ type: "agent_end", isTerminal: false });
-		check(workingLabelsAre(...expected), "Tool completion or a nonterminal agent end cleared the summaries");
+		assertWorking(expected);
 		event({ type: "agent_start" });
 		event({ type: "message_start", messageId: "next", message: { role: "assistant", content: [] } });
-		check(workingLabelsAre(...expected), "A busy continuation without a summary cleared the previous ones");
-		event({ type: "message_update", messageId: "next", message: thinkingMessage("Reviewing **the result**…") });
-		check(workingLabelsAre("Reviewing the result...") && glyphs.slice(1).every(glyph => !glyph.isConnected), "A single newer summary line did not replace the stack and remove the extra spinners");
+		assertWorking(expected);
+		event({ type: "message_update", messageId: "next", message: thinkingMessage("Planning next step\nVerifying **the result**..") });
+		assertWorking("Verifying the result...");
+		event({ type: "message_end", messageId: "next", message: { role: "assistant", content: [{ type: "text", text: "Checked the result." }] } });
+		assertWorking("Verifying the result...");
 
 		event({ type: "session_settled" });
 		check(!document.querySelector(activityRow) && text('.footer [data-activity="ready"]') === "Ready", "Settling did not remove activity and return the footer to Ready");
+		const findInput = element<VscodeTextfield>(".find-input");
+		const previousQuery = findInput.value;
+		try {
+			for (const [index, query] of [first[1], second.at(-1)!].entries()) {
+				await searchTranscript(query);
+				const match = summaries[index].querySelector(".thinking-summary-line mark.current");
+				check(text(".find-status") === "1/1" && match?.checkVisibility() && match.textContent === query, `Find did not reveal the retained provider line: ${query}`);
+			}
+		} finally {
+			element('.find-bar [aria-label="Close find"]').click();
+			findInput.value = previousQuery;
+		}
 		event({ type: "message_update", messageId: "late", message: thinkingMessage("Late summary while idle") });
 		event({ type: "agent_start" });
 		check(text(workingLabel) === "Working...", "The next turn inherited a settled or idle summary");
@@ -1984,7 +2036,6 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			{ type: "thinking", summary: true, thinking: ["", "Retained **plan**…", " \t", ...remainder].join("\r\n"), signature },
 			{ type: "thinking", summary: false, thinking: "Raw reasoning" },
 		] };
-		const workingHistory = ["Retained plan...", "Continuing the review...", `${remainder[1]}...`];
 		const snapshot = { conversationId: `${currentId}-restored`, meta: { ...meta, id: currentId, status: "working" }, messages: [retained], inflight: { messageId: "live", message: thinkingMessage(inFlight) } };
 		const replay = [{ type: "agent_start" }, { type: "message_update", messageId: "older", message: thinkingMessage("Replayed") }];
 		function retainedSummary(): HTMLDetailsElement {
@@ -2003,11 +2054,11 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 
 		event({ type: "agent_start" });
 		event({ type: "message_end", messageId: "completion-only", message: retained });
-		check(workingLabelsAre(...workingHistory), "A summary received only on message_end did not update Working while still busy");
+		check(workingLabelIs(`${remainder[1]}...`), "A summary received only on message_end did not update Working while still busy");
 		retainedSummary();
 
 		init(replay, snapshot);
-		check(workingLabelsAre("Checking https://example.com/status..."), "Historical updates displaced the formatted current summary");
+		check(workingLabelIs("Checking https://example.com/status..."), "Historical updates displaced the formatted current summary");
 		check(!element(workingLabel).querySelector("a"), "Restoring a summary turned the activity label into a link");
 		const restored = retainedSummary();
 		const retainedHeading = restored.querySelector<HTMLElement>(":scope > summary.thinking-summary-heading")!;
@@ -2047,14 +2098,14 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			findInput.value = previousQuery;
 		}
 		event({ type: "message_update", messageId: "live", message: thinkingMessage("Verifying returned status") });
-		check(workingLabelsAre("Verifying returned status..."), "The restored URL label prevented subsequent live summary updates");
+		check(workingLabelIs("Verifying returned status..."), "The restored URL label prevented subsequent live summary updates");
 		check(restored.isConnected && retainedSummary() === restored, "Live activity replaced the visible retained summary");
 		init(replay, { ...snapshot, inflight: null });
-		check(workingLabelsAre("Working..."), "A reconnect without an in-flight message showed a stale or replayed summary");
+		check(workingLabelIs("Working..."), "A reconnect without an in-flight message showed a stale or replayed summary");
 		event({ type: "message_update", messageId: "live", message: thinkingMessage("Previous conversation") });
-		check(workingLabelsAre("Previous conversation..."), "Missing live summary before conversation replacement");
+		check(workingLabelIs("Previous conversation..."), "Missing live summary before conversation replacement");
 		send({ type: "reset", conversationId: `${currentId}-replacement`, messages: snapshot.messages, subagents: [], state: { ...baseState, isStreaming: true }, changes: [], diffGeneration: 0, inlineDiffSources: [], inflight: null, runningTools: [], presentation: { statuses: {}, widgets: {} }, runtimeEvents: replay });
-		check(workingLabelsAre("Working..."), "The replacement conversation inherited a previous summary");
+		check(workingLabelIs("Working..."), "The replacement conversation inherited a previous summary");
 	});
 	function spinnerCase(name: string, body: (fixture: {
 		spinner: Spinner;
@@ -2154,11 +2205,11 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		init([], { meta: waitingMeta });
 		assertAwaiting();
 		event({ type: "auto_compaction_start" });
-		check(workingLabelsAre("Compacting...") && !document.querySelector(waitingPill), "Background wait hid active compaction");
+		check(workingLabelIs("Compacting...") && !document.querySelector(waitingPill), "Background wait hid active compaction");
 		event({ type: "auto_compaction_end" });
 		assertAwaiting();
 		event({ type: "agent_start" });
-		check(workingLabelsAre("Working...") && element(".footer .elapsed").checkVisibility() && !document.querySelector(waitingPill), "Resumed work did not restore active execution");
+		check(workingLabelIs("Working...") && element(".footer .elapsed").checkVisibility() && !document.querySelector(waitingPill), "Resumed work did not restore active execution");
 		event({ type: "agent_end", isTerminal: false, yielded: true, awaitingAsyncWork: true });
 		event({ type: "session_settled" });
 		check(text('.footer [data-activity="ready"]') === "Ready" && !document.querySelector(waitingPill), "Settlement left stale background activity");
@@ -2570,24 +2621,11 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(hint.textContent?.includes("Close the editor and reconnect later. Work continues on an awake workspace host: your computer locally, the server over SSH."),
 			"The empty-chat hint did not distinguish reconnecting after closing the editor from a sleeping local host");
 		check(transcript.scrollHeight > transcript.clientHeight, "The short welcome view did not produce a real scroll range");
-		async function scrollWithKey(step: "welcome-end" | "welcome-home"): Promise<void> {
-			const { promise: scrolled, resolve, reject } = Promise.withResolvers<void>();
-			const onScrollEnd = () => resolve();
-			transcript.addEventListener("scrollend", onScrollEnd, { once: true });
-			// Bound a missing native event without delaying a successful scroll.
-			const deadline = window.setTimeout(() => reject(new Error(`${step}: native Conversation scroll did not finish`)), 2_000);
-			try {
-				await Promise.all([browserStep(step), scrolled]);
-			} finally {
-				window.clearTimeout(deadline);
-				transcript.removeEventListener("scrollend", onScrollEnd);
-			}
-		}
 		const initialTop = transcript.scrollTop;
 		transcript.focus();
-		await scrollWithKey("welcome-end");
+		await scrollWithKey(transcript, "welcome-end");
 		check(transcript.scrollTop > initialTop && follow.getAttribute("aria-pressed") === "true", "Native End did not reveal the empty welcome hints without clearing Follow");
-		await scrollWithKey("welcome-home");
+		await scrollWithKey(transcript, "welcome-home");
 		check(transcript.scrollTop === 0 && banner.checkVisibility() && firstStarter.checkVisibility(), "Native Home did not return to the welcome banner and first starter");
 		assertWelcomeVisible("Native Home");
 		const chatWindow = doc.defaultView!;
@@ -4525,7 +4563,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(text(costPill) === `Cost: ${expected}`, `Footer did not render estimated cost ${String(cost)} as ${expected}`);
 		}
 
-		element<VscodeButton>(".usage-details-close").click();
+		element(".context-pill").click();
 		check(!document.querySelector(".transcript > .notice"), "A cost update added an unsolicited notice");
 		const menu = element<HTMLDetailsElement>(".session-menu");
 		menu.open = true;
@@ -4541,44 +4579,87 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		element<VscodeButton>(".context-pill").click();
 		check(!details.hidden && text(contextCost) === "$99.25", "Explicit /cost notice changed the Context estimate");
 	});
-	run("usage details require deliberate activation and preserve focus and scrolling through updates", () => {
+
+	const compactAction = "[data-context-compact]";
+	const autoAction = "[data-context-auto-compaction]";
+	const liveContextActions: ContextActionsState = { generation: 1, writable: true, compacting: false, compactPending: false, autoCompactionPending: false, autoCompactionEnabled: true };
+	function contextActions(overrides: Partial<ContextActionsState> = {}): void {
+		send({ type: "contextActions", state: { ...liveContextActions, ...overrides } });
+	}
+	function contextRequests(name: "compact" | "toggleAutoCompact"): unknown[] {
+		return posts.filter(post => post.type === "command" && post.name === name).map(request => request.contextGeneration);
+	}
+	function assertUnavailable(action: HTMLElement, expected: string): void {
+		const reason = action.ownerDocument.getElementById(action.getAttribute("aria-describedby") ?? "");
+		check(action.checkVisibility() && action.getAttribute("aria-disabled") === "true" && reason?.checkVisibility() && reason.textContent?.includes(expected),
+			`${action.textContent} must be visible, unavailable and explain ${expected}; got ${reason?.textContent}`);
+	}
+	function contextMenuItem(label: string): VscodeButton {
+		const menu = element<HTMLDetailsElement>(".session-menu");
+		menu.open = true;
+		menu.dispatchEvent(new Event("toggle"));
+		const item = [...menu.querySelectorAll<VscodeButton>('[role="menuitem"]')].find(button => button.textContent?.startsWith(label));
+		check(item, `Session menu has no ${label} action`);
+		return item;
+	}
+
+	run("usage details require deliberate activation and preserve focus and scrolling through updates", async () => {
+		contextActions();
 		send({ type: "state", state: { ...baseState, contextUsage: { percent: 25.125, tokens: 250, contextWindow: 1000 } } });
 		const pill = element<VscodeButton>(".context-pill");
 		const details = element(`#${pill.getAttribute("aria-controls")}`);
-		const close = element<VscodeButton>(".usage-details-close");
+		const action = element(autoAction);
 		const content = element(".usage-details-content");
 		check(pill.localName === "vscode-button" && pill.getAttribute("aria-haspopup") === "dialog" && pill.getAttribute("aria-expanded") === "false" && !pill.hasAttribute("aria-describedby"), "Context lacks button disclosure semantics");
-		check(details.getAttribute("role") === "dialog" && document.getElementById(details.getAttribute("aria-labelledby")!)?.textContent === "Usage details" && content.tabIndex === 0 && content.getAttribute("aria-label"), "Usage dialog or scroll region is not named");
+		check(details.getAttribute("role") === "dialog" && document.getElementById(details.getAttribute("aria-labelledby")!)?.textContent === "Usage details" && content.getAttribute("role") === "region" && content.tabIndex === 0 && content.getAttribute("aria-label") === "Usage statistics", "Usage dialog or scroll region is not named");
+		check(!details.querySelector(".usage-details-header :is(button, vscode-button)"), "Usage details retained a Close control");
 		pill.dispatchEvent(new PointerEvent("pointerenter")); pill.focus();
 		check(details.hidden, "Hover or keyboard focus opened usage details");
+		const transcript = element(".transcript");
+		const transcriptTop = transcript.scrollTop;
+		const outerTop = window.scrollY;
 		pill.click();
-		check(!details.hidden && details.getClientRects().length > 0 && document.activeElement === close && pill.getAttribute("aria-expanded") === "true", "Click did not open and focus Close usage details");
+		check(!details.hidden && details.getClientRects().length > 0 && document.activeElement === content && pill.getAttribute("aria-expanded") === "true", "Click did not open and focus the usage region");
+		check(getComputedStyle(content).outlineWidth === "2px" && transcript.scrollTop === transcriptTop && window.scrollY === outerTop, "Opening moved the reader or left the usage region without a focus ring");
+		const actions = element(".usage-details-actions");
+		const precedes = (first: Node, second: Node) => Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
+		check(precedes(element('[data-usage-section="context"] dd:last-child'), actions) && precedes(actions, element('[data-usage-section="latest"]')), "Context actions are not between the capacity and response breakdowns");
 		check(JSON.stringify([...details.querySelectorAll('[data-usage-section="context"] dd')].map(value => value.textContent)) === JSON.stringify(["250", (1000).toLocaleString(), "750", "25.1%"]), "Context details lost counts, remaining capacity or precision");
 		send({ type: "state", state: { ...baseState, contextUsage: { percent: 30.125, tokens: 300, contextWindow: 1000 } } });
-		check(document.activeElement === close && !details.hidden && details.textContent?.includes("30.1%") && element(".usage-details-close") === close, "State refresh replaced the focused Close control or left stale details");
+		check(document.activeElement === content && !details.hidden && details.textContent?.includes("30.1%"), "State refresh lost the focused usage region or left stale details");
 		details.style.maxHeight = "220px";
-		content.focus(); content.scrollTop = 30;
-		const scrollTop = content.scrollTop;
-		check(scrollTop > 0, "Usage statistics did not expose actual local scrolling");
-		send({ type: "meta", meta: { ...meta, id: currentId, cost: 1 } });
-		check(document.activeElement === content && element(".usage-details-content") === content && content.scrollTop === scrollTop, "Refresh lost scroll-region focus, identity or scroll position");
+		content.scrollTop = 0;
+		try {
+			check(content.scrollHeight > content.clientHeight, "The usage fixture did not produce a local scroll range");
+			await scrollWithKey(content, "welcome-end");
+			check(content.scrollTop > 0, "The focused usage region did not accept keyboard scrolling");
+			check(transcript.scrollTop === transcriptTop && window.scrollY === outerTop, "Scrolling usage details moved the chat or outer panel");
+			content.scrollTop = 24;
+			const scrollTop = content.scrollTop;
+			action.focus({ preventScroll: true });
+			check(scrollTop > 0 && document.activeElement === action, "Focus/scroll fixture did not establish the action as the current target");
+			send({ type: "state", state: { ...baseState, contextUsage: { percent: 32, tokens: 320, contextWindow: 1000 } } });
+			check(document.activeElement === action && element(autoAction) === action && element(".usage-details-content") === content && content.scrollTop === scrollTop, "Usage refresh lost the focused action or scroll position");
+			includes('[data-usage-section="context"]', "32.0%");
+		} finally { details.style.removeProperty("max-height"); }
 		const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
-		content.dispatchEvent(escape);
+		action.dispatchEvent(escape);
 		check(details.hidden && escape.defaultPrevented && document.activeElement === pill && pill.getAttribute("aria-expanded") === "false", "Escape did not consume dismissal and restore trigger focus");
+		check(transcript.scrollTop === transcriptTop && window.scrollY === outerTop, "Returning to the Context trigger moved the reader");
 		send({ type: "state", state: { ...baseState, contextUsage: { percent: 30.125, tokens: 300, contextWindow: 1000 } } });
 		pill.blur(); pill.focus();
 		check(details.hidden && element(".context-pill") === pill, "Refresh or refocus reopened dismissed details or replaced trigger");
-		for (const key of ["Enter", " "]) {
-			pill.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-			check(!details.hidden && document.activeElement === close, `${key} did not open usage details`);
-			close.click();
-			check(details.hidden && document.activeElement === pill, "Close did not dismiss and restore trigger focus");
+		for (const step of ["keyboard-enter", "keyboard-space"]) {
+			await browserStep(step);
+			check(!details.hidden && document.activeElement === content, `${step} did not open usage details on the region`);
+			pill.click();
+			check(details.hidden, "Context trigger did not toggle the popup closed");
+			pill.focus();
 		}
-		pill.click(); pill.click();
-		check(details.hidden, "Trigger did not toggle details closed");
-		details.style.removeProperty("max-height");
+		check(contextRequests("compact").length === 0 && contextRequests("toggleAutoCompact").length === 0, "Opening or focusing usage details changed OMP state");
 	});
 	run("usage details dismiss outside without stealing focus and Escape never interrupts work", async () => {
+		contextActions();
 		send({ type: "meta", meta: { ...meta, id: currentId, status: "working" } });
 		send({ type: "state", state: { ...baseState, isStreaming: true } });
 		// State refresh creates a new Elements model button; wait for its reflected tabindex before simulating native pointer focus.
@@ -4593,6 +4674,18 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(details.hidden && document.activeElement === target, "Outside pointer dismissal stole focus");
 		pill.click(); target.focus();
 		check(details.hidden && document.activeElement === target, "Focus departure failed to dismiss without restoring trigger focus");
+		const after = document.createElement("button");
+		after.textContent = "Outside usage details";
+		document.body.append(after);
+		try {
+			pill.click();
+			await browserStep("keyboard-tab");
+			check(document.activeElement === element(compactAction) && !details.hidden, "Tab did not enter the current context actions");
+			await browserStep("keyboard-tab");
+			check(document.activeElement === element(autoAction) && !details.hidden, "Tab did not reach Auto-compaction");
+			await browserStep("keyboard-tab");
+			check(details.hidden && document.activeElement === after, "Tab out did not dismiss without stealing the destination's focus");
+		} finally { after.remove(); }
 		pill.click();
 		element(".usage-details-content").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
 		await updated();
@@ -4600,19 +4693,218 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		noSubmission();
 	});
 	run("usage details survive readonly and disconnected refreshes but close on conversation changes and reset", () => {
+		contextActions();
 		const pill = element<VscodeButton>(".context-pill");
 		const details = element("#usage-details");
 		pill.click();
 		send({ type: "connection", connected: false });
 		send({ type: "meta", meta: { ...meta, id: currentId, status: "stopped", cost: 0 } });
-		check(!details.hidden && !pill.disabled && document.activeElement === element(".usage-details-close"), "Readonly or disconnect refresh made existing details inaccessible");
+		check(!details.hidden && !pill.disabled && document.activeElement === element(".usage-details-content"), "Readonly or disconnect refresh made existing details inaccessible");
+		for (const action of [element(compactAction), element(autoAction)]) {
+			assertUnavailable(action, "Session stopped");
+			action.click();
+		}
+		pill.click();
+		for (const label of ["Compact context", "Auto-compaction:"]) {
+			const option = contextMenuItem(label);
+			check(option.getAttribute("aria-disabled") === "true" && option.title.includes("Session stopped"), `${label} remains available in the stopped session menu`);
+			option.click();
+		}
+		const menu = element<HTMLDetailsElement>(".session-menu");
+		menu.open = false;
+		menu.dispatchEvent(new Event("toggle"));
+		pill.click();
+		check(contextRequests("compact").length === 0 && contextRequests("toggleAutoCompact").length === 0, "Stopped chat accepted a Context mutation");
+		const auto = element(autoAction);
+		auto.focus({ preventScroll: true });
 		init();
-		check(!details.hidden, "Same-conversation initialization dismissed details");
+		check(!details.hidden && document.activeElement === auto, "Same-conversation initialization dismissed details or moved action focus");
 		send({ type: "reset", conversationId: currentId, state: baseState, messages: [], inflight: null, runningTools: [], subagents: [], changes: [], diffGeneration: 0, inlineDiffSources: [], presentation: { statuses: {}, widgets: {} }, runtimeEvents: [] });
 		check(details.hidden && document.activeElement === pill, "Reset retained open stale details or stranded focus");
 		pill.click();
+		auto.focus({ preventScroll: true });
 		init([], { conversationId: `${currentId}-another` });
 		check(details.hidden && document.activeElement === pill, "Conversation change retained stale open details");
+	});
+	run("auto-compaction keeps both placements on the confirmed value through pending changes and refusal", () => {
+		contextActions();
+		const pill = element(".context-pill");
+		pill.click();
+		const auto = element(autoAction);
+		auto.focus();
+		auto.click(); auto.click();
+		check(JSON.stringify(contextRequests("toggleAutoCompact")) === "[1]", "Duplicate popup presses dispatched more than one toggle or lost its generation");
+		assertUnavailable(auto, "change requested");
+		check(document.activeElement === auto && auto.getAttribute("aria-pressed") === "true", "Pending toggle lost focus or displayed an unconfirmed state");
+		contextActions({ autoCompactionPending: true });
+		send({ type: "notice", level: "error", text: "OMP refused the auto-compaction change" });
+		contextActions();
+		includes(".transcript .notice", "OMP refused the auto-compaction change");
+		check(auto.getAttribute("aria-pressed") === "true" && auto.getAttribute("aria-disabled") !== "true" && document.activeElement === auto, "Refused toggle did not retain the last confirmed state and allow retry");
+		auto.click();
+		contextActions(); // An older availability snapshot can overtake our pending UI update.
+		auto.click();
+		check(JSON.stringify(contextRequests("toggleAutoCompact")) === "[1,1]", "Earlier availability re-enabled a toggle before its pending snapshot");
+		send({ type: "state", state: { ...baseState, autoCompactionEnabled: false } });
+		check(auto.getAttribute("aria-pressed") === "true", "An unrelated session-state refresh changed the toggle before its action snapshot");
+		contextActions({ autoCompactionPending: true });
+		contextActions({ autoCompactionEnabled: false });
+		check(auto.getAttribute("aria-pressed") === "false" && auto.textContent?.endsWith("Off"), "Confirmed Off did not update the open popup");
+		pill.click();
+		const dropdown = contextMenuItem("Auto-compaction: off");
+		dropdown.click();
+		pill.click(); auto.click();
+		check(JSON.stringify(contextRequests("toggleAutoCompact")) === "[1,1,1]", "Dropdown toggle or cross-placement pending guard routed the wrong number of requests");
+		assertUnavailable(auto, "change requested");
+		check(auto.getAttribute("aria-pressed") === "false", "Dropdown press optimistically flipped the popup value");
+		contextActions({ autoCompactionEnabled: false, autoCompactionPending: true });
+		contextActions();
+		check(auto.getAttribute("aria-pressed") === "true" && auto.textContent?.endsWith("On"), "Confirmed On did not update the popup after dropdown activation");
+		pill.click();
+		check(contextMenuItem("Auto-compaction: on").checkVisibility(), "Reopened session menu did not reflect the confirmed state");
+	});
+	run("manual compaction guards both placements and exposes only reported progress and outcomes", async () => {
+		const pill = element(".context-pill");
+		contextActions({ compacting: true });
+		pill.click();
+		const compact = element(compactAction);
+		assertUnavailable(compact, "Compaction in progress");
+		compact.click();
+		pill.click();
+		const blocked = contextMenuItem("Compact context");
+		check(blocked.getAttribute("aria-disabled") === "true" && blocked.title.includes("Compaction in progress"), "Dropdown did not share the already-compacting guard");
+		blocked.style.setProperty("--vscode-disabledForeground", "#7b7b7b");
+		await blocked.updateComplete;
+		const blockedSurface = blocked.shadowRoot?.querySelector(".base");
+		check(blockedSurface && getComputedStyle(blockedSurface).color === "rgb(123, 123, 123)" && getComputedStyle(blockedSurface).cursor === "default", "The unavailable dropdown action still looks enabled");
+		blocked.focus();
+		check(document.activeElement === blocked && blocked.getAttribute("aria-description")?.includes("Compaction in progress"), "The unavailable dropdown action hides its explanation from keyboard focus");
+		blocked.click();
+		check(contextRequests("compact").length === 0, "Already-compacting chat accepted another compaction request");
+		element<HTMLDetailsElement>(".session-menu").open = false;
+		element(".session-menu").dispatchEvent(new Event("toggle"));
+		contextActions();
+		pill.click();
+		compact.click(); compact.click();
+		contextActions();
+		compact.click();
+		assertUnavailable(compact, "Compaction requested");
+		check(JSON.stringify(contextRequests("compact")) === "[1]" && !document.querySelector(".compaction-summary, .compaction-active"), "Duplicate or pending presses dispatched extra work or fabricated progress");
+		contextActions({ compactPending: true });
+		send({ type: "error", message: "OMP refused manual compaction" });
+		contextActions();
+		includes(".transcript .notice", "OMP refused manual compaction");
+		check(compact.getAttribute("aria-disabled") !== "true" && !document.querySelector(".compaction-summary"), "Failed request blocked retry or displayed a false completion");
+		pill.click();
+		contextMenuItem("Compact context").click();
+		pill.click(); compact.click();
+		check(JSON.stringify(contextRequests("compact")) === "[1,1]", "Dropdown activation and duplicate popup press did not result in exactly one retry");
+		event({ type: "manual_compaction_start", mode: "handoff" });
+		contextActions({ compactPending: true, compacting: true });
+		assertUnavailable(compact, "Compaction in progress");
+		includes(".transcript .compaction-active", "Compacting...");
+		const result = { summary: "Reported context summary", tokensBefore: 100 };
+		event({ type: "manual_compaction_end", result });
+		contextActions();
+		includes(".transcript .compaction-summary .divider-context", "Context compacted");
+		check(!document.querySelector(".transcript .compaction-summary details"), "Completion fabricated a summary before OMP retained it");
+		check(!element("#usage-details").hidden && compact.getAttribute("aria-disabled") !== "true", "Reported completion closed the popup or left the action pending");
+		event({ type: "message_end", messageId: "retained-context", message: { role: "compactionSummary", ...result } });
+		includes(".transcript .compaction-summary details", result.summary);
+		check(document.querySelectorAll(".transcript .compaction-summary").length === 1, "Retained summary duplicated the provisional compaction boundary");
+	});
+	run("connection loss and conversation replacement do not carry pending or invented auto-compaction state", () => {
+		contextActions();
+		const pill = element(".context-pill");
+		pill.click();
+		const auto = element(autoAction);
+		const compact = element(compactAction);
+		auto.focus(); auto.click();
+		contextActions({ autoCompactionPending: true });
+		send({ type: "connection", connected: false });
+		for (const action of [auto, compact]) {
+			assertUnavailable(action, "reconnecting");
+			action.click();
+		}
+		check(document.activeElement === auto && !element("#usage-details").hidden && auto.getAttribute("aria-pressed") !== "false", "Disconnect dismissed the popup or manufactured a successful toggle");
+		send({ type: "connection", connected: true });
+		assertUnavailable(compact, "Loading session");
+		assertUnavailable(auto, "Loading session");
+		init();
+		assertUnavailable(compact, "Session command state unavailable");
+		contextActions({ generation: 2, writable: false, autoCompactionEnabled: undefined });
+		assertUnavailable(compact, "Session does not accept context changes");
+		assertUnavailable(auto, "Session does not accept context changes");
+		contextActions({ generation: 2, writable: false, hostUpgradeRequired: true });
+		assertUnavailable(compact, "Upgrade Session Host");
+		assertUnavailable(auto, "Upgrade Session Host");
+		compact.click(); auto.click();
+		send({ type: "meta", meta: { ...meta, id: currentId, permissionMode: "plan" } });
+		contextActions({ generation: 2 }); // A queued writable snapshot cannot override a newer read-only lifecycle.
+		assertUnavailable(compact, "read-only Plan mode");
+		assertUnavailable(auto, "read-only Plan mode");
+		compact.click(); auto.click();
+		send({ type: "meta", meta: { ...meta, id: currentId } });
+		contextActions({ generation: 2, autoCompactionEnabled: undefined });
+		check(compact.getAttribute("aria-disabled") !== "true", "Unknown auto setting blocked unrelated manual compaction");
+		assertUnavailable(auto, "Auto-compaction state unavailable");
+		check(!auto.hasAttribute("aria-pressed") && auto.textContent === "Auto-compaction", "Unknown toggle state was presented as On or Off");
+		auto.click();
+		pill.click();
+		const unknown = contextMenuItem("Auto-compaction: unavailable");
+		check(unknown.getAttribute("aria-disabled") === "true", "Session menu offered to flip an unknown setting");
+		unknown.click();
+		check(JSON.stringify(contextRequests("toggleAutoCompact")) === "[1]" && contextRequests("compact").length === 0, "Unavailable controls dispatched a mutation");
+		element<HTMLDetailsElement>(".session-menu").open = false;
+		element(".session-menu").dispatchEvent(new Event("toggle"));
+		pill.click();
+		init([], { conversationId: `${currentId}-replacement` });
+		check(element("#usage-details").hidden && document.activeElement === pill, "New conversation inherited the old usage dialog or stranded focus");
+		contextActions({ generation: 3, autoCompactionEnabled: false });
+		pill.click();
+		check(auto.getAttribute("aria-pressed") === "false" && auto.getAttribute("aria-disabled") !== "true", "New conversation inherited pending or confirmed state from the old chat");
+		auto.click();
+		check(JSON.stringify(contextRequests("toggleAutoCompact")) === "[1,3]", "New activation did not target the replacement conversation generation");
+	});
+	for (const width of [390, 720]) run(`header prompt shortcut and Context actions remain usable at ${width} px in every editor theme`, async () => {
+		await shortChat(async (doc, sendToChat) => {
+			sendToChat({ type: "meta", meta: { ...meta, id: currentId, title: "A long synthetic session title ".repeat(4), cwd: `/workspace/${"feature-directory/".repeat(12)}` } });
+			sendToChat({ type: "event", ev: { type: "message_end", messageId: "sent-prompt", message: { role: "user", content: "An authored prompt" } } });
+			sendToChat({ type: "contextActions", state: liveContextActions });
+			const jump = element<HTMLButtonElement>(".jump-last-prompt", doc);
+			const title = element(".title", jump);
+			const cwd = element(".cwd", jump);
+			const dashboard = element<VscodeButton>('.header-actions [title="Usage Dashboard"]', doc);
+			await dashboard.updateComplete;
+			const outside = [element(".dot", doc), element(".header-actions", doc)];
+			const pill = element(".context-pill", doc);
+			const popup = element("#usage-details", doc);
+			const compact = element(compactAction, doc);
+			const auto = element(autoAction, doc);
+			const wnd = doc.defaultView!;
+			for (const theme of vscodeThemes) {
+				applyTheme(doc, theme);
+				doc.documentElement.style.setProperty("--vscode-focusBorder", theme.colors.selectedFg);
+				check(jump.localName === "button" && !jump.disabled && title.clientWidth > 0 && cwd.clientWidth > 0 && title.scrollWidth > title.clientWidth && cwd.scrollWidth > cwd.clientWidth, `${theme.name}: title/path are missing, not truncated, or not a native button`);
+				const bounds = jump.getBoundingClientRect();
+				check(bounds.left >= 0 && bounds.right <= wnd.innerWidth && outside.every(control => {
+					const other = control.getBoundingClientRect();
+					return bounds.right <= other.left || other.right <= bounds.left || bounds.bottom <= other.top || other.bottom <= bounds.top;
+				}), `${theme.name}: prompt shortcut overlaps the status dot, header actions or viewport edge`);
+				dashboard.focus();
+				await browserStep("keyboard-shift-tab");
+				check(doc.activeElement === jump && wnd.getComputedStyle(jump).outlineWidth === "2px", `${theme.name}: the shortcut did not show a visible keyboard focus ring`);
+				pill.click();
+				const popupBounds = popup.getBoundingClientRect();
+				check(popupBounds.left >= 0 && popupBounds.right <= wnd.innerWidth && popupBounds.top >= 0 && popupBounds.bottom <= wnd.innerHeight, `${theme.name}: Usage details does not fit the narrow panel`);
+				for (const action of [compact, auto]) {
+					await browserStep("keyboard-tab");
+					const actionBounds = action.getBoundingClientRect();
+					check(doc.activeElement === action && wnd.getComputedStyle(action).outlineWidth === "2px" && actionBounds.left >= popupBounds.left && actionBounds.right <= popupBounds.right, `${theme.name}: ${action.textContent} clips or lacks visible keyboard focus`);
+				}
+				pill.click();
+			}
+		}, 380, width);
 	});
 	run("the context pill background fills proportionally and clears when usage is unavailable", () => {
 		const pill = element(".context-pill");
@@ -4644,7 +4936,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			} else {
 				check(JSON.stringify(values) === JSON.stringify([usage.tokens.toLocaleString(), usage.contextWindow.toLocaleString(), Math.max(0, usage.contextWindow - usage.tokens).toLocaleString(), `${usage.percent.toFixed(1)}%`]), "Context details changed known zero or displayed negative remaining capacity");
 			}
-			element<VscodeButton>(".usage-details-close").click();
+			pill.click();
 		});
 	}
 	run("response accounting renders host latest and retained session totals independently of history pagination", async () => {
@@ -4680,7 +4972,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(values("session")[0] === "401" && values("session")[2] === (5000).toLocaleString() && values("session").at(-1) === "50.1%", "Session host update did not replace the rendered summary");
 		const bounds = tooltip.getBoundingClientRect();
 		check(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= window.innerWidth && bounds.bottom <= window.innerHeight && getComputedStyle(element(".usage-details-content")).overflowY === "auto", "Expanded response details are not scrollable within the viewport");
-		element<VscodeButton>(".usage-details-close").click();
+		element(".context-pill").click();
 	}, false);
 	run("response accounting distinguishes absent summary, missing latest usage and incomplete field coverage", () => {
 		const pill = element(".context-pill");
@@ -4700,7 +4992,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const partial = { ...known, cacheWrite: null, cacheReadPercent: null, cacheWritePercent: null, cacheSavingsPercent: null };
 		send({ type: "state", state: { ...baseState, responseUsage: { coverage: "complete", unavailableFiles: 0, responseCount: 2, missingUsageResponses: 1, latest: partial, totals: partial } } });
 		check(JSON.stringify([...tooltip.querySelectorAll('[data-usage-section="latest"] dd')].map(value => value.textContent)) === JSON.stringify([(1000).toLocaleString(), "0", "0", "—", "—", "—", "—"]), "Incomplete latest usage discarded known fields or invented dependent percentages");
-		element<VscodeButton>(".usage-details-close").click();
+		pill.click();
 	});
 	for (const [name, usage, expected] of [
 		["known zero with no input denominator", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadPercent: null, cacheWritePercent: null, cacheSavingsPercent: null }, ["0", "0", "0", "0", "—", "—", "—"]],
@@ -4716,7 +5008,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			const latest = [...tooltip.querySelectorAll('[data-usage-section="latest"] dd')].map(value => value.textContent);
 			const session = [...tooltip.querySelectorAll('[data-usage-section="session"] dd')].map(value => value.textContent);
 			check(JSON.stringify(latest) === JSON.stringify(expected) && JSON.stringify(session) === JSON.stringify(["1", "0", ...expected]), "Rendered accounting changed known zeros, nulls or one-decimal percentage precision");
-			element<VscodeButton>(".usage-details-close").click();
+			pill.click();
 		});
 	}
 	run("empty response accounting has no invented latest response", () => {
@@ -4725,7 +5017,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const pill = element(".context-pill"); pill.click();
 		const latest = element('[data-usage-section="latest"]');
 		check(!latest.querySelector("dd") && latest.textContent?.includes("No root assistant responses yet"), "Empty response accounting invented latest token counts");
-		element<VscodeButton>(".usage-details-close").click();
+		pill.click();
 	});
 	run("missing transcript coverage shows observed counts and unavailable accounting without losing context or recovery", () => {
 		const known = { input: 1000, output: 250, cacheRead: 8000, cacheWrite: 1000, cacheReadPercent: 80, cacheWritePercent: 10, cacheSavingsPercent: 69.5 };
@@ -4736,7 +5028,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const tooltip = element("#usage-details");
 		for (const [coverage, responseCount, missingUsageResponses] of [["partial", 3, 1], ["unavailable", 0, 0]] as const) {
 			send({ type: "state", state: { ...baseState, contextUsage, responseUsage: { coverage, unavailableFiles: 1, responseCount, missingUsageResponses, totals: unknown } } });
-			check(document.activeElement === element(".usage-details-close") && !tooltip.hidden && tooltip.getClientRects().length > 0, "Incomplete coverage lost the focused visible details");
+			check(document.activeElement === element(".usage-details-content") && !tooltip.hidden && tooltip.getClientRects().length > 0, "Incomplete coverage lost the focused visible details");
 			const values = (section: string) => [...tooltip.querySelectorAll(`[data-usage-section="${section}"] dd`)].map(value => value.textContent);
 			check(JSON.stringify(values("context")) === JSON.stringify(["250", (1000).toLocaleString(), "750", "25.1%"]), "Missing transcripts erased known context occupancy");
 			check(JSON.stringify(values("latest")) === JSON.stringify(Array(7).fill("—")), "Missing transcripts fabricated a latest response");
@@ -4752,7 +5044,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		pill.click();
 		check(!tooltip.hidden && tooltip.querySelector('[data-usage-section="latest"] dd')?.textContent === (1000).toLocaleString(), "Restored transcript coverage did not restore latest accounting");
 		check(tooltip.querySelector('[data-usage-section="session"] dt')?.textContent === "Responses" && tooltip.textContent?.includes("69.5%") && !tooltip.textContent.includes("observed lower bounds"), "Recovery retained lower-bound labels or lost decimal formatting");
-		element<VscodeButton>(".usage-details-close").click();
+		pill.click();
 	});
 	run("model row selection uses visible current and override markers independently of setting defaults", async () => {
 		const rootStyle = document.documentElement.style.cssText;
@@ -4928,6 +5220,8 @@ test("root operational events and non-dialog extension UI reach production brows
 		["welcome-home", "Input.dispatchKeyEvent", { type: "keyDown", key: "Home", code: "Home", windowsVirtualKeyCode: 36 }],
 		["keyboard-enter", "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }],
 		["keyboard-tab", "Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 }],
+		["keyboard-space", "Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", windowsVirtualKeyCode: 32 }],
+		["keyboard-shift-tab", "Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, modifiers: 8 }],
 	];
 	const controller = new AbortController();
 	const encodedResult = readBrowserResult(executable, page, profile, "#test-result", { args: ["--allow-file-access-from-files"] }).finally(() => controller.abort());

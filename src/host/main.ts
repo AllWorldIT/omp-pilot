@@ -16,7 +16,7 @@ import { StringDecoder } from "node:string_decoder";
 import { TranscriptUsage, sessionTranscripts, totalCost } from "../shared/cost";
 import { diagnosticEvent } from "../shared/event-diagnostics";
 import { TranscriptResponses } from "../shared/response-transcripts";
-import { summarizeResponseUsage } from "../shared/response-usage";
+import { type SessionUsage, summarizeResponseUsage } from "../shared/response-usage";
 import { HOST_CRASHED, isAuthError, settleDeadHost } from "../shared/health";
 import { hostLockPath, readLauncherSettings, terminalHandoffActive } from "../shared/launch";
 import { prepareResume } from "../shared/omp-paths";
@@ -36,6 +36,7 @@ import {
 	type QueueMoveResult,
 	type RunningTool,
 	type SessionMeta,
+	isManualCompactionPrompt,
 	type TranscriptInflight,
 	type TranscriptPageDirection,
 	type UiRequest,
@@ -311,6 +312,17 @@ let rpcCorrelationSequence = 0;
 /** Client `set_model` requests in flight (rewritten id → `provider/modelId`), persisted for resume on success. */
 const pendingModel = new Map<string, string>();
 const pendingThinking = new Map<string, { level: string; generation: number }>();
+const CONTEXT_OPERATION_KINDS = ["manualCompactionPending", "autoCompactionPending"] as const;
+type ContextOperationKind = typeof CONTEXT_OPERATION_KINDS[number];
+interface ContextOperation {
+	kind: ContextOperationKind;
+	generation: number;
+	sessionId: string;
+	enabled?: boolean;
+}
+const pendingContextOperations = new Map<string, ContextOperation>();
+const activeCompactionReceipts = new Set<"manual" | "auto">();
+let compactionReceiptRevision = 0;
 let inflight: TranscriptInflight = null;
 const running = new Map<string, RunningTool>();
 const pendingUi: UiRequest[] = [];
@@ -606,6 +618,7 @@ function bindConversation(id: unknown, nextState: typeof state = null): void {
 	const treeChanged = clearActiveTreeEntry();
 	if (conversationId !== undefined && args.reviewRestore && reviewSupported) recordedReview.invalidate(true);
 	bindingGeneration++;
+	activeCompactionReceipts.clear();
 	resetScaleWork();
 	btwRevisions.clear();
 	btwHistoryFailure = undefined;
@@ -1115,6 +1128,51 @@ function failTransport(detail: string): void {
 	void stop("transport failure");
 }
 
+function contextOperationKind(cmd: Record<string, unknown>): ContextOperationKind | undefined {
+	if (cmd.type === "set_auto_compaction") return "autoCompactionPending";
+	if (cmd.type === "compact" || ((cmd.type === "prompt" || cmd.type === "abort_and_prompt") &&
+		isManualCompactionPrompt(cmd.message))) return "manualCompactionPending";
+}
+
+function contextOperationPending(kind?: ContextOperationKind): boolean {
+	for (const operation of pendingContextOperations.values()) {
+		if (operation.generation === bindingGeneration && (kind === undefined || kind === operation.kind)) return true;
+	}
+	return false;
+}
+
+function projectContextActivity(next: Record<string, unknown>): Record<string, unknown> {
+	for (const kind of CONTEXT_OPERATION_KINDS) {
+		if (next.sessionId === conversationId && contextOperationPending(kind)) next[kind] = true;
+		else delete next[kind];
+	}
+	// Nonblocking native compaction can report isCompacting:false in get_state.
+	if (next.sessionId === conversationId && activeCompactionReceipts.size) next.contextCompacting = true;
+	else delete next.contextCompacting;
+	return next;
+}
+
+function publishContextPending(): void {
+	if (!state) return;
+	state = projectContextActivity({ ...state });
+	broadcast({ t: "state", state });
+}
+
+function contextOperationCurrent(operation: ContextOperation): boolean {
+	return operation.generation === bindingGeneration && operation.sessionId === meta.ompSessionId && !stopping && !finished;
+}
+
+function finishContextOperation(id: string, operation: ContextOperation, enabled?: boolean): void {
+	pendingContextOperations.delete(id);
+	if (!contextOperationCurrent(operation)) return;
+	if (typeof enabled === "boolean") {
+		// Invalidate get_state requests already in flight when OMP confirmed this setting.
+		activityRevision++;
+		state = { ...state, autoCompactionEnabled: enabled };
+	}
+	publishContextPending();
+}
+
 function sendOmp(cmd: Record<string, unknown>, delivered?: (error?: Error | null) => void): string | undefined {
 	const policySync = cmd.type === "prompt" && cmd.message === `/${POLICY_SYNC_COMMAND}`;
 	const unsupportedReply = (cmd.type === "host_tool_result" || cmd.type === "host_uri_result") && cmd.isError === true;
@@ -1130,6 +1188,16 @@ function sendOmp(cmd: Record<string, unknown>, delivered?: (error?: Error | null
 		}
 	}
 	if (!child.stdin.writable || child.stdin.destroyed || finished) return "OMP is not accepting commands";
+	const contextKind = contextOperationKind(cmd);
+	if (contextKind) {
+		if (!initialized || !conversationId || conversationId !== meta.ompSessionId || transitionFrames) return "The active conversation is not ready for context changes";
+		if (contextOperationPending(contextKind)) return contextKind === "manualCompactionPending" ? "Compaction is already in progress" : "An auto-compaction change is already pending";
+		if (contextKind === "manualCompactionPending" && (activeCompactionReceipts.size || state?.isCompacting === true)) return "Compaction is already in progress";
+		if (contextKind === "autoCompactionPending" && typeof state?.autoCompactionEnabled !== "boolean") return "OMP has not reported the auto-compaction setting";
+	}
+	if (typeof cmd.type === "string" && SESSION_CHANGING[cmd.type] && (contextOperationPending() || activeCompactionReceipts.size || state?.isCompacting === true)) {
+		return "Wait for the context change to finish before changing conversations";
+	}
 	const json = JSON.stringify(cmd);
 	if (Buffer.byteLength(json) + 1 > inputLimit) return "OMP command exceeds the physical frame limit";
 	if (!policySync && !control) {
@@ -1162,6 +1230,13 @@ function sendOmp(cmd: Record<string, unknown>, delivered?: (error?: Error | null
 	const line = `${json}\n`;
 	if (delivered) child.stdin.write(line, delivered);
 	else child.stdin.write(line);
+	if (contextKind && conversationId && typeof cmd.id === "string") {
+		pendingContextOperations.set(cmd.id, {
+			kind: contextKind, generation: bindingGeneration, sessionId: conversationId,
+			enabled: typeof cmd.enabled === "boolean" ? cmd.enabled : undefined,
+		});
+		publishContextPending();
+	}
 	// Record the call after dispatch. Extension UI replies may contain secret answers.
 	traceFrame(cmd.type === "extension_ui_response" ? JSON.stringify({ type: cmd.type, id: cmd.id }) : json);
 	return undefined;
@@ -1272,7 +1347,7 @@ function slimState(data: unknown): Record<string, unknown> {
 	}
 	const model = rec(src.model);
 	if (model) out.model = { provider: model.provider, id: model.id, name: model.name, contextWindow: model.contextWindow, reasoning: model.reasoning, thinkingDefaultLevel: modelDefaultThinkingLevel(model) };
-	return out;
+	return projectContextActivity(out);
 }
 
 let stateTimer: NodeJS.Timeout | undefined;
@@ -1994,6 +2069,48 @@ function applyFrame(frame: OmpFrame): void {
 			const m = /^c(\d+)(?:\.\d+)?:(.*)$/s.exec(id);
 			const res = { ...frame, id: m ? m[2] : frame.id };
 			const client = m ? clients.find(c => c.num === Number(m[1])) : undefined;
+			const context = pendingContextOperations.get(id);
+			if (context) {
+				if (!contextOperationCurrent(context)) {
+					finishContextOperation(id, context);
+					if (client) send(client, { t: "response", res: { ...res, success: false, error: "The active conversation changed before OMP confirmed the context action" } });
+					return;
+				}
+				if (context.kind === "autoCompactionPending" && frame.success === true) {
+					// The native setter returns no data; read the effective setting, not the requested value.
+					void request({ type: "get_state" }, check => {
+						const data = rec(check.data);
+						const enabled = contextOperationCurrent(context) && check.success === true && data?.sessionId === context.sessionId
+							? data.autoCompactionEnabled : undefined;
+						finishContextOperation(id, context, typeof enabled === "boolean" ? enabled : undefined);
+						if (client) send(client, { t: "response", res: typeof enabled === "boolean" && enabled === context.enabled
+							? { ...res, data: { enabled } }
+							: { ...res, success: false, error: "OMP did not confirm the requested auto-compaction setting" } });
+					});
+					return;
+				}
+				if (frame.command === "prompt" && frame.success === true && rec(frame.data)?.agentInvoked === false &&
+					!activeCompactionReceipts.size && state?.isCompacting !== true) {
+					// An option-bearing native /compact acknowledges the slash command before the
+					// blocking compaction emits its first progress event. Transfer the reservation
+					// to OMP's busy state without opening a second dispatch window.
+					const revision = compactionReceiptRevision;
+					void request({ type: "get_state" }, check => {
+						const current = contextOperationCurrent(context);
+						const data = rec(check.data);
+						if (current && revision === compactionReceiptRevision && check.success === true && data?.sessionId === context.sessionId && data.isCompacting === true) {
+							activityRevision++;
+							state = { ...state, isCompacting: true };
+							recomputeStatus();
+						}
+						finishContextOperation(id, context);
+						if (client && current) send(client, { t: "response", res });
+						else if (client) send(client, { t: "response", res: { ...res, success: false, error: "The active conversation changed before OMP confirmed the context action" } });
+					});
+					return;
+				}
+				finishContextOperation(id, context);
+			}
 			if (client) send(client, { t: "response", res });
 			const thinking = pendingThinking.get(id);
 			if (thinking) {
@@ -2428,7 +2545,12 @@ function applyFrame(frame: OmpFrame): void {
 			}
 			if (frame.type.endsWith("compaction_start") || frame.type.endsWith("compaction_end")) {
 				activityRevision++;
-				state = { ...state, isCompacting: frame.type.endsWith("_start") };
+				compactionReceiptRevision++;
+				const kind = frame.type.startsWith("manual") ? "manual" : "auto";
+				const starting = frame.type.endsWith("_start");
+				if (starting) activeCompactionReceipts.add(kind);
+				else activeCompactionReceipts.delete(kind);
+				state = projectContextActivity({ ...state, isCompacting: starting });
 				recomputeStatus();
 				broadcast({ t: "state", state });
 			}
@@ -2671,6 +2793,7 @@ function sendCurrentSnapshot(c: Client): void {
 			queue: queueRunner.snapshotQueue,
 			queueMoves: true,
 			queueReplayGuards: true,
+			contextActionGuards: true,
 			review: refreshRecordedReview(),
 		});
 	} finally {
@@ -2709,6 +2832,8 @@ function onClientMessage(c: Client, msg: ClientToHost): void {
 		const problem = (guard.sessionId !== undefined && guard.sessionId !== meta.ompSessionId) || (guard.sessionFile !== undefined && guard.sessionFile !== meta.ompSessionFile)
 			? "The active conversation changed; nothing was admitted."
 			: guard.busy && !agentActive ? "The agent is no longer working; nothing was admitted."
+			: msg.t === "rpc" && msg.cmd.type === "set_auto_compaction" && guard.expectedAutoCompactionEnabled !== undefined &&
+				guard.expectedAutoCompactionEnabled !== state?.autoCompactionEnabled ? "OMP's auto-compaction setting changed; try again."
 			: stopping || finished || policyChanging || meta.permissionState?.status !== "ready" ? "Session permission policy is not ready; nothing was admitted." : undefined;
 		if (problem) {
 			send(c, { t: "response", res: { type: "response", id: msg.t === "rpc" ? msg.cmd.id : msg.requestId, command: msg.t === "rpc" ? msg.cmd.type : "queue", success: false, error: problem } });
@@ -2755,8 +2880,8 @@ function onClientMessage(c: Client, msg: ClientToHost): void {
 			}
 			return;
 		case "rpc": {
-			// Voice replies and steering admissions may arrive after a newer command.
-			const correlated = msg.cmd.type === "steer_subagent" || isVoiceStart(msg.cmd.type) || msg.cmd.type === "live_stop";
+			// These operations may settle after a newer command from the same client.
+			const correlated = msg.cmd.type === "steer_subagent" || isVoiceStart(msg.cmd.type) || msg.cmd.type === "live_stop" || contextOperationKind(msg.cmd) !== undefined;
 			const correlation = correlated ? `${c.num}.${++rpcCorrelationSequence}` : c.num;
 			const cmd: { type: string; id: string; [k: string]: unknown } = { ...msg.cmd, id: `c${correlation}:${msg.cmd.id ?? ""}` };
 			if (cmd.type === "pilot_review") {
@@ -3060,6 +3185,13 @@ function finish(code: number | null, reason: string): void {
 		transitionFrames = undefined;
 	}
 	for (const frame of transcriptOutput.interrupt()) publishTranscript(frame);
+	pendingContextOperations.clear();
+	activeCompactionReceipts.clear();
+	if (state) state = projectContextActivity({ ...state });
+	if (meta.ompSessionId && state?.sessionId === meta.ompSessionId) {
+		const { contextUsage, responseUsage } = state as SessionUsage;
+		if (contextUsage || responseUsage) meta.stoppedUsage = { contextUsage, responseUsage };
+	}
 	for (const [id, resolve] of hostPending) resolve({ type: "response", id, success: false, error: `OMP stopped: ${reason}` });
 	meta.status = "stopped";
 	delete meta.awaitingAsyncWork;

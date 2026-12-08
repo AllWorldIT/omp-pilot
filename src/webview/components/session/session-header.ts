@@ -5,12 +5,14 @@ import type { PanelCommand } from "../../../shared/webview";
 import { h, icon, post } from "../../dom";
 import { createSpinner, workingSpinner } from "../../spinner";
 import type { SessionState } from "../../session-state";
+import type { ContextActions } from "./context-usage";
 import type { Dialogs } from "./dialogs";
-import type { MenuItem, createPanelMenu } from "./panel-menu";
+import type { createPanelMenu } from "./panel-menu";
 import type { createPermissionMenu } from "./permission-menu";
 
-export function createSessionHeader({ session, dialogs, menus, permissions, getRedoCount, getTitle, hasNativePrewalk, openFind, transcriptExcerpt, toggleAllCards, openComposerHelp, followButton, jumpButtons, setInputDisabled, setStartersHidden, updateSendState, persistSessionId }: {
+export function createSessionHeader({ session, contextActions, dialogs, menus, permissions, getRedoCount, getTitle, hasNativePrewalk, openFind, transcriptExcerpt, jumpLastPrompt, toggleAllCards, openComposerHelp, followButton, jumpButtons, setInputDisabled, setStartersHidden, updateSendState, persistSessionId }: {
 	session: SessionState;
+	contextActions: ContextActions;
 	dialogs: Dialogs;
 	menus: ReturnType<typeof createPanelMenu>;
 	permissions: ReturnType<typeof createPermissionMenu>;
@@ -19,6 +21,7 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 	hasNativePrewalk: () => boolean;
 	openFind: (opener: HTMLElement) => void;
 	transcriptExcerpt: () => boolean;
+	jumpLastPrompt: () => void;
 	toggleAllCards: () => void;
 	openComposerHelp: (origin: HTMLElement) => void;
 	followButton: HTMLButtonElement;
@@ -29,7 +32,7 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 	persistSessionId: () => void;
 }) {
 	const { closeMenus, openMenu } = menus;
-	const { showModeMenu, showAdvisorMenu, showSkillfulMenu } = permissions;
+	const { showModeMenu } = permissions;
 
 	const header = h("header", { class: "header" });
 	const banner = h("div", { class: "banner hidden" });
@@ -45,54 +48,64 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 	const dot = h("span", { class: "dot" });
 	const title = h("span", { class: "title" });
 	const cwd = h("span", { class: "cwd" });
+	const promptLabel = "Jump to last user prompt";
+	const promptButton = document.createElement("button");
+	promptButton.type = "button";
+	promptButton.className = "jump-last-prompt";
+	promptButton.title = promptLabel;
+	promptButton.setAttribute("aria-label", promptLabel);
+	promptButton.disabled = true;
+	promptButton.addEventListener("click", jumpLastPrompt);
+	promptButton.append(title, cwd);
 	const historyCount = document.createTextNode("");
 	const capturedHistory = h("button", { class: "chip-btn", title: "Session Start vs. Current: compare Pilot's captured session history with the live workspace", onclick: cmd("reviewChanges") }, icon("diff"), historyCount);
 	const redo = h("button", { class: "chip-btn", title: "Bring back what the last checkpoint restore removed (files + conversation)", onclick: cmd("redoTurn") }, icon("redo"), "Redo Checkpoint");
 	const menuBtn = h("summary", { class: "icon-btn menu-btn", title: "Session actions", "aria-label": "Session actions" }, icon("more"));
 	const menuDisclosure = h("details", { class: "session-menu" }, menuBtn);
 	const actions = h("div", { class: "header-actions", "aria-label": "Session summary and actions" }, dashboardButton, boardButton, ...jumpButtons, followButton, menuDisclosure);
-	header.append(dot, title, cwd, actions);
+	header.append(dot, promptButton, actions);
 	let wasStopped = false;
 
-	function canUsePrewalk(): boolean {
-		return session.connected && session.meta?.status !== "stopped" && hasNativePrewalk();
+	function liveActionsAvailable(): boolean {
+		return session.connected && session.meta?.status !== "stopped";
 	}
 
-	function closeUnavailablePrewalk(): void {
-		if (canUsePrewalk()) return;
-		if (menuDisclosure.open && menuDisclosure.hasAttribute("data-prewalk") && menus.isOwnedBy(menuDisclosure)) closeMenus();
+	function canUsePrewalk(): boolean {
+		return liveActionsAvailable() && hasNativePrewalk();
 	}
 
 	function showPrewalkMenu(anchor: HTMLElement): void {
-		if (!canUsePrewalk()) return;
-		const apply = (action: "arm" | "disarm") => () => {
-			if (canUsePrewalk()) post({ type: "prewalk", action });
-		};
 		// RPC doesn't expose the current armed state; offer explicit actions instead of guessing.
 		openMenu(anchor, [
 			{ heading: "Prewalk" },
-			["Arm Prewalk", apply("arm"), "/prewalk"],
-			["Disarm Prewalk", apply("disarm"), "/prewalk off"],
-		]);
+			["Arm Prewalk", () => post({ type: "prewalk", action: "arm" }), "/prewalk"],
+			["Disarm Prewalk", () => post({ type: "prewalk", action: "disarm" }), "/prewalk off"],
+		], canUsePrewalk);
+	}
+
+	function openAssistantMenu(type: "advisor" | "skillful"): void {
+		// OMP reports the state; offer explicit actions instead of guessing a toggle.
+		openMenu(menuBtn, [
+			["On", () => post({ type, action: "on" })],
+			["Off", () => post({ type, action: "off" })],
+			["Status", () => post({ type, action: "status" })],
+		], liveActionsAvailable);
 	}
 
 	function openSessionActions(): void {
-		const redoCount = getRedoCount();
 		const stopped = session.lifecycle === "stopped";
-		const prewalkAvailable = canUsePrewalk();
-		menuDisclosure.toggleAttribute("data-prewalk", prewalkAvailable);
 		openMenu(menuBtn, [
 			{ heading: "Conversation & history" },
 			["Session Start vs. Current", cmd("reviewChanges"), "/changes"],
 			["Restore Last Checkpoint…", cmd("undoTurn"), "/undo"],
-			...(redoCount ? [["Redo Checkpoint", cmd("redoTurn"), "/redo"] satisfies MenuItem] : []),
+			{ when: () => getRedoCount() > 0, action: ["Redo Checkpoint", cmd("redoTurn"), "/redo"] },
 			["Rewind to a message…", cmd("rewind"), "/tree"],
 			["Fork conversation", cmd("fork"), "/fork"],
 			["New conversation (same session)", cmd("newInPlace"), "/new"],
 			["Switch to earlier transcript…", cmd("resumeTranscript"), "/resume"],
 			null,
 			{ heading: "Context & execution" },
-			["Compact context", cmd("compact"), "/compact"],
+			["Compact context", () => contextActions.request("compact"), "/compact", () => contextActions.current().compactUnavailable],
 			["Collapse / expand all tool cards", toggleAllCards, "Alt+T"],
 			["Find in conversation", () => openFind(menuBtn), "Ctrl/⌘+F"],
 			["Goal…", cmd("goal"), "/goal"],
@@ -101,11 +114,14 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 			["Voice mode", cmd("voiceStart"), "/voice"],
 			["Continue in omp's terminal UI", cmd("openTui"), "/tui"],
 			[() => `Fast mode: ${session.state?.fastModeEnabled ? "on" : "off"}`, cmd("toggleFast"), "/fast"],
-			...(prewalkAvailable ? [["Prewalk…", () => showPrewalkMenu(menuBtn), "/prewalk"] satisfies MenuItem] : []),
+			{ when: canUsePrewalk, action: ["Prewalk…", () => showPrewalkMenu(menuBtn), "/prewalk"] },
 			{ wrap: true },
-			[() => `Auto-compaction: ${session.state?.autoCompactionEnabled === false ? "off" : "on"}`, cmd("toggleAutoCompact")],
-			...(session.connected && !stopped ? [["Advisor…", () => showAdvisorMenu(menuBtn), "/advisor"] satisfies MenuItem] : []),
-			...(session.connected && !stopped ? [["Skillful…", () => showSkillfulMenu(menuBtn), "/skillful"] satisfies MenuItem] : []),
+			[() => {
+				const enabled = contextActions.current().autoEnabled;
+				return `Auto-compaction: ${enabled === undefined ? "unavailable" : enabled ? "on" : "off"}`;
+			}, () => contextActions.request("toggleAutoCompact"), undefined, () => contextActions.current().autoUnavailable],
+			{ when: liveActionsAvailable, action: ["Advisor…", () => openAssistantMenu("advisor"), "/advisor"] },
+			{ when: liveActionsAvailable, action: ["Skillful…", () => openAssistantMenu("skillful"), "/skillful"] },
 			null,
 			{ heading: "Copy & stats" },
 			["Copy last response", cmd("copyLast"), "/copy"],
@@ -132,7 +148,6 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 	});
 
 	function renderHeader(): void {
-		closeUnavailablePrewalk();
 		const status = session.meta?.status ?? "starting";
 		const lifecycle = session.lifecycle;
 		const stopped = lifecycle === "stopped";
@@ -143,7 +158,6 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 		wasStopped = stopped;
 		dot.className = `dot ${status}`;
 		dot.title = status === "waiting" ? "needs input" : status;
-		title.title = session.meta?.cwd ?? "";
 		title.textContent = session.meta?.title || getTitle() || "OMP Pilot";
 		cwd.textContent = session.meta?.cwd.replace(session.home, "~") ?? "";
 		if (getRedoCount()) {
@@ -192,5 +206,6 @@ export function createSessionHeader({ session, dialogs, menus, permissions, getR
 		persistSessionId();
 	}
 
-	return { el: header, banner, render: renderHeader, closeUnavailablePrewalk, disclosure: () => menuDisclosure };
+	return { el: header, banner, render: renderHeader, disclosure: () => menuDisclosure,
+		setPromptNavigationEnabled(enabled: boolean) { promptButton.disabled = !enabled; } };
 }

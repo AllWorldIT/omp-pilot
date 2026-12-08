@@ -1012,10 +1012,12 @@ describe("OMP Pilot — local desktop extension host", () => {
 		}
 	});
 
-	it("stacks live summary lines below the desktop tool at the transcript tail with elapsed time in the footer", async function () {
+	it("shows one live summary below the desktop tool at the transcript tail with elapsed time in the footer", async function () {
 		this.timeout(45_000);
 		await joinEditorGroups();
 		const title = "Live thinking summaries";
+		const offHeadline = "Comparing its status…";
+		const retained = [["Checking the live tool……", offHeadline, ...Array.from({ length: 29 }, (_, i) => `Checking tool evidence ${i + 1}.`)], ["Reading tool output."]];
 		const previous = new Set(sessionIds());
 		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
 		const summarySession = await waitFor("new summary session", () => sessionIds().find(session => !previous.has(session)));
@@ -1042,16 +1044,21 @@ describe("OMP Pilot — local desktop extension host", () => {
 				const message = {
 					role: "assistant",
 					content: [
-						{ type: "thinking", summary: true, thinking: "Checking **the live tool**……\nComparing its status…" },
-						{ type: "thinking", summary: false, thinking: "Raw reasoning" },
-						{ type: "thinking", summary: true, thinking: "Reading tool output." },
+						{ type: "thinking", summary: true, thinking: ["Checking **the live tool**……", ...retained[0].slice(1)].join("\n") },
+						{ type: "thinking", summary: true, thinking: retained[1][0] },
+						{ type: "thinking", summary: true, thinking: " \n** **" },
+						{ type: "thinking", thinking: "Unmarked reasoning" },
 					],
 					timestamp: Date.now(),
 				};
 				client.send({ t: "rpc", cmd: { id: "emit-live-summary", type: "test_emit", frames: [
 					{ type: "message_update", messageId, message },
 				] } });
-				await workbench.waitForWorkingTranscriptTail("Checking the live tool...", "Comparing its status...", "Reading tool output...");
+				await workbench.waitForWorkingTranscriptTail("Reading tool output...");
+				client.send({ t: "rpc", cmd: { id: "correct-live-summary", type: "test_emit", frames: [
+					{ type: "message_update", messageId, message: { ...message, content: [{ type: "thinking", summary: true, thinking: "Verifying the result…" }] } },
+				] } });
+				await workbench.waitForWorkingTranscriptTail("Verifying the result...");
 				client.send({ t: "rpc", cmd: { id: "restart-live-summary", type: "test_emit", frames: [
 					{ type: "message_update", messageId, message: { ...message, content: [] }, assistantMessageEvent: { type: "start" } },
 				] } });
@@ -1059,11 +1066,11 @@ describe("OMP Pilot — local desktop extension host", () => {
 				client.send({ t: "rpc", cmd: { id: "finish-live-summary-retry", type: "test_emit", frames: [
 					{ type: "message_end", messageId, message },
 				] } });
-				await workbench.waitForWorkingTranscriptTail("Checking the live tool...", "Comparing its status...", "Reading tool output...");
+				await workbench.waitForWorkingTranscriptTail("Reading tool output...");
 				client.send({ t: "rpc", cmd: { id: "desktop-compaction-start", type: "test_emit", frames: [{ type: "auto_compaction_start", reason: "threshold" }] } });
 				await workbench.waitForCompactionProgress();
 				client.send({ t: "rpc", cmd: { id: "desktop-compaction-skipped", type: "test_emit", frames: [{ type: "auto_compaction_end", skipped: true, aborted: false, willRetry: false }] } });
-				await workbench.waitForWorkingTranscriptTail("Checking the live tool...", "Comparing its status...", "Reading tool output...");
+				await workbench.waitForWorkingTranscriptTail("Reading tool output...");
 
 				const worker = "DesktopWorker";
 				const activeWorker = { id: worker, status: "running", description: "Check desktop task rows" };
@@ -1108,7 +1115,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				] } });
 				await workbench.waitForDesktopTaskAssignment(assigned, assignment, "prompt");
 				await workbench.waitForInlineDesktopTask(worker, "running");
-				await workbench.waitForRetainedThinkingSummaries();
+				await workbench.waitForRetainedThinkingSummaries(retained);
 				await workbench.checkAdvisorCards(worker);
 				await workbench.checkBackgroundOutputCard();
 				client.send({ t: "rpc", cmd: { id: "desktop-task-sibling", type: "test_emit", subagents: [activeWorker, sibling], frames: [
@@ -1146,7 +1153,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				client.send({ t: "rpc", cmd: { id: "stop-live-transcript-tail", type: "abort" } });
 				await waitFor("session idle after the desktop live tool was aborted", () => readMeta(summarySession)?.status === "idle");
 			}
-			await workbench.waitForRetainedThinkingSummaries();
+			await workbench.waitForRetainedThinkingSummaries(retained);
 			await workbench.checkFollowThroughRowGrowth();
 			const tab = await waitFor("active summary chat tab", () => {
 				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
@@ -1154,8 +1161,21 @@ describe("OMP Pilot — local desktop extension host", () => {
 			});
 			assert.ok(await vscode.window.tabGroups.close(tab));
 			await vscode.commands.executeCommand("ompPilot.openSession", summarySession);
-			await workbench.waitForRetainedThinkingSummaries();
+			await workbench.waitForRetainedThinkingSummaries(retained);
 			await workbench.checkBackgroundOutputCard();
+			await workbench.chooseChatSessionAction("Find in conversation");
+			await workbench.waitForWebview("search the restored conversation for a line not shown in Working", `
+				const input = doc.querySelector('.find-input');
+				if (!input?.checkVisibility()) return false;
+				input.value = ${JSON.stringify(offHeadline)};
+				input.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
+				return true;
+			`);
+			await workbench.waitForWebview("Find reveals the exact retained provider line once", `
+				const match = doc.querySelector('.transcript > .msg.assistant:not(.sa-entry) .thinking-summary-line mark.current');
+				return doc.querySelector('.find-status')?.textContent === '1/1'
+					&& match?.checkVisibility() && match.textContent === ${JSON.stringify(offHeadline)};
+			`);
 		} finally {
 			workbench?.close();
 			if (summaryClient) {
@@ -1200,10 +1220,14 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await source.next("composer prompt settled", m => m.t === "event" && m.ev.type === "session_settled");
 			await workbench.waitForTranscriptReady(true);
 
-			// The fixture's actual compact RPC finishes immediately; surface its start first to inspect the progress divider.
-			source.send({ t: "rpc", cmd: { type: "test_emit", id: "divider-start", frames: [{ type: "manual_compaction_start" }] } });
+			const compactId = "divider-compact";
+			source.send({ t: "rpc", cmd: { type: "compact", id: compactId, testHoldAfterStart: true } });
+			const start = await source.next("compaction start or refusal", m => m.t === "event" && m.ev.type === "manual_compaction_start" || m.t === "response" && m.res.id === compactId);
+			assert.ok(start.t === "event", `Expected compaction to start: ${JSON.stringify(start)}`);
 			await workbench.waitForCompactionProgress();
-			source.send({ t: "rpc", cmd: { type: "compact", id: "divider-compact" } });
+			source.send({ t: "rpc", cmd: { type: "get_test_release_compact", id: "divider-release" } });
+			const result = await source.next("compaction result", m => m.t === "response" && m.res.id === compactId);
+			assert.ok(result.t === "response" && result.res.success, `Expected compaction to succeed: ${JSON.stringify(result)}`);
 			await workbench.waitForCompactionSummary();
 
 			const tab = await waitFor("active divider session chat tab", () => {
@@ -2191,9 +2215,9 @@ describe("OMP Pilot — local desktop extension host", () => {
 			// The wizard can leave the other split active. Exercise that layout rather than depending on autofocus.
 			await vscode.commands.executeCommand("workbench.action.focusFirstEditorGroup");
 			await workbench.waitForWebview("new worktree chat renders the ready composer", `
-				const title = doc.querySelector('.header > .title');
+				const cwd = doc.querySelector('.header .cwd');
 				const input = doc.querySelector('vscode-textarea.input');
-				return title?.getAttribute('title') === ${JSON.stringify(checkout)} && input?.checkVisibility()
+				return cwd?.textContent === ${JSON.stringify(checkout.replace(os.homedir(), "~"))} && input?.checkVisibility()
 					&& input.shadowRoot?.querySelector('textarea')?.disabled === false
 					&& !!doc.querySelector('.footer [data-activity="ready"]')?.checkVisibility();
 			`, true);

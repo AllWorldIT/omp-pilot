@@ -115,6 +115,8 @@ export interface FindHooks {
 	showEarlier?(signal: AbortSignal): boolean | Promise<boolean>;
 	/** Restore focus when the bar closes. */
 	onClose(opener: HTMLElement | undefined): void;
+	/** Invalidate older reader work at user intent, before any async Find result. */
+	onIntent?(): void;
 	/** Record an app-driven change to the viewport without resuming follow. */
 	onNavigate(): void;
 	/** Materialize only matching retained evidence before scanning rendered text. */
@@ -204,6 +206,7 @@ export class FindBar {
 		const close = h("button", { class: "icon-btn", title: "Close (Escape)", "aria-label": "Close find", onclick: () => this.close() }, "×");
 		this.el = h("div", { class: "find-bar hidden", role: "search" }, this.input, this.status, this.loadBtn, prev, next, close);
 		this.input.addEventListener("input", () => {
+			this.hooks.onIntent?.();
 			clearTimeout(this.timer);
 			this.cancelKeyed();
 			this.clear();
@@ -286,6 +289,7 @@ export class FindBar {
 	private async showHistory(): Promise<void> {
 		const search = this.keyed;
 		if (!search || search.loadingHistory) return;
+		this.hooks.onIntent?.();
 		const history = search.history;
 		this.input.focus({ preventScroll: true });
 		if (!history) {
@@ -327,6 +331,7 @@ export class FindBar {
 	}
 
 	private step(dir: 1 | -1): void {
+		this.hooks.onIntent?.();
 		if (!this.keyed || this.keyed.query !== this.input.value) void this.search(false);
 		const search = this.keyed;
 		if (!search || search.loadingHistory) return;

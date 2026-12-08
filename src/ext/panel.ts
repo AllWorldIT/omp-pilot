@@ -14,14 +14,15 @@ import { planCommandProblem } from "../shared/native-policy";
 import { isNativeSharePrompt } from "../shared/native-share";
 import { PLAN_PROMPT_PREFIX, permissionModeInArgs, permissionModeOf } from "../shared/permissions";
 import type { ChatTranscriptPage, FileChange, HostToClient, OmpFrame, SessionMeta, TaskQueue } from "../shared/protocol";
-import { DIALOG_METHODS, EMPTY_BLOB, blobPath, sessionDir } from "../shared/protocol";
+import { DIALOG_METHODS, EMPTY_BLOB, blobPath, isManualCompactionPrompt, sessionDir } from "../shared/protocol";
 import { loadRecordedSubagents } from "../shared/recorded-subagents";
 import { newSessionLaunch, readFlags } from "../shared/session-config";
 import { parseConfigList, runOmp } from "../shared/session-discovery";
 import { type PromptSnippet, expandPlaceholders, matchSnippetCommand } from "../shared/snippets";
 import { TranscriptPageIndex } from "../shared/transcript-page";
 import { parseTranscriptLine, scanLines } from "../shared/transcript-files";
-import type { ChatSettingDefaults, ComposerContext, DiffsByPath, FileAttachment, FromWebview, ImageAttachment, InlineDiffSource, ModelOption, PanelCommand, SlashCommand, SlimState, ToolEvidenceSettings, ToWebview, TranscriptReceipt, WebviewEventBatch } from "../shared/webview";
+import type { ChatSettingDefaults, ComposerContext, ContextActionsState, DiffsByPath, FileAttachment, FromWebview, ImageAttachment, InlineDiffSource, ModelOption, PanelCommand, SlashCommand, SlimState, ToolEvidenceSettings, ToWebview, TranscriptReceipt, WebviewEventBatch } from "../shared/webview";
+import { CONTEXT_HOST_UPGRADE } from "../shared/webview";
 import { modelDefaultThinkingLevel, THINKING_LEVELS } from "../shared/thinking";
 import { expandContextMentions, placeholderValues } from "./chat-context";
 import type { HostClient } from "./client";
@@ -30,7 +31,7 @@ import { LifecycleLog } from "./lifecycle-log";
 import { boundedString, integer, messageId, messageRecord, parseFromWebview, WEBVIEW_LIMITS } from "../shared/webview-message";
 import { prepareDirtyContext } from "./dirty-context";
 import { Checkpoints } from "./checkpoints";
-import { type CommandContext, LOCAL_COMMANDS, confirmSessionShare, handleComposerInput, runSessionAction } from "./commands";
+import { type CommandContext, type ContextActionRequest, LOCAL_COMMANDS, confirmSessionShare, handleComposerInput, runSessionAction } from "./commands";
 import { readLauncherSettings, readRawMeta, setSessionPermissionMode } from "../shared/launch";
 import { parseTaskInput } from "./tasks";
 import { chatSymbolInfo, openChatSymbol } from "./bridge";
@@ -196,6 +197,7 @@ type DiffRequest = Extract<FromWebview, { type: "requestDiff" }>;
 type TranscriptPageRequest = Extract<FromWebview, { type: "requestTranscriptPage" }>;
 type EditText = { path: string; oldText: string; newText: string };
 type ComposerAction = Extract<ToWebview, { type: "insertText" | "focusComposer" }>;
+type ContextAction = "compact" | "toggleAutoCompact";
 
 function mergeCommands(server: SlashCommand[], snippets: PromptSnippet[]): SlashCommand[] {
 	const available = server.filter(c => c.name.toLowerCase() !== "export");
@@ -214,6 +216,9 @@ export class ChatPanel implements vscode.Disposable {
 	private followOutputId: string | undefined;
 	private get snapshot(): Extract<HostToClient, { t: "snapshot" }> | undefined { return this.connection.mirror.current; }
 	private state: SlimState | null = null;
+	private contextHostReady = false;
+	private contextOperations?: Partial<Record<ContextAction, object>>;
+	private lastContextActions?: ContextActionsState;
 	private serverCommands: SlashCommand[] = [];
 	private settingDefaults: ChatSettingDefaults = {};
 	private settingDefaultsCwd: string | undefined;
@@ -634,6 +639,7 @@ export class ChatPanel implements vscode.Disposable {
 		this.postComposerContext();
 		this.postChatConfig();
 		this.post({ type: "bootstrap", meta, connected: meta.status !== "stopped" && !!this.client?.connected, home: os.homedir(), commands: mergeCommands(this.serverCommands, this.snippets) });
+		this.postContextActions(true);
 	}
 
 	private publishStopped(meta: SessionMeta): void {
@@ -642,6 +648,8 @@ export class ChatPanel implements vscode.Disposable {
 		if (previous?.pid === meta.pid && previous.socket === meta.socket) return;
 		this.pendingTranscriptHead = undefined;
 		this.authoritativeTranscript = false;
+		this.contextHostReady = false;
+		this.contextOperations = undefined;
 		if (this.deferredComposerActions) this.deferredComposerActions = this.deferredComposerActions.filter(action => action.type !== "insertText");
 		let write = this.outboxIndex;
 		for (let read = write; read < this.outbox.length; read++) {
@@ -650,10 +658,13 @@ export class ChatPanel implements vscode.Disposable {
 		}
 		this.outbox.length = write;
 		this.post({ type: "meta", meta });
+		this.postContextActions();
 	}
 
 	private onConnectionChanged(connected: boolean): void {
 		if (this.disposed) return;
+		this.contextHostReady = false;
+		this.contextOperations = undefined;
 		this.cancelFilePicker();
 		this.composerGeneration++;
 		this.postComposerContext();
@@ -671,6 +682,7 @@ export class ChatPanel implements vscode.Disposable {
 			}
 		}
 		this.post({ type: "connection", connected });
+		this.postContextActions();
 		if (connected && this.webviewReady) this.refreshSettingDefaults();
 	}
 
@@ -689,6 +701,8 @@ export class ChatPanel implements vscode.Disposable {
 			this.post({ type: "connection", connected: false });
 			this.restoreStopped(meta);
 		} else if (meta.status !== "stopped" && (previous === "stopped" || transportChanged)) {
+			this.contextHostReady = false;
+			this.contextOperations = undefined;
 			this.stoppedMeta = undefined;
 			this.cancelFilePicker();
 			this.composerGeneration++;
@@ -967,9 +981,11 @@ export class ChatPanel implements vscode.Disposable {
 				if (this.state?.model?.provider !== rec(rec(m.state)?.model)?.provider || this.state?.model?.id !== rec(rec(m.state)?.model)?.id) ++this.modelStateGeneration;
 				this.state = (m.state as SlimState) ?? null;
 				this.post({ type: "state", state: this.state });
+				this.postContextActions();
 				return;
 			case "meta":
 				this.post({ type: "meta", meta: m.meta });
+				this.postContextActions();
 				return;
 			case "change": {
 				const previous = this.changesByTool.get(m.change.toolCallId);
@@ -1004,6 +1020,7 @@ export class ChatPanel implements vscode.Disposable {
 					this.state = (m.state as SlimState) ?? null;
 					this.resetDiffSources(this.connection.mirror.changes ?? this.changes, page?.messages ?? m.messages);
 					this.post({ type: "reset", messages: page ? [] : m.messages.map(x => slimMessage(x)), state: this.state, changes: [...this.changes], diffGeneration: this.diffGeneration, inlineDiffSources: [...this.inlineDiffSources.values()], inflight: m.inflight ? { messageId: m.inflight.messageId, message: slimMessage(m.inflight.message) } : null, runningTools: m.runningTools.map(slimRunningTool), presentation: m.presentation, subagents: page ? [] : m.subagents, runtimeEvents: page ? undefined : m.runtimeEvents, transcriptPage: page, conversationId: m.conversationId });
+					this.postContextActions(true);
 				}
 				for (const msg of this.afterReset.splice(0)) this.commandContext.post(msg);
 				return;
@@ -1044,6 +1061,7 @@ export class ChatPanel implements vscode.Disposable {
 		if (conversation !== this.transcriptConversation) {
 			this.transcriptConversation = conversation;
 			this.scaleGeneration++;
+			this.contextOperations = undefined;
 		}
 		this.transcriptGeneration++;
 		this.hostTranscriptGeneration = fromHost ? page?.generation : undefined;
@@ -1126,7 +1144,13 @@ export class ChatPanel implements vscode.Disposable {
 
 	private sendInit(meta: SessionMeta, messages: unknown[], changes: readonly FileChange[], queue: TaskQueue | null, subagents: OmpFrame[], snap?: NonNullable<ChatPanel["snapshot"]>, transcriptPage?: ChatTranscriptPage, transcriptExcerpt?: true): void {
 		const start = performance.now();
-		this.state = (snap?.state as SlimState) ?? null;
+		const liveState = (snap?.state as SlimState) ?? null;
+		if (meta.status === "stopped") {
+			const last = liveState ?? this.state;
+			const usage = meta.stoppedUsage ?? (meta.ompSessionId && last?.sessionId === meta.ompSessionId ? last : undefined);
+			this.state = usage ? { sessionId: meta.ompSessionId, contextUsage: usage.contextUsage, responseUsage: usage.responseUsage } : null;
+		} else this.state = liveState;
+		this.contextHostReady = !!snap && meta.status !== "starting" && meta.status !== "stopped" && this.client?.connected === true;
 		this.serverCommands = (snap?.commands as SlashCommand[]) ?? [];
 		const conversationId = snap?.conversationId ?? meta.ompSessionId;
 		const page = this.bindTranscript(transcriptPage, meta.status !== "stopped", conversationId || meta.id);
@@ -1156,6 +1180,7 @@ export class ChatPanel implements vscode.Disposable {
 			home: os.homedir(),
 			queue,
 		});
+		this.postContextActions(true);
 		if (meta.queueError) this.post({ type: "error", message: meta.queueError });
 		this.post({ type: "checkpoints", redo: this.checkpoints.redoCount });
 		performance.clearMeasures("omp-pilot:panel:init");
@@ -1209,12 +1234,86 @@ export class ChatPanel implements vscode.Disposable {
 		});
 	}
 
+	/** The displayed binding, not persisted metadata, owns a Context action. */
+	private contextMeta(): SessionMeta | undefined {
+		const { mirror } = this.connection;
+		const meta = mirror.meta;
+		if (this.contextHostReady && this.client?.connected && !this.stoppedMeta && meta?.ompSessionId &&
+			meta.status !== "starting" && meta.status !== "stopped" &&
+			this.transcriptConversation === (mirror.conversationId || meta.ompSessionId) &&
+			(this.state?.sessionId === undefined || this.state.sessionId === meta.ompSessionId)) return meta;
+	}
+
+	private contextActions(meta: SessionMeta | undefined): ContextActionsState {
+		const state = meta ? this.state : undefined;
+		const enabled = state?.autoCompactionEnabled;
+		const hostUpgradeRequired = !!meta && this.connection.mirror.contextActionGuards !== true;
+		return {
+			generation: this.composerGeneration,
+			writable: !hostUpgradeRequired && meta?.permissionState?.status === "ready" && meta.permissionMode !== "plan",
+			...(hostUpgradeRequired ? { hostUpgradeRequired: true } : {}),
+			compacting: state?.contextCompacting === true || state?.isCompacting === true,
+			compactPending: !!meta && (!!this.contextOperations?.compact || state?.manualCompactionPending === true),
+			autoCompactionPending: !!meta && (!!this.contextOperations?.toggleAutoCompact || state?.autoCompactionPending === true),
+			...(typeof enabled === "boolean" ? { autoCompactionEnabled: enabled } : {}),
+		};
+	}
+
+	private postContextActions(force = false): void {
+		const state = this.contextActions(this.contextMeta());
+		const last = this.lastContextActions;
+		if (!force && last && state.generation === last.generation && state.writable === last.writable && state.hostUpgradeRequired === last.hostUpgradeRequired && state.compacting === last.compacting &&
+			state.compactPending === last.compactPending && state.autoCompactionPending === last.autoCompactionPending && state.autoCompactionEnabled === last.autoCompactionEnabled) return;
+		this.lastContextActions = state;
+		this.post({ type: "contextActions", state });
+	}
+
+	private reserveContextAction(name: ContextAction): ContextActionRequest | string {
+		const meta = this.contextMeta();
+		const client = this.client;
+		const actions = this.contextActions(meta);
+		const refuse = (message: string) => {
+			// The view may already have disabled the clicked control while awaiting admission.
+			this.postContextActions(true);
+			return message;
+		};
+		if (!actions.writable || !meta || !client) {
+			if (this.stoppedMeta || this.meta?.status === "stopped") return refuse("Session is stopped. Resume it first.");
+			if (meta?.permissionMode === "plan") return refuse("Context changes are unavailable in read-only Plan mode.");
+			if (actions.hostUpgradeRequired) return refuse(CONTEXT_HOST_UPGRADE);
+			return refuse("Context changes are unavailable until the session is connected and writable.");
+		}
+		if (name === "compact" && (actions.compactPending || actions.compacting)) return refuse("Compaction is already in progress.");
+		if (name === "toggleAutoCompact") {
+			if (actions.autoCompactionPending) return refuse("An auto-compaction change is already pending.");
+			if (actions.autoCompactionEnabled === undefined) return refuse("OMP has not reported the auto-compaction setting.");
+		}
+		const conversation = this.transcriptConversation;
+		const guard = { sessionId: meta.ompSessionId, sessionFile: meta.ompSessionFile };
+		const token = {};
+		(this.contextOperations ??= {})[name] = token;
+		this.postContextActions();
+		const current = () => {
+			if (this.disposed || !client.connected || this.client !== client || this.transcriptConversation !== conversation || this.contextOperations?.[name] !== token) return false;
+			const live = this.contextMeta();
+			return live?.ompSessionId === guard.sessionId;
+		};
+		return {
+			client, guard, autoCompactionEnabled: actions.autoCompactionEnabled, current,
+			release: () => {
+				if (this.contextOperations?.[name] !== token) return;
+				delete this.contextOperations[name];
+				this.postContextActions();
+			},
+		};
+	}
 
 	private get commandContext(): CommandContext {
 		return {
 			client: this.client,
 			meta: this.meta,
 			state: this.state,
+			reserveContextAction: name => this.reserveContextAction(name),
 			post: msg => {
 				this.post(msg);
 				if (msg.type === "notice") this.client?.write({ t: "note", level: msg.level, message: msg.text, markdown: msg.markdown });
@@ -1280,13 +1379,18 @@ export class ChatPanel implements vscode.Disposable {
 				if (/^\s*\/export(?:\s|$)/i.test(text)) throw new Error("Conversation export is not available in Pilot.");
 				if (attached && /^\s*[/!$]/.test(text)) throw new Error("Expanded command drafts cannot carry attachments; nothing was discarded.");
 				let commandError: string | undefined;
+				let abandoned = false;
 				const commandContext: CommandContext = { ...this.commandContext, post: msg => {
 					this.commandContext.post(msg);
 					if (msg.type === "error") commandError = msg.message;
 					if (msg.type === "notice" && (msg.level === "error" || msg.level === "warning")) commandError = msg.text;
 				} };
 				if (/^\/tasks\s*$/.test(text.trim())) await vscode.commands.executeCommand("ompPilot.tasks.focus");
-				else if (!attached && await handleComposerInput(text, commandContext, name => this.runCommand(name, commandContext))) {
+				else if (!attached && await handleComposerInput(text, commandContext, async name => {
+					if (name === "compact") abandoned = !await this.compactContext(commandContext);
+					else await this.runCommand(name, commandContext);
+				})) {
+					if (abandoned) return;
 					if (commandError) throw new Error(commandError);
 				} else {
 					if (this.stoppedMeta || this.meta?.status === "stopped") throw new Error("Session is stopped. Resume it first.");
@@ -1297,6 +1401,7 @@ export class ChatPanel implements vscode.Disposable {
 					for (const u of expansion.unavailable) this.post({ type: "notice", level: "warning", text: `@${u.kind}: ${u.reason}` });
 					let message = expansion.text;
 					if (dirtyContext) message += `${message ? "\n\n" : ""}${dirtyContext}`;
+					if (isManualCompactionPrompt(message) && this.connection.mirror.contextActionGuards !== true) throw new Error(CONTEXT_HOST_UPGRADE);
 					let { state, meta } = await this.deliveryState(context, client, m.delivery !== undefined);
 					const type = m.delivery === "interrupt" ? "abort_and_prompt" : "prompt";
 					if (meta.permissionMode === "plan") {
@@ -1654,6 +1759,7 @@ export class ChatPanel implements vscode.Disposable {
 				return;
 			}
 			case "command":
+				if ((m.name === "compact" || m.name === "toggleAutoCompact") && m.contextGeneration !== this.composerGeneration) return;
 				await this.runCommand(m.name);
 				return;
 			case "setMode":
@@ -1672,10 +1778,31 @@ export class ChatPanel implements vscode.Disposable {
 		}
 	}
 
+	/** Returns false when the originating conversation no longer owns the outcome. */
+	private async compactContext(context: CommandContext): Promise<boolean> {
+		const request = context.reserveContextAction("compact");
+		if (typeof request === "string") {
+			context.post({ type: "error", message: request });
+			return true;
+		}
+		try {
+			const result = await request.client.rpc({ type: "compact" }, 15 * 60_000, request.guard);
+			if (!request.current()) return false;
+			if (!result.success) context.post({ type: "error", message: String(result.error ?? "OMP refused to compact context.") });
+			return true;
+		} finally {
+			request.release();
+		}
+	}
+
 	private async runCommand(name: PanelCommand, context = this.commandContext): Promise<void> {
 		if (this.disposed) return;
 		if (name === "closeSession") {
 			this.dispose();
+			return;
+		}
+		if (name === "compact") {
+			await this.compactContext(context);
 			return;
 		}
 		if (await runSessionAction(name, context)) return;
@@ -1709,11 +1836,6 @@ export class ChatPanel implements vscode.Disposable {
 			case "openTui":
 				await vscode.commands.executeCommand("ompPilot.continueInTerminal", this.sessionId);
 				return;
-			case "compact": {
-				const res = await this.client?.rpc({ type: "compact" }, 15 * 60_000);
-				if (res && !res.success) this.post({ type: "error", message: String(res.error) });
-				return;
-			}
 			case "newSession":
 				await vscode.commands.executeCommand("ompPilot.newSession", meta?.cwd);
 				return;

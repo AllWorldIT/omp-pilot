@@ -312,9 +312,12 @@ first. With none open, `Escape` in the busy composer requests interruption.
 Output and unfinished **Todos** remain while OMP Pilot waits for the outcome.
 Acknowledgement is not proof that work stopped.
 
-While the main conversation is working, the purple **Working** activity shows
-any provider summary lines for that conversation with spinners and trailing
-dots. It does not use the transcript’s **Thinking ·** label.
+While the main conversation is working, one spinner at the end of the transcript
+shows **Working...** until the provider supplies a nonblank summary line. The
+purple label then shows only the last nonblank line of the latest summary that
+has one. A new line replaces the old label instead of adding another, and a long
+line wraps beside the spinner. This live label is separate from the transcript’s
+retained **Thinking ·** entries and does not appear in Find results.
 
 When OMP schedules a retry for the same failed attempt, the transcript shows
 one amber notice such as **Retrying (1/10) in 30s: HTTP 429: Rate limit exceeded**,
@@ -427,9 +430,27 @@ window is used, revealing a faint blue-to-red gradient behind the percentage.
 An em dash means usage is unavailable. Select the pill to see used and remaining
 tokens, response usage, and estimated session cost.
 
+**Compact now** asks OMP to summarize earlier conversation context. It does not
+start a new chat. Use **Auto-compaction** to change whether OMP does this
+automatically. These actions are next to the token counts. When the chat
+stops, you can still read the usage it last reported. Figures it never
+reported remain unavailable. If compaction requires a newer host, wait until
+the session is idle, then right-click it in **Sessions** and choose **Upgrade
+Session Host**, or stop and resume it. Press `Esc`, select **Context** again,
+or click outside to dismiss the popup.
+
+![Usage details in a running chat, with Compact now and Auto-compaction next to the current token counts.](screenshots/context-usage.png)
+
 ## Read evidence and recover history
 
-![OMP Pilot chat with a completed README edit, an inline diff, and the Context usage pill below the composer.](screenshots/session-chat.png)
+Select the session title or working-directory path just right of the status dot
+to **Jump to last user prompt**. You can also Tab to the title and press `Enter`
+or `Space`. A successful jump pauses **Follow output** so you can read what you
+asked while OMP continues working. It doesn't rewind the session or change your
+draft. In a stopped transcript you can jump through the available history
+without resuming the session.
+
+![Chat header focused after jumping to the last user prompt; the conversation shows the prompt above OMP's README edit.](screenshots/prompt-navigation.png)
 
 Use **Jump to start** in the chat header to reach the oldest retained evidence
 and pause **Follow output**. **Jump to latest** goes straight to the current

@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { PERMISSION_MODE_INFO, permissionModeOf } from "../shared/permissions";
-import type { OmpFrame, SessionMeta } from "../shared/protocol";
+import type { DispatchGuard, OmpFrame, SessionMeta } from "../shared/protocol";
 import type { PanelCommand, SlashCommand, SlimState, ToWebview } from "../shared/webview";
 import { cornerRollFirstFrame } from "../webview/spinner";
 import type { HostClient } from "./client";
@@ -18,10 +18,19 @@ import { pickPermissionMode } from "./permissions";
 import { sessionPermissionMode, setSessionPermissionMode } from "../shared/launch";
 import { plain } from "./plain";
 
+export interface ContextActionRequest {
+	client: HostClient;
+	guard: DispatchGuard;
+	autoCompactionEnabled?: boolean;
+	current(): boolean;
+	release(): void;
+}
+
 export interface CommandContext {
 	readonly client: HostClient | undefined;
 	readonly meta: SessionMeta | undefined;
 	readonly state: SlimState | null;
+	reserveContextAction(name: "compact" | "toggleAutoCompact"): ContextActionRequest | string;
 	post(msg: ToWebview): void;
 	insertText(text: string): void;
 	/** Show a notice after the next transcript replacement (fork/new/switch reset the view). */
@@ -143,6 +152,10 @@ export async function handleComposerInput(text: string, ctx: CommandContext, run
 	if (!m) return false;
 	const name = m[1];
 	const args = (m[2] ?? "").trim();
+	if (name === "compact" && !args) {
+		await runPanel("compact");
+		return true;
+	}
 	if (name === "voice") {
 		if (!args || args === "start") await runPanel("voiceStart");
 		else if (args === "stop") await runPanel("voiceStop");
@@ -413,10 +426,26 @@ export async function runSessionAction(name: PanelCommand, ctx: CommandContext):
 			return true;
 		}
 		case "toggleAutoCompact": {
-			const c = need(ctx);
-			if (!c) return true;
-			const enabled = !(ctx.state?.autoCompactionEnabled ?? true);
-			if (!fail(ctx, await c.rpc({ type: "set_auto_compaction", enabled }))) ctx.post({ type: "notice", level: "info", text: `Auto-compaction ${enabled ? "on" : "off"}.` });
+			const request = ctx.reserveContextAction("toggleAutoCompact");
+			if (typeof request === "string") {
+				ctx.post({ type: "notice", level: "warning", text: request });
+				return true;
+			}
+			try {
+				const { client, guard } = request;
+				const requested = !request.autoCompactionEnabled;
+				const result = await client.rpc({ type: "set_auto_compaction", enabled: requested }, undefined,
+					{ ...guard, expectedAutoCompactionEnabled: request.autoCompactionEnabled });
+				if (!request.current() || fail(ctx, result)) return true;
+				const enabled = rec(result.data)?.enabled;
+				if (enabled !== requested) {
+					ctx.post({ type: "notice", level: "error", text: "OMP did not confirm the requested auto-compaction setting." });
+					return true;
+				}
+				ctx.post({ type: "notice", level: "info", text: `Auto-compaction ${enabled ? "on" : "off"}.` });
+			} finally {
+				request.release();
+			}
 			return true;
 		}
 		case "goal":

@@ -4,7 +4,7 @@
 import { h, rec, str } from "../../dom";
 import { createSpinner, workingSpinner } from "../../spinner";
 import type { SessionState } from "../../session-state";
-import type { createContextUsage } from "./context-usage";
+import type { ContextUsage } from "./context-usage";
 import type { createModelPicker } from "./model-picker";
 import type { createPermissionMenu } from "./permission-menu";
 
@@ -27,7 +27,7 @@ function renderOverride(setting: HTMLElement, button: HTMLElement, overridden: b
 
 export function createSessionFooter({ session, usage, modelPicker, permissions, statuses, runtimeStatuses, getComposerActivity, updateBusySend, renderWarnings, renderActivity, announce, updateSendState }: {
 	session: SessionState;
-	usage: ReturnType<typeof createContextUsage>;
+	usage: ContextUsage;
 	modelPicker: ReturnType<typeof createModelPicker>;
 	permissions: ReturnType<typeof createPermissionMenu>;
 	statuses: ReadonlyMap<string, string>;
@@ -80,6 +80,7 @@ export function createSessionFooter({ session, usage, modelPicker, permissions, 
 	}
 
 	function renderStatus(busy: boolean, startedAt?: number, awaitingBackground?: string): boolean {
+		usage.renderActions();
 		const activity = selectActivity(busy, awaitingBackground);
 		if (activity !== "interrupt-requested") interrupting.stop();
 		if (activity !== "awaiting-background") backgroundWait.stop();

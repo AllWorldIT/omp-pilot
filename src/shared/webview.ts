@@ -5,10 +5,10 @@
 import type { FileDiff } from "./diff";
 import type { PermissionMode } from "./permissions";
 import type { ChatTranscriptPage, FileChange, OmpFrame, RunningTool, SessionMeta, SessionPresentation, TaskQueue, TranscriptPageDirection, TranscriptReceipt, UiRequest } from "./protocol";
-import type { ResponseUsageSummary } from "./response-usage";
+import type { SessionUsage } from "./response-usage";
 import type { ScaleStats } from "./scale-stats";
 
-export interface SlimState {
+export interface SlimState extends SessionUsage {
 	model?: { provider: string; id: string; name?: string; contextWindow?: number; reasoning?: boolean; thinkingDefaultLevel?: string };
 	/** Configured selector retained from OMP events or successful set_thinking_level responses. */
 	thinkingLevel?: string;
@@ -19,15 +19,29 @@ export interface SlimState {
 	sessionName?: string;
 	fastModeEnabled?: boolean;
 	autoCompactionEnabled?: boolean;
-	contextUsage?: { tokens: number; contextWindow: number; percent: number };
-	/** Canonical root assistant responses across every transcript this Pilot session used. */
-	responseUsage?: ResponseUsageSummary;
+	/** A native compaction receipt is active even when the work does not block prompts. */
+	contextCompacting?: boolean;
+	manualCompactionPending?: boolean;
+	autoCompactionPending?: boolean;
 	queuedMessages?: { steering: string[]; followUp: string[]; liveSteered?: number };
 	todoPhases?: Array<{ name: string; tasks: Array<{ content: string; status: string }> }>;
 	goal?: { objective?: string; status?: string; [key: string]: unknown } | null;
 	/** Last canonical subagent lookup failed; retained progress may be incomplete. */
 	subagentsUnavailable?: string;
 	[key: string]: unknown;
+}
+
+export const CONTEXT_HOST_UPGRADE = "Use Upgrade Session Host before changing context.";
+
+/** Host-confirmed values and admission state for both Context action placements. */
+export interface ContextActionsState {
+	generation: number;
+	writable: boolean;
+	hostUpgradeRequired?: true;
+	compacting: boolean;
+	compactPending: boolean;
+	autoCompactionPending: boolean;
+	autoCompactionEnabled?: boolean;
 }
 
 export interface SlashCommand {
@@ -150,6 +164,7 @@ export type ToWebview =
 	  }
 	| { type: "event"; ev: OmpFrame; transcriptReceipt?: TranscriptReceipt }
 	| { type: "state"; state: SlimState | null }
+	| { type: "contextActions"; state: ContextActionsState }
 	| { type: "meta"; meta: SessionMeta }
 	| { type: "change"; change: FileChange; source: InlineDiffSource }
 	| { type: "diffSource"; source: InlineDiffSource }
@@ -248,7 +263,7 @@ export type FromWebview =
 	| { type: "skillful"; action: "on" | "off" | "status" }
 	| { type: "prewalk"; action: "arm" | "disarm" }
 	| { type: "removeQueued"; text: string; queue: "steering" | "followUp" }
-	| { type: "command"; name: PanelCommand }
+	| { type: "command"; name: PanelCommand; contextGeneration?: number }
 	| { type: "copy"; text: string }
 	| ({ type: "pickFiles" } & ({ operationId?: never; target?: never } | { operationId: number; target: "attachment" | "reference" }))
 	/** Insert prompt snippet `name` (without the `p:` prefix) with its placeholders expanded. */

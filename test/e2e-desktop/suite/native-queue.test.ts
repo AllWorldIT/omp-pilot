@@ -555,7 +555,7 @@ describe("OMP Pilot — Native queue", () => {
 				return tab?.label === title && tab.input instanceof vscode.TabInputWebview;
 			});
 			await workbench.waitForWebview(`the saved transcript for ${title}`, `
-				return doc.querySelector('.header > .title')?.textContent === ${JSON.stringify(title)}
+				return doc.querySelector('.header .title')?.textContent === ${JSON.stringify(title)}
 					&& [...doc.querySelectorAll('.transcript .msg.assistant')].some(row =>
 						row.checkVisibility() && row.textContent.includes(${JSON.stringify(reply)}));
 			`);
@@ -610,6 +610,17 @@ describe("OMP Pilot — Native queue", () => {
 			fs.writeFileSync(metaFile, JSON.stringify(meta));
 			sessions.dispose();
 		}
+	});
+
+	it("reorders a task while its session tooltip covers the drag source", async () => {
+		const title = "Queue with a tooltip";
+		const first = pendingTask("Move this task to the end"), second = pendingTask("Keep this task first");
+		const id = await showQueue([first, second], { title });
+		await workbench.waitForNativeListSettled(tasksTree);
+		await workbench.coverNativeChildWithTooltip(taskLabels, title, first.title);
+		await workbench.dragNativeRow(taskLabels, first.title, title);
+		await waitFor("dropping the covered task on its session appends it", () => readQueue(id)?.tasks[0]?.id === second.id);
+		assert.deepEqual(readQueue(id)?.tasks, [second, first]);
 	});
 
 	it("moves an eligible task into a live queue but refuses an interrupted task at the same drop target", async () => {
@@ -797,12 +808,20 @@ describe("OMP Pilot — Native queue", () => {
 		const initial = Date.now() + 60 * 60_000;
 		const id = await showQueue(tasks, { startAt: initial });
 		const original = { tasks, autoRun: false, startAt: initial };
-		const picker = `Start the queue for “${sessionTitle}” at`;
+		const title = "Scheduled recovery queue";
+		const picker = `Start the queue for “${title}” at`;
 		const message = "2 interrupted tasks";
 		const schedule = "Schedule Queue Start";
 		await resumeSelectionFixtures(id);
 
-		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
+		await workbench.waitForNativeControl(`${taskRows} .label-description`, `3 pending · 0/3 done · ⏰ starts ${formatStartTime(initial)}`);
+		await openTaskMenu(sessionTitle);
+		await workbench.waitForNativeControl(".monaco-menu .action-label", "Schedule Queue Start…");
+		// Keep the menu open across a visible update from the running host.
+		const meta = readMeta(id);
+		assert.ok(meta && await sendToHost(meta, { t: "rename", title }));
+		await workbench.waitForNativeControl(taskLabels, title);
+		await workbench.chooseNativeMenu("Schedule Queue Start…");
 		await workbench.pick("Change scheduled time…");
 		await workbench.quickInput(picker, { text: "+30m" });
 		await workbench.confirm("Cancel", message);
@@ -810,7 +829,7 @@ describe("OMP Pilot — Native queue", () => {
 		assert.deepEqual(readQueue(id), original);
 		assert.equal(readMeta(id)?.status, "idle");
 
-		await useTaskMenu(sessionTitle, "Schedule Queue Start…");
+		await useTaskMenu(title, "Schedule Queue Start…");
 		await workbench.pick("Change scheduled time…");
 		const entered = Date.now();
 		await workbench.quickInput(picker, { text: "+30m" });

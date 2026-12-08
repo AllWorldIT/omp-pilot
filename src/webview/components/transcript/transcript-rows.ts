@@ -37,7 +37,7 @@ const FOCUSABLE = 'a[href], button:not([disabled]), summary, input:not([disabled
 const FOLLOW_OVERSCAN = 160;
 
 /** Owns row order and presentation lifetimes; only the mounted range has DOM references. */
-export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement, end: HTMLElement, queue: () => void, following: () => boolean, pause: () => void, onPromotion: () => void, onMount: (row: HTMLElement) => void) {
+export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement, end: HTMLElement, queue: () => void, following: () => boolean, pause: () => void, onPromotion: () => void, onMount: (row: HTMLElement) => void, onNavigate?: () => void) {
 	const index = new TranscriptWindowIndex();
 	const rows: Row[] = [];
 	const keys = new Map<string, Row>();
@@ -229,12 +229,12 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		queue();
 	}
 
-	function moveBefore(key: string, before: string): void {
+	function moveBefore(key: string, before?: string): void {
 		const row = keys.get(key);
-		const next = keys.get(before);
-		if (!row || !next || row === next) return;
+		const next = before === undefined ? undefined : keys.get(before);
+		if (!row || before !== undefined && !next || row === next) return;
 		const from = rows.indexOf(row);
-		const to = rows.indexOf(next);
+		const to = next ? rows.indexOf(next) : rows.length;
 		if (from + 1 === to) return;
 		rows.splice(from, 1);
 		rows.splice(from < to ? to - 1 : to, 0, row);
@@ -441,10 +441,17 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 	function reveal(key: string, offset?: number): HTMLElement | undefined {
 		const row = keys.get(key);
 		if (!row || row.options.hidden) return;
+		// Deliberate row reveals can update appliedTop before the scroll listener runs.
+		if (offset === undefined) onNavigate?.();
 		if (row.element && offset === undefined && !row.element.classList.contains("transcript-pinned")) return row.element;
+		if (!row.element && !draw(row)) return;
 		pause();
 		anchor = { row, offset: offset ?? 0 };
 		refresh();
+		if (anchor?.row === row && row.element && !row.element.classList.contains("transcript-pinned")) {
+			const viewportTop = host.getBoundingClientRect().top + host.clientTop;
+			anchor = { row, offset: viewportTop - rowBounds(row.element).top };
+		}
 		return row.element;
 	}
 
@@ -536,6 +543,7 @@ export function createTranscriptRows(host: HTMLElement, startMarker: HTMLElement
 		get loadedCount() { return rows.length; }, get mountedCount() { return mountedRows.size; },
 		get gapCount() { return gaps.size; },
 		has: (key: string) => keys.has(key), mounted: (key: string) => keys.get(key)?.element,
+		messageIndex: (key: string) => keys.get(key)?.options.index,
 		withMountedCitationScope(key: string, scan: (el: HTMLElement) => void): void {
 			const row = keys.get(key);
 			const el = row?.element;

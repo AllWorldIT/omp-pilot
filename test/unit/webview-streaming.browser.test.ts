@@ -2261,7 +2261,8 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		const messageId = `${conversationId}-live`;
 		const tool = { toolCallId: `${messageId}-pending`, toolName: "edit", args: { path: "draft.ts" } };
 		const history = assistant("Settled history");
-		const prefix = assistant("", [{ type: "text", text: "Starting obsolete output" }, { type: "thinking", thinking: "Obsolete work", summary: true }, { type: "toolCall", id: tool.toolCallId, name: tool.toolName, arguments: tool.args }]);
+		const queuedThinking = "Planning the abandoned attempt.\nObsolete work";
+		const prefix = assistant("", [{ type: "text", text: "Starting obsolete output" }, { type: "thinking", thinking: queuedThinking, summary: true }, { type: "toolCall", id: tool.toolCallId, name: tool.toolName, arguments: tool.args }]);
 		const base = { conversationId, messages: [history], state: { model: { provider: "test", id: "test" }, thinkingLevel: "medium", isStreaming: true }, changes: [], diffGeneration: 0, inlineDiffSources: [], presentation: { statuses: {}, widgets: {} }, subagents: [] };
 		function snapshot(message: Data, runningTools: Data[] = [], init = false): void {
 			const shared = { ...base, inflight: { messageId, message }, runningTools };
@@ -2277,8 +2278,9 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		const rows = ".transcript > .msg.assistant:has(> .blocks)";
 		const [settled, live] = document.querySelectorAll(rows);
 		check(settled && live, "Expected settled and in-flight assistant rows");
-		equal(element(working).textContent, "Obsolete work...", "Initial snapshot restored its working summary");
-		equal(element(task).textContent, "Obsolete work", "Initial snapshot restored queued root thinking");
+		check(document.querySelectorAll(working).length === 1 && element(working).checkVisibility(), "The restored snapshot must have one visible Working label");
+		equal(element(working).textContent, "Obsolete work...", "The restored snapshot must show only its last Working summary line");
+		equal(element(task).textContent, queuedThinking, "The queued task must retain its full thinking, independent of Working");
 		const restarted = { ...prefix, pilotStreamAttempt: 1, content: [{ type: "text", text: "Starting" }] };
 		snapshot(restarted);
 		check(document.querySelectorAll(rows)[0] === settled && document.querySelectorAll(rows)[1] === live, "Same-conversation refresh replaced existing rows");

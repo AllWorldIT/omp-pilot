@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 import * as fs from "node:fs";
+import { homedir } from "node:os";
+import { marked } from "marked";
 import * as vscode from "vscode";
 import { env, waitFor } from "./util";
 
@@ -420,6 +422,31 @@ export class Workbench {
 		await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: action, buttons: 0, clickCount: 1, modifiers });
 	}
 
+	async coverNativeChildWithTooltip(selector: string, parent: string, child: string): Promise<void> {
+		const point = await waitFor(`leading edge of the “${parent}” label`, async () => {
+			const result = await this.request("Runtime.evaluate", { expression: `(() => {
+				const label = ${this.nativeControl(selector, parent)};
+				if (!label) return;
+				const { left, top, height } = label.getBoundingClientRect();
+				const x = left + 1, y = top + height / 2;
+				if (label.contains(document.elementFromPoint(x, y))) return { x, y };
+			})()`, returnByValue: true });
+			return result?.result?.value as PointerPoint | undefined;
+		}, 7_000);
+		await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+		await waitFor(`“${parent}” tooltip intercepts pointer input over “${child}”`, async () => {
+			const result = await this.request("Runtime.evaluate", { expression: `(() => {
+				const row = (${this.nativeControl(selector, child)})?.closest('[role="treeitem"]');
+				const icon = row?.querySelector('.custom-view-tree-node-item-icon');
+				if (!icon) return false;
+				const { left, top, width, height } = icon.getBoundingClientRect();
+				const hit = document.elementFromPoint(left + width / 2, top + height / 2);
+				return hit?.closest('.monaco-hover')?.textContent.includes(${JSON.stringify(parent)});
+			})()`, returnByValue: true });
+			return result?.result?.value === true;
+		}, 7_000);
+	}
+
 	/** Start the real tree drag, then route its intercepted payload through Chromium. */
 	async dragNativeRow(selector: string, from: string, to: string): Promise<void> {
 		const drag = `Native drag “${from}” → “${to}”`;
@@ -431,25 +458,43 @@ export class Workbench {
 			const label = ${this.nativeControl(selector, label)};
 			const iconLabel = label?.closest('.custom-view-tree-node-item-resourceLabel');
 			const row = iconLabel?.closest('[role="treeitem"]');
-			if (!row) return;
-			// Inline actions can clip the name on hover; the leading icon stays exposed.
-			const r = iconLabel.getBoundingClientRect();
-			const x = r.left + Math.min(r.width / 2, 8), y = r.top + r.height / 2;
-			const hit = document.elementFromPoint(x, y);
-			if (!iconLabel.contains(hit) || hit.closest('.actions')) return;
-			if (!${source}) return { x, y };
-			if (!row.draggable) return;
-			// Cross Chromium's drag threshold without moving into another row.
-			const moveX = [x + 12, x - 12].find(candidate => row.contains(document.elementFromPoint(candidate, y)));
-			if (moveX !== undefined) return { x, y, moveX };
+			if (!row) return { blocked: 'row not mounted' };
+			if (${source} && !row.draggable) return { blocked: 'row not draggable' };
+			row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+			const { left, width, top, height } = iconLabel.getBoundingClientRect();
+			const bounds = row.getBoundingClientRect();
+			const y = top + height / 2;
+			const hits = [];
+			// Inline actions can hide the label on hover in a narrow sidebar. The
+			// rest of the draggable row is usable, except for its controls.
+			for (const x of [left + Math.min(width / 2, 8), left + width / 2, bounds.left + bounds.width * 0.3, bounds.left + bounds.width * 0.15]) {
+				const hit = document.elementFromPoint(x, y);
+				if (!row.contains(hit) || hit.closest('.actions, .monaco-tl-twistie, [role="checkbox"], button, input')) {
+					hits.push(hit?.className || hit?.tagName || 'outside viewport');
+					continue;
+				}
+				if (!${source}) return { x, y };
+				// Cross Chromium's drag threshold without moving into another row.
+				const moveX = [x + 12, x - 12].find(candidate => row.contains(document.elementFromPoint(candidate, y)));
+				if (moveX !== undefined) return { x, y, moveX };
+			}
+			return { blocked: 'no drag point at y=' + y + '; hits: ' + hits.join(', ') };
 		})()`;
+		const dragPoint = async <T extends PointerPoint>(expression: string): Promise<T> => {
+			const result = await evaluate<T | { blocked: string }>(expression);
+			if (!result || 'blocked' in result) throw new Error(result?.blocked ?? 'no row observation');
+			return result;
+		};
+		// A hover from the previous row can cover this one indefinitely while the
+		// pointer stays put. Leave the tree before waiting for a hit-testable point.
+		await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
 		const sourceExpression = pointFor(from, true);
 		const start = await waitFor(`${drag}: hit-testable draggable source after hover`, async () => {
-			const point = await evaluate<PointerPoint>(sourceExpression);
-			if (!point) return;
+			const point = await dragPoint<PointerPoint>(sourceExpression);
 			await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
-			const hovered = await evaluate<PointerPoint & { moveX: number }>(sourceExpression);
-			if (hovered?.x === point.x && hovered.y === point.y) return hovered;
+			const hovered = await dragPoint<PointerPoint & { moveX: number }>(sourceExpression);
+			if (hovered.x === point.x && hovered.y === point.y) return hovered;
+			throw new Error(`drag point moved on hover: (${point.x}, ${point.y}) → (${hovered.x}, ${hovered.y})`);
 		}, 7_000);
 		const activation = { x: start.moveX, y: start.y };
 		const targetExpression = pointFor(to, false);
@@ -479,8 +524,7 @@ export class Workbench {
 			const target = `(${this.nativeControl(selector, to)})?.closest('[role="treeitem"].drop-target')`;
 			release = await waitFor(`Monaco to accept the destination (drag MIME types: ${mimeTypes || "none"})`, async () => {
 				// A refresh or drag auto-scroll can move the target while the gesture is active.
-				const point = await evaluate<PointerPoint>(targetExpression);
-				if (!point) return;
+				const point = await dragPoint<PointerPoint>(targetExpression);
 				if (!entered) {
 					await this.request("Input.dispatchDragEvent", { type: "dragEnter", ...point, data });
 					entered = true;
@@ -583,7 +627,7 @@ export class Workbench {
 		let chatView: unknown;
 		if (chat) {
 			try {
-				chatView = await chat.evaluate(`return { title: doc.querySelector('.header > .title')?.textContent, composer: doc.querySelector('vscode-textarea.input')?.checkVisibility(), activeWidth: frame.clientWidth, activeHeight: frame.clientHeight };`);
+				chatView = await chat.evaluate(`return { title: doc.querySelector('.header .title')?.textContent, composer: doc.querySelector('vscode-textarea.input')?.checkVisibility(), activeWidth: frame.clientWidth, activeHeight: frame.clientHeight };`);
 			} finally {
 				await chat.detach?.();
 			}
@@ -696,12 +740,12 @@ export class Workbench {
 			try {
 				const state = await chat.evaluate(`
 					const describe = ${describeElement};
-					const title = doc?.querySelector('.header > .title');
+					const title = doc?.querySelector('.header .title');
 					const input = doc?.querySelector('vscode-textarea.input');
 					const shadow = input?.shadowRoot;
 					const field = shadow?.querySelector('textarea');
 					${stopClickProbe}
-					return { title: title?.textContent, cwd: title?.getAttribute('title'), titleMatches: ${this.chatTitleMatch()},
+					return { title: title?.textContent, cwd: doc?.querySelector('.header .cwd')?.textContent, titleMatches: ${this.chatTitleMatch()},
 						activeFrameVisible: frame?.checkVisibility() ?? false, documentHidden: doc?.hidden ?? null,
 						documentHasFocus: doc?.hasFocus() ?? false, documentActive: describe(doc?.activeElement),
 						documentActiveIsComposer: !!input && doc.activeElement === input,
@@ -916,15 +960,13 @@ export class Workbench {
 		await this.pressQuickInputKey("key" in action ? action.key : "Enter");
 	}
 
-	private async pressQuickInputKey(key: "Enter" | "Escape" | "ArrowUp" | "ArrowDown"): Promise<void> {
+	private pressQuickInputKey(key: "Enter" | "Escape" | "ArrowUp" | "ArrowDown"): Promise<void> {
 		const windowsVirtualKeyCode = { Enter: 13, Escape: 27, ArrowUp: 38, ArrowDown: 40 }[key];
-		for (const type of ["rawKeyDown", "keyUp"]) {
-			await this.request("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode });
-		}
+		return this.dispatchKeyPress({ key, code: key, windowsVirtualKeyCode });
 	}
 
-	dismissNativeOverlay(): Promise<void> {
-		return this.pressQuickInputKey("Escape");
+	dismissNativeOverlay(observeClose?: () => Promise<void>): Promise<void> {
+		return this.dispatchKeyPress({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, undefined, observeClose);
 	}
 
 	confirm(label: string, ...details: string[]): Promise<void> {
@@ -986,8 +1028,9 @@ export class Workbench {
 			if (!context?.checkVisibility() || !context.textContent.startsWith('Context: ') || !details) return false;
 			if (details.hidden) context.click();
 			if (!details.checkVisibility() || details.querySelector('[data-usage-section="cost"] dd')?.textContent !== ${JSON.stringify(amount)}) return false;
-			details.querySelector('.usage-details-close').click();
-			return true;
+			if (details.querySelector('.usage-details-close') || doc.activeElement !== details.querySelector('.usage-details-content')) return false;
+			context.click();
+			return details.hidden && context.getAttribute('aria-expanded') === 'false';
 		`);
 	}
 
@@ -1022,8 +1065,8 @@ export class Workbench {
 		`);
 	}
 
-	waitForWorkingTranscriptTail(...expectedLabels: [string, ...string[]]): Promise<void> {
-		return this.waitForChat(`visible stack (${expectedLabels.join("; ")}) below the live tool at the Pilot transcript tail and elapsed time only in the footer`, `
+	waitForWorkingTranscriptTail(expectedLabel: string): Promise<void> {
+		return this.waitForChat(`one visible Working spinner (${expectedLabel}) below the live tool at the Pilot transcript tail and elapsed time only in the footer`, `
 			const transcript = doc.querySelector('.transcript[aria-label="Conversation"]');
 			if (!transcript?.checkVisibility()) return false;
 			const tool = transcript.querySelector('.tool[data-tool-call-id][data-status="running"]');
@@ -1031,24 +1074,18 @@ export class Workbench {
 			if (!tool || !activity?.matches('.transcript-activity') || !activity.checkVisibility()) return false;
 			const { top, bottom } = activity.getBoundingClientRect();
 			const card = tool.getBoundingClientRect();
-			const labels = ${JSON.stringify(expectedLabels)};
-			const spinners = [...activity.querySelectorAll('.pilot-spinner')];
-			if (spinners.length !== labels.length || activity.textContent.includes('·')) return false;
+			const expected = ${JSON.stringify(expectedLabel)};
+			const spinners = activity.querySelectorAll('.pilot-spinner');
+			if (spinners.length !== 1) return false;
+			const glyph = spinners[0].querySelector('.pilot-spinner-frame');
+			const label = glyph?.nextElementSibling;
+			if (!glyph?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || !glyph.textContent.trim()
+				|| !label?.checkVisibility() || label.textContent !== expected) return false;
+			const glyphBox = glyph.getBoundingClientRect();
+			if (glyphBox.width <= 0 || glyphBox.height <= 0 || glyphBox.right > label.getBoundingClientRect().left) return false;
+			if (Math.abs(glyphBox.left - card.left) >= 1) return false;
 			const activityFontSize = parseFloat(getComputedStyle(transcript).fontSize);
-			let previousBottom = top;
-			for (const [index, spinner] of spinners.entries()) {
-				const glyph = spinner.querySelector('.pilot-spinner-frame');
-				const label = glyph?.nextElementSibling;
-				if (!glyph?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || !glyph.textContent.trim()
-					|| !label?.checkVisibility() || label.textContent !== labels[index]) return false;
-				const glyphBox = glyph.getBoundingClientRect();
-				if (glyphBox.width <= 0 || glyphBox.height <= 0 || glyphBox.right > label.getBoundingClientRect().left) return false;
-				if (Math.abs(glyphBox.left - card.left) >= 1) return false;
-				if (Math.abs(parseFloat(getComputedStyle(label).fontSize) / activityFontSize - 1.15) >= 0.01) return false;
-				const bounds = spinner.getBoundingClientRect();
-				if (bounds.top < previousBottom - 1) return false;
-				previousBottom = bounds.bottom;
-			}
+			if (Math.abs(parseFloat(getComputedStyle(label).fontSize) / activityFontSize - 1.15) >= 0.01) return false;
 			const viewport = transcript.getBoundingClientRect();
 			const elapsed = doc.querySelector('.footer .elapsed');
 			return top >= viewport.top && bottom <= viewport.bottom + 1 && card.bottom <= top
@@ -1056,7 +1093,7 @@ export class Workbench {
 				&& !transcript.querySelector('.elapsed')
 				&& elapsed?.checkVisibility() && /^[0-9]+s$/.test(elapsed.textContent)
 				&& !doc.querySelector('.footer .pilot-spinner')
-				&& !labels.some(label => doc.querySelector('.footer').textContent.includes(label));
+				&& !doc.querySelector('.footer').textContent.includes(expected);
 		`);
 	}
 
@@ -1440,9 +1477,9 @@ export class Workbench {
 		`);
 	}
 
-	waitForRetainedThinkingSummaries(): Promise<void> {
+	waitForRetainedThinkingSummaries(expected: readonly (readonly string[])[]): Promise<void> {
 		return this.waitForTranscriptRows("retained provider headlines preserve punctuation and disclose only subsequent lines", `
-			const expected = [['Checking the live tool……', 'Comparing its status…'], ['Reading tool output.']];
+			const expected = ${JSON.stringify(expected)};
 			const cards = [];
 			if (!(yield* scan(row => {
 				if (!row.matches('.msg.assistant:not(.sa-entry)')) return;
@@ -1922,6 +1959,26 @@ export class Workbench {
 		}
 	}
 
+	waitForCommittedCompaction(placement: string, summary: string): Promise<void> {
+		// A resync can leave the Markdown disclosure outside the mounted transcript window.
+		return this.waitForTranscriptRows(`${placement} shows the real committed summary`, `
+			const expected = doc.createElement('template');
+			expected.innerHTML = ${JSON.stringify(marked.parse(summary, { async: false }))};
+			const blocks = [...expected.content.children].map(el => el.textContent.replace(/\\s+/g, ' ').trim()).filter(Boolean);
+			let found = false;
+			const observed = [];
+			const traversed = yield* scan(row => {
+				if (!row.matches('.compaction-summary')) return;
+				const body = row.querySelector('details.note .md');
+				const rendered = body?.textContent.replace(/\\s+/g, ' ').trim();
+				const missing = blocks.find(block => !rendered?.includes(block));
+				if (row.querySelector('.divider-context')?.checkVisibility() && rendered && blocks.length && !missing) found = true;
+				observed.push({ row: row.dataset.rowKey, length: rendered?.length, missing: missing?.slice(0, 100) });
+			});
+			return traversed && found || { traversed, observed };
+		`);
+	}
+
 	private async waitForTranscriptRows(what: string, body: string): Promise<void> {
 		const visibleTranscript = `
 			const transcript = doc.querySelector('.transcript');
@@ -2049,10 +2106,20 @@ export class Workbench {
 		await this.pressActivationKey("Enter");
 	}
 
-	async pressActivationKey(key: "Enter" | "Space", observeClose?: () => Promise<void>): Promise<void> {
+	pressActivationKey(key: "Enter" | "Space", observeClose?: () => Promise<void>): Promise<void> {
 		const text = key === "Enter" ? "\r" : " ";
 		const event = { key: key === "Enter" ? key : " ", code: key, windowsVirtualKeyCode: key === "Enter" ? 13 : 32 };
-		const down = this.request("Input.dispatchKeyEvent", { ...event, type: "keyDown", text, unmodifiedText: text });
+		return this.dispatchKeyPress(event, text, observeClose);
+	}
+
+	private async dispatchKeyPress(
+		event: { key: string; code: string; windowsVirtualKeyCode: number },
+		text: string | undefined = undefined,
+		observeClose?: () => Promise<void>,
+	): Promise<void> {
+		const down = this.request("Input.dispatchKeyEvent", text === undefined
+			? { ...event, type: "rawKeyDown" }
+			: { ...event, type: "keyDown", text, unmodifiedText: text });
 		const release = () => this.request("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
 		if (observeClose) {
 			// Closing the webview can lose either key ACK. Only the matching answer
@@ -2266,7 +2333,7 @@ export class Workbench {
 
 	private chatTitleMatch(): string {
 		if (typeof this.chatTarget === "string") return `title?.textContent === ${JSON.stringify(this.chatTarget)}`;
-		if (typeof this.chatTarget === "object") return `title?.getAttribute('title') === ${JSON.stringify(this.chatTarget.cwd)}`;
+		if (typeof this.chatTarget === "object") return `doc?.querySelector('.header .cwd')?.textContent === ${JSON.stringify(this.chatTarget.cwd.replace(homedir(), "~"))}`;
 		return "true";
 	}
 
@@ -2277,7 +2344,7 @@ export class Workbench {
 	private async findChatFrame(accept: (chat: ChatFrame) => Promise<boolean>, matchTitle: boolean, inspectAll = false): Promise<ChatFrame | undefined> {
 		const visibilityGuard = `if (!frame?.checkVisibility() || !doc || doc.hidden) return false;`;
 		const titleGuard = matchTitle && this.chatTarget !== undefined ? `{
-			const title = doc.querySelector('.header > .title');
+			const title = doc.querySelector('.header .title');
 			if (!(${this.chatTitleMatch()})) return false;
 		}` : "";
 		const evaluate = async (body: string, sessionId?: string, contextId?: number): Promise<unknown> => {

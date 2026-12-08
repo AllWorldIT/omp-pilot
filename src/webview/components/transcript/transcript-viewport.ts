@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { consumeButtonActivation, h, icon } from "../../dom";
-import { createSpinner, workingSpinner, type Spinner } from "../../spinner";
+import { createSpinner, workingSpinner } from "../../spinner";
 import { createTranscriptRows } from "./transcript-rows";
 
 export function contextDivider(label: "Context compaction" | "Context compacted"): HTMLElement {
@@ -18,7 +18,7 @@ const STARTERS: Array<{ title: string; detail: string; prompt: string }> = [
 	{ title: "Plan a feature", detail: "Questions first, then a step-by-step plan", prompt: "Plan this feature before writing any code. Ask me clarifying questions first, then propose a step-by-step plan: " },
 ];
 
-export function createTranscriptViewport(bannerUrl: string, version: string | undefined, fillComposer: (text: string) => void) {
+export function createTranscriptViewport(bannerUrl: string, version: string | undefined, fillComposer: (text: string) => void, onRowNavigate?: () => void) {
 	const transcript = h("div", { class: "transcript", role: "region", "aria-label": "Conversation", tabindex: "0" });
 	const starters = h(
 		"div",
@@ -40,14 +40,15 @@ export function createTranscriptViewport(bannerUrl: string, version: string | un
 		h("div", { class: "empty-hints" }, "Close the editor and reconnect later. Work continues on an awake workspace host: your computer locally, the server over SSH.", h("br"), "/ commands · @ files & context (@selection @file @problems @git @terminal) · ! shell · paste images & files"),
 	);
 	const transcriptHeading = h("h2", { class: "sr-only transcript-heading" }, "Conversation");
-	const activityItems = h("div", { class: "compaction-progress" });
-	const activity = h("div", { class: "transcript-activity no-link" }, activityItems);
+	const activitySpinner = createSpinner({ ...workingSpinner, message: "" });
+	const progress = activitySpinner.el;
+	progress.classList.add("compaction-progress");
+	const activity = h("div", { class: "transcript-activity no-link" }, progress);
 	const ready = h("div", { class: "divider divider-ready", role: "separator", "aria-label": "Ready" }, "Ready");
 	let compactionSequence = 0;
 	let activeCompaction: string | undefined;
 	const pendingCompactions = new Map<string, { summary: unknown; tokensBefore: unknown }>();
-	const activitySpinners: Spinner[] = [];
-	let activityLabels: readonly string[] | undefined;
+	let activityLabel: string | undefined;
 	const followButton = document.createElement("button");
 	followButton.type = "button";
 	followButton.className = "icon-btn follow-output";
@@ -67,7 +68,7 @@ export function createTranscriptViewport(bannerUrl: string, version: string | un
 	const end = h("div", { class: "transcript-marker", "aria-hidden": "true" });
 	let onPromotion: (() => void) | undefined;
 	let onMount: ((row: HTMLElement) => void) | undefined;
-	const rows = createTranscriptRows(transcript, start, end, queueScroll, () => stickToBottom, () => setFollowing(false), () => onPromotion?.(), row => onMount?.(row));
+	const rows = createTranscriptRows(transcript, start, end, queueScroll, () => stickToBottom, () => setFollowing(false), () => onPromotion?.(), row => onMount?.(row), onRowNavigate);
 
 	function setFollowing(following: boolean): void {
 		if (stickToBottom === following) return;
@@ -145,46 +146,32 @@ export function createTranscriptViewport(bannerUrl: string, version: string | un
 		queueScroll();
 	}
 
-	function renderActivity(labels?: readonly string[], compacting = false): void {
-		if (labels === activityLabels && compacting === (activeCompaction !== undefined)) return;
+	function renderActivity(label?: string, compacting = false): void {
+		const atTail = label !== undefined && !compacting;
+		if (label === activityLabel && compacting === !!activeCompaction && atTail === (activity.parentNode === transcript)) return;
 		if (compacting) {
 			if (!activeCompaction) {
 				activity.remove();
 				activeCompaction = `compaction:${++compactionSequence}`;
 				rows.set(activeCompaction, () => h("div", { class: "transcript-activity no-link compaction-summary compaction-active" },
-					contextDivider("Context compaction"), activityItems));
+					contextDivider("Context compaction"), progress));
 			}
 		} else {
 			if (activeCompaction) {
 				rows.remove(activeCompaction);
 				activeCompaction = undefined;
 			}
-			if (activityItems.parentNode !== activity) activity.append(activityItems);
+			if (progress.parentNode !== activity) activity.append(progress);
 		}
-		const count = labels?.length ?? 0;
-		while (activitySpinners.length > count) {
-			activitySpinners.pop()?.stop();
-			activityItems.lastElementChild?.remove();
-		}
-		if (!labels?.length) {
+		activityLabel = label;
+		activitySpinner.setMessage(label ?? "");
+		if (label === undefined) {
+			activitySpinner.stop();
 			activity.remove();
 		} else {
-			if (!compacting && activity.parentNode !== transcript) transcript.append(activity);
-			for (let i = 0; i < labels.length; i++) {
-				const label = labels[i];
-				const existing = activitySpinners[i];
-				if (existing) {
-					if (label !== activityLabels?.[i]) existing.setMessage(label);
-					continue;
-				}
-				const spinner = createSpinner({ ...workingSpinner, message: label });
-				const item = h("span", { class: "transcript-activity-item" }, spinner.el);
-				activityItems.append(item);
-				activitySpinners.push(spinner);
-				spinner.start();
-			}
+			if (atTail && activity.parentNode !== transcript) transcript.append(activity);
+			activitySpinner.start();
 		}
-		activityLabels = labels;
 		updateEmpty();
 		queueScroll();
 	}

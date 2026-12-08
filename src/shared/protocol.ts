@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { PermissionMode } from "./permissions";
 import type { ProcessStamp } from "./process-lock";
+import type { SessionUsage } from "./response-usage";
 import type { ReviewSnapshot } from "./review";
 import type { ScaleStats } from "./scale-stats";
 import type { SubagentPlacement } from "./subagent-transcript";
@@ -51,6 +52,8 @@ export interface SessionMeta {
 	lastText?: string;
 	/** Model cost (USD) of this session's transcripts: main agent, subagents and side calls (src/shared/cost.ts). */
 	cost?: number;
+	/** Last reported usage for this conversation when its host stopped. */
+	stoppedUsage?: SessionUsage;
 	/** Task queue summary for tree badges. `waiting`: the next task waits for a global concurrency slot
 	 * (`position` 1-based among waiting sessions, `since` epoch ms). `interrupted`: pending tasks a host
 	 * crash or reboot cut short (see QueueTask.interrupted). */
@@ -186,7 +189,18 @@ export type QueueMoveResult =
 export const HOST_PROTOCOL_VERSION = 7;
 
 /** Checked by the host immediately before dispatch, never forwarded to OMP. */
-export interface DispatchGuard { sessionId?: string; sessionFile?: string; busy?: boolean }
+export interface DispatchGuard {
+	sessionId?: string;
+	sessionFile?: string;
+	busy?: boolean;
+	/** Reject a toggle computed from a superseded OMP state. */
+	expectedAutoCompactionEnabled?: boolean;
+}
+
+/** Native option-bearing variants must share the same admission guard as bare /compact. */
+export function isManualCompactionPrompt(message: unknown): boolean {
+	return typeof message === "string" && /^\s*\/compact(?:[\s:]|$)/i.test(message);
+}
 
 /** Retained evidence at one receipt boundary. Cursors are opaque and generation-local. */
 export interface ChatTranscriptPage {
@@ -246,6 +260,7 @@ export type HostToClient =
 			queue?: TaskQueue | null;
 			queueMoves?: true;
 			queueReplayGuards?: true;
+			contextActionGuards?: true;
 			review?: ReviewSnapshot;
 	  }
 	| { t: "event"; ev: OmpFrame; transcriptReceipt?: TranscriptReceipt }

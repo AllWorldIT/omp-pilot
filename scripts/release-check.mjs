@@ -69,6 +69,7 @@ async function inspectVsix(vsixPath, sourceManifest, { expectedVersion = sourceM
 		"docs/images/pilot-banner.png", "docs/images/pilot-banner.svg",
 		"docs/screenshots/session-chat.png", "docs/screenshots/sessions-board.png", "docs/screenshots/review-diff.png",
 		"docs/screenshots/empty-chat.png", "docs/screenshots/chat-context.png", "docs/screenshots/chat-questions.png", "docs/screenshots/prewalk.png",
+		"docs/screenshots/prompt-navigation.png", "docs/screenshots/context-usage.png",
 	]) required.set(`extension/${source}`, source);
 	for (const name of await fs.readdir(path.join(root, "media", "walkthrough"))) {
 		if (name.endsWith(".md")) required.set(`extension/media/walkthrough/${name}`, `media/walkthrough/${name}`);

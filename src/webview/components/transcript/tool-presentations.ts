@@ -6,8 +6,9 @@ import { sameReceived } from "../../../shared/tool-result";
 import { projectFormQuestions } from "../session/form-dialog";
 import { renderQuestionSummary } from "./question-summary-view";
 import { supportedLinkKind } from "../../../shared/link-kind";
-import { consumeButtonActivation, h, rec, str } from "../../dom";
+import { consumeButtonActivation, copyButton, h, rec, str } from "../../dom";
 import type { VscodeButton } from "../../controls";
+import { highlight, languageFor } from "../../highlight";
 import { fileLink } from "../../links";
 import { updateOwnedText } from "./received-text";
 import { formatToolDuration } from "./tool-duration";
@@ -20,6 +21,7 @@ interface PresentationRow {
 	agentId?: string;
 	agentTarget?: TaskAssignment["getTarget"];
 	brief?: string;
+	source?: { index: number; code: string; language?: string };
 }
 interface Presentation {
 	title: string;
@@ -37,6 +39,7 @@ export interface TaskAssignment {
 
 type OriginalAgentTarget = (id: string) => TaskAssignment["getTarget"] | undefined;
 const signatures = new WeakMap<HTMLElement, { view: Presentation | undefined; status: string; toolName: string; fileLinks: boolean }>();
+const evalSourceText = new WeakMap<HTMLElement, string>();
 
 function records(value: unknown): Record<string, unknown>[] {
 	return Array.isArray(value) ? value.flatMap(item => { const row = rec(item); return row ? [row] : []; }) : [];
@@ -292,10 +295,20 @@ function questionPresentation(args: Record<string, unknown>, details: Record<str
 
 function evalPresentation(args: Record<string, unknown>, details: Record<string, unknown>): Presentation {
 	const rows = metadata(details, ["language", "isError", "notice"]);
-	const cells = Array.isArray(details.cells) ? records(details.cells) : Array.isArray(args.cells) ? records(args.cells) : [args];
+	const resultCells = records(details.cells);
+	const argumentCells = Array.isArray(args.cells) ? records(args.cells) : [args];
+	const cells = Array.isArray(details.cells) ? resultCells : argumentCells;
 	for (const cell of cells) {
 		const text = fields(cell, ["index", "title", "language", "status", "durationMs", "exitCode"]);
 		if (text) rows.push({ text });
+	}
+	const sources = argumentCells.some(cell => typeof cell.code === "string" && cell.code) ? argumentCells : resultCells;
+	for (const [position, cell] of sources.entries()) {
+		if (typeof cell.code !== "string" || !cell.code) continue;
+		const language = str(cell.language) || str(args.language) || str(details.language);
+		const index = typeof cell.index === "number" && Number.isInteger(cell.index) ? cell.index : position;
+		const label = sources.length > 1 ? `Cell ${index} code` : "Code";
+		rows.push({ text: language ? `${label} · ${language}` : label, source: { index, code: cell.code, language } });
 	}
 	rows.push(...background(details));
 	return { title: "Evaluation", rows };
@@ -330,6 +343,7 @@ export function toolPresentationSearchText(name: string, args: Record<string, un
 	for (const row of view.rows) {
 		text.push(row.text);
 		if (row.brief !== undefined) text.push(row.brief);
+		if (row.source) text.push(row.source.code);
 	}
 	return text;
 }
@@ -395,14 +409,70 @@ function renderWaitRows(host: HTMLElement, rows: WaitRow[], originalAgentTarget:
 }
 
 function samePresentationRow(before: PresentationRow | undefined, row: PresentationRow): boolean {
-	return before?.text === row.text && before.path === row.path && before.line === row.line && before.column === row.column && before.agentId === row.agentId && before.agentTarget === row.agentTarget && before.brief === row.brief;
+	return before?.text === row.text && before.path === row.path && before.line === row.line && before.column === row.column && before.agentId === row.agentId && before.agentTarget === row.agentTarget && before.brief === row.brief && before.source?.index === row.source?.index && before.source?.code === row.source?.code && before.source?.language === row.source?.language;
 }
 
 function presentationItem(row: PresentationRow, fileLinks: boolean): HTMLLIElement {
+	if (row.source) {
+		const { code, language } = row.source;
+		const source = h("code", { class: "hljs" });
+		const html = highlight(code, language ? languageFor(language) : undefined);
+		if (html === undefined) source.textContent = code;
+		else source.innerHTML = html;
+		evalSourceText.set(source, code);
+		return h("li", { class: "eval-source" }, h("div", { class: "codeblock no-link" },
+			h("div", { class: "code-head" }, h("span", {}, row.text), copyButton(() => evalSourceText.get(source) ?? source.textContent ?? "", "Copy code")), h("pre", {}, source)));
+	}
 	const content = row.agentId && row.agentTarget ? agentLink(row.agentId, row.text, row.agentTarget)
 		: row.path && fileLinks ? fileLink(row.path, row.text, row.line) : h("span", {}, row.text);
 	if (row.column !== undefined) content.dataset.col = String(row.column);
 	return h("li", {}, content, row.brief === undefined ? null : h("pre", { class: "task-brief-text" }, row.brief));
+}
+
+function renderEvalPresentation(host: HTMLElement, view: Presentation, status: string, previous: readonly PresentationRow[]): void {
+	const root = host.querySelector<HTMLElement>(":scope > [data-tool-family=eval]");
+	const title = root?.querySelector<HTMLElement>(".tool-presentation-title") ?? h("div", { class: "tool-presentation-title" });
+	const sources = root?.querySelector<HTMLUListElement>(".eval-source-list") ?? h("ul", { class: "eval-source-list" });
+	const rows = root?.querySelector<HTMLUListElement>(".eval-metadata") ?? h("ul", { class: "eval-metadata" });
+	if (!root) host.replaceChildren(h("div", { class: "tool-presentation", "data-tool-family": "eval" }, title, sources, rows));
+	const titleText = `${view.title} · ${status}`;
+	if (title.textContent !== titleText) title.textContent = titleText;
+	const sourceRows = view.rows.filter(row => row.source);
+	const metadataRows = view.rows.filter(row => !row.source);
+	sources.hidden = !sourceRows.length;
+	const previousSources = previous.filter(row => row.source);
+	const existing = Array.from(sources.children);
+	const used = new Set<Element>();
+	const nextItems: Element[] = [];
+	for (const row of sourceRows) {
+		const sourceInfo = row.source;
+		if (!sourceInfo) continue;
+		const oldIndex = previousSources.findIndex((before, itemIndex) => !!existing[itemIndex] && !used.has(existing[itemIndex]) && before.source?.index === sourceInfo.index);
+		const item = oldIndex >= 0 ? existing[oldIndex] as HTMLLIElement : presentationItem(row, false);
+		used.add(item);
+		nextItems.push(item);
+		if (oldIndex >= 0) {
+			const before = previousSources[oldIndex];
+			const label = item.querySelector<HTMLElement>(".code-head > span");
+			if (label && label.textContent !== row.text) label.textContent = row.text;
+			if (before.source?.code !== sourceInfo.code || before.source?.language !== sourceInfo.language) {
+				const code = item.querySelector<HTMLElement>(".codeblock > pre > code");
+				if (code) {
+					evalSourceText.set(code, sourceInfo.code);
+					const html = highlight(sourceInfo.code, sourceInfo.language ? languageFor(sourceInfo.language) : undefined);
+					if (html === undefined) code.textContent = sourceInfo.code;
+					else code.innerHTML = html;
+				}
+			}
+		}
+	}
+	for (const item of existing) if (!used.has(item)) item.remove();
+	for (const [index, item] of nextItems.entries()) {
+		const current = sources.children[index];
+		if (item !== current) sources.insertBefore(item, current ?? null);
+	}
+	rows.hidden = !metadataRows.length;
+	rows.replaceChildren(...metadataRows.map(row => presentationItem(row, false)));
 }
 
 function renderTaskPresentation(host: HTMLElement, view: Presentation, status: string, previous: readonly PresentationRow[]): void {
@@ -455,6 +525,10 @@ export function renderToolPresentation(host: HTMLElement, toolName: string, args
 	}
 	if (toolName === "task") {
 		renderTaskPresentation(host, view, status, previous?.toolName === "task" ? previous.view?.rows ?? [] : []);
+		return askBrief;
+	}
+	if (toolName === "eval") {
+		renderEvalPresentation(host, view, status, previous?.toolName === "eval" ? previous.view?.rows ?? [] : []);
 		return askBrief;
 	}
 	const rows = view.rows.map(row => presentationItem(row, fileLinks));

@@ -343,12 +343,14 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		check(!liveHeading.hasAttribute("title") && !element(".thinking-summary-duration", liveRow).checkVisibility(), "An expandable summary must keep its duration inside the disclosure rather than exposing a heading hint");
 		await openSummary(liveRow);
 		check(element(".thinking-summary-line", liveRow).checkVisibility() && liveRow.innerText.includes(remainder), "One disclosure must reveal the streamed remainder");
-		const completedBlock = { ...updatedBlock, thinking: [updatedBlock.thinking, finalLine].join("\n") };
+		equal(element(".thinking-summary-fact-value", liveRow).textContent, "0ms", "Zero duration still includes its unit");
+		const completedBlock = { ...updatedBlock, duration: 2_673, thinking: [updatedBlock.thinking, finalLine].join("\n") };
 		const complete = { type: "message_end", messageId, message: { ...updatedMessage, content: [completedBlock] } };
 		owned.raw(complete);
 		const completedRow = element(rowSelector);
 		checkHeading(completedRow);
 		check(completedRow.innerText.includes(finalLine) && completedRow.innerText.split(headline).length === 2, "Finalization updates the open remainder without duplicating the headline");
+		equal(element(".thinking-summary-fact-value", completedRow).textContent, "2.673s", "Finalization updates the displayed duration in seconds");
 
 		resetFixture({ conversationId: `${conversationId}-replayed`, subagents: [{ type: "subagent_event", payload: { id: owned.id, event: complete } }] });
 		const restoredRow = element(rowSelector);
@@ -362,7 +364,7 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		check(restoredRow.querySelectorAll("summary").length === 1, "Multiline content and metadata share the same disclosure");
 		check(metadata.checkVisibility() && metadata.innerText.includes(providerNote.trace) && metadata.innerText.includes(providerNote.sample) && !metadata.querySelector("img"), "Expanded readable metadata must be available as inert text");
 		const duration = element(".thinking-summary-duration .thinking-summary-fact-value", metadata);
-		check(duration.checkVisibility() && duration.textContent === "0" && opaqueValues.every(value => !restoredRow.textContent?.includes(value)) && !metadata.innerText.includes('"summary"'), "Show the exact zero duration; opaque fields and summary provenance are not evidence");
+		check(duration.checkVisibility() && duration.textContent === "2.673s" && opaqueValues.every(value => !restoredRow.textContent?.includes(value)) && !metadata.innerText.includes('"summary"'), "Show the formatted duration; opaque fields and summary provenance are not evidence");
 		const copyControl = element(copySelector, metadata);
 		check(copyControl.checkVisibility(), "Evidence copy must be available inside the expanded area");
 		const beforeCopy = posted.length;
@@ -1119,16 +1121,158 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		configureEvidence();
 	});
 	run("eval canonical view renders once while distinct aggregate survives", () => {
-		const details = { cells: [{ index: 0, code: "print(1)", status: "complete", output: "**cell result**", views: [{ text: "**cell result**", view: { kind: "markdown", text: "**cell result**" } }] }] };
+		const code = ["if True:", "    print(1)"].join("\n");
+		const details = { cells: [{ index: 0, code, language: "py", status: "complete", output: "**cell result**", views: [{ text: "**cell result**", view: { kind: "markdown", text: "**cell result**" } }] }] };
 		for (const [suffix, aggregate] of [["equivalent", "**cell result**"], ["distinct", "Distinct diagnostic aggregate"]]) {
 			const id = `eval-presentation-${suffix}`;
 			event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { content: [{ type: "text", text: aggregate }], details } });
 			const tool = card(id);
+			tool.open = true;
+			const source = element(".eval-source code", tool);
+			equal(source.textContent, code, "Result-only eval source lost its indentation");
+			equal(element(".hljs-keyword", source).textContent, "if", "Result-only Python source is not highlighted");
+			copy(tool, code, "Copy code");
 			check(element(".tool-eval-output strong", tool).textContent === "cell result", "Known eval view not formatted");
 			equal(element(".tool-output", tool).classList.contains("hidden"), suffix === "equivalent", "Distinct aggregate was deduplicated");
 			copy(tool, "**cell result**", "Copy raw cell output");
 		}
 	});
+	run("eval cards label argument-only cells with fallback indices", () => {
+		const id = "eval-argument-cell-indices";
+		const codes = ["print('first argument')", "print('second argument')"];
+		event({ type: "tool_execution_start", toolCallId: id, toolName: "eval", args: { language: "py", cells: codes.map(code => ({ code })) } });
+		const tool = card(id);
+		tool.open = true;
+		const sources = tool.querySelectorAll(".eval-source");
+		equal(sources.length, codes.length, "Each argument cell has a source");
+		for (const [index, code] of codes.entries()) {
+			const source = sources[index];
+			equal(element(".code-head > span", source).textContent, `Cell ${index} code · py`, "Argument source uses its zero-based position");
+			equal(element("code", source).textContent, code, `Argument source for cell ${index}`);
+		}
+	});
+	run("eval cards preserve reported result-only indices", () => {
+		const id = "eval-reported-cell-indices";
+		const cells = [
+			{ index: 3, code: "print('third output')", output: "third output", language: "py", status: "complete" },
+			{ index: 8, code: "print('eighth output')", output: "eighth output", language: "py", status: "complete" },
+		];
+		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells } } });
+		const tool = card(id);
+		tool.open = true;
+		const sources = tool.querySelectorAll(".eval-source");
+		const outputs = tool.querySelectorAll(".eval-cell");
+		equal(sources.length, cells.length, "Each result cell has a source");
+		equal(outputs.length, cells.length, "Each result cell has an output");
+		for (const [position, { index, code, output }] of cells.entries()) {
+			equal(element(".code-head > span", sources[position]).textContent, `Cell ${index} code · py`, "Result source keeps its reported index");
+			equal(element("code", sources[position]).textContent, code, `Reported source for cell ${index}`);
+			equal(element(".dim.small", outputs[position]).textContent, `Cell ${index} · Completed`, "Output label keeps its reported index");
+			equal(element("pre.out", outputs[position]).textContent, output, `Reported output for cell ${index}`);
+		}
+	});
+	run("live eval completion preserves source selection, focus, and scroll", async () => {
+		const id = "eval-live-source-interaction";
+		const code = ["if True:", ...Array.from({ length: 60 }, (_, index) => `    print(${index})`)].join("\n");
+		event({ type: "tool_execution_start", toolCallId: id, toolName: "eval", args: { code, language: "py" } });
+		const tool = card(id);
+		tool.open = true;
+		toolStatus(tool, "running", "Running");
+		const source = element(".eval-source", tool);
+		const keyword = element(".hljs-keyword", source);
+		equal(keyword.textContent, "if", "Running eval has highlighted source");
+		const buttonSelector = 'vscode-button[title="Copy code"]';
+		const button = element<VscodeButton>(buttonSelector, source);
+		await button.updateComplete;
+		button.focus();
+		const selection = window.getSelection();
+		check(selection, "Chromium exposes document selection");
+		const range = document.createRange();
+		range.selectNodeContents(keyword);
+		selection.removeAllRanges();
+		selection.addRange(range);
+		const scrollTop = 48;
+		const pane = element("pre", source);
+		pane.scrollTop = scrollTop;
+		equal(document.activeElement, button, "Copy code is focused before completion");
+		equal(selection.toString(), "if", "Highlighted source is selected before completion");
+		equal(pane.scrollTop, scrollTop, "Live eval source scrolls before completion");
+
+		const notice = "Evaluation finished with new metadata";
+		const output = "Finished printing";
+		const cells = [{ index: 0, code, language: "py", status: "complete", exitCode: 0, output }];
+		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { content: [{ type: "text", text: output }], details: { notice, cells } } });
+		await updated();
+		const completed = card(id);
+		toolStatus(completed, "done", "Completed");
+		check(element(".tool-presentation", completed).textContent?.includes(notice), "Completion renders new eval metadata");
+		const completedSource = element(".eval-source", completed);
+		equal(element("code", completedSource).textContent, code, "Completion preserves the source text");
+		equal(selection.toString(), "if", "Completion preserves selected source text");
+		check(completedSource.contains(selection.anchorNode) && completedSource.contains(selection.focusNode), "Selection remains in the displayed source");
+		equal(document.activeElement, element(buttonSelector, completedSource), "Completion preserves Copy code focus");
+		equal(element("pre", completedSource).scrollTop, scrollTop, "Completion preserves source scroll");
+	});
+	run("eval cards refresh changed result-only source", () => {
+		const id = "eval-changed-result-source";
+		const cell = { index: 3, code: "print(1)", language: "py", status: "complete", output: "1" };
+		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells: [cell] } } });
+		const tool = card(id);
+		tool.open = true;
+		equal(element(".eval-source code", tool).textContent, cell.code, "Initial result-only source is rendered");
+
+		const changedCode = "print(1 + 0)\r\nprint(2)";
+		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells: [{ ...cell, code: changedCode }] } } });
+		const source = element(".eval-source", card(id));
+		equal(element("code", source).textContent, changedCode.replace(/\r\n/g, "\n"), "Updated result-only source is rendered");
+		copy(source, changedCode, "Copy code");
+	});
+	run("changing the first eval source preserves interaction with the second cell", async () => {
+		const id = "eval-first-source-refresh";
+		const secondCode = ["if True:", ...Array.from({ length: 60 }, (_, index) => `    print(${index})`)].join("\n");
+		const cells = [
+			{ index: 3, code: "print(1)", language: "py", status: "complete", output: "1" },
+			{ index: 8, code: secondCode, language: "py", status: "complete", output: "second" },
+		];
+		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells } } });
+		const tool = card(id);
+		tool.open = true;
+		const second = tool.querySelectorAll<HTMLElement>(".eval-source")[1];
+		const keyword = element(".hljs-keyword", second);
+		const button = element<VscodeButton>('vscode-button[title="Copy code"]', second);
+		await button.updateComplete;
+		button.focus();
+		const selection = window.getSelection();
+		check(selection, "Chromium exposes document selection");
+		const range = document.createRange();
+		range.selectNodeContents(keyword);
+		selection.removeAllRanges();
+		selection.addRange(range);
+		const pane = element("pre", second);
+		pane.scrollTop = 48;
+		equal(pane.scrollTop, 48, "Second eval source scrolls before the first source changes");
+
+		const changedFirst = { ...cells[0], code: "print(2)" };
+		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells: [changedFirst, cells[1]] } } });
+		await updated();
+		const sources = card(id).querySelectorAll<HTMLElement>(".eval-source");
+		equal(element("code", sources[0]).textContent, changedFirst.code, "Updated first source is rendered");
+		equal(sources[1], second, "Unchanged second source DOM is retained");
+		equal(document.activeElement, button, "Changing the first source preserves second-cell copy focus");
+		equal(selection.toString(), "if", "Changing the first source preserves second-cell selection");
+		check(second.contains(selection.anchorNode) && second.contains(selection.focusNode), "Selection remains in the unchanged second source");
+		equal(element("pre", second).scrollTop, 48, "Changing the first source preserves second-cell scroll");
+		const emptyFirst = { ...changedFirst, code: "" };
+		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells: [emptyFirst, cells[1]] } } });
+		await updated();
+		const remainingSources = card(id).querySelectorAll<HTMLElement>(".eval-source");
+		equal(remainingSources.length, 1, "Empty first source is removed");
+		equal(remainingSources[0], second, "Removing the first source does not detach the second");
+		equal(document.activeElement, button, "Removing the first source preserves second-cell copy focus");
+		equal(selection.toString(), "if", "Removing the first source preserves second-cell selection");
+		equal(element("pre", second).scrollTop, 48, "Removing the first source preserves second-cell scroll");
+	});
+
 	run("identical structured running waits compact without losing original calls", () => {
 		const details = { op: "wait", jobs: [{ id: "job-presentation", type: "bash", status: "running", durationMs: 3_661_234 }] };
 		for (const id of ["wait-presentation-one", "wait-presentation-two"]) event({ type: "tool_execution_end", toolCallId: id, toolName: "wait", result: { content: [{ type: "text", text: "Still running" }], details } });

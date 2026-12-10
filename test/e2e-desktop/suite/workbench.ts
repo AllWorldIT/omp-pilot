@@ -45,6 +45,7 @@ interface ChatPointer {
 
 const describeElement = `(el) => el && ({ tag: el.localName, id: el.id, class: el.getAttribute('class'),
 	name: el.getAttribute('name'), label: el.getAttribute('aria-label') })`;
+const visibleDialogs = `[...document.querySelectorAll('.monaco-dialog-box')].filter(el => el.checkVisibility()).map(el => el.innerText)`;
 
 const iframeContentBox = `(iframe) => {
 	const rect = iframe.getBoundingClientRect();
@@ -382,16 +383,17 @@ export class Workbench {
 	async useNativeControl(selector: string, label?: string, action: "left" | "right" | "hover" = "left", modifiers = 0): Promise<void> {
 		const expression = `(() => {
 			const element = ${this.nativeControl(selector, label)};
-			if (!element) return;
+			if (!element) return { blocked: 'no visible matching control' };
 			// Scroll the row, not its potentially clipped label. Scrolling a label can
 			// shift the list's horizontal viewport in a narrow sidebar.
 			const row = element.matches('.monaco-icon-name-container') ? element.closest('[role="treeitem"]') : null;
 			const target = row ?? element;
 			target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-			const { left, right, top, bottom } = target.getBoundingClientRect();
+			const bounds = target.getBoundingClientRect();
+			const { left, right, top, bottom } = bounds;
 			const x = Math.min(right, innerWidth) - Math.max(left, 0);
 			const y = Math.min(bottom, innerHeight) - Math.max(top, 0);
-			if (x <= 0 || y <= 0) return;
+			if (x <= 0 || y <= 0) return { blocked: 'outside viewport', bounds: bounds.toJSON(), viewport: [innerWidth, innerHeight] };
 			if (row && ${action === "right"}) {
 				// Address the exact rendered row even if list chrome overlaps the label.
 				const point = { x: Math.max(left, 0) + x / 2, y: Math.max(top, 0) + y / 2 };
@@ -399,10 +401,14 @@ export class Workbench {
 					button: 2, clientX: point.x, clientY: point.y }));
 				return { ...point, dispatched: true };
 			}
+			let blockers;
 			for (const fraction of [0.45, 0.3, 0.6, 0.15, 0.8]) {
 				const point = { x: Math.max(left, 0) + x * fraction, y: Math.max(top, 0) + y / 2 };
 				const hit = target.getRootNode().elementFromPoint(point.x, point.y);
-				if (!target.contains(hit) || (row && hit.closest('.monaco-tl-twistie, .actions'))) continue;
+				if (!target.contains(hit) || (row && hit.closest('.monaco-tl-twistie, .actions'))) {
+					(blockers ??= new Set()).add(hit);
+					continue;
+				}
 				if (${action === "left" && modifiers === 0} && element.matches('.action-label') && element.closest('[role="treeitem"]')) {
 					// A tree refresh can replace the hovered action between CDP press and release.
 					element.click();
@@ -410,11 +416,21 @@ export class Workbench {
 				}
 				return point;
 			}
+			return { blocked: 'no usable hit', bounds: bounds.toJSON(), hits: [...blockers].map(${describeElement}), dialogs: ${visibleDialogs} };
 		})()`;
+		let lastBlock: { blocked: string } | undefined;
 		const point = await waitFor(`pointer target ${label ? `“${label}” in ` : ""}${selector}`, async () => {
 			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
-			return result?.result?.value as { x: number; y: number; dispatched?: true } | undefined;
-		}, 7_000);
+			const probe = result?.result?.value as (PointerPoint & { dispatched?: true }) | { blocked: string } | undefined;
+			if (probe && "blocked" in probe) {
+				lastBlock = probe;
+				return;
+			}
+			return probe;
+		}, 7_000).catch((error: unknown) => {
+			if (!lastBlock) throw error;
+			throw new Error(`${String(error)}; pointer: ${JSON.stringify(lastBlock)}`, { cause: error });
+		});
 		if (point.dispatched) return;
 		await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
 		if (action === "hover") return;
@@ -669,7 +685,7 @@ export class Workbench {
 						label: row.querySelector('.label-name')?.textContent.trim().slice(0, 120), focused: row.classList.contains('focused'),
 					})),
 				})),
-				dialogs: [...document.querySelectorAll('.monaco-dialog-box')].filter(el => el.checkVisibility()).map(el => el.innerText),
+				dialogs: ${visibleDialogs},
 				selectedSessionsRows: [...document.querySelectorAll('.customview-tree [role="tree"][aria-label="Sessions"] [role="treeitem"][aria-selected="true"]')].filter(row => row.checkVisibility()).map(row => row.innerText),
 				notifications: [...document.querySelectorAll('.notification-toast-container .notification-list-item-message')].filter(item => item.checkVisibility()).map(item => item.textContent),
 				sidebar: [...document.querySelectorAll('.part.sidebar .pane-header')].map(header => header.innerText.trim()),
@@ -1302,7 +1318,7 @@ export class Workbench {
 					providerSummary = heading?.checkVisibility() && headline?.checkVisibility() && pill?.checkVisibility()
 						&& prefix?.textContent === 'Thinking · ' && headline.textContent === 'Checking the output.'
 						&& pillCount === 1 && pill.textContent === 'Task: ' + id
-						&& heading.title === 'Reported duration: 0' && heading.tabIndex === 0
+						&& heading.title === 'Reported duration: 0ms' && heading.tabIndex === 0
 						&& !row.querySelector('details, summary, .card-icon');
 				}
 				const advisor = row.querySelector('.advisor-card > summary');

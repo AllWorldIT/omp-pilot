@@ -5,6 +5,7 @@ import { sameReceived } from "../../../shared/tool-result";
 import { readableFields } from "../../../shared/transcript-presentation";
 import { copyButton, h, str } from "../../dom";
 import { retainedThinkingSummaryLines, updateOwnedText } from "./received-text";
+import { formatToolDuration } from "./tool-duration";
 
 interface RawEvidence {
 	value: Record<string, unknown>;
@@ -50,7 +51,7 @@ function updateMetadata(details: HTMLDetailsElement, view: ThinkingSummaryView, 
 	if (duration === undefined) fact?.remove();
 	else if (fact) updateOwnedText(fact.querySelector<HTMLElement>(".thinking-summary-fact-value")!, duration);
 	else {
-		fact = h("div", { class: "thinking-summary-duration" }, "Duration ", h("span", { class: "thinking-summary-fact-value" }, duration));
+		fact = h("div", { class: "thinking-summary-duration" }, "Duration · ", h("span", { class: "thinking-summary-fact-value" }, duration));
 		metadata.prepend(fact);
 	}
 	const evidence = view.evidence;
@@ -125,7 +126,10 @@ function projectThinkingSummary(current: HTMLElement | undefined, block: Record<
 		return root!;
 	}
 	const rawDuration = block.duration;
-	const duration = typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration >= 0 ? String(rawDuration) : undefined;
+	const duration = typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration >= 0
+		? rawDuration < 1_000 ? `${rawDuration}ms`
+			: rawDuration < 60_000 ? `${rawDuration / 1_000}s` : formatToolDuration(rawDuration)
+		: undefined;
 	const fields = readableFields(block, blockFields);
 	if (duration !== undefined) delete fields.duration;
 	for (const key of Object.keys(fields)) if (opaqueEvidenceKey.test(key)) delete fields[key];

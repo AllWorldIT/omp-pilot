@@ -345,10 +345,10 @@ async function browserAssertions(): Promise<void> {
 		const compactHeading = compactCard?.querySelector<HTMLElement>(":scope > div.thinking-summary-heading");
 		check(compactHeading && compactHeading.checkVisibility() && compactHeading.textContent?.startsWith("Thinking · Fixing retry wrappers.") && compactHeading.querySelector(".task-name-pill")?.textContent === "Task: SecondWorker", "A live task summary must show the provider text with one prefix and its task badge");
 		check(compactRow.querySelectorAll(".task-name-pill").length === 1 && !compactRow.querySelector("details, summary, button, vscode-button, [role=button], .card-icon"), "Duration alone must not create a disclosure, copy control, or decorative icon");
-		check(compactHeading.tabIndex === 0 && compactHeading.title === "Reported duration: 0", "A static zero duration must be reachable by keyboard with its exact reported value");
+		check(compactHeading.tabIndex === 0 && compactHeading.title === "Reported duration: 0ms", "A static zero duration must be reachable by keyboard with its unit");
 		check(getComputedStyle(compactHeading, "::before").content === "none" && getComputedStyle(compactHeading, "::after").content === "none", "The unfocused static heading must have neither a chevron nor an inline hint");
 		compactHeading.focus();
-		check(compactHeading.matches(":focus-visible") && getComputedStyle(compactHeading, "::after").content.includes("Reported duration: 0"), "Keyboard focus must expose the exact inline duration hint");
+		check(compactHeading.matches(":focus-visible") && getComputedStyle(compactHeading, "::after").content.includes("Reported duration: 0ms"), "Keyboard focus must expose the inline duration hint with its unit");
 		compactHeading.blur();
 
 		event({ type: "message_end", messageId: "root-provider-summary", message: { role: "assistant", content: [summaryBlock] } });

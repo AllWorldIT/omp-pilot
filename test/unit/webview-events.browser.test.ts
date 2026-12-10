@@ -3551,12 +3551,13 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		toolEvidence();
 	});
 	run("raw eval argument evidence is never included in transcript Find", async () => {
-		const needle = "running-device-args-evidence-needle";
+		const needle = "987654321";
+		const code = ['const value = "<example>";', 'print(value);'].join("\n");
 		const write = { showCompleteArguments: true };
 		const search = element<VscodeTextfield>(".find-input");
 		toolEvidence({ write, eval: { showCompleteArguments: true } });
 		try {
-			event({ type: "tool_execution_start", toolCallId: "running-eval-evidence", toolName: "write", args: { path: "xd://eval", content: JSON.stringify({ language: "js", code: JSON.stringify(needle) }) } });
+			event({ type: "tool_execution_start", toolCallId: "running-eval-evidence", toolName: "write", args: { path: "xd://eval", content: JSON.stringify({ language: "js", code, timeout: Number(needle) }) } });
 			const card = element<HTMLDetailsElement>('[data-tool-call-id="running-eval-evidence"][data-status="running"]');
 			window.getSelection()?.removeAllRanges();
 			search.value = needle;
@@ -3564,6 +3565,8 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			await settleFind();
 			check(text(".find-status") === "No matches" && !card.querySelector("mark"), "Find indexed the opted-in raw arguments");
 			card.open = true;
+			const source = element<HTMLElement>('[data-tool-call-id="running-eval-evidence"] .eval-source code');
+			check(source.checkVisibility() && source.textContent === code && source.querySelector(".hljs-keyword")?.textContent === "const", "Running JavaScript source was not displayed verbatim and highlighted");
 			const raw = element<HTMLDetailsElement>('[data-tool-call-id="running-eval-evidence"] .tool-input');
 			raw.open = true;
 			raw.dispatchEvent(new Event("toggle"));
@@ -3572,6 +3575,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			toolEvidence({ write });
 			await settleFind();
 			check(card.dataset.status === "running" && !card.innerText.includes(needle), "Disabling eval evidence did not hide the value in the still-running card");
+			check(source.checkVisibility(), "Disabling raw arguments hid the formatted eval source");
 			check(element(".find-bar").checkVisibility() && search.value === needle, "Changing evidence should keep the active Find query open");
 			check(text(".find-status") === "No matches", "Find retained the opted-out argument");
 		} finally {

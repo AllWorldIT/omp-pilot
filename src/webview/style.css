@@ -239,6 +239,7 @@ summary.thinking-summary-heading:hover, summary.thinking-summary-heading:focus-v
 .thinking-summary-line, .thinking-summary-metadata { margin-inline-start: 5px; padding-inline-start: 10px; border-inline-start: 1px solid var(--border-subtle); overflow-wrap: anywhere; }
 .thinking-summary-line { padding-block-start: 2px; }
 .thinking-summary-metadata { padding-block: 3px 1px; }
+.thinking-summary-duration { font-size: .85em; }
 .thinking-summary-fact-value { font-variant-numeric: tabular-nums; }
 .thinking-summary-metadata .out { max-height: 240px; overflow: auto; }
 

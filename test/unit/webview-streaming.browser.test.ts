@@ -343,12 +343,14 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		check(!liveHeading.hasAttribute("title") && !element(".thinking-summary-duration", liveRow).checkVisibility(), "An expandable summary must keep its duration inside the disclosure rather than exposing a heading hint");
 		await openSummary(liveRow);
 		check(element(".thinking-summary-line", liveRow).checkVisibility() && liveRow.innerText.includes(remainder), "One disclosure must reveal the streamed remainder");
-		const completedBlock = { ...updatedBlock, thinking: [updatedBlock.thinking, finalLine].join("\n") };
+		equal(element(".thinking-summary-fact-value", liveRow).textContent, "0ms", "Zero duration still includes its unit");
+		const completedBlock = { ...updatedBlock, duration: 2_673, thinking: [updatedBlock.thinking, finalLine].join("\n") };
 		const complete = { type: "message_end", messageId, message: { ...updatedMessage, content: [completedBlock] } };
 		owned.raw(complete);
 		const completedRow = element(rowSelector);
 		checkHeading(completedRow);
 		check(completedRow.innerText.includes(finalLine) && completedRow.innerText.split(headline).length === 2, "Finalization updates the open remainder without duplicating the headline");
+		equal(element(".thinking-summary-fact-value", completedRow).textContent, "2.673s", "Finalization updates the displayed duration in seconds");
 
 		resetFixture({ conversationId: `${conversationId}-replayed`, subagents: [{ type: "subagent_event", payload: { id: owned.id, event: complete } }] });
 		const restoredRow = element(rowSelector);
@@ -362,7 +364,7 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		check(restoredRow.querySelectorAll("summary").length === 1, "Multiline content and metadata share the same disclosure");
 		check(metadata.checkVisibility() && metadata.innerText.includes(providerNote.trace) && metadata.innerText.includes(providerNote.sample) && !metadata.querySelector("img"), "Expanded readable metadata must be available as inert text");
 		const duration = element(".thinking-summary-duration .thinking-summary-fact-value", metadata);
-		check(duration.checkVisibility() && duration.textContent === "0" && opaqueValues.every(value => !restoredRow.textContent?.includes(value)) && !metadata.innerText.includes('"summary"'), "Show the exact zero duration; opaque fields and summary provenance are not evidence");
+		check(duration.checkVisibility() && duration.textContent === "2.673s" && opaqueValues.every(value => !restoredRow.textContent?.includes(value)) && !metadata.innerText.includes('"summary"'), "Show the formatted duration; opaque fields and summary provenance are not evidence");
 		const copyControl = element(copySelector, metadata);
 		check(copyControl.checkVisibility(), "Evidence copy must be available inside the expanded area");
 		const beforeCopy = posted.length;

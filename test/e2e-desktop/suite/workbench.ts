@@ -1302,7 +1302,7 @@ export class Workbench {
 					providerSummary = heading?.checkVisibility() && headline?.checkVisibility() && pill?.checkVisibility()
 						&& prefix?.textContent === 'Thinking · ' && headline.textContent === 'Checking the output.'
 						&& pillCount === 1 && pill.textContent === 'Task: ' + id
-						&& heading.title === 'Reported duration: 0' && heading.tabIndex === 0
+						&& heading.title === 'Reported duration: 0ms' && heading.tabIndex === 0
 						&& !row.querySelector('details, summary, .card-icon');
 				}
 				const advisor = row.querySelector('.advisor-card > summary');

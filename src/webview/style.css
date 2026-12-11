@@ -318,6 +318,8 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .divider { --divider
 .tsummary { min-width: 0; max-width: 100%; display: inline-flex; flex-wrap: wrap; gap: 5px 8px; align-items: baseline; overflow-wrap: anywhere; }
 .tsummary .intent { color: var(--muted); }
 .tsummary code { font-family: var(--mono); font-size: 12px; background: none; white-space: normal; overflow-wrap: anywhere; }
+summary .bash-command { display: block; min-width: 0; max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; }
+.tool:not([open]) > summary .bash-command { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; }
 .tmeta, .tbadges { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; min-width: 0; max-width: 100%; }
 .tmeta { align-items: center; }
 .tmeta:not(:has(> :not([hidden], :empty))) { display: none; }
@@ -390,7 +392,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.read-action, .r
 .eval-table { max-width: 100%; overflow-x: auto; }
 .eval-cell + .eval-cell { margin-top: 10px; }
 .eval-source { list-style: none; }
-.eval-source pre { max-height: 360px; }
+.eval-source pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 pre.out, pre.args { max-width: 100%; max-height: 360px; overflow: auto; white-space: pre; background: var(--canvas); color: var(--text); border: 1px solid var(--border-soft); border-radius: 4px; padding: 7px 9px; font-family: var(--mono); font-size: var(--mono-size); font-weight: var(--vscode-editor-font-weight, 400); line-height: 1.5; tab-size: 2; }
 pre.out.error { color: var(--danger); }
 .diag { font-size: 11px; color: var(--warning); margin-top: 4px; overflow-wrap: anywhere; }

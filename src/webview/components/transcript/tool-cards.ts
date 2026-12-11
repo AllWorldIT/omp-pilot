@@ -252,7 +252,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 				return out;
 			}
 			case "bash":
-				return [{ text: str(a.command).split("\n")[0].slice(0, 240), code: true, className: "no-link" }];
+				return [{ text: str(a.command), code: true, className: "bash-command no-link" }];
 			case "grep":
 				return [{ text: str(a.pattern), code: true }, ...(a.path ? [{ text: ` in ${str(a.path)}`, className: "dim" }] : [])];
 			case "glob":

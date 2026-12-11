@@ -495,6 +495,8 @@ the chat that retained it.
   **Complete arguments** and **Raw result evidence** disclosures are off by
   default; see [settings in the reference](reference.md). A summary is not the
   whole artifact; follow an available artifact link for more.
+- Expand an eval or bash card to read the full recorded code or command. Long
+  lines wrap in the chat panel. The tool may still truncate its output.
 - In a final edit diff, activate a new-side line number to open that line in
   the current file. A deleted line has no current location; use the recorded
   comparison to inspect it. An omission without a count means the number of

@@ -5,6 +5,7 @@ import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
+import { sendToHost } from "../../../src/shared/launch";
 import { type OmpFrame, sessionDir } from "../../../src/shared/protocol";
 import { DevTools } from "./history-probe";
 import { HostClient, env, hostPids, joinEditorGroups, readMeta, sessionIds, waitFor } from "./util";
@@ -30,6 +31,21 @@ function userPrompt(frame: OmpFrame): string | undefined {
 		if (part && typeof part === "object" && "type" in part && part.type === "text" && "text" in part && typeof part.text === "string") return [part.text];
 		return [];
 	}).join("");
+}
+
+// Fixture stops must not open the user-facing Stop Session confirmation in the shared workbench.
+async function stopFixtureSession(id: string, client?: HostClient): Promise<void> {
+	if (client) {
+		if (readMeta(id)?.status === "stopped") return;
+		client.send({ t: "stop" });
+	} else {
+		// Setup may fail before the observer attaches or the host starts listening.
+		await waitFor(`stop request to fixture session ${id}`, () => {
+			const meta = readMeta(id);
+			return meta && (meta.status === "stopped" || sendToHost(meta, { t: "stop" }));
+		});
+	}
+	await waitFor(`fixture session ${id} to stop`, () => readMeta(id)?.status === "stopped");
 }
 
 async function runInShell(terminal: vscode.Terminal, command: string): Promise<vscode.TerminalShellExecutionEndEvent> {
@@ -108,11 +124,8 @@ describe("Native context menus", function () {
 		if (fixtureCreated) fs.unlinkSync(fixture.fsPath);
 		if (!session) return;
 		const id = session;
-		if (client) {
-			client.send({ t: "stop" });
-			client.close();
-		} else await vscode.commands.executeCommand("ompPilot.stopSession", id);
-		await waitFor("native context session to stop", () => readMeta(id)?.status === "stopped");
+		await stopFixtureSession(id, client);
+		client?.close();
 		await waitFor("native context fixture host exited", () => hostPids(id).length === 0);
 		fs.rmSync(sessionDir(id), { recursive: true, force: true });
 		await vscode.commands.executeCommand("ompPilot.refresh");
@@ -456,8 +469,7 @@ describe("Native context menus", function () {
 				assert.equal(promptCount(failedClient), 2);
 				assert.equal(promptCount(client), otherPrompts);
 
-				await vscode.commands.executeCommand("ompPilot.stopSession", id);
-				await waitFor("captured session to stop", () => readMeta(id)?.status === "stopped");
+				await stopFixtureSession(id, failedClient);
 				await vscode.commands.executeCommand("ompPilot.refresh");
 				await focusOtherChat();
 				await chooseFix(failedTerminal);
@@ -470,11 +482,7 @@ describe("Native context menus", function () {
 					await waitFor("failing terminal to close", () => !vscode.window.terminals.includes(terminalToClose));
 				}
 				const id = sessionIds().find(id => readMeta(id)?.cwd === cwd);
-				if (id && readMeta(id)?.status !== "stopped") {
-					if (failedClient) failedClient.send({ t: "stop" });
-					else await vscode.commands.executeCommand("ompPilot.stopSession", id);
-					await waitFor("failed-command session to stop", () => readMeta(id)?.status === "stopped");
-				}
+				if (id) await stopFixtureSession(id, failedClient);
 				failedClient?.close();
 				const opened = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview);
 				if (opened.length) await vscode.window.tabGroups.close(opened);
@@ -726,8 +734,8 @@ describe("Native context menus", function () {
 					await workbench.dismissNativeOverlay();
 					const created = sessionIds().filter(id => !previous.has(id));
 					for (const id of created) {
-						await vscode.commands.executeCommand("ompPilot.stopSession", id);
-						await waitFor("Explorer session to stop", () => readMeta(id)?.status === "stopped");
+						await stopFixtureSession(id);
+						await waitFor(`Explorer fixture host ${id} exited`, () => hostPids(id).length === 0);
 					}
 					const opened = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
 						!previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview,

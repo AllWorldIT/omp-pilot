@@ -923,6 +923,7 @@ let holdBtwHistory = false;
 const heldBtwReplies = [];
 let holdNextState = false;
 let heldState;
+let holdNextHistoryPage = false;
 
 function compact(cmd) {
 	out({ type: "manual_compaction_start" });
@@ -982,6 +983,9 @@ function handle(cmd) {
 			else compact(request);
 			return respond(cmd);
 		}
+		case "get_test_hold_history_page":
+			holdNextHistoryPage = true;
+			return respond(cmd);
 		case "get_test_hold_state":
 			holdNextState = true;
 			return respond(cmd);
@@ -1001,10 +1005,17 @@ function handle(cmd) {
 			respond(cmd, { closing: true });
 			closedInputForTest = true;
 			rl.close();
-			process.stdin.pause();
-			fs.closeSync(0);
-			out({ type: "notice", level: "info", message: "Fake input pipe closed" });
-			setInterval(() => {}, 1000);
+			process.stdin.once("close", () => {
+				// Detach libuv's watcher before closing fd 0; it can remain open after destroy().
+				try { fs.closeSync(0); } catch (error) { if (error.code !== "EBADF") throw error; }
+				const keepAlive = setInterval(() => {}, 1000);
+				if (cmd.frameOnSignal) process.once("SIGUSR2", () => {
+					out(cmd.frameOnSignal);
+					if (cmd.exitAfterSignal) clearInterval(keepAlive);
+				});
+				out({ type: "notice", level: "info", message: "Fake input pipe closed" });
+			});
+			process.stdin.destroy();
 			return;
 		case "get_test_emit":
 		case "test_emit":
@@ -1056,6 +1067,10 @@ function handle(cmd) {
 		case "get_messages":
 			return respond(cmd, { messages });
 		case "get_messages_page": {
+			if (holdNextHistoryPage) {
+				holdNextHistoryPage = false;
+				return;
+			}
 			if (cmd.cursor && process.env.FAKE_OMP_STALE_CURSOR === "1") {
 				return out({ type: "response", id: cmd.id, command: cmd.type, success: false, code: "stale_cursor", error: "RPC message cursor is stale" });
 			}

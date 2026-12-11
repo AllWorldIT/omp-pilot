@@ -170,6 +170,71 @@ test("omp dying takes the host down cleanly: meta stopped with the exit reason",
 	assert.equal(stopped.meta.exitReason, process.platform === "win32" ? "exit code 1" : "signal SIGKILL");
 	await until(() => !alive(pid) && !fs.existsSync(h.socket), "host exit");
 	assert.equal(h.meta().status, "stopped");
+	assert.equal(h.meta().exitReason, stopped.meta.exitReason);
+});
+
+test("omp exit signal wins over a prior failed stdin write", { skip: process.platform === "win32" && "Windows runs OMP through a cmd shim and does not report Unix exit signals" }, async t => {
+	const h = await launch(t);
+	const { client } = await h.connect();
+	const { ompPid } = h.meta();
+	assert.ok(ompPid);
+	const id = "answer-before-exit";
+	const pending = "timeout-before-exit";
+	await client.rpc({ id: "questions", type: "get_test_emit", frames: [
+		{ type: "extension_ui_request", id, method: "editor", title: "Answer before OMP exits" },
+		{ type: "extension_ui_request", id: pending, method: "input", title: "Expires before OMP exits" },
+	] });
+	const from = client.mark();
+	const questionStatus = (id: string, status: string) => client.event("message_end", ev => {
+		const question = isRecord(ev.message) ? ev.message.record : undefined;
+		return isRecord(question) && question.id === id && question.status === status;
+	}, from);
+	await client.rpc({ id: "close-input", type: "test_close_input", frameOnSignal: {
+		type: "extension_ui_request", id: "final-cancel", method: "cancel", targetId: pending, reason: "timeout",
+	} });
+	await client.event("notice", ev => ev.message === "Fake input pipe closed", from);
+	client.send({ t: "ui_response", res: { id, value: "undeliverable" } });
+	// Wait for failed delivery before signaling, regardless of which write first saw the closed pipe.
+	await questionStatus(id, "failed");
+	process.kill(ompPid, "SIGUSR2");
+	await questionStatus(pending, "timed-out");
+	// Use a signal the host's own escalation never sends.
+	process.kill(ompPid, "SIGINT");
+	const stopped = await client.waitFor("meta", m => m.meta.status === "stopped", from);
+	assert.equal(stopped.meta.exitReason, "signal SIGINT");
+	assert.equal(stopped.meta.exitCode, null);
+	const saved = h.meta();
+	assert.equal(saved.status, "stopped");
+	assert.equal(saved.exitReason, "signal SIGINT");
+	assert.equal(saved.exitCode, null);
+});
+
+test("an incomplete history reply after a failed stdin write wins over a clean OMP exit", { skip: process.platform === "win32" && "Windows can't send SIGUSR2" }, async t => {
+	const h = await launch(t);
+	const { client } = await h.connect();
+	const { ompPid } = h.meta();
+	assert.ok(ompPid);
+	const pageCount = h.fakeCommands("get_messages_page").length;
+	assert.equal((await client.rpc({ id: "hold-history", type: "get_test_hold_history_page" })).success, true);
+	assert.equal((await client.rpc({ id: "refresh-history", type: "get_test_emit", frames: [
+		{ type: "auto_compaction_end", result: { summary: "refresh" } },
+	] })).success, true);
+	const page = await until(() => h.fakeCommands("get_messages_page")[pageCount], "outstanding history request");
+	const from = client.mark();
+	assert.equal((await client.rpc({ id: "close-input", type: "test_close_input", exitAfterSignal: true, frameOnSignal: {
+		type: "response", id: page.id, command: page.type, success: true, data: { messages: [], totalMessages: 1 },
+	} })).success, true);
+	await client.event("notice", ev => ev.message === "Fake input pipe closed", from);
+	client.send({ t: "rpc", cmd: { id: "write-after-close", type: "get_state" } });
+	await client.waitFor("log", m => m.message.includes("stopping: stdin error:"), from);
+	process.kill(ompPid, "SIGUSR2");
+	const stopped = await client.waitFor("meta", m => m.meta.status === "stopped", from);
+	assert.match(stopped.meta.exitReason ?? "", /^OMP transport failed: invalid get_messages_page response: .*incomplete message history/);
+	assert.equal(stopped.meta.exitCode, 0);
+	const saved = h.meta();
+	assert.equal(saved.status, "stopped");
+	assert.equal(saved.exitReason, stopped.meta.exitReason);
+	assert.equal(saved.exitCode, 0);
 });
 
 test("session folder deleted under a running host: stopping still exits host and omp", async t => {

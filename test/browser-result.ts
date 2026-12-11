@@ -4,10 +4,18 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { on, once } from "node:events";
-import { existsSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+
+/** Keep fixture pages self-contained, including retained proof directories. */
+export function copyBrowserWebview(dir: string): void {
+	const bundle = process.env.OMP_TEST_WEBVIEW_JS;
+	assert.ok(bundle, "Run the browser fixture through test/run.mjs to build the production webview");
+	const destination = path.join(dir, "webview.js");
+	if (bundle !== destination) copyFileSync(bundle, destination);
+}
 
 type BrowserRequest = (method: string, params: Record<string, unknown>) => Promise<unknown>;
 export type BrowserStep = readonly [name: string, method: string, params: Record<string, unknown>]

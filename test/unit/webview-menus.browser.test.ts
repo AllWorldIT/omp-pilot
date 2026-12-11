@@ -4,16 +4,14 @@
 // Requires Chromium: TEST_FILTER=webview-menus.browser npm run test:unit
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { VscodeButton, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
-import type * as Esbuild from "esbuild";
 import type { OmpFrame, SessionMeta } from "../../src/shared/protocol";
 import type { ContextActionsState, FromWebview, PanelCommand, SlimState, ToWebview } from "../../src/shared/webview";
-import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
+import { copyBrowserWebview, driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 
 function chromium(): string {
 	if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
@@ -1515,8 +1513,7 @@ test("chat webview menus and actions in Chromium", async t => {
 	const executable = chromium();
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-chat-menus-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
-	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
+	copyBrowserWebview(dir);
 	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
 	fs.writeFileSync(path.join(dir, "assertions.js"), `(${browserAssertions.toString()})(new URLSearchParams(location.search).get("scenario"));\n`);
 	const html = [

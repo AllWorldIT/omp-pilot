@@ -60,16 +60,6 @@ describe("OMP Pilot — Webview workflows", () => {
 		await workbench.chooseNativeMenu(label);
 	}
 
-	async function openFromPalette(label: string): Promise<void> {
-		await vscode.commands.executeCommand("workbench.action.showCommands");
-		await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${label}`);
-	}
-
-	async function openFromCommandCenter(label: string): Promise<void> {
-		await workbench.pressPilotShortcut("p");
-		await workbench.pickByPlaceholder("omp: search every omp command", label);
-	}
-
 	function waitForChatView(what: string, body: string): Promise<void> {
 		return workbench.waitForWebview(what, body, true);
 	}
@@ -1509,12 +1499,12 @@ describe("OMP Pilot — Webview workflows", () => {
 			}
 		});
 
-		for (const [source, open] of [["Command Palette", openFromPalette], ["Command Center", openFromCommandCenter]] as const) {
+		for (const [source, route] of [["Command Palette", "palette"], ["Command Center", "center-shortcut"]] as const) {
 			it(`opens the Sessions Board with the current session from the ${source}`, async () => {
 				const title = `Board fixture from ${source}`;
 				const id = stoppedSession(title);
 				await vscode.commands.executeCommand("ompPilot.refresh");
-				await open("Open Sessions Board");
+				await workbench.choosePilotCommand("Open Sessions Board", route);
 				await workbench.waitForWebview("board shows the fixture session card", `
 					const card = doc.querySelector(${JSON.stringify(`${board} .card[data-id="${id}"]`)});
 					return card?.checkVisibility() && card.textContent.includes(${JSON.stringify(title)});
@@ -1932,7 +1922,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			}
 		});
 
-		for (const [source, open] of [["Command Palette", openFromPalette], ["Command Center", openFromCommandCenter]] as const) {
+		for (const [source, route] of [["Command Palette", "palette"], ["Command Center", "center-shortcut"]] as const) {
 			it(`assigns and clears the selected session's board lane from the ${source}`, async () => {
 				const title = "Board lane picker fixture";
 				const id = stoppedSession(title);
@@ -1944,7 +1934,7 @@ describe("OMP Pilot — Webview workflows", () => {
 				assert.ok(first && target);
 				const card = (session: string, lane: string) => JSON.stringify(`${board} .zone[data-column="lane:${lane}"] .card[data-id="${session}"]`);
 				async function chooseLane(label: string): Promise<void> {
-					await open("Set Board Lane…");
+					await workbench.choosePilotCommand("Set Board Lane…", route);
 					const sessionPicker = "Move which session to a board lane?";
 					if (source === "Command Center") {
 						const focusedPicker = `.quick-input-widget input:focus[placeholder=${JSON.stringify(sessionPicker)}]`;
@@ -2028,8 +2018,7 @@ describe("OMP Pilot — Webview workflows", () => {
 					if (source === "Sessions toolbar") {
 						await vscode.commands.executeCommand("ompPilot.sessions.focus");
 						await workbench.useNativeControl('.pane-header [aria-label="Sessions actions"] .action-label', label);
-					} else if (source === "Command Palette") await openFromPalette(label);
-					else await openFromCommandCenter(label);
+					} else await workbench.choosePilotCommand(label, source === "Command Palette" ? "palette" : "center-shortcut");
 					await workbench.pickByPlaceholder("Resume an omp transcript in the background", title);
 				} else {
 					await config.update(includeTerminal, false, workspaceTarget);
@@ -2164,9 +2153,9 @@ describe("OMP Pilot — Webview workflows", () => {
 		});
 	}
 
-	for (const [source, open, cost, tokens] of [
-		["Command Palette", openFromPalette, 1.25, 11],
-		["Command Center", openFromCommandCenter, 2.50, 13],
+	for (const [source, route, cost, tokens] of [
+		["Command Palette", "palette", 1.25, 11],
+		["Command Center", "center-shortcut", 2.50, 13],
 	] as const) {
 		it(`opens the Usage Dashboard and reports today's spend from the ${source}`, async () => {
 			const config = vscode.workspace.getConfiguration("ompPilot");
@@ -2231,13 +2220,13 @@ describe("OMP Pilot — Webview workflows", () => {
 				await config.update("extraArgs", ["--profile", `dashboard-${id}`, "--session-dir", directory], global);
 				await config.update(includeTerminal, true, global);
 				await closeDashboard();
-				await open("Usage Dashboard");
+				await workbench.choosePilotCommand("Usage Dashboard", route);
 				await expectDashboard();
 
 				await closeDashboard();
 				const toastMessage = '.notification-toast-container .notification-list-item-message';
 				await workbench.waitForNativeControl(toastMessage, notice, false);
-				await open("Show Today's Spend");
+				await workbench.choosePilotCommand("Show Today's Spend", route);
 				await workbench.waitForNotification(notice);
 				assert.equal(webviewTabs("omp Usage").length, 0, "The spend summary should offer the dashboard without opening it");
 				await workbench.activateNotificationAction(notice, "Open Dashboard");

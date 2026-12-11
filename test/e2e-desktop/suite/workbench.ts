@@ -1,6 +1,7 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
+import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { homedir } from "node:os";
 import { marked } from "marked";
@@ -438,6 +439,11 @@ export class Workbench {
 		await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: action, buttons: 0, clickCount: 1, modifiers });
 	}
 
+	/** Let the previous row's tooltip close before hit-testing the next tree gesture. */
+	async movePointerOffTree(): Promise<void> {
+		await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+	}
+
 	async coverNativeChildWithTooltip(selector: string, parent: string, child: string): Promise<void> {
 		const point = await waitFor(`leading edge of the “${parent}” label`, async () => {
 			const result = await this.request("Runtime.evaluate", { expression: `(() => {
@@ -501,9 +507,7 @@ export class Workbench {
 			if (!result || 'blocked' in result) throw new Error(result?.blocked ?? 'no row observation');
 			return result;
 		};
-		// A hover from the previous row can cover this one indefinitely while the
-		// pointer stays put. Leave the tree before waiting for a hit-testable point.
-		await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+		await this.movePointerOffTree();
 		const sourceExpression = pointFor(from, true);
 		const start = await waitFor(`${drag}: hit-testable draggable source after hover`, async () => {
 			const point = await dragPoint<PointerPoint>(sourceExpression);
@@ -514,6 +518,8 @@ export class Workbench {
 		}, 7_000);
 		const activation = { x: start.moveX, y: start.y };
 		const targetExpression = pointFor(to, false);
+		const targetRow = `(${this.nativeControl(selector, to)})?.closest('[role="treeitem"]')`;
+		const acceptance = "globalThis.__ompNativeRowDrag";
 		let intercepted: InterceptedDragData | undefined;
 		const receive = (event: MessageEvent) => {
 			const message = JSON.parse(String(event.data)) as { method?: string; params?: { data: InterceptedDragData } };
@@ -537,20 +543,45 @@ export class Workbench {
 			phase = "negotiating the destination";
 			let entered = false;
 			const mimeTypes = data.items.map(item => item.mimeType).join(", ");
-			const target = `(${this.nativeControl(selector, to)})?.closest('[role="treeitem"].drop-target')`;
+			// Tree refreshes can clear Monaco's .drop-target presentation while
+			// the list still accepts the same destination index. Observe native events instead.
 			release = await waitFor(`Monaco to accept the destination (drag MIME types: ${mimeTypes || "none"})`, async () => {
 				// A refresh or drag auto-scroll can move the target while the gesture is active.
 				const point = await dragPoint<PointerPoint>(targetExpression);
 				if (!entered) {
+					const observing = await evaluate<boolean>(`(() => {
+						const list = (${targetRow})?.closest('.monaco-list');
+						if (!list) return false;
+						${acceptance}?.controller.abort();
+						const state = { controller: new AbortController() };
+						${acceptance} = state;
+						const observe = event => {
+							const row = ${targetRow};
+							state[event.type] = row && event.isTrusted && event.defaultPrevented &&
+								event.dataTransfer?.dropEffect === 'move' && event.target.closest('[role="treeitem"]') === row ? row : undefined;
+						};
+						const options = { passive: true, signal: state.controller.signal };
+						list.addEventListener('dragover', observe, options);
+						list.addEventListener('drop', observe, options);
+						return true;
+					})()`);
+					if (!observing) return;
 					await this.request("Input.dispatchDragEvent", { type: "dragEnter", ...point, data });
 					entered = true;
 				}
 				await this.request("Input.dispatchDragEvent", { type: "dragOver", ...point, data });
-				if (await evaluate<boolean>(`${target}?.contains(document.elementFromPoint(${point.x}, ${point.y})) === true`)) return point;
+				const accepted = await evaluate<boolean>(`(() => {
+					const row = ${acceptance}.dragover;
+					${acceptance}.dragover = undefined;
+					return !!row && row === (${targetRow}) && row.contains(document.elementFromPoint(${point.x}, ${point.y}));
+				})()`);
+				if (accepted) return point;
 			}, 7_000);
 			phase = "dispatching the accepted drop";
 			await this.request("Input.dispatchDragEvent", { type: "drop", ...release, data });
 			dropped = true;
+			// The list only prevents the default drop action after accepting the gesture.
+			assert.equal(await evaluate<boolean>(`!!${acceptance}.drop`), true, "Monaco did not handle the native drop on the destination row");
 		} catch (error) {
 			failure = new Error(`${drag}: ${phase}: ${String(error)}`, { cause: error });
 		} finally {
@@ -559,6 +590,7 @@ export class Workbench {
 			const cleanup = (method: string, params: Record<string, unknown>) => this.request(method, params).catch((error: unknown) => {
 				cleanupErrors.push(error);
 			});
+			await cleanup("Runtime.evaluate", { expression: `${acceptance}?.controller.abort(); delete ${acceptance};` });
 			if (intercepted && !dropped) {
 				await cleanup("Input.dispatchDragEvent", { type: "dragCancel", ...activation, data: intercepted });
 			}
@@ -607,6 +639,40 @@ export class Workbench {
 		for (const type of ["rawKeyDown", "keyUp"]) {
 			await this.request("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers });
 		}
+	}
+
+	async chooseNativeMenuWithKeyboard(label: string): Promise<void> {
+		const expression = `(() => {
+			let active = document.activeElement;
+			while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+			const menu = active?.closest('.monaco-menu [role="menu"]');
+			if (!document.hasFocus() || !menu?.checkVisibility()) return;
+			const items = [...menu.querySelectorAll(':scope > .action-item:not(.disabled) > [role="menuitem"]:not([aria-disabled="true"])')]
+				.filter(item => item.checkVisibility());
+			return {
+				labels: items.map(item => item.querySelector('.action-label')?.textContent.trim()),
+				focused: items.findIndex(item => item === active && item.parentElement.classList.contains('focused')),
+			};
+		})()`;
+		const readMenu = async () => {
+			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
+			return result?.result?.value as { labels: string[]; focused: number } | undefined;
+		};
+		const menu = await readMenu();
+		const index = menu?.labels.indexOf(label) ?? -1;
+		if (!menu || index < 0) throw new Error(`No focused menu with enabled item “${label}”; menu: ${JSON.stringify(menu)}`);
+		if (menu.focused !== index) {
+			// Monaco handles menu keys immediately, unlike its delayed mouseup listener.
+			await this.dispatchKeyPress({ key: "End", code: "End", windowsVirtualKeyCode: 35 });
+			for (let remaining = menu.labels.length - index - 1; remaining > 0; remaining--) {
+				await this.pressQuickInputKey("ArrowUp");
+			}
+			const current = await readMenu();
+			if (current?.labels[current.focused] !== label) {
+				throw new Error(`Menu item “${label}” did not receive keyboard focus; menu: ${JSON.stringify(current)}`);
+			}
+		}
+		await this.pressQuickInputKey("Enter");
 	}
 
 	async chooseNativeMenu(label: string): Promise<void> {
@@ -711,6 +777,16 @@ export class Workbench {
 			returnByValue: true,
 		});
 		return result?.result?.value as { title: string; original: string; modified: string } | undefined;
+	}
+
+	async focusSourceEditor(file: vscode.Uri, line: string): Promise<vscode.TextEditor> {
+		const editor = await vscode.window.showTextDocument(file, { preview: false });
+		// An active editor tab does not mean Monaco owns the keyboard.
+		const monaco = ".part.editor .monaco-editor";
+		await this.useNativeControl(`${monaco} .view-line`, line);
+		await this.waitForNativeControl(`${monaco}:focus-within .view-line`, line);
+		assert.equal(vscode.window.activeTextEditor, editor);
+		return editor;
 	}
 
 	async pressPilotShortcut(key: "e" | "k" | "o" | "p"): Promise<void> {
@@ -897,6 +973,21 @@ export class Workbench {
 			return reply?.result?.value as string | undefined;
 		}, 7_000);
 		await this.pickByPlaceholder("Model", name);
+	}
+
+	async choosePilotCommand(label: string, route: "palette" | "center-shortcut" | "center-from-palette"): Promise<void> {
+		if (route === "center-shortcut") {
+			await this.pressPilotShortcut("p");
+		} else {
+			await vscode.commands.executeCommand("workbench.action.showCommands");
+			await this.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${route === "palette" ? label : "Command Center"}`);
+			if (route === "palette") return;
+		}
+		await this.pickCommandCenterCommand(label);
+	}
+
+	pickCommandCenterCommand(label: string): Promise<void> {
+		return this.pickByPlaceholder("omp: search every omp command", label);
 	}
 
 	async pickByPlaceholder(placeholder: string, label: string, acceptWithPointer = false): Promise<void> {

@@ -9,7 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
+import { copyBrowserWebview, driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 import type * as Esbuild from "esbuild";
 import type { VscodeButton, VscodeRadio, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
 import type { ChatTranscriptPage, UiRequest } from "../../src/shared/protocol";
@@ -5177,7 +5177,7 @@ test("root operational events and non-dialog extension UI reach production brows
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-events-dom-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
-	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
+	copyBrowserWebview(dir);
 	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
 	fs.copyFileSync(path.resolve("docs/images/pilot-banner.svg"), path.join(dir, "pilot-banner.svg"));
 	await build({

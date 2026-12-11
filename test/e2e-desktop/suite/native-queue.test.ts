@@ -384,12 +384,8 @@ describe("OMP Pilot — Native queue", () => {
 
 	for (const placement of ["Tasks toolbar", "Command Palette", "Command Center"] as const) {
 		async function activate(label: string): Promise<void> {
-			if (placement === "Command Palette") {
-				await vscode.commands.executeCommand("workbench.action.showCommands");
-				await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${label}`);
-			} else if (placement === "Command Center") {
-				await workbench.pressPilotShortcut("p");
-				await workbench.pickByPlaceholder("omp: search every omp command", label);
+			if (placement !== "Tasks toolbar") {
+				await workbench.choosePilotCommand(label, placement === "Command Palette" ? "palette" : "center-shortcut");
 			} else {
 				await vscode.commands.executeCommand("ompPilot.tasks.focus");
 				if (label === "Clear Finished Tasks") {

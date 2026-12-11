@@ -28,6 +28,6 @@ export async function run(): Promise<void> {
 		report(`FAIL ${test.fullTitle()}: ${error.message.replace(/\s*\n\s*/g, " ")}`);
 	});
 	const failures = await promise;
-	report(`finished (${failures} failed); waiting for VS Code to exit`);
+	report(`finished (${failures} Mocha failure${failures === 1 ? "" : "s"}); waiting for VS Code to exit`);
 	if (failures > 0) throw new Error([`${failures} desktop e2e test(s) failed`, ...diagnostics].join("\n"));
 }

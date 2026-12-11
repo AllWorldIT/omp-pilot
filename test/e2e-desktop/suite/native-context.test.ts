@@ -374,8 +374,8 @@ describe("Native context menus", function () {
 			await workbench.chooseNativeMenu(sendSelection);
 		}));
 
-		for (const [source, activate] of [["Command Palette", chooseEditorCommand], ["Command Center", chooseCenterCommand]] as const) {
-			it(`sends the terminal selection from the ${source} without replacing the clipboard`, () => checkTerminalSelection(() => activate(sendSelection)));
+		for (const [source, route] of [["Command Palette", "palette"], ["Command Center", "center-from-palette"]] as const) {
+			it(`sends the terminal selection from the ${source} without replacing the clipboard`, () => checkTerminalSelection(() => workbench.choosePilotCommand(sendSelection, route)));
 		}
 
 		it("sends the failed command, exit code and output from every Terminal fix entry point", async () => {
@@ -393,8 +393,8 @@ describe("Native context menus", function () {
 					["the terminal screen menu", failedTerminal, () => chooseTerminalFix(terminalScreen)],
 					// Keep another terminal active so only the clicked tab identifies the failure.
 					["the terminal tab menu", terminal, () => chooseTerminalFix(failedTab)],
-					["the Command Palette", failedTerminal, () => chooseEditorCommand(fixFailure)],
-					["the Command Center", failedTerminal, () => chooseCenterCommand(fixFailure)],
+					["the Command Palette", failedTerminal, () => workbench.choosePilotCommand(fixFailure, "palette")],
+					["the Command Center", failedTerminal, () => workbench.choosePilotCommand(fixFailure, "center-from-palette")],
 				] as const;
 				for (const [source, active, activate] of entryPoints) {
 					if (active) await focusTerminal(active);
@@ -526,7 +526,7 @@ describe("Native context menus", function () {
 			// Repository commands do not need chat focus. Keep the chat hidden
 			// during the transition from the palette to the Command Center picker.
 			await vscode.window.showTextDocument(fixture, { preview: false });
-			await chooseCenterCommand(label);
+			await workbench.choosePilotCommand(label, "center-from-palette");
 		}
 
 		for (const { label, expected } of [
@@ -535,7 +535,11 @@ describe("Native context menus", function () {
 			{ label: "Review Uncommitted Changes with omp", expected: ["file:line references", "most severe first", "Don't change files."] },
 			{ label: "Write PR Description with omp", expected: ["Write a pull request title and description", "against the merge base", "testing done, risks", "Don't push or open anything."] },
 		]) {
-			for (const [source, activate] of [["Source Control menu", chooseScmMenu], ["Command Palette", chooseEditorCommand], ["Command Center", chooseScmCenterCommand]] as const) {
+			for (const [source, activate] of [
+				["Source Control menu", chooseScmMenu],
+				["Command Palette", (command: string) => workbench.choosePilotCommand(command, "palette")],
+				["Command Center", chooseScmCenterCommand],
+			] as const) {
 				it(`sends the repository prompt from ${label} in the ${source}`, async () => {
 					await activate(label);
 					const prompt = await readPrompt();
@@ -572,21 +576,11 @@ describe("Native context menus", function () {
 			const action = `${label}${choice ? ` → ${choice}` : ""}`;
 			it(`launches the repository terminal from ${action} in Source Control`, () => checkTerminal(chooseScmMenu));
 			if (!choice || choice === "Dry Run") {
-				it(`launches the repository terminal from ${action} in the Command Palette`, () => checkTerminal(chooseEditorCommand));
+				it(`launches the repository terminal from ${action} in the Command Palette`, () => checkTerminal(command => workbench.choosePilotCommand(command, "palette")));
 				it(`launches the repository terminal from ${action} in the Command Center`, () => checkTerminal(chooseScmCenterCommand));
 			}
 		}
 	});
-
-	async function chooseEditorCommand(label: string): Promise<void> {
-		await vscode.commands.executeCommand("workbench.action.showCommands");
-		await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${label}`);
-	}
-
-	async function chooseCenterCommand(label: string): Promise<void> {
-		await chooseEditorCommand("Command Center");
-		await workbench.pickByPlaceholder("omp: search every omp command", label);
-	}
 
 	describe("Editor actions", () => {
 		it("hides mutation actions for a read-only file and hides selection actions at an empty caret", async () => {
@@ -636,8 +630,7 @@ describe("Native context menus", function () {
 					if (source === "editor context menu") {
 						await vscode.commands.executeCommand("editor.action.showContextMenu");
 						await workbench.chooseNativeMenu(label);
-					} else if (source === "Command Palette") await chooseEditorCommand(label);
-					else await chooseCenterCommand(label);
+					} else await workbench.choosePilotCommand(label, source === "Command Palette" ? "palette" : "center-from-palette");
 					if (instruction) await workbench.quickInput(`Edit with omp — ${fixtureName}:2`, { text: instruction });
 					const prompt = await readPrompt();
 					assert.equal(prompt.split("\n")[0], firstLine);
@@ -674,10 +667,10 @@ describe("Native context menus", function () {
 			}
 		});
 
-		for (const [source, activate] of [["Command Palette", chooseEditorCommand], ["Command Center", chooseCenterCommand]] as const) {
+		for (const [source, route] of [["Command Palette", "palette"], ["Command Center", "center-from-palette"]] as const) {
 			it(`explains the active editor file from the ${source}`, async () => {
 				await vscode.window.showTextDocument(fixture, { preview: false });
-				await activate("Explain File with omp");
+				await workbench.choosePilotCommand("Explain File with omp", route);
 				const prompt = await readPrompt();
 				assert.ok(prompt.startsWith(`Explain ${fixtureName}:`), prompt);
 				assert.ok(prompt.endsWith("Do not change any files."), prompt);
@@ -768,8 +761,7 @@ describe("Native context menus", function () {
 			it(`sends workspace errors, but not warnings, from the ${source}`, async () => {
 				await workbench.waitForNativeControl(".markers-panel .marker-message", "Deprecated fixture setting");
 				if (source === "Problems toolbar") await workbench.useNativeControl(".part.panel .action-label.codicon-wrench", fixWorkspace);
-				else if (source === "Command Palette") await chooseEditorCommand(fixWorkspace);
-				else await chooseCenterCommand(fixWorkspace);
+				else await workbench.choosePilotCommand(fixWorkspace, source === "Command Palette" ? "palette" : "center-from-palette");
 				const prompt = await readPrompt();
 				assert.ok(prompt.includes(`### ${fixtureName}\n- L2:1 error (fixture CTX01): Invalid fixture setting\n  \`broken setting\``), prompt);
 				assert.ok(!prompt.includes("Deprecated fixture setting"), prompt);
@@ -809,18 +801,17 @@ describe("Native context menus", function () {
 			assert.ok(!prompt.includes("Deprecated fixture setting"), prompt);
 		}
 
-		it("fixes only diagnostics at the active editor cursor from the Command Palette", () => checkCursorDiagnostics(chooseEditorCommand));
-		it("fixes only diagnostics at the active editor cursor from the Command Center", () => checkCursorDiagnostics(chooseCenterCommand));
+		for (const [source, route] of [["Command Palette", "palette"], ["Command Center", "center-from-palette"]] as const) {
+			it(`fixes only diagnostics at the active editor cursor from the ${source}`, () => checkCursorDiagnostics(label => workbench.choosePilotCommand(label, route)));
+		}
 
 		for (const source of ["editor context menu", "editor tab", "Explorer file", "Command Palette", "Command Center"] as const) {
 			it(`sends one file's errors and warnings from the ${source}`, async () => {
 				await vscode.window.showTextDocument(fixture, { preview: false });
 				if (source === "editor context menu") {
 					await vscode.commands.executeCommand("editor.action.showContextMenu");
-				} else if (source === "Command Palette") {
-					await chooseEditorCommand("Fix File Problems with omp");
-				} else if (source === "Command Center") {
-					await chooseCenterCommand("Fix File Problems with omp");
+				} else if (source === "Command Palette" || source === "Command Center") {
+					await workbench.choosePilotCommand("Fix File Problems with omp", source === "Command Palette" ? "palette" : "center-from-palette");
 				} else {
 					// A webview, not the fixture editor, is active; the menu must pass the selected resource.
 					await vscode.commands.executeCommand("ompPilot.openInEditor", session);

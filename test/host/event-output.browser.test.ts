@@ -6,16 +6,14 @@
 // OMP_EVENT_BROWSER_SCREENSHOT=/tmp/omp-event-proof.png also captures that page in Chromium.
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import type * as Esbuild from "esbuild";
 import { slimFrame, slimMessage, slimRunningTool } from "../../src/ext/slim";
 import type { OmpFrame } from "../../src/shared/protocol";
 import type { ReadEvidenceSettings, ToolEvidenceSettings } from "../../src/shared/webview";
-import { readBrowserResult } from "../browser-result";
+import { copyBrowserWebview, readBrowserResult } from "../browser-result";
 import { launch, type Client, type Snapshot } from "./harness";
 
 type Data = Record<string, unknown>;
@@ -869,8 +867,7 @@ test("real host-to-production-browser complete output, terminal enrichment and r
 	const dir = retainedDir ? path.resolve(retainedDir) : fs.mkdtempSync(path.join(os.tmpdir(), "omp-host-browser-proof-"));
 	fs.mkdirSync(dir, { recursive: true });
 	if (!retainedDir) t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
-	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
+	copyBrowserWebview(dir);
 	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
 	fs.writeFileSync(path.join(dir, "proof.js"), `window.hostProof = ${JSON.stringify(proof).replaceAll("<", "\\u003c")};\n`);
 	fs.writeFileSync(path.join(dir, "assertions.js"), `(${browserAssertions.toString()})()\n`);

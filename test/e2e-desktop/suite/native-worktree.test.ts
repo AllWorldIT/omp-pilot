@@ -74,28 +74,31 @@ describe("OMP Pilot — Native worktree menus", () => {
 
 	async function rowMenu(row: string, action: string): Promise<void> {
 		await vscode.commands.executeCommand("ompPilot.sessions.focus");
-		await workbench.waitForNativeControl(sessionLabels, row);
+		// Successive fixtures reuse the session title, but not the project row.
+		if (row === title) await workbench.waitForNativeChild(sessionLabels, path.basename(repo), row);
+		else await workbench.waitForNativeControl(sessionLabels, row);
+		await workbench.movePointerOffTree();
 		await workbench.waitForNativeListSettled(sessionTree);
-		await workbench.useNativeControl(sessionLabels, row, "right");
+		// Hover exposes inline actions over the text. The row icon stays a context-menu target.
+		const hovered = `${sessionTree} [role="treeitem"]:hover`;
+		await workbench.useNativeControl(sessionLabels, row, "hover");
+		await workbench.waitForNativeControl(`${hovered} .monaco-icon-name-container`, row);
+		await workbench.useNativeControl(`${hovered} .custom-view-tree-node-item-icon`, undefined, "right");
 		await workbench.chooseNativeMenu(action);
 	}
 
 	async function toolbarMenu(action: string): Promise<void> {
 		await vscode.commands.executeCommand("ompPilot.sessions.focus");
 		await workbench.waitForNativeListSettled(sessionHeader);
+		// With the Tasks pane active, VS Code hides the Sessions actions until hover.
+		await workbench.useNativeControl(sessionHeader, undefined, "hover");
 		await workbench.useNativeControl(`${sessionHeader} .codicon-toolbar-more`);
 		await workbench.chooseNativeMenu(action);
 	}
 
 	async function chooseLaunchPlacement(placement: "Sessions toolbar" | "Command Palette" | "Command Center", action: string): Promise<void> {
 		if (placement === "Sessions toolbar") await toolbarMenu(action);
-		else if (placement === "Command Palette") {
-			await vscode.commands.executeCommand("workbench.action.showCommands");
-			await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${action}`);
-		} else {
-			await workbench.pressPilotShortcut("p");
-			await workbench.pickByPlaceholder("omp: search every omp command", action);
-		}
+		else await workbench.choosePilotCommand(action, placement === "Command Palette" ? "palette" : "center-shortcut");
 	}
 
 	async function projectMenu(action: string): Promise<string> {

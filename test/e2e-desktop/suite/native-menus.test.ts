@@ -93,18 +93,12 @@ describe("OMP Pilot — Native menus", () => {
 		await workbench.chooseNativeMenu(label);
 	}
 
-	async function chooseCommand(label: string): Promise<void> {
-		await clickPaletteCommand(label);
+	function clickPaletteCommand(label: string): Promise<void> {
+		return workbench.choosePilotCommand(label, "palette");
 	}
 
-	async function clickPaletteCommand(label: string): Promise<void> {
-		await vscode.commands.executeCommand("workbench.action.showCommands");
-		await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${label}`);
-	}
-
-	async function chooseCenterCommand(label: string): Promise<void> {
-		await workbench.pressPilotShortcut("p");
-		await workbench.pickByPlaceholder("omp: search every omp command", label);
+	function chooseCenterCommand(label: string): Promise<void> {
+		return workbench.choosePilotCommand(label, "center-shortcut");
 	}
 
 	async function chooseCenterCommandFromSessions(label: string): Promise<void> {
@@ -112,7 +106,7 @@ describe("OMP Pilot — Native menus", () => {
 		await workbench.waitForNativeListSettled('.customview-tree [role="tree"][aria-label="Sessions"]');
 		await workbench.useNativeControl(sessionOverflow);
 		await workbench.chooseNativeMenu("Command Center");
-		await workbench.pickByPlaceholder("omp: search every omp command", label);
+		await workbench.pickCommandCenterCommand(label);
 	}
 
 	before(async () => {
@@ -229,8 +223,7 @@ describe("OMP Pilot — Native menus", () => {
 		await workbench.waitForNativeControl(sessionLabels, comparison, false);
 		await workbench.waitForNativeControl(sessionLabels, "Other folders", false);
 
-		await workbench.pressPilotShortcut("p");
-		await workbench.pickByPlaceholder("omp: search every omp command", "Show All Sessions");
+		await workbench.choosePilotCommand("Show All Sessions", "center-shortcut");
 		await workbench.waitForNativeControl(sessionLabels, "Other folders");
 		await chooseCenterCommand("Show This Workspace's Sessions");
 		await workbench.waitForNativeControl(sessionLabels, "Other folders", false);
@@ -417,10 +410,8 @@ describe("OMP Pilot — Native menus", () => {
 	it("searches transcript contents through the Command Palette and opens a stopped result read-only", () =>
 		checkHistorySearch(() => clickPaletteCommand("Search Session History…")));
 
-	it("searches transcript contents from the Command Center and opens a stopped result read-only", () => checkHistorySearch(async () => {
-		await workbench.pressPilotShortcut("p");
-		await workbench.pickByPlaceholder("omp: search every omp command", "Search Session History…");
-	}));
+	it("searches transcript contents from the Command Center and opens a stopped result read-only", () =>
+		checkHistorySearch(() => workbench.choosePilotCommand("Search Session History…", "center-shortcut")));
 
 	async function checkShare(mode: string, flags: readonly string[], open: () => Promise<void>): Promise<void> {
 		const { id, transcript } = await addTranscript("Shareable fixture text");
@@ -465,7 +456,7 @@ describe("OMP Pilot — Native menus", () => {
 			await showSessions();
 			await sessionMenu("Share Session…");
 		}],
-		...([["Command Palette", chooseCommand], ["Command Center", chooseCenterCommand]] as const).map(([placement, activate]) => [placement, async () => {
+		...([["Command Palette", clickPaletteCommand], ["Command Center", chooseCenterCommand]] as const).map(([placement, activate]) => [placement, async () => {
 			await activate("Share Session…");
 			await workbench.pickByPlaceholder("Share which session?", subject);
 		}] as const),
@@ -635,7 +626,7 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	});
 
-	for (const [placement, activate] of [["Command Palette", chooseCommand], ["Command Center", chooseCenterCommand]] as const) {
+	for (const [placement, activate] of [["Command Palette", clickPaletteCommand], ["Command Center", chooseCenterCommand]] as const) {
 		it(`hands a stopped transcript to omp's Terminal UI via ${placement} and resumes it on exit`, () => checkTerminalHandoff(async () => {
 			await activate("Continue Session in omp's Terminal UI");
 			await workbench.pickByPlaceholder("Continue which session in omp's terminal UI?", subject);
@@ -644,10 +635,13 @@ describe("OMP Pilot — Native menus", () => {
 
 	it("runs Doctor and opens a local diagnostics report from the Sessions overflow", async () => {
 		await addSession(subject);
-		await showSessions();
-		await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
-		await workbench.useNativeControl(sessionOverflow);
-		await workbench.chooseNativeMenu("Run Doctor");
+		const chooseFromOverflow = async (label: string) => {
+			await showSessions();
+			await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
+			await workbench.activateNativeControlWithKeyboard(sessionOverflow);
+			await workbench.chooseNativeMenuWithKeyboard(label);
+		};
+		await chooseFromOverflow("Run Doctor");
 		const doctor = await waitFor("active Doctor tab", () => {
 			const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
 			return tab?.input instanceof vscode.TabInputWebview && tab.label === "OMP Pilot Doctor" ? tab : undefined;
@@ -656,17 +650,16 @@ describe("OMP Pilot — Native menus", () => {
 			await workbench.waitForWebview("Doctor reports the configured fixture executable", `
 				return doc.querySelector('h1')?.textContent === 'OMP Pilot Doctor' && doc.body.innerText.includes('omp 19.0.0');
 			`);
-			await showSessions();
-			await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
-			await workbench.useNativeControl(sessionOverflow);
-			await workbench.chooseNativeMenu("Report Issue…");
-			await expectLocalDiagnostics();
+			await checkLocalIssueReport(() => chooseFromOverflow("Report Issue…"));
 		} finally {
 			await vscode.window.tabGroups.close(doctor);
 		}
 	});
 
-	async function expectLocalDiagnostics(): Promise<void> {
+	async function checkLocalIssueReport(openReport: () => Promise<void>): Promise<void> {
+		// All three entry points use the same notice. Require a fresh one for this invocation.
+		await vscode.commands.executeCommand("notifications.clearAll");
+		await openReport();
 		const report = await waitFor("local Markdown diagnostics", () => {
 			const document = vscode.window.activeTextEditor?.document;
 			return document?.isUntitled && document.getText().startsWith("# OMP Pilot Doctor") ? document : undefined;
@@ -675,16 +668,19 @@ describe("OMP Pilot — Native menus", () => {
 			assert.equal(report.languageId, "markdown");
 			assert.match(report.getText(), /omp 19\.0\.0/);
 			assert.ok(!report.getText().includes(env("HOME")));
-			await workbench.waitForNotification("Local OMP Pilot diagnostics are open. Review them before saving or sharing; no report has been submitted.");
+			// VS Code retains notifications in the center even when it suppresses a burst of toasts.
+			await vscode.commands.executeCommand("notifications.showList");
+			await workbench.waitForNativeControl(".notifications-center .notification-list-item-message",
+				"Local OMP Pilot diagnostics are open. Review them before saving or sharing; no report has been submitted.");
 		} finally {
+			await vscode.commands.executeCommand("notifications.hideList");
 			await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
 		}
 	}
 
-	for (const [placement, activate] of [["Command Palette", chooseCommand], ["Command Center", chooseCenterCommand]] as const) {
+	for (const [placement, activate] of [["Command Palette", clickPaletteCommand], ["Command Center", chooseCenterCommand]] as const) {
 		it(`opens a redacted local issue report via ${placement}`, async () => {
-			await activate("Report Issue…");
-			await expectLocalDiagnostics();
+			await checkLocalIssueReport(() => activate("Report Issue…"));
 		});
 
 		it(`copies redacted local diagnostics via ${placement}`, async () => {
@@ -725,7 +721,7 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	}
 
-	it("repairs a stale session from Doctor without changing its transcript via the Command Palette", () => checkDoctorRepair(chooseCommand));
+	it("repairs a stale session from Doctor without changing its transcript via the Command Palette", () => checkDoctorRepair(clickPaletteCommand));
 	it("repairs a stale session from Doctor without changing its transcript via the Command Center", () => checkDoctorRepair(chooseCenterCommand));
 
 	it("groups Sessions by status and sorts sessions within the group from the overflow menu", async () => {
@@ -1361,7 +1357,7 @@ describe("OMP Pilot — Native menus", () => {
 		await workbench.pickByPlaceholder(picker, subject);
 	}));
 
-	for (const [placement, activate] of [["Command Palette", chooseCommand], ["Command Center", pickLifecycleFromCenter]] as const) {
+	for (const [placement, activate] of [["Command Palette", clickPaletteCommand], ["Command Center", pickLifecycleFromCenter]] as const) {
 		it(`falls back to choosing a session for the bulk lifecycle commands from ${placement}`, () => checkLifecycle(async (label, picker) => {
 			await vscode.commands.executeCommand("workbench.view.explorer");
 			await vscode.commands.executeCommand("workbench.explorer.fileView.focus");
@@ -1551,10 +1547,10 @@ describe("OMP Pilot — Native menus", () => {
 		checkHostUpgrade(() => sessionMenu("Upgrade Session Host")));
 
 	it("upgrades an outdated idle host with Upgrade All Session Hosts", () =>
-		checkHostUpgrade(() => chooseCommand("Upgrade All Session Hosts")));
+		checkHostUpgrade(() => clickPaletteCommand("Upgrade All Session Hosts")));
 
 	it("defers Upgrade All Session Hosts until the pending question completes", () =>
-		checkHostUpgrade(() => chooseCommand("Upgrade All Session Hosts"), true));
+		checkHostUpgrade(() => clickPaletteCommand("Upgrade All Session Hosts"), true));
 
 	it("upgrades an outdated idle host from Command Center", () =>
 		checkHostUpgrade(() => chooseCenterCommandFromSessions("Upgrade All Session Hosts")));
@@ -1584,7 +1580,7 @@ describe("OMP Pilot — Native menus", () => {
 			await waitFor("status bar reopened the selected session", () => subjectTabs().some(tab => tab.isActive));
 			await workbench.waitForDraft("");
 			await vscode.window.tabGroups.close(subjectTabs());
-			await chooseCommand("Open Session…");
+			await clickPaletteCommand("Open Session…");
 			await workbench.pickByPlaceholder("Open omp session", subject);
 			await waitFor("Command Palette reopened the same session", () => subjectTabs().some(tab => tab.isActive));
 			assert.equal(readMeta(id)?.pid, meta.pid);
@@ -1722,7 +1718,7 @@ describe("OMP Pilot — Native menus", () => {
 		}, { selectFlags: true }));
 
 	it("launches the workspace with options selected through the Command Palette", () =>
-		checkConfiguredLaunch(workspace, () => chooseCommand("New Session with Options…")));
+		checkConfiguredLaunch(workspace, () => clickPaletteCommand("New Session with Options…")));
 
 	it("launches the workspace with options and an active goal selected through the Command Center", () =>
 		checkConfiguredLaunch(workspace, () => chooseCenterCommand("New Session with Options…"), { goal: "Check the launch goal fixture" }));
@@ -1803,7 +1799,7 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	}
 
-	it("applies default model and permission choices from the Command Palette to new sessions", () => checkLaunchDefaults(chooseCommand));
+	it("applies default model and permission choices from the Command Palette to new sessions", () => checkLaunchDefaults(clickPaletteCommand));
 	it("applies default model and permission choices from the Command Center to new sessions", () => checkLaunchDefaults(chooseCenterCommand));
 
 	async function checkCopyModelId(activate: (label: string) => Promise<void>): Promise<void> {
@@ -1819,7 +1815,7 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	}
 
-	it("browses native OMP models and copies the selected provider-qualified ID from the Command Palette", () => checkCopyModelId(chooseCommand));
+	it("browses native OMP models and copies the selected provider-qualified ID from the Command Palette", () => checkCopyModelId(clickPaletteCommand));
 	it("browses native OMP models and copies the selected provider-qualified ID from the Command Center", () => checkCopyModelId(chooseCenterCommand));
 
 	async function checkLaunchSelectedModel(activate: (label: string) => Promise<void>): Promise<void> {
@@ -1851,7 +1847,7 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	}
 
-	it("launches a fresh chat with the model selected in Browse Models via Command Palette", () => checkLaunchSelectedModel(chooseCommand));
+	it("launches a fresh chat with the model selected in Browse Models via Command Palette", () => checkLaunchSelectedModel(clickPaletteCommand));
 	it("launches a fresh chat with the model selected in Browse Models via Command Center", () => checkLaunchSelectedModel(chooseCenterCommand));
 
 	async function checkSnapshotCleanup(activate: (label: string) => Promise<void>): Promise<void> {
@@ -1880,7 +1876,7 @@ describe("OMP Pilot — Native menus", () => {
 		assert.deepEqual(fs.readFileSync(transcript), saved);
 	}
 
-	it("cleans up only old snapshots and keeps the saved transcript via Command Palette", () => checkSnapshotCleanup(chooseCommand));
+	it("cleans up only old snapshots and keeps the saved transcript via Command Palette", () => checkSnapshotCleanup(clickPaletteCommand));
 	it("cleans up only old snapshots and keeps the saved transcript via Command Center", () => checkSnapshotCleanup(chooseCenterCommand));
 
 	for (const [command, argv, action, input, scope] of [
@@ -1926,7 +1922,7 @@ describe("OMP Pilot — Native menus", () => {
 				for (const terminal of vscode.window.terminals) if (!previous.has(terminal) && terminal.name === terminalName) terminal.dispose();
 			}
 		}
-		it(`dispatches the fixture CLI from the ${action ?? command} maintenance action via Command Palette`, () => checkMaintenance(chooseCommand));
+		it(`dispatches the fixture CLI from the ${action ?? command} maintenance action via Command Palette`, () => checkMaintenance(clickPaletteCommand));
 		it(`dispatches the fixture CLI from the ${action ?? command} maintenance action via Command Center`, () => checkMaintenance(chooseCenterCommand));
 	}
 
@@ -1945,7 +1941,7 @@ describe("OMP Pilot — Native menus", () => {
 			});
 			await vscode.window.tabGroups.close(tab);
 		}
-		it(`shows native CLI output from ${option[1]} via Command Palette`, () => checkOutput(chooseCommand));
+		it(`shows native CLI output from ${option[1]} via Command Palette`, () => checkOutput(clickPaletteCommand));
 		it(`shows native CLI output from ${option[1]} via Command Center`, () => checkOutput(chooseCenterCommand));
 	}
 
@@ -1953,7 +1949,7 @@ describe("OMP Pilot — Native menus", () => {
 		["Show Provider Usage Limits", "omp usage.txt", "Fixture provider: 42 requests remaining"],
 		["Show Usage Statistics", "omp stats.txt", "Fixture statistics: 8 completed turns"],
 	] as const) {
-		for (const [placement, activate] of [["Command Palette", chooseCommand], ["Command Center", chooseCenterCommand]] as const) {
+		for (const [placement, activate] of [["Command Palette", clickPaletteCommand], ["Command Center", chooseCenterCommand]] as const) {
 			it(`shows native CLI output from ${command} via ${placement}`, async () => {
 				await activate(command);
 				const tab = await waitFor(`open ${file} with fixture CLI output`, () => {
@@ -1982,7 +1978,7 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	}
 
-	it("copies the install command without running an installer via Command Palette", () => checkCopyInstall(chooseCommand));
+	it("copies the install command without running an installer via Command Palette", () => checkCopyInstall(clickPaletteCommand));
 	it("copies the install command without running an installer via Command Center", () => checkCopyInstall(chooseCenterCommand));
 
 	async function checkSchedulerMaintenance(activate: (label: string) => Promise<void>): Promise<void> {
@@ -2088,7 +2084,7 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	}
 
-	for (const [placement, activate] of [["Command Palette", chooseCommand], ["Command Center", chooseCenterCommand]] as const) {
+	for (const [placement, activate] of [["Command Palette", clickPaletteCommand], ["Command Center", chooseCenterCommand]] as const) {
 		it(`writes the login-service unit via ${placement} only after confirmation using the isolated service manager`, async function () {
 			if (process.platform !== "linux") this.skip();
 			await checkLoginServiceInstall(activate);
@@ -2117,7 +2113,7 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	}
 
-	it("opens the disposable native OMP configuration from the Command Palette", () => checkOpenOmpConfig(chooseCommand));
+	it("opens the disposable native OMP configuration from the Command Palette", () => checkOpenOmpConfig(clickPaletteCommand));
 	it("opens the disposable native OMP configuration from Command Center", () => checkOpenOmpConfig(chooseCenterCommand));
 
 	async function checkBridgeStatus(activate: (label: string) => Promise<void>): Promise<void> {
@@ -2141,7 +2137,7 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	}
 
-	it("opens Bridge status and runs diagnostics against the active file from the Command Palette", () => checkBridgeStatus(chooseCommand));
+	it("opens Bridge status and runs diagnostics against the active file from the Command Palette", () => checkBridgeStatus(clickPaletteCommand));
 	it("opens Bridge status and runs diagnostics against the active file from the Command Center", () => checkBridgeStatus(chooseCenterCommand));
 
 	async function checkExecutablePicker(activate: (label: string) => Promise<void>): Promise<void> {
@@ -2162,10 +2158,10 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	}
 
-	it("uses the OMP executable selected from the Command Palette file picker", () => checkExecutablePicker(chooseCommand));
+	it("uses the OMP executable selected from the Command Palette file picker", () => checkExecutablePicker(clickPaletteCommand));
 	it("uses the OMP executable selected from the Command Center file picker", () => checkExecutablePicker(chooseCenterCommand));
 
-	for (const [placement, activate] of [["Command Palette", chooseCommand], ["Command Center", chooseCenterCommand]] as const) {
+	for (const [placement, activate] of [["Command Palette", clickPaletteCommand], ["Command Center", chooseCenterCommand]] as const) {
 		it(`hands the Open Documentation destination to the Linux desktop opener from the ${placement}`, async function () {
 			if (process.platform !== "linux") this.skip();
 			const report = env("OMP_E2E_OPEN_EXTERNAL_LOG");
@@ -2202,7 +2198,7 @@ describe("OMP Pilot — Native menus", () => {
 		}
 	}
 
-	it("opens Keyboard Shortcuts filtered to OMP Pilot commands from the Command Palette", () => checkKeyboardShortcuts(chooseCommand));
+	it("opens Keyboard Shortcuts filtered to OMP Pilot commands from the Command Palette", () => checkKeyboardShortcuts(clickPaletteCommand));
 	it("opens Keyboard Shortcuts filtered to OMP Pilot commands from the Command Center", () => checkKeyboardShortcuts(chooseCenterCommand));
 
 	it("adds subtasks, sets fresh context, and completes a queued task from the Tasks tree", async () => {
@@ -2252,9 +2248,9 @@ describe("OMP Pilot — Native menus", () => {
 			await schedulerMenu("Set Max Concurrent Queued Tasks…");
 			await workbench.quickInput("Concurrently running queued tasks", { text: String(limit) });
 			await waitFor("concurrency limit persisted", () => readScheduler().maxConcurrent === limit);
-			await chooseCommand("Increase Concurrent Queued Tasks");
+			await clickPaletteCommand("Increase Concurrent Queued Tasks");
 			await waitFor("increase persists one additional slot", () => readScheduler().maxConcurrent === limit + 1);
-			await chooseCommand("Decrease Concurrent Queued Tasks");
+			await clickPaletteCommand("Decrease Concurrent Queued Tasks");
 			await waitFor("decrease removes only one slot", () => readScheduler().maxConcurrent === limit);
 
 			await schedulerMenu("Pause / Resume Queued Tasks");
@@ -2386,29 +2382,33 @@ describe("OMP Pilot — Native menus", () => {
 		});
 	}
 
- 	it("returns to the same chat draft through the focus shortcut, Command Palette, and Command Center", async () => {
+	it("returns to the same chat draft through the focus shortcut, Command Palette, and Command Center", async () => {
 		await addLiveDraftSession();
-		const file = path.join(fixture, "shortcut-target.txt");
-		fs.writeFileSync(file, ["editor shortcut target", ""].join("\n"));
-		const editor = await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: false });
-		editor.selection = new vscode.Selection(0, 0, 0, 0);
+		const file = vscode.Uri.file(path.join(fixture, "shortcut-target.txt"));
+		const sourceLine = "editor-shortcut-target";
+		fs.writeFileSync(file.fsPath, [sourceLine, ""].join("\n"));
+		await workbench.focusSourceEditor(file, sourceLine);
 		await workbench.pressPilotShortcut("k");
-		const draft = `@${path.relative(workspace, file)} `;
+		const draft = `@${path.relative(workspace, file.fsPath)} `;
 		await workbench.waitForDraft(draft);
 
-		await vscode.window.showTextDocument(editor.document);
-		assert.ok(!subjectTabs().some(tab => tab.isActive), "the text editor should still be active");
-		await workbench.pressPilotShortcut("o");
-		await waitFor("focus shortcut reveals the existing chat tab", () => subjectTabs().some(tab => tab.isActive));
-		await workbench.waitForDraft(draft);
-		await vscode.window.showTextDocument(editor.document);
-		await chooseCommand("Focus Chat");
-		await waitFor("Focus Chat from the palette reveals the existing tab", () => subjectTabs().some(tab => tab.isActive));
-		await workbench.waitForDraft(draft);
-		await vscode.window.showTextDocument(editor.document);
-		await chooseCenterCommand("Focus Chat");
-		await waitFor("Focus Chat from Command Center reveals the existing tab", () => subjectTabs().some(tab => tab.isActive));
-		await workbench.waitForDraft(draft);
+		for (const [source, activate] of [
+			["the focus shortcut", () => workbench.pressPilotShortcut("o")],
+			["the Command Palette", () => workbench.choosePilotCommand("Focus Chat", "palette")],
+			["the Command Center", () => workbench.choosePilotCommand("Focus Chat", "center-shortcut")],
+		] as const) {
+			// Restoring the tab's last focused element must not satisfy the composer assertion.
+			await workbench.waitForWebview(`leave focus on the transcript before ${source}`, `
+				const transcript = doc.querySelector('.transcript');
+				transcript.focus();
+				return doc.hasFocus() && doc.activeElement === transcript;
+			`, true);
+			await workbench.focusSourceEditor(file, sourceLine);
+			await activate();
+			await waitFor(`Focus Chat from ${source} reveals the existing tab`, () => subjectTabs().some(tab => tab.isActive));
+			await workbench.waitForComposerFocus(`Focus Chat from ${source}`);
+			await workbench.waitForDraft(draft);
+		}
 		assert.equal(subjectTabs().length, 1);
 	});
 
@@ -2433,9 +2433,8 @@ describe("OMP Pilot — Native menus", () => {
 		const folder = `${path.basename(fixture)}/`;
 		await workbench.waitForDraft(`${draft}@${folder} `);
 		await workbench.waitForMentionPills(relative, folder);
-		const editor = await vscode.window.showTextDocument(vscode.Uri.file(other), { preview: false });
+		const editor = await workbench.focusSourceEditor(vscode.Uri.file(other), editorLine);
 		const editorLines = ".part.editor .monaco-editor .view-line";
-		await workbench.useNativeControl(editorLines, editorLine);
 		await waitFor("the reference target has an empty caret", () =>
 			vscode.window.activeTextEditor === editor && editor.selection.isEmpty);
 		await workbench.useNativeControl(editorLines, editorLine, "right");

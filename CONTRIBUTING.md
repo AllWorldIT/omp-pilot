@@ -26,6 +26,8 @@ truth for these commands:
 - `make test` runs the unit suite. `npm test` runs the unit and host suites;
   neither runs browser tests with `TEST_FILTER` unset. Use `TEST_FILTER` to
   select unit or host test files and `OMP_E2E_GREP` to select desktop test names.
+  For just the standalone Chromium files in both suites, run
+  `TEST_FILTER='\.browser\.test\.ts$' npm test` with Chromium installed.
 - `make test-all` runs the unit, host, Chromium browser, and stable Microsoft
   VS Code desktop fixture suites. The desktop suite drives real VS Code with
   scripted OMP in disposable state. It requires no provider credentials and
@@ -40,10 +42,17 @@ truth for these commands:
   launching VS Code if any value is missing or blank. Live calls may incur
   charges. Never treat a skip or a fixture pass as live coverage.
 
-[GitHub Actions](.github/workflows/ci.yml) runs lint, unit tests, host tests,
-the stable Microsoft VS Code desktop fixture suite, and commit lint on pull
-requests and branch pushes. The desktop job uses scripted OMP without provider
-credentials. Run browser regressions or live checks separately when relevant.
+[CI](.github/workflows/ci.yml) runs lint, unit tests, host tests, the stable
+Microsoft VS Code desktop fixture suite, and commit lint on pull requests and
+branch pushes. A separate [browser job](.github/workflows/browser.yml) runs
+the Chromium regressions for changes to application code, tests, or their build
+inputs. Neither job needs provider credentials.
+
+For a desktop failure, use the resolved `OMP_E2E_VSCODE_VERSION` and match the
+case's full title with `OMP_E2E_GREP`. The session survival scenario also checks
+reattachment after VS Code exits when selected alone. Set `OMP_E2E_ARTIFACTS`
+to a directory to save diagnostics from failed runs. Review these logs before
+sharing: they can contain paths and transcript data.
 
 Run the desktop history and composer benchmarks only with `make test-perf` or
 `npm run test:perf`. They are not part of the standard test targets or CI.

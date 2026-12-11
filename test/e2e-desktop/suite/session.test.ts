@@ -24,7 +24,7 @@ const EXTENSION_ID = "allworldit.omp-pilot";
 const workspace = env("OMP_E2E_WORKSPACE");
 const stateFile = env("OMP_E2E_STATE");
 const fakeLog = env("FAKE_OMP_LOG");
-const helloFile = path.join(workspace, "hello.txt");
+const writeHello = "write hello.txt hi";
 const existingFile = path.join(workspace, "existing.txt");
 
 // Native v19 gzip blob keys (base-36 byte length and Bun.hash), fixed for this fixture.
@@ -102,14 +102,13 @@ function assertDetached(pid: number): void {
 	assert.ok(st.sessionLeader, "host is not a session leader (not setsid'd)");
 }
 
-function fakeArgvs(): string[][] {
-	return fs
-		.readFileSync(fakeLog, "utf8")
-		.split("\n")
-		.filter(Boolean)
-		.map(l => JSON.parse(l) as { kind: string; argv?: string[] })
-		.filter(e => e.kind === "argv")
-		.map(e => e.argv ?? []);
+function fakeArgv(pid: number): string[] {
+	for (const line of fs.readFileSync(fakeLog, "utf8").split("\n")) {
+		if (!line) continue;
+		const entry = JSON.parse(line) as { kind: string; pid: number; argv?: string[] };
+		if (entry.kind === "argv" && entry.pid === pid) return entry.argv ?? [];
+	}
+	return [];
 }
 
 function fakeUiResponses(...ids: string[]): unknown[] {
@@ -146,11 +145,15 @@ function queueState(id: string): string | undefined {
 		.join(",");
 }
 
+async function promptFileChange(client: HostClient, message: string, file: string): Promise<void> {
+	client.send({ t: "rpc", cmd: { id: `change-${path.basename(file)}`, type: "prompt", message } });
+	await client.next(`captured change for ${file}`, frame => frame.t === "change" && frame.change.files.some(change => change.path === file));
+	await client.next("file change turn settled", frame => frame.t === "event" && frame.ev.type === "session_settled");
+}
 
 describe("OMP Pilot — local desktop extension host", () => {
-	let id = "";
-	let hostPid = 0;
-	let ompPid = 0;
+	let owned: { sessions: Set<string>; tabs: Set<vscode.Tab>; id?: string; directory?: string } | undefined;
+	let survivorId: string | undefined;
 	let preexistingSessions: Set<string>;
 
 	before(async function () {
@@ -158,6 +161,72 @@ describe("OMP Pilot — local desktop extension host", () => {
 		const ext = vscode.extensions.getExtension(EXTENSION_ID);
 		assert.ok(ext, `${EXTENSION_ID} not loaded`);
 		await ext.activate();
+	});
+
+	async function startOwnedSession({ isolateFiles = false } = {}): Promise<SessionMeta> {
+		const fixture: NonNullable<typeof owned> = owned = {
+			sessions: new Set(sessionIds()), tabs: new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs)),
+		};
+		const cwd = isolateFiles ? (fixture.directory = fs.mkdtempSync(path.join(workspace, "session-files-"))) : workspace;
+		if (isolateFiles) fs.writeFileSync(path.join(cwd, "existing.txt"), ["original line", ""].join("\n"));
+		await vscode.commands.executeCommand("ompPilot.newSession", cwd);
+		const id = fixture.id = await waitFor("new owned session", () => sessionIds().find(id => !fixture.sessions.has(id)));
+		return waitFor("owned session ready", () => {
+			const meta = readMeta(id);
+			return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
+		});
+	}
+
+	async function startChangedSession(): Promise<SessionMeta> {
+		const meta = await startOwnedSession({ isolateFiles: true });
+		const { client } = await HostClient.connect(meta.socket, "e2e-changed-session");
+		try {
+			await promptFileChange(client, writeHello, path.join(meta.cwd, "hello.txt"));
+			await promptFileChange(client, "edit existing.txt original => changed", path.join(meta.cwd, "existing.txt"));
+			await waitFor("owned session records both file changes", () => readMeta(meta.id)?.changedFiles === 2);
+			return meta;
+		} finally {
+			client.close();
+		}
+	}
+
+	afterEach(async () => {
+		const fixture = owned;
+		owned = undefined;
+		if (!fixture) return;
+		const id = fixture.id ?? sessionIds().find(id => !fixture.sessions.has(id));
+		try {
+			if (id && id !== survivorId) {
+				// A stopped task fixture must not be relaunched by its armed queue.
+				if (readQueue(id)?.autoRun) await vscode.commands.executeCommand("ompPilot.tasks.pause", id);
+				const meta = readMeta(id);
+				if (meta && meta.status !== "stopped" && pidAlive(meta.pid)) {
+					try {
+						const { client } = await HostClient.connect(meta.socket, "e2e-owned-session-cleanup");
+						client.send({ t: "stop" });
+						client.close();
+					} catch {
+						// Startup/reattach failures may leave a host without a usable socket.
+						if (pidAlive(meta.pid)) process.kill(meta.pid, "SIGTERM");
+					}
+				}
+				await waitFor("owned session host and OMP exited", () => {
+					const current = readMeta(id);
+					return !pidAlive(current?.pid ?? meta?.pid) && !pidAlive(current?.ompPid ?? meta?.ompPid) && hostPids(id).length === 0;
+				}, 15_000);
+			}
+		} finally {
+			try {
+				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !fixture.tabs.has(tab));
+				if (tabs.length) await vscode.window.tabGroups.close(tabs);
+			} finally {
+				if (fixture.directory) fs.rmSync(fixture.directory, { recursive: true, force: true });
+			}
+		}
+		if (id && id !== survivorId) {
+			fs.rmSync(sessionDir(id), { recursive: true, force: true });
+			await vscode.commands.executeCommand("ompPilot.refresh");
+		}
 	});
 
 	it("activates in a local Electron extension host", () => {
@@ -205,39 +274,11 @@ describe("OMP Pilot — local desktop extension host", () => {
 		assert.deepEqual(missing, [], `contributed but not registered: ${missing.join(", ")}`);
 	});
 
-	it("ompPilot.newSession starts a double-forked host that reaches idle", async function () {
-		this.timeout(40_000);
-		const before = new Set(sessionIds());
-		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
-		id = await waitFor("new session dir", () => sessionIds().find(s => !before.has(s)), 20_000);
-		await waitFor("new session: meta idle", () => readMeta(id)?.status === "idle");
-		const meta = readMeta(id);
-		assert.ok(meta);
-		assert.equal(meta.cwd, workspace);
-		// sun_path holds ~104 bytes: a deep state dir (macOS's /var/folders/… temp) uses a short tmp path.
-		const preferred = path.join(sessionDir(id), "s.sock");
-		assert.equal(meta.socket, Buffer.byteLength(preferred) < 100 ? preferred : path.join(os.tmpdir(), `ompv-${process.getuid?.() ?? "u"}`, `${id}.sock`));
-		assert.ok(fs.existsSync(meta.socket), "socket missing");
-		hostPid = meta.pid;
-		ompPid = meta.ompPid ?? 0;
-		assert.ok(pidAlive(hostPid), `host ${hostPid} not alive`);
-		assert.ok(pidAlive(ompPid), `omp ${ompPid} not alive`);
-		assertDetached(hostPid);
-		assert.equal(procStat(ompPid)?.ppid, hostPid, "omp is not a child of the session host");
-		const argv = fakeArgvs().at(-1) ?? [];
-		assert.deepEqual(argv.slice(0, 4), ["--mode", "rpc-ui", "--cwd", workspace]);
-		await waitFor(
-			"chat panel tab",
-			() => vscode.window.tabGroups.all.some(g => g.tabs.some(t => t.input instanceof vscode.TabInputWebview && t.input.viewType.endsWith("ompPilot.chat"))),
-			10_000,
-		);
-	});
 
 	it("keeps sidebar attention and the last interacted-with chat separate", async function () {
 		this.timeout(75_000);
 		await joinEditorGroups();
-		const liveEditor = readMeta(id);
-		assert.ok(liveEditor);
+		const liveEditor = await startOwnedSession();
 		const previous = new Set(sessionIds());
 		const title = "Sidebar attention fixture";
 		const config = vscode.workspace.getConfiguration("ompPilot");
@@ -542,8 +583,11 @@ describe("OMP Pilot — local desktop extension host", () => {
 
 	it("runs a prompt over the socket, shows the broad chat Cost separately from /cost, and records the file change", async function () {
 		this.timeout(60_000);
-		const meta = readMeta(id);
-		assert.ok(meta);
+		await joinEditorGroups();
+		const meta = await startOwnedSession({ isolateFiles: true });
+		const { id, cwd } = meta;
+		const helloFile = path.join(cwd, "hello.txt");
+		const existingFile = path.join(cwd, "existing.txt");
 		const { client, snapshot } = await HostClient.connect(meta.socket, "e2e-desktop");
 		let workbench: Workbench | undefined;
 		try {
@@ -560,14 +604,13 @@ describe("OMP Pilot — local desktop extension host", () => {
 				type: "model_usage", purpose: "title", provider: "test", model: "title-model", timestamp: new Date().toISOString(),
 				usage: { input: 90, output: 10, totalTokens: 100, cost: { total: sideCost } },
 			})}\n`);
-			const firstPrompt = "write hello.txt hi";
-			client.send({ t: "rpc", cmd: { id: "p1", type: "prompt", message: firstPrompt, testAssistantCost } });
+			client.send({ t: "rpc", cmd: { id: "p1", type: "prompt", message: writeHello, testAssistantCost } });
 			const change = await client.next("change broadcast", m => m.t === "change");
 			assert.equal(change.t === "change" && change.change.files[0]?.path, helloFile);
 			await waitFor("hello.txt written", () => fs.existsSync(helloFile) && fs.readFileSync(helloFile, "utf8") === "hi\n");
 			const nativeCost = 2 * testAssistantCost;
 			const estimate = nativeCost + sideCost;
-			const settled = await client.next("titled idle session with the broad estimated cost", m => m.t === "meta" && m.meta.title === firstPrompt && m.meta.status === "idle" && m.meta.cost?.toFixed(4) === estimate.toFixed(4));
+			const settled = await client.next("titled idle session with the broad estimated cost", m => m.t === "meta" && m.meta.title === writeHello && m.meta.status === "idle" && m.meta.cost?.toFixed(4) === estimate.toFixed(4));
 			assert.ok(settled.t === "meta");
 			// The first prompt changes the title used to identify the editor chat.
 			const updatedWorkbench = await Workbench.connect(settled.meta.title);
@@ -605,7 +648,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 		assert.equal(fs.readFileSync(path.join(sessionDir(id), "blobs", beforeBlob), "utf8"), "original line\n");
 		await waitFor("meta.changedFiles == 2 and title from first prompt", () => {
 			const m = readMeta(id);
-			return m?.changedFiles === 2 && m.title === "write hello.txt hi";
+			return m?.changedFiles === 2 && m.title === writeHello;
 		});
 	});
 
@@ -1621,6 +1664,9 @@ describe("OMP Pilot — local desktop extension host", () => {
 	});
 
 	it("opens separate single-file and aggregate Session Start vs. Current diffs", async () => {
+		const { id, cwd } = await startChangedSession();
+		const helloFile = path.join(cwd, "hello.txt");
+		const existingFile = path.join(cwd, "existing.txt");
 		await vscode.commands.executeCommand("ompPilot.openSessionFileDiff", id, existingFile);
 		await waitFor("text diff tab for existing.txt", () =>
 			vscode.window.tabGroups.all.some(g => g.tabs.some(t => t.label.includes("Session Start vs. Current") && t.input instanceof vscode.TabInputTextDiff && t.input.modified.fsPath === existingFile)),
@@ -1789,6 +1835,9 @@ describe("OMP Pilot — local desktop extension host", () => {
 	});
 
 	it("retired baseline Revert cannot change files", async () => {
+		const { id, cwd } = await startChangedSession();
+		const helloFile = path.join(cwd, "hello.txt");
+		const existingFile = path.join(cwd, "existing.txt");
 		const original = fs.readFileSync(existingFile);
 		const created = fs.readFileSync(helloFile);
 		await assert.rejects(Promise.resolve(vscode.commands.executeCommand("ompPilot.revertFile", id, existingFile)), /not found/i);
@@ -1796,68 +1845,10 @@ describe("OMP Pilot — local desktop extension host", () => {
 		assert.deepEqual(fs.readFileSync(helloFile), created);
 	});
 
-	it("ompPilot.stopSession stops the host; omp.resumeSession restarts it with the same id", async function () {
-		this.timeout(60_000);
-		await joinEditorGroups();
-		const transcript = readMeta(id)?.ompSessionFile;
-		assert.ok(transcript, "meta has no ompSessionFile to resume");
-		await vscode.commands.executeCommand("ompPilot.stopSession", id);
-		const stopped = await waitFor("meta stopped", () => {
-			const m = readMeta(id);
-			return m?.status === "stopped" ? m : undefined;
-		});
-		assert.equal(stopped.exitReason, "stopped");
-		await waitFor("host exited", () => !pidAlive(hostPid), 15_000);
-		await waitFor("omp exited", () => !pidAlive(ompPid), 15_000);
-		await waitFor("socket removed", () => !fs.existsSync(stopped.socket), 5_000);
-
-		assert.ok(stopped.ompSessionId);
-		const childDir = transcript.slice(0, -".jsonl".length);
-		fs.mkdirSync(childDir, { recursive: true });
-		const recordedChild = "RecoveredWorker";
-		const recordedOutput = "Saved output from a finished OMP child";
-		const timestamp = new Date().toISOString();
-		fs.writeFileSync(path.join(childDir, `${recordedChild}.jsonl`), [
-			JSON.stringify({ type: "session", version: 3, id: "recorded-child", timestamp, cwd: workspace, parentSession: transcript }),
-			JSON.stringify({ type: "message", id: "child-message", parentId: null, timestamp, message: { role: "assistant", timestamp: Date.now(), content: [{ type: "text", text: recordedOutput }] } }),
-			"",
-		].join("\n"));
-
-		await vscode.commands.executeCommand("ompPilot.resumeSession", id);
-		await waitFor("resumed session: meta idle", () => readMeta(id)?.status === "idle");
-		const resumed = readMeta(id);
-		assert.ok(resumed);
-		assert.equal(resumed.id, id);
-		assert.equal(resumed.createdAt, stopped.createdAt);
-		assert.notEqual(resumed.pid, hostPid, "same host pid after resume");
-		hostPid = resumed.pid;
-		ompPid = resumed.ompPid ?? 0;
-		assert.ok(pidAlive(hostPid) && pidAlive(ompPid));
-		assertDetached(hostPid);
-		const argv = fakeArgvs().at(-1) ?? [];
-		assert.equal(argv[argv.indexOf("--resume") + 1], transcript, `resume did not pass the transcript: ${argv.join(" ")}`);
-		await waitFor("open chat panel reattached to the resumed host", () => (readMeta(id)?.viewers ?? 0) > 0, 10_000);
-		await vscode.commands.executeCommand("ompPilot.openSession", id);
-		const workbench = await Workbench.connect(resumed.title);
-		try {
-			await workbench.waitForRestoredAssistant("Wrote hello.txt");
-			await workbench.waitForRestoredAssistant(recordedOutput, recordedChild);
-		} finally {
-			workbench.close();
-		}
-
-		const { client, snapshot } = await HostClient.connect(resumed.socket, "e2e-desktop");
-		client.close();
-		assert.ok(JSON.stringify(snapshot.messages).includes("write hello.txt hi"), "resumed transcript lost earlier prompts");
-		assert.equal(fs.existsSync(path.join(sessionDir(id), "output-journal.jsonl")), false, "the host wrote a duplicate output history");
-		assert.equal(snapshot.changes.length, readChanges(id).length, "resumed host did not reload changes.jsonl");
-		await vscode.commands.executeCommand("ompPilot.resumeSession", id);
-		assert.equal(readMeta(id)?.pid, hostPid, "resuming a running session replaced its host");
-		assert.equal(sessionIds().filter(s => readMeta(s)?.status !== "stopped").length, 1);
-	});
 
 	it("ompPilot.tasks.add/start/pause: the host runs queued tasks in order, also after a stopped session is edited on disk", async function () {
 		this.timeout(120_000);
+		const { id, pid: hostPid } = await startOwnedSession();
 		const queueFile = path.join(sessionDir(id), "queue.json");
 		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "fresh session already has queued tasks");
 		const asked = await addTask(id, "echo one :: a; b");
@@ -1931,9 +1922,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const m = readMeta(id);
 			return m && m.status !== "stopped" && m.pid !== hostPid && pidAlive(m.pid) ? m : undefined;
 		});
-		hostPid = resumed.pid;
-		ompPid = resumed.ompPid ?? 0;
-		assertDetached(hostPid);
+		assertDetached(resumed.pid);
 		const resumedQueue = await waitFor(
 			"third task done after resume",
 			() => {
@@ -1949,13 +1938,19 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const m = readMeta(id);
 			return m?.status === "idle" && JSON.stringify(m.queue) === JSON.stringify({ pending: 0, running: 0, done: 3, total: 3, autoRun: true });
 		});
-		ompPid = readMeta(id)?.ompPid ?? 0;
 	});
 
 	it("ompPilot.tasks.markDone/markPending/skip/moveUp/moveDown/delete edit the queue through task nodes", async function () {
 		this.timeout(40_000);
+		const { id } = await startOwnedSession();
+		// Use completed runs with real timestamps, summaries and subtasks for the re-open action.
+		for (const task of ["echo one :: a; b", "echo two", "echo three"]) await addTask(id, task);
+		await vscode.commands.executeCommand("ompPilot.tasks.start", id);
+		await waitFor("three completed tasks to edit", () => queueState(id) === "echo one:done,echo two:done,echo three:done");
+		const completed = readQueue(id)?.tasks[0];
+		assert.ok(completed?.startedAt && completed.finishedAt && completed.summary, "fixture did not record the first task's run");
 		await vscode.commands.executeCommand("ompPilot.tasks.pause", id);
-		await waitFor("autoRun off", () => readQueue(id)?.autoRun === false);
+		await waitFor("autoRun off", () => readQueue(id)?.autoRun === false && readMeta(id)?.status === "idle");
 		const node = (index: number) => {
 			const task = readQueue(id)?.tasks[index];
 			assert.ok(task, `no task at ${index}`);
@@ -1987,6 +1982,8 @@ describe("OMP Pilot — local desktop extension host", () => {
 	it("ompPilot.scm.review sends the review prompt to the repository's session", async function () {
 		this.timeout(30_000);
 		assert.ok(fs.existsSync(path.join(workspace, ".git")), "workspace is not a git repository");
+		const meta = await startOwnedSession();
+		const { client } = await HostClient.connect(meta.socket, "e2e-desktop");
 		const info: string[] = [];
 		const win = vscode.window as unknown as Record<string, unknown>;
 		const original = win.showInformationMessage;
@@ -1994,9 +1991,6 @@ describe("OMP Pilot — local desktop extension host", () => {
 			info.push(message);
 			return undefined;
 		};
-		const meta = readMeta(id);
-		assert.ok(meta);
-		const { client } = await HostClient.connect(meta.socket, "e2e-desktop");
 		try {
 			await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(workspace) });
 			assert.deepEqual(info, []);
@@ -2100,6 +2094,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 
 	it("a second host for a running session refuses to start", async function () {
 		this.timeout(30_000);
+		const { id, pid: hostPid, ompPid } = await startOwnedSession();
 		assert.deepEqual(hostPids(id), [hostPid]);
 		await vscode.commands.executeCommand("ompPilot.resumeSession", id);
 		await sleep(1000); // negative check: a (daemonized) second host would appear within this window
@@ -2239,8 +2234,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await workbench.activateChatControl("vscode-textarea.input", "Message omp");
 			await workbench.waitForComposerFocus();
 			await compare(async () => {
-				await vscode.commands.executeCommand("workbench.action.showCommands");
-				await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: Review Recorded Changes…");
+				await workbench.choosePilotCommand("Review Recorded Changes…", "palette");
 				await workbench.pickByPlaceholder("Review recorded changes from which session?", meta.title);
 				await workbench.pickByPlaceholder("Select a recorded change", path.basename(file));
 				await chooseRecordedAction("Compare Recorded Change", recordedRestorePlatformSupported);
@@ -2269,15 +2263,11 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.equal(document.isDirty, false);
 			assert.equal(vscode.workspace.getConfiguration("files", uri).get("autoSave"), "off");
 			if (!recordedRestorePlatformSupported) return;
-			async function reviewCommand(label: string): Promise<void> {
-				await vscode.commands.executeCommand("workbench.action.showCommands");
-				await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${label}`);
-			}
 			stage = "cancel and reject confirmation of the canceled hunk preview";
 			await pickActions("Hunk 1 of 3 — Replacement", "Restore Hunk…");
 			await workbench.waitForNotification("Inspect the restore preview. Nothing has been changed.");
-			await reviewCommand("Cancel Recorded Restore");
-			await reviewCommand("Confirm Recorded Restore…");
+			await workbench.choosePilotCommand("Cancel Recorded Restore", "palette");
+			await workbench.choosePilotCommand("Confirm Recorded Restore…", "palette");
 			await workbench.waitForNotification("No active, current recorded restore preview. Open the preview or select Restore again.");
 			assert.equal(document.getText(), reviewAfter);
 			assert.equal(document.isDirty, false);
@@ -2293,7 +2283,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				assert.equal(document.version, version);
 				assert.equal(document.isDirty, dirty);
 				assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
-				await reviewCommand("Confirm Recorded Restore…");
+				await workbench.choosePilotCommand("Confirm Recorded Restore…", "palette");
 				await workbench.confirm("Restore in Editor", `${detail}. This edits the live editor and does not save the file.`);
 				await workbench.waitForNotification(`${path.basename(file)} — Restored ${restoredLabel} in editor; not saved by Pilot.`);
 				await waitFor("confirmed restore applied to the live editor", () => document.getText() === next);
@@ -2327,7 +2317,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.equal(document.isDirty, true);
 			assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
 			stage = "recorded compare after disabling restore";
-			await reviewCommand("Disable Recorded Restore for Session…");
+			await workbench.choosePilotCommand("Disable Recorded Restore for Session…", "palette");
 			await workbench.pickByPlaceholder("Disable recorded restore in which session?", meta.title);
 			await workbench.confirm("Disable Recorded Restore", "Permanently disable recorded restore for this session?");
 			await workbench.waitForNotification("Recorded restore disabled for this session. Recorded evidence is unchanged.");
@@ -2688,27 +2678,111 @@ describe("OMP Pilot — local desktop extension host", () => {
 		}
 	});
 
-	after(async () => {
-		// Only the unfiltered desktop runner takes ownership of a surviving host.
-		const survivor = id ? readMeta(id) : undefined;
-		if (process.env.OMP_E2E_GREP) {
-			if (survivor) {
-				if (survivor.status !== "stopped" && pidAlive(survivor.pid)) {
-					const { client } = await HostClient.connect(survivor.socket, "e2e-filtered-cleanup");
-					client.send({ t: "stop" });
-					client.close();
-				}
-				await waitFor("filtered session fixture processes exited", () => !pidAlive(survivor.pid) && !pidAlive(survivor.ompPid));
-			}
-		} else if (id && pidAlive(hostPid)) {
-			fs.writeFileSync(stateFile, JSON.stringify({ id, pid: hostPid, ompPid, socket: survivor?.socket, protocolVersion: HOST_PROTOCOL_VERSION }));
+	it("creates, stops, and resumes a session that survives desktop exit and reattaches", async function () {
+		this.timeout(75_000);
+		await joinEditorGroups();
+		const { id, pid, ompPid, socket, cwd, title } = await startOwnedSession();
+		assert.equal(cwd, workspace);
+		// sun_path holds ~104 bytes: a deep state dir (macOS's /var/folders/… temp) uses a short tmp path.
+		const preferred = path.join(sessionDir(id), "s.sock");
+		assert.equal(socket, Buffer.byteLength(preferred) < 100 ? preferred : path.join(os.tmpdir(), `ompv-${process.getuid?.() ?? "u"}`, `${id}.sock`));
+		assert.ok(fs.existsSync(socket), "socket missing");
+		assert.ok(pidAlive(pid), `host ${pid} not alive`);
+		assert.ok(ompPid && pidAlive(ompPid), `omp ${ompPid} not alive`);
+		assertDetached(pid);
+		assert.equal(procStat(ompPid)?.ppid, pid, "omp is not a child of the session host");
+		assert.deepEqual(fakeArgv(ompPid).slice(0, 4), ["--mode", "rpc-ui", "--cwd", workspace]);
+		await waitFor("new session's chat panel tab", () => vscode.window.tabGroups.all.some(group => group.tabs.some(tab =>
+			tab.label === title && tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat"))), 10_000);
+		await waitFor("new chat panel attached before stop", () => (readMeta(id)?.viewers ?? 0) > 0);
+
+		const helloFile = path.join(workspace, "hello.txt");
+		const previousHello = fs.existsSync(helloFile) ? fs.readFileSync(helloFile) : undefined;
+		const previousExisting = fs.readFileSync(existingFile);
+		const { client } = await HostClient.connect(socket, "e2e-survival-seed");
+		try {
+			await promptFileChange(client, writeHello, helloFile);
+			await promptFileChange(client, "edit existing.txt original => changed", existingFile);
+		} finally {
+			client.close();
+			if (previousHello) fs.writeFileSync(helloFile, previousHello);
+			else fs.rmSync(helloFile, { force: true });
+			fs.writeFileSync(existingFile, previousExisting);
 		}
+		const { ompSessionFile: transcript } = await waitFor("seeded session idle with a transcript", () => {
+			const meta = readMeta(id);
+			return meta?.status === "idle" && meta.ompSessionFile ? meta : undefined;
+		});
+		assert.ok(transcript, "meta has no ompSessionFile to resume");
+		const recordedChanges = readChanges(id);
+		assert.deepEqual(recordedChanges.flatMap(change => change.files.map(file => [file.path, file.op])), [[helloFile, "create"], [existingFile, "update"]]);
+
+		await vscode.commands.executeCommand("ompPilot.stopSession", id);
+		const stopped = await waitFor("meta stopped", () => {
+			const meta = readMeta(id);
+			return meta?.status === "stopped" ? meta : undefined;
+		});
+		assert.equal(stopped.exitReason, "stopped");
+		await waitFor("host exited", () => !pidAlive(pid), 15_000);
+		await waitFor("omp exited", () => !pidAlive(ompPid), 15_000);
+		await waitFor("socket removed", () => !fs.existsSync(stopped.socket), 5_000);
+
+		assert.ok(stopped.ompSessionId);
+		const childDir = transcript.slice(0, -".jsonl".length);
+		fs.mkdirSync(childDir, { recursive: true });
+		const recordedChild = "RecoveredWorker";
+		const recordedOutput = "Saved output from a finished OMP child";
+		const timestamp = new Date().toISOString();
+		fs.writeFileSync(path.join(childDir, `${recordedChild}.jsonl`), [
+			JSON.stringify({ type: "session", version: 3, id: "recorded-child", timestamp, cwd: workspace, parentSession: transcript }),
+			JSON.stringify({ type: "message", id: "child-message", parentId: null, timestamp, message: { role: "assistant", timestamp: Date.now(), content: [{ type: "text", text: recordedOutput }] } }),
+			"",
+		].join("\n"));
+
+		await vscode.commands.executeCommand("ompPilot.resumeSession", id);
+		const resumed = await waitFor("resumed session idle", () => {
+			const meta = readMeta(id);
+			return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
+		});
+		assert.equal(resumed.id, id);
+		assert.equal(resumed.createdAt, stopped.createdAt);
+		assert.notEqual(resumed.pid, pid, "same host pid after resume");
+		assert.ok(resumed.ompPid && pidAlive(resumed.pid) && pidAlive(resumed.ompPid));
+		assertDetached(resumed.pid);
+		const argv = fakeArgv(resumed.ompPid);
+		assert.equal(argv[argv.indexOf("--resume") + 1], transcript, `resume did not pass the transcript: ${argv.join(" ")}`);
+		await waitFor("open chat panel reattached to the resumed host", () => (readMeta(id)?.viewers ?? 0) > 0, 10_000);
+		await vscode.commands.executeCommand("ompPilot.openSession", id);
+		const workbench = await Workbench.connect(resumed.title);
+		try {
+			await workbench.waitForRestoredAssistant("Wrote hello.txt");
+			await workbench.waitForRestoredAssistant(recordedOutput, recordedChild);
+		} finally {
+			workbench.close();
+		}
+
+		const { client: observer, snapshot } = await HostClient.connect(resumed.socket, "e2e-desktop");
+		observer.close();
+		assert.ok(JSON.stringify(snapshot.messages).includes(writeHello), "resumed transcript lost earlier prompts");
+		assert.equal(fs.existsSync(path.join(sessionDir(id), "output-journal.jsonl")), false, "the host wrote a duplicate output history");
+		assert.deepEqual(snapshot.changes, recordedChanges, "resumed host did not reload changes.jsonl");
+		const beforeResume = sessionIds().filter(session => readMeta(session)?.status !== "stopped").sort();
+		await vscode.commands.executeCommand("ompPilot.resumeSession", id);
+		assert.equal(readMeta(id)?.pid, resumed.pid, "resuming a running session replaced its host");
+		assert.deepEqual(sessionIds().filter(session => readMeta(session)?.status !== "stopped").sort(), beforeResume, "resuming a running session launched another session");
+
+		// The launcher owns this host after the desktop exits, including for a focused run of this journey.
+		fs.writeFileSync(stateFile, JSON.stringify({ id, pid: resumed.pid, ompPid: resumed.ompPid, socket: resumed.socket, protocolVersion: HOST_PROTOCOL_VERSION }));
+		survivorId = id;
+	});
+
+	after(async () => {
 		// Do not leave fixtures from this suite in the native views used by later suites.
 		const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
 			tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat"));
 		if (tabs.length) await vscode.window.tabGroups.close(tabs);
 		for (const session of sessionIds()) {
-			if (session !== id && !preexistingSessions.has(session) && readMeta(session)?.status === "stopped") {
+			if (session !== survivorId && !preexistingSessions.has(session) && readMeta(session)?.status === "stopped") {
 				fs.rmSync(sessionDir(session), { recursive: true, force: true });
 			}
 		}

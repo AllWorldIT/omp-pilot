@@ -12,8 +12,8 @@
 //
 // Env: OMP_E2E_VSCODE_VERSION (default "stable"), OMP_E2E_KEEP=1 keeps the temp dir,
 // OMP_E2E_VERBOSE=1 echoes VS Code's own log lines (always saved to <tmp>/vscode.log),
-// OMP_E2E_ARTIFACTS=<dir> copies the logs (VS Code, fake omp, session hosts) there on failure (CI).
-// OMP_E2E_GREP=<regex> runs matching Mocha tests without the full-suite host-survival check.
+// OMP_E2E_ARTIFACTS=<dir> copies diagnostic logs on failure.
+// OMP_E2E_GREP=<regex> selects Mocha tests; post-exit reattachment runs when its scenario is selected.
 // OMP_E2E_HISTORY_ROWS scales the --perf history benchmark (default 100000).
 // OMP_E2E_TIMEOUT_MS caps VS Code startup, suite execution, and shutdown (default 1800000).
 //
@@ -31,6 +31,7 @@ import * as readline from "node:readline";
 import { Writable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { fixtureDisplayEnv, fixtureProcessEnv } from "../fixture-env.mjs";
 import { formatComposerSummary } from "./composer-summary.mjs";
 import { configureDesktopRun, desktopTestFiles } from "./suite-config.mjs";
 
@@ -39,7 +40,7 @@ const here = path.dirname(self);
 const repo = path.resolve(here, "..", "..");
 const liveModelEnv = ["PLEXUS_API_KEY", "PLEXUS_API_URL", "PI_SLOW_MODEL"];
 
-const { mode, env: editorEnv } = configureDesktopRun(process.argv.slice(2), process.env);
+const { mode, env: suiteEnv } = configureDesktopRun(process.argv.slice(2), process.env);
 const liveOnly = mode === "live";
 const liveModel = liveOnly ? readLiveModel(process.env) : undefined;
 if (liveOnly && !liveModel) process.exit(0);
@@ -96,12 +97,8 @@ const dirs = {
 	fakeSessions: path.join(tmp, "fake-omp-pilot"),
 };
 for (const d of Object.values(dirs)) fs.mkdirSync(d, { recursive: true });
-for (const name of liveModelEnv) delete editorEnv[name];
-// Integrated terminals inherit the editor environment. Neither the real nor
-// fixture OMP may see the policy paths or bridge of the session running tests.
-for (const name of Object.keys(editorEnv)) {
-	if (/^(?:OMP_|PI_|VSCODE_)/i.test(name) && !/^OMP_E2E_/.test(name)) delete editorEnv[name];
-}
+const baseEnv = fixtureProcessEnv(dirs.home);
+const editorEnv = { ...baseEnv, ...fixtureDisplayEnv(), ...suiteEnv };
 if (!liveModel && process.platform === "linux") {
 	// Observe desktop handoff without opening the user's browser.
 	const bin = path.join(tmp, "bin");
@@ -129,6 +126,10 @@ if (!liveModel && process.platform === "linux") {
 	editorEnv.OMP_E2E_OPEN_EXTERNAL_LOG = log;
 }
 if (liveModel) {
+	// Only the explicit live run needs the network settings for the requested provider.
+	for (const name of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR"]) {
+		if (process.env[name]) editorEnv[name] = process.env[name];
+	}
 	const agentDir = path.join(dirs.home, ".omp", "agent");
 	fs.mkdirSync(agentDir, { recursive: true });
 	fs.writeFileSync(path.join(agentDir, "models.yml"), [
@@ -157,7 +158,7 @@ const composerReport = path.join(tmp, "composer-benchmark.jsonl");
 fs.writeFileSync(path.join(dirs.workspace, "existing.txt"), "original line\n");
 // A git repository (one commit) for the Source Control commands.
 for (const args of [["init", "-q"], ["add", "-A"], ["-c", "user.name=e2e", "-c", "user.email=e2e@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]]) {
-	const r = spawnSync("git", args, { cwd: dirs.workspace, stdio: "inherit", timeout: 30_000, killSignal: "SIGKILL", env: { ...process.env, HOME: dirs.home, GIT_CONFIG_NOSYSTEM: "1" } });
+	const r = spawnSync("git", args, { cwd: dirs.workspace, stdio: "inherit", timeout: 30_000, killSignal: "SIGKILL", env: { ...baseEnv, GIT_CONFIG_NOSYSTEM: "1" } });
 	if (r.status !== 0) {
 		console.error(`git ${args.join(" ")} failed: ${r.error?.message ?? r.status ?? r.signal}`);
 		process.exit(1);
@@ -225,7 +226,7 @@ try {
 	const installed = path.join(tmp, "pilot-extension");
 	fs.mkdirSync(installed);
 	const build = spawnSync(process.execPath, ["build.mjs", `--desktop-outdir=${path.join(installed, "out")}`], {
-		cwd: repo, stdio: "inherit", timeout: 120_000, killSignal: "SIGKILL",
+		cwd: repo, stdio: "inherit", env: baseEnv, timeout: 120_000, killSignal: "SIGKILL",
 	});
 	if (build.status !== 0) throw build.error ?? new Error(`Extension build exited with ${build.status ?? build.signal}`);
 	fs.cpSync(path.join(repo, "media"), path.join(installed, "media"), { recursive: true });
@@ -299,7 +300,7 @@ try {
 			detached: process.platform !== "win32",
 			env: {
 				...editorEnv,
-				HOME: dirs.home,
+				FAKE_OMP_POLICY_ROOT: dirs.ompHome,
 				OMP_PILOT_HOME: dirs.ompHome,
 				FAKE_OMP_SESSIONS: dirs.fakeSessions,
 				FAKE_OMP_LOG: fakeLog,
@@ -338,10 +339,10 @@ try {
 	}
 
 	// Reattach to and stop the designated survivor even if another desktop test failed.
-	if (mode === "default" && !process.env.OMP_E2E_GREP) {
+	if (mode === "default") {
 		const state = readJson(stateFile);
 		if (state) await checkSurvivor(state);
-		else if (!failed) check("suite recorded the surviving session", false, stateFile);
+		else if (!failed && !suiteEnv.OMP_E2E_GREP) check("suite recorded the surviving session", false, stateFile);
 	}
 } catch (err) {
 	check("runner", false, String(err?.stack ?? err));
@@ -369,7 +370,6 @@ try {
 }
 process.exit(failed ? 1 : 0);
 
-/** Copies the run's logs and session state (not the VS Code install or user-data caches) to `dest`. */
 function saveArtifacts(dest) {
 	const keep = /(\.log|\.json|\.jsonl)$/;
 	const sources = [vscodeLogPath, progressFile, fakeLog, stateFile, resultFile, historyReport, composerReport, path.join(dirs.userData, "logs"), sessionsRoot];
@@ -384,7 +384,7 @@ function saveArtifacts(dest) {
 			console.error(`could not copy ${src}: ${err?.message ?? err}`);
 		}
 	}
-	console.log(`logs copied to ${dest}`);
+	console.log(`diagnostics copied to ${dest}`);
 }
 
 // ---------- helpers ----------

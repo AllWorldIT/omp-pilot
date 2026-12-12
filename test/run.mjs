@@ -82,8 +82,9 @@ const files = entryPoints.map(f => path.join(outDir, path.relative(testDir, f)).
 // node:test applies --test-timeout to each test file as a whole, not only to its tests: it must cover the
 // slowest retained host suite on a loaded machine. Hangs show up sooner through the
 // harness's own waits, which time out after seconds.
-// In watch mode, keep browser windows from competing for focus across test files.
-const concurrency = process.env.USE_HEADLESS_TESTS === "no" ? ["--test-concurrency=1"] : [];
+// Host and Chromium fixtures launch multiple processes per file. Cap the file count so they
+// can service IPC deadlines under load; keep visible browser runs serial to preserve focus.
+const fileConcurrency = process.env.USE_HEADLESS_TESTS === "no" ? 1 : Math.min(4, Math.max(1, os.availableParallelism() - 1));
 // Some tests exercise production launchers that inherit their caller's environment.
 // Give the existing Node workers an owned home instead of spawning a second test runner.
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-node-tests-"));
@@ -100,7 +101,7 @@ try {
 			if (fs.existsSync(chrome)) env.CHROMIUM_BIN = chrome;
 		}
 	}
-	const res = spawnSync(process.execPath, ["--enable-source-maps", "--test", "--test-reporter=spec", "--test-timeout=120000", ...concurrency, ...files], { stdio: "inherit", env });
+	const res = spawnSync(process.execPath, ["--enable-source-maps", "--test", "--test-reporter=spec", "--test-timeout=120000", `--test-concurrency=${fileConcurrency}`, ...files], { stdio: "inherit", env });
 	if (res.error) throw res.error;
 	process.exitCode = res.status ?? 1;
 } finally {

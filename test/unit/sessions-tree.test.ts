@@ -144,6 +144,34 @@ test("Sessions tree provider", async t => {
 		assert.match(text, /\$12\.34/);
 	});
 
+	await t.test("observes a short live turn once without replaying it from disk or on reconnect", t => {
+		const { b, sessions, update } = fixture(t, provider);
+		const transitions: string[] = [];
+		const subscription = sessions.onDidTransition(({ meta, from, snapshot }) => {
+			if (meta.id === b.id) transitions.push(`${from}->${meta.status}${snapshot ? " (snapshot)" : ""}`);
+		});
+		t.after(() => subscription.dispose());
+		sessions.acceptHostMeta(b, true);
+		const working: SessionMeta = { ...b, status: "working", updatedAt: b.updatedAt + 1 };
+		const idle = { ...b, updatedAt: b.updatedAt + 2 };
+		sessions.acceptHostMeta(working, false);
+		sessions.acceptHostMeta(idle, false);
+		update({ ...working, cost: 1.25, updatedAt: idle.updatedAt });
+		assert.equal(sessions.get(b.id)?.status, "idle");
+		assert.equal(sessions.get(b.id)?.cost, 1.25);
+		update({ ...idle, cost: 1.25 });
+		sessions.hostDisconnected(b.id);
+		sessions.acceptHostMeta(working, true);
+		sessions.acceptHostMeta(idle, false);
+		assert.deepEqual(transitions, ["idle->working", "working->idle"]);
+
+		sessions.acceptHostMeta({ ...working, updatedAt: idle.updatedAt + 1 }, false);
+		sessions.hostDisconnected(b.id);
+		sessions.acceptHostMeta({ ...idle, updatedAt: idle.updatedAt + 2 }, true);
+		assert.equal(sessions.get(b.id)?.status, "idle");
+		assert.deepEqual(transitions, ["idle->working", "working->idle", "idle->working", "working->idle (snapshot)"]);
+	});
+
 	await t.test("refreshes a rendered row's relative age when another session changes", t => {
 		let now = Date.now();
 		t.mock.method(Date, "now", () => now);

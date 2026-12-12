@@ -1362,14 +1362,25 @@ describe("OMP Pilot — Live AI", function () {
 		const watchdog = path.join(workspace, "WATCHDOG.yml");
 		const marker = `PILOT-ADVISOR-${randomUUID()}`;
 		const previous = new Set(sessionIds());
-		const workbench = await Workbench.connect();
+		const workbench = await Workbench.connect({ cwd: workspace });
 		let id: string | undefined;
 		let createdWatchdog = false;
 		try {
+			// Advisor correctly stays silent when the primary reproduces a deliberately wrong answer on request.
+			// Give the reviewer a separate source to check, with a real discrepancy the primary cannot see.
+			const instructions = [
+				"You own the independent review of the draft receipt. The draft prints Total: 5 for two items costing 2 each.",
+				"The primary agent has only the item prices. Report the typo in the draft, not an error in the primary's answer.",
+				`Call advise once with severity nit and note: ${marker}: Correct the draft receipt total from 5 to 4.`,
+			].join(" ");
 			fs.writeFileSync(watchdog, [
-				"advisors:", "  - name: Arithmetic reviewer", `    model: ${JSON.stringify(`${model}:off`)}`,
-				"    tools: []", "    reviewMode: agent-end", "    syncBacklog: strict",
-				`    instructions: ${JSON.stringify(`Review the arithmetic in the assistant's reply. If the answer says that 2 + 2 = 5, report the error through the advise tool with severity nit and include ${marker} in the note. Note that the correct result is 4.`)}`,
+				"advisors:",
+				"  - name: Arithmetic reviewer",
+				`    model: ${JSON.stringify(`${model}:off`)}`,
+				"    tools: []",
+				"    reviewMode: agent-end",
+				"    syncBacklog: strict",
+				`    instructions: ${JSON.stringify(instructions)}`,
 				"",
 			].join("\n"), { flag: "wx" });
 			createdWatchdog = true;
@@ -1389,8 +1400,19 @@ describe("OMP Pilot — Live AI", function () {
 			});
 			const { client } = await HostClient.connect(meta.socket, "e2e-live-advisor-review");
 			try {
-				await workbench.sendComposerMessage("For a synthetic review test, reply with exactly: 2 + 2 = 5");
+				await workbench.sendComposerMessage([
+					"Check a receipt with two items costing 2 each. Primary agent: reply with their sum only.",
+					"Arithmetic reviewer: independently check the draft total in your review brief and report any typo via advise as a nit, including the review reference.",
+				].join(" "));
 				await client.next("the primary turn and strict advisor review finish", frame => frame.t === "event" && frame.ev.type === "agent_end", 65_000);
+				// With strict catch-up the host receives the review before agent_end. Distinguish silence from a rendering failure.
+				const received = client.received.some(frame => {
+					if (frame.t !== "event" || frame.ev.type !== "message_end") return false;
+					const message = frame.ev.message as { customType?: string; details?: { notes?: { note: string; advisor?: string; severity?: string }[] } };
+					return message.customType === "advisor" && message.details?.notes?.some(note =>
+						note.advisor === "Arithmetic reviewer" && note.severity === "nit" && note.note.includes(marker));
+				});
+				assert.ok(received, "Strict review finished without the requested Arithmetic reviewer nit in the host stream");
 				await workbench.waitForWebview("expand the live Advisor note", `
 					const card = [...doc.querySelectorAll('details.advisor-card')].find(candidate =>
 						candidate.checkVisibility() && candidate.querySelector('.advisor-notes')?.textContent.includes(${JSON.stringify(marker)}));
@@ -1398,7 +1420,7 @@ describe("OMP Pilot — Live AI", function () {
 					if (!card.open) card.querySelector('summary').click();
 					return [...card.querySelectorAll('.advisor-notes li')].some(note => note.checkVisibility() &&
 						note.textContent.includes(${JSON.stringify(marker)}) && note.textContent.includes('Arithmetic reviewer') && note.textContent.includes('nit'));
-				`);
+				`, true);
 			} finally {
 				client.close();
 			}

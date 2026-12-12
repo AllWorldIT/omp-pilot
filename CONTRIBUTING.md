@@ -23,49 +23,74 @@ The [Makefile](Makefile) and [package scripts](package.json) are the source of
 truth for these commands:
 
 - `make lint` runs `npm run typecheck`; there is no second lint step to run.
-- `make test` runs the unit suite. `npm test` runs the unit and host suites;
-  neither runs browser tests with `TEST_FILTER` unset. Use `TEST_FILTER` to
-  select unit or host test files and `OMP_E2E_GREP` to select desktop test names.
-  For just the standalone Chromium files in both suites, run
-  `TEST_FILTER='\.browser\.test\.ts$' npm test` with Chromium installed.
-- `make test-all` runs the unit, host, Chromium browser, and stable Microsoft
-  VS Code desktop fixture suites. The desktop suite drives real VS Code with
-  scripted OMP in disposable state. It requires no provider credentials and
-  does not prove that real OMP or a provider works. Install Chromium and the
-  desktop prerequisites for your platform; headless Linux still needs
-  `xvfb-run`, `xauth`, and VS Code's native libraries.
-  The runner downloads VS Code when it is not already cached in `.vscode-test/`.
-- `make test-live` is separate from the fixture checks. Run it only when you
-  need real OMP or provider coverage and are authorized to make provider calls.
-  It needs real `omp` on `PATH` and the Plexus values `PLEXUS_API_KEY`,
-  `PLEXUS_API_URL`, and `PI_SLOW_MODEL` in your environment. It skips before
-  launching VS Code if any value is missing or blank. Live calls may incur
-  charges. Never treat a skip or a fixture pass as live coverage.
+- `make test` runs only the unit suite. `npm run test:unit` and
+  `npm run test:host` are independent entry points; `npm test` runs both and
+  excludes browser files unless `TEST_FILTER` selects them. Use
+  `TEST_FILTER='\.browser\.test\.ts$' npm test` to run just the standalone
+  Chromium files in both suites, with Chromium installed.
+- `make test-all` runs unit, host, and standalone Chromium tests, then the full
+  deterministic desktop batches for both VS Code and VSCodium. These fixture tests
+  run scripted OMP in disposable state and require no provider credentials. Linux
+  needs Xvfb (`xvfb` on Debian/Ubuntu, `xorg-x11-server-Xvfb` on Fedora, or
+  `xorg-server-xvfb` on Arch), `dbus-daemon`, and each editor's native libraries.
+  The desktop runner downloads editors when needed; Bun is also required.
+  The batches run in a fixed order (sessions, native-ui, worktrees, chat), each in
+  a fresh editor; invocations run sequentially. The sessions batch opens Welcome
+  then session tests. A title regex or batch selection matching zero tests across
+  the entire product run fails; empty batches are allowed when another selected
+  batch matches.
+- `npm run test:e2e:desktop -- --editor vscode|vscodium|both` selects the product;
+  VS Code is the default. Add `--batch sessions|native-ui|worktrees|chat` to run a
+  named batch, or set `OMP_E2E_GREP` to a Mocha title regex. A filtered or single
+  batch run is not full-suite coverage. `OMP_E2E_VSCODE_PATH` and
+  `OMP_E2E_VSCODIUM_PATH` select a local native executable (not a CLI launcher,
+  app bundle, or directory); invalid explicit paths fail without download fallback.
+  Otherwise `OMP_E2E_VSCODE_VERSION` selects a `@vscode/test-electron` version
+  (default `stable`) and `OMP_E2E_VSCODIUM_VERSION` selects an official VSCodium
+  release tag (default `stable`). Explicit paths take precedence over versions.
+- `make test-live` remains separate. It needs real `omp` on `PATH` and the Plexus
+  values `PLEXUS_API_KEY`, `PLEXUS_API_URL`, and `PI_SLOW_MODEL`. It skips before
+  launching an editor if any value is missing or blank. Live calls may incur
+  charges; do not treat a skip or fixture pass as live coverage.
 
-[CI](.github/workflows/ci.yml) runs lint, unit tests, host tests, the stable
-Microsoft VS Code desktop fixture suite, and commit lint on pull requests and
-branch pushes. A separate [browser job](.github/workflows/browser.yml) runs
-the Chromium regressions for changes to application code, tests, or their build
-inputs. Neither job needs provider credentials.
+[CI](.github/workflows/ci.yml) runs lint, unit, and host checks independently. The
+required `desktop` status is an aggregate: separate VS Code and VSCodium workers
+run the full deterministic batches, and the aggregate succeeds only when both
+succeed. CI needs no provider credentials. A separate [browser workflow](.github/workflows/browser.yml)
+runs standalone Chromium regressions for changes to application code, tests, or
+their build inputs.
 
-For a desktop failure, use the resolved `OMP_E2E_VSCODE_VERSION` and match the
-case's full title with `OMP_E2E_GREP`. The session survival scenario also checks
-reattachment after VS Code exits when selected alone. Set `OMP_E2E_ARTIFACTS`
-to a directory to save diagnostics from failed runs. Review these logs before
-sharing: they can contain paths and transcript data.
+For desktop failures, use the resolved product-specific version and match the
+case's full title with `OMP_E2E_GREP`. Set `OMP_E2E_ARTIFACTS` to save product and
+batch diagnostics; review logs before sharing because they can contain paths and
+transcript data. A successful run writes `desktop-summary.json` with the selected
+batches and each editor's name, version, and executable.
+
+`make test-all-watch` first runs standalone Chromium headlessly, then opens desktop
+fixture and authorized live runs in the private, read-only `Desktop E2E (read-only)`
+viewer. On Linux, watch requires `ffmpeg` with `x11grab`, `ffplay`, `dbus-daemon`,
+and a usable graphical desktop (`DISPLAY`/X11 auth or a working SDL Wayland backend
+with `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`). The editor remains on a private Xvfb
+display; `ffplay` presents the read-only view on the desktop. Viewer input controls
+playback only and is never forwarded to the editor. There is no automatic physical-
+display fallback. For manual debugging, explicitly run
+`npm run test:e2e:desktop -- --interactive`; set `USE_HEADLESS_TESTS=no` only for
+this explicit legacy interactive mode on a usable graphical display. On non-Linux,
+use `--interactive` for physical-display debugging; `--watch` is supported only on
+Linux.
 
 Run the desktop history and composer benchmarks only with `make test-perf` or
-`npm run test:perf`. They are not part of the standard test targets or CI.
-To watch the desktop cases, `make test-all-watch` runs the browser fixtures
-headlessly, then opens VS Code for the desktop fixtures and live tests. Leave
-the live credentials unset unless you intend to make provider calls.
+`npm run test:perf`. They are not part of standard test targets or CI.
 
-`make` (or `make package`) and `npm run package` build a pre-release VSIX
-without publishing. `make release` builds a stable VSIX; the release workflow
-sets `RELEASE_TAG` to use the tagged version. Both builds write to `dist/` and
-overwrite an existing VSIX of the same version. Run
-`node scripts/release-check.mjs --inspect` to inspect the archive and its
-pre-release flag, then smoke-test it in an isolated stable VS Code profile.
+`make` (or `make package`) and `npm run package` build a pre-release VSIX without
+publishing. `make release` builds a stable VSIX; the release workflow sets
+`RELEASE_TAG` to use the tagged version. Both builds write to `dist/` and overwrite
+an existing VSIX of the same version. The optional release receipt command is
+`node scripts/release-check.mjs --desktop`; it records VS Code and VSCodium
+separately with runtime identities and successful full-batch counts. Without
+`--desktop` the desktop gate is `not-run`, not a generic green result. Inspect
+the archive with `node scripts/release-check.mjs --inspect`, then smoke-test it
+in an isolated stable VS Code profile.
 
 ## Report an issue or submit a change
 

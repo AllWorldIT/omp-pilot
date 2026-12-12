@@ -7,10 +7,12 @@ import * as path from "node:path";
 import Mocha from "mocha";
 import { desktopTestFiles } from "../suite-config.mjs";
 
-export async function run(): Promise<void> {
+export async function run(): Promise<{ selected: number; error?: string }> {
 	const grep = process.env.OMP_E2E_GREP || undefined;
-	const mocha = new Mocha({ ui: "bdd", color: true, timeout: 60_000, grep, failZero: true });
-	for (const file of desktopTestFiles(process.env.OMP_E2E_SUITE)) mocha.addFile(path.join(__dirname, `${file}.js`));
+	const mocha = new Mocha({ ui: "bdd", color: true, timeout: 60_000, grep, parallel: false, forbidOnly: true, failZero: !grep });
+	for (const file of desktopTestFiles(process.env.OMP_E2E_SUITE, process.env.OMP_E2E_BATCH)) {
+		mocha.addFile(path.join(__dirname, `${file}.js`));
+	}
 	const { promise, resolve } = Promise.withResolvers<number>();
 	const diagnostics: string[] = [];
 	const progressFile = process.env.OMP_E2E_PROGRESS;
@@ -28,6 +30,12 @@ export async function run(): Promise<void> {
 		report(`FAIL ${test.fullTitle()}: ${error.message.replace(/\s*\n\s*/g, " ")}`);
 	});
 	const failures = await promise;
-	report(`finished (${failures} Mocha failure${failures === 1 ? "" : "s"}); waiting for VS Code to exit`);
-	if (failures > 0) throw new Error([`${failures} desktop e2e test(s) failed`, ...diagnostics].join("\n"));
+	report(`finished (${failures} Mocha failure${failures === 1 ? "" : "s"}); waiting for the editor to exit`);
+	if (failures > 0) {
+		const error = runner.total === 0
+			? "No desktop e2e tests registered for this batch"
+			: [`${failures} desktop e2e test(s) failed`, ...diagnostics].join("\n");
+		return { selected: runner.total, error };
+	}
+	return { selected: runner.total };
 }

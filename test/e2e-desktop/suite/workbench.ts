@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 import * as assert from "node:assert/strict";
-import * as fs from "node:fs";
 import { homedir } from "node:os";
 import { marked } from "marked";
 import * as vscode from "vscode";
-import { env, waitFor } from "./util";
+import { waitFor } from "./util";
+import { primaryWorkbenchSocket } from "./workbench-target";
 
 interface Reply {
 	id?: number;
@@ -179,13 +179,7 @@ export class Workbench {
 	private constructor(private readonly ws: WebSocket, private readonly chatTarget?: string | { cwd: string }) {}
 
 	static async connect(chatTarget?: string | { cwd: string }): Promise<Workbench> {
-		const url = await waitFor("isolated workbench debugging socket", async () => {
-			const port = Number(fs.readFileSync(env("OMP_E2E_DEVTOOLS"), "utf8").split("\n", 1)[0]);
-			if (!Number.isInteger(port) || port < 1 || port > 65535) return;
-			const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) });
-			const pages = (await response.json()) as { url: string; webSocketDebuggerUrl: string }[];
-			return pages.find(p => p.url.startsWith("vscode-file://") && p.url.includes("/workbench/"))?.webSocketDebuggerUrl;
-		});
+		const url = await primaryWorkbenchSocket();
 		const ws = new WebSocket(url);
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		ws.addEventListener("open", () => resolve(), { once: true });
@@ -647,7 +641,7 @@ export class Workbench {
 			while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
 			const menu = active?.closest('.monaco-menu [role="menu"]');
 			if (!document.hasFocus() || !menu?.checkVisibility()) return;
-			const items = [...menu.querySelectorAll(':scope > .action-item:not(.disabled) > [role="menuitem"]:not([aria-disabled="true"])')]
+			const items = [...menu.querySelectorAll(':scope > .action-item:not(.disabled) > [role^="menuitem"]:not([aria-disabled="true"])')]
 				.filter(item => item.checkVisibility());
 			return {
 				labels: items.map(item => item.querySelector('.action-label')?.textContent.trim()),

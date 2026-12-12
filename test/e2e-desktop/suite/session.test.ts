@@ -14,6 +14,7 @@ import * as vscode from "vscode";
 import { gitOk } from "../../../src/ext/worktree-git";
 import { ReviewJournal } from "../../../src/host/review-journal";
 import { HOST_PROTOCOL_VERSION, type OmpFrame, type SessionMeta, sessionDir } from "../../../src/shared/protocol";
+import { privateSocketDir } from "../../../src/shared/server-protocol";
 import { recordedRestorePlatformSupported } from "../../../src/shared/review-platform";
 import { TRANSCRIPT_PAGE_SIZE } from "../../../src/shared/transcript-page";
 import { type ChatProbe, DevTools } from "./history-probe";
@@ -2685,7 +2686,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 		assert.equal(cwd, workspace);
 		// sun_path holds ~104 bytes: a deep state dir (macOS's /var/folders/… temp) uses a short tmp path.
 		const preferred = path.join(sessionDir(id), "s.sock");
-		assert.equal(socket, Buffer.byteLength(preferred) < 100 ? preferred : path.join(os.tmpdir(), `ompv-${process.getuid?.() ?? "u"}`, `${id}.sock`));
+		assert.equal(socket, Buffer.byteLength(preferred) < 100 ? preferred : path.join(privateSocketDir(), `${id}.sock`));
 		assert.ok(fs.existsSync(socket), "socket missing");
 		assert.ok(pidAlive(pid), `host ${pid} not alive`);
 		assert.ok(ompPid && pidAlive(ompPid), `omp ${ompPid} not alive`);
@@ -2777,7 +2778,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 	});
 
 	after(async () => {
-		// Do not leave fixtures from this suite in the native views used by later suites.
+		// Leave only the designated session for the launcher's post-exit check.
 		const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
 			tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat"));
 		if (tabs.length) await vscode.window.tabGroups.close(tabs);

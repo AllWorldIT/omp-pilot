@@ -80,9 +80,10 @@ function metadataChanged(previous: SessionMeta | undefined, next: SessionMeta): 
 
 export class SessionManager implements vscode.Disposable {
 	private sessions = new Map<string, SessionMeta>();
+	private readonly live = new Map<string, { meta: SessionMeta; connected: boolean }>();
 	private readonly emitter = new vscode.EventEmitter<SessionChange>();
 	readonly onDidChange = this.emitter.event;
-	private readonly transitionEmitter = new vscode.EventEmitter<{ meta: SessionMeta; from: SessionMeta["status"] }>();
+	private readonly transitionEmitter = new vscode.EventEmitter<{ meta: SessionMeta; from: SessionMeta["status"]; snapshot?: boolean }>();
 	/** Fires when a known session changes status (not on first observation). */
 	readonly onDidTransition = this.transitionEmitter.event;
 	private readonly removeEmitter = new vscode.EventEmitter<string>();
@@ -128,8 +129,9 @@ export class SessionManager implements vscode.Disposable {
 			/* no sessions yet */
 		}
 		for (const id of entries) {
-			const meta = readMeta(id);
-			if (meta) next.set(id, meta);
+			const disk = readMeta(id);
+			if (disk) next.set(id, this.currentMeta(disk));
+			else this.live.delete(id);
 		}
 		const ids = new Set<string>();
 		for (const [id, meta] of next) {
@@ -137,7 +139,11 @@ export class SessionManager implements vscode.Disposable {
 			if (metadataChanged(prev, meta)) ids.add(id);
 			if (prev && prev.status !== meta.status) this.transitionEmitter.fire({ meta, from: prev.status });
 		}
-		for (const id of this.sessions.keys()) if (!next.has(id)) ids.add(id);
+		for (const id of this.sessions.keys()) {
+			if (next.has(id)) continue;
+			this.live.delete(id);
+			ids.add(id);
+		}
 		this.sessions = next;
 		if (ids.size || force) this.emitter.fire({ ids, force });
 	}
@@ -145,12 +151,53 @@ export class SessionManager implements vscode.Disposable {
 	/** A recorded-review frame can change the file children without changing metadata. */
 	refreshSession(id: string): void {
 		const prev = this.sessions.get(id);
-		const meta = readMeta(id);
+		const disk = readMeta(id);
+		const meta = disk && this.currentMeta(disk);
 		if (prev && meta && prev.status !== meta.status) this.transitionEmitter.fire({ meta, from: prev.status });
 		if (meta) this.sessions.set(id, meta);
-		else this.sessions.delete(id);
+		else {
+			this.live.delete(id);
+			this.sessions.delete(id);
+		}
 		if (meta ? metadataChanged(prev, meta) : prev) this.emitter.fire({ ids: new Set([id]), force: false });
 		else this.emitter.fire({ recordedReviewId: id });
+	}
+
+	/** The live host reports every status edge; meta.json only retains the last flush. */
+	acceptHostMeta(meta: SessionMeta, snapshot: boolean): void {
+		const previous = this.sessions.get(meta.id);
+		if (!previous || previous.status === "stopped" || previous.pid !== meta.pid || previous.socket !== meta.socket) return;
+		// A final frame ends this connection, not the session record: a successor can already own the same socket.
+		// Let the index establish host death; panels still receive the stopped frame directly.
+		if (meta.status === "stopped") {
+			this.live.delete(meta.id);
+			return;
+		}
+		const tracked = this.live.get(meta.id);
+		const live = tracked?.meta.pid === meta.pid && tracked.meta.socket === meta.socket ? tracked : undefined;
+		if (!live?.connected && Math.max(previous.updatedAt, live?.meta.updatedAt ?? 0) > meta.updatedAt) return;
+		if (live) {
+			live.meta = meta;
+			live.connected = true;
+		} else this.live.set(meta.id, { meta, connected: true });
+		if (previous.status === meta.status) return;
+		this.sessions.set(meta.id, { ...previous, status: meta.status });
+		this.transitionEmitter.fire({ meta, from: previous.status, snapshot });
+		this.emitter.fire({ ids: new Set([meta.id]), force: false });
+	}
+
+	hostDisconnected(id: string): void {
+		const live = this.live.get(id);
+		if (live) live.connected = false;
+	}
+
+	currentMeta(disk: SessionMeta): SessionMeta {
+		const live = this.live.get(disk.id);
+		if (!live) return disk;
+		if (disk.status === "stopped" || disk.pid !== live.meta.pid || disk.socket !== live.meta.socket) return disk;
+		// A delayed flush must not roll back an ordered live transition, even just after disconnect.
+		if (live.meta.status !== disk.status && (live.connected || disk.updatedAt <= live.meta.updatedAt)) return { ...disk, status: live.meta.status };
+		return disk;
 	}
 
 	get(id: string): SessionMeta | undefined {

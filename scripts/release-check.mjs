@@ -5,8 +5,10 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { configureDesktopRun } from "../test/e2e-desktop/suite-config.mjs";
 import { changelogPath, releaseNotesPath, vsceLinkOptions } from "./package-options.mjs";
 import { releaseVersion, renderReleaseNotes, validatePackageVersion } from "./release-notes.mjs";
 
@@ -199,10 +201,39 @@ async function main() {
 	delete testEnv.TEST_FILTER;
 	npm(["test"], { env: testEnv });
 	const desktop = args.includes("--desktop");
+	let desktopFixtureGate = { status: "not-run", products: [] };
 	if (desktop) {
-		npm(["run", "test:e2e:desktop"], {
-			env: { ...testEnv, OMP_E2E_VSCODE_VERSION: "stable", OMP_E2E_GREP: "", OMP_E2E_KEEP: "1" },
+		const desktopArtifacts = await fs.mkdtemp(path.join(os.tmpdir(), "omp-release-desktop-"));
+		npm(["run", "test:e2e:desktop", "--", "--editor", "both"], {
+			env: {
+				...testEnv,
+				OMP_E2E_VSCODE_VERSION: testEnv.OMP_E2E_VSCODE_VERSION || "stable",
+				OMP_E2E_VSCODIUM_VERSION: testEnv.OMP_E2E_VSCODIUM_VERSION || "stable",
+				OMP_E2E_GREP: "",
+				OMP_E2E_ARTIFACTS: desktopArtifacts,
+			},
 		});
+		const summary = JSON.parse(await fs.readFile(path.join(desktopArtifacts, "desktop-summary.json"), "utf8"));
+		const { batches: expectedBatches, editors } = configureDesktopRun(["--editor", "both"], {});
+		if (summary.mode !== "default" || summary.passed !== true || summary.error) {
+			throw new Error(`Desktop summary did not pass: ${summary.error ?? summary.mode ?? "unknown mode"}`);
+		}
+		const products = editors.map(name => {
+			const runs = summary.batches.filter(run => run.product === name);
+			if (runs.length !== expectedBatches.length || expectedBatches.some(batch => !runs.some(run => run.batch === batch && run.passed === true && run.selected > 0 && run.editor?.name && run.editor?.version && run.editor?.executable))) {
+				throw new Error(`Desktop summary is missing a successful full batch and editor identity for ${name}`);
+			}
+			return {
+				name,
+				editor: runs[0].editor,
+				batches: expectedBatches.map(batch => ({ name: batch, selected: runs.find(run => run.batch === batch).selected })),
+			};
+		});
+		if (summary.batches.some(run => !editors.includes(run.product) || run.passed !== true)) {
+			throw new Error("Desktop summary contains a failed or unexpected product batch");
+		}
+		desktopFixtureGate = { status: "passed", products };
+		await fs.rm(desktopArtifacts, { recursive: true, force: true });
 	}
 	// Package last: its existing lifecycle performs the final typecheck/production build.
 	await fs.rm(vsixPath, { force: true });
@@ -216,14 +247,14 @@ async function main() {
 		inputs: { manifestSha256: sha256(manifestBytes), lockSha256: sha256(lockBytes) },
 		commands,
 		staticGate: "passed",
-		desktopFixtureGate: desktop ? { status: "passed", channel: "stable", versionRecord: "e2e-result.json in the retained desktop state" } : { status: "not-run" },
+		desktopFixtureGate,
 		realOmpGate: "not-run: requires isolated installed-VSIX walkthrough and actual provider",
 		platformClaims: "not-certified: requires platform-specific runtime verification",
 		vsix,
 	};
 	await fs.writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`);
 	console.log(`Static release gate passed: ${vsix.path} SHA-256 ${vsix.sha256}`);
-	console.log(`Desktop fixture gate: ${desktop ? "passed" : "NOT RUN"}. Real OMP/installed VSIX/platform gates remain separate; this is not release approval.`);
+	console.log(`Desktop fixture gate: ${desktop ? "passed for VS Code and VSCodium" : "NOT RUN"}. Real OMP/installed VSIX/platform gates remain separate; this is not release approval.`);
 	console.log(`Receipt: ${path.relative(root, reportPath)}`);
 }
 

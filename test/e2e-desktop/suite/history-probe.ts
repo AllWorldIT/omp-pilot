@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { env, readMeta, waitFor } from "./util";
+import { readMeta } from "./util";
+import { primaryWorkbenchSocket } from "./workbench-target";
 
 /** Poll for evidence; the desktop runner's watchdog owns the overall deadline. */
 export async function until<T>(observe: () => T | undefined | Promise<T | undefined>): Promise<T> {
@@ -56,18 +56,7 @@ export class DevTools {
 	}
 
 	static async connect(): Promise<DevTools> {
-		const url = await waitFor("desktop DevTools endpoint", async () => {
-			let port: number;
-			try { port = Number((await readFile(env("OMP_E2E_DEVTOOLS"), "utf8")).split("\n", 1)[0]); }
-			catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-				throw error;
-			}
-			if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
-			const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) });
-			const pages = (await response.json()) as { url: string; webSocketDebuggerUrl: string }[];
-			return pages.find(page => page.url.startsWith("vscode-file://") && page.url.includes("/workbench/"))?.webSocketDebuggerUrl;
-		});
+		const url = await primaryWorkbenchSocket();
 		const socket = new WebSocket(url);
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		socket.addEventListener("open", () => resolve(), { once: true });

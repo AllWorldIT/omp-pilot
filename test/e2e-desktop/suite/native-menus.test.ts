@@ -74,6 +74,13 @@ describe("OMP Pilot — Native menus", () => {
 		await workbench.waitForNativeListSettled('.customview-tree [role="tree"][aria-label="Sessions"]');
 	}
 
+	async function chooseSessionOverflow(label: string): Promise<void> {
+		// A tree refresh can rebuild the toolbar while Monaco is arming its mouseup handler.
+		await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
+		await workbench.activateNativeControlWithKeyboard(sessionOverflow);
+		await workbench.chooseNativeMenuWithKeyboard(label);
+	}
+
 	async function sessionMenu(label: string, row = subject): Promise<void> {
 		await workbench.waitForNativeListSettled('.customview-tree [role="tree"][aria-label="Sessions"]');
 		await workbench.useNativeControl(sessionLabels, row, "right");
@@ -102,10 +109,8 @@ describe("OMP Pilot — Native menus", () => {
 	}
 
 	async function chooseCenterCommandFromSessions(label: string): Promise<void> {
-		await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
 		await workbench.waitForNativeListSettled('.customview-tree [role="tree"][aria-label="Sessions"]');
-		await workbench.useNativeControl(sessionOverflow);
-		await workbench.chooseNativeMenu("Command Center");
+		await chooseSessionOverflow("Command Center");
 		await workbench.pickCommandCenterCommand(label);
 	}
 
@@ -403,8 +408,7 @@ describe("OMP Pilot — Native menus", () => {
 
 	it("searches transcript contents from the Sessions overflow and opens a stopped result read-only", () => checkHistorySearch(async () => {
 		await showSessions();
-		await workbench.useNativeControl(sessionOverflow);
-		await workbench.chooseNativeMenu("Search Session History…");
+		await chooseSessionOverflow("Search Session History…");
 	}));
 
 	it("searches transcript contents through the Command Palette and opens a stopped result read-only", () =>
@@ -637,9 +641,7 @@ describe("OMP Pilot — Native menus", () => {
 		await addSession(subject);
 		const chooseFromOverflow = async (label: string) => {
 			await showSessions();
-			await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
-			await workbench.activateNativeControlWithKeyboard(sessionOverflow);
-			await workbench.chooseNativeMenuWithKeyboard(label);
+			await chooseSessionOverflow(label);
 		};
 		await chooseFromOverflow("Run Doctor");
 		const doctor = await waitFor("active Doctor tab", () => {
@@ -730,25 +732,21 @@ describe("OMP Pilot — Native menus", () => {
 		await showSessions();
 		await workbench.waitForNativeOrder(sessionLabels, [comparison, subject]);
 
-		await workbench.useNativeControl(sessionOverflow);
-		await workbench.chooseNativeMenu("Group Sessions By…");
+		await chooseSessionOverflow("Group Sessions By…");
 		await workbench.pickByPlaceholder("Group the Sessions view by", "Status");
 		await workbench.waitForNativeControl(sessionLabels, "Stopped");
 		await workbench.expandNativeTreeRow(sessionLabels, "Stopped");
 		await workbench.waitForNativeOrder(sessionLabels, [comparison, subject]);
 
-		await workbench.useNativeControl(sessionOverflow);
-		await workbench.chooseNativeMenu("Sort Sessions By…");
+		await chooseSessionOverflow("Sort Sessions By…");
 		await workbench.pickByPlaceholder("Sort sessions within each group by", "Name");
 		await workbench.waitForNativeOrder(sessionLabels, [subject, comparison]);
 
-		await workbench.useNativeControl(sessionOverflow);
-		await workbench.chooseNativeMenu("Group Sessions By…");
+		await chooseSessionOverflow("Group Sessions By…");
 		await workbench.pickByPlaceholder("Group the Sessions view by", "None");
 		await workbench.waitForNativeControl(sessionLabels, "Stopped", false);
 
-		await workbench.useNativeControl(sessionOverflow);
-		await workbench.chooseNativeMenu("Sort Sessions By…");
+		await chooseSessionOverflow("Sort Sessions By…");
 		await workbench.pickByPlaceholder("Sort sessions within each group by", "Last Activity");
 		await workbench.waitForNativeOrder(sessionLabels, [comparison, subject]);
 	});
@@ -969,9 +967,7 @@ describe("OMP Pilot — Native menus", () => {
 				return state.groups.find(entry => entry.name === amber && state.sessions[id]?.groupId === entry.id);
 			});
 			for (const name of [cobalt, indigo]) {
-				await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
-				await workbench.useNativeControl(sessionOverflow);
-				await workbench.chooseNativeMenu("New Group…");
+				await chooseSessionOverflow("New Group…");
 				await workbench.quickInput("New group name", { text: name });
 				await workbench.waitForNativeControl(sessionLabels, name);
 			}
@@ -1112,10 +1108,8 @@ describe("OMP Pilot — Native menus", () => {
 	}
 
 	it("creates an empty group from the Sessions toolbar and launches into it from its inline action", () => checkNewGroup(async () => {
-		await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
 		await workbench.waitForNativeListSettled('.customview-tree [role="tree"][aria-label="Sessions"]');
-		await workbench.useNativeControl(sessionOverflow);
-		await workbench.chooseNativeMenu("New Group…");
+		await chooseSessionOverflow("New Group…");
 	}, name => sessionInline("New Session in Group…", name)));
 
 	for (const [placement, activate] of [["Command Palette", clickPaletteCommand], ["Command Center", chooseCenterCommand]] as const) {
@@ -1208,10 +1202,7 @@ describe("OMP Pilot — Native menus", () => {
 	});
 
 	for (const [placement, activateArchive, activateFinished] of [
-		["Sessions title controls", async (label: string) => {
-			await workbench.useNativeControl(sessionOverflow);
-			await workbench.chooseNativeMenu(label);
-		}, (label: string) => workbench.useNativeControl(viewActions, label)],
+		["Sessions title controls", chooseSessionOverflow, (label: string) => workbench.useNativeControl(viewActions, label)],
 		["Command Palette", clickPaletteCommand, clickPaletteCommand],
 		["Command Center", chooseCenterCommand, chooseCenterCommand],
 	] as const) {
@@ -1712,9 +1703,7 @@ describe("OMP Pilot — Native menus", () => {
 	it("launches the workspace with options selected through the Sessions toolbar", () =>
 		checkConfiguredLaunch(workspace, async () => {
 			await vscode.commands.executeCommand("ompPilot.sessions.focus");
-			await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
-			await workbench.useNativeControl(sessionOverflow);
-			await workbench.chooseNativeMenu("New Session with Options…");
+			await chooseSessionOverflow("New Session with Options…");
 		}, { selectFlags: true }));
 
 	it("launches the workspace with options selected through the Command Palette", () =>
@@ -2167,7 +2156,7 @@ describe("OMP Pilot — Native menus", () => {
 			const report = env("OMP_E2E_OPEN_EXTERNAL_LOG");
 			fs.rmSync(report, { force: true });
 			await activate("Open Documentation");
-			await workbench.confirm("Open", "Do you want Code to open the external website?", "https://omp.sh/");
+			await workbench.confirm("Open", "to open the external website?", "https://omp.sh/");
 			const call = await waitFor("the isolated opener receives the documentation URL", () =>
 				fs.existsSync(report) ? fs.readFileSync(report, "utf8") : undefined, 5_000);
 			assert.deepEqual(JSON.parse(call), ["https://omp.sh/"]);
@@ -2290,8 +2279,7 @@ describe("OMP Pilot — Native menus", () => {
 	}
 
 	async function addLiveDraftSession(): Promise<{ id: string; transcript: string }> {
-		// Keep the detached survival-test host running, but do not let an unrelated
-		// editor chat compete with the fixture when the stopped reader is last used.
+		// Only the fixture chat should compete for last-used focus in this workbench.
 		const otherChats = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
 			tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat"));
 		if (otherChats.length) assert.ok(await vscode.window.tabGroups.close(otherChats));

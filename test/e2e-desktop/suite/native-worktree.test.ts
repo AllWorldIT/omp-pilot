@@ -398,23 +398,30 @@ describe("OMP Pilot — Native worktree menus", () => {
 	async function checkOpenFolder(activate: WorktreeAction): Promise<void> {
 		const { checkout } = await addChangedWorktree();
 		const devTools = await DevTools.connect();
+		let opened: { targetId: string }[] = [];
 		try {
 			const initial = await devTools.request<{ targetInfos: { targetId: string }[] }>("Target.getTargets");
 			const existing = new Set(initial.targetInfos.map(target => target.targetId));
 			await activate("Open Worktree in New Window", "Open which session's worktree?");
-			const opened = await waitFor("second VS Code window for the selected worktree", async () => {
+			await waitFor("second VS Code window for the selected worktree", async () => {
 				const { targetInfos } = await devTools.request<{ targetInfos: { targetId: string; type: string; url: string; title: string }[] }>("Target.getTargets");
-				return targetInfos.find(target => !existing.has(target.targetId) && target.type === "page" &&
-					target.url.startsWith("vscode-file://") && target.title.includes(path.basename(checkout)));
+				opened = targetInfos.filter(target => !existing.has(target.targetId) && target.type === "page" &&
+					target.url.startsWith("vscode-file://") && target.title.includes(path.basename(checkout)))
+					.map(target => ({ targetId: target.targetId }));
+				return opened.length > 0;
 			}, 10_000);
-			await devTools.request("Target.closeTarget", { targetId: opened.targetId });
-			await waitFor("worktree window closed without closing the test window", async () => {
-				const { targetInfos } = await devTools.request<{ targetInfos: { targetId: string }[] }>("Target.getTargets");
-				return !targetInfos.some(target => target.targetId === opened.targetId);
-			}, 5_000);
+			assert.equal(opened.length, 1, `expected exactly one new worktree window; found ${opened.map(target => target.targetId).join(", ")}`);
 			await workbench.waitForNativeControl(sessionLabels, title);
 		} finally {
-			devTools.close();
+			try {
+				await Promise.all(opened.map(target => devTools.request("Target.closeTarget", { targetId: target.targetId }).catch(() => undefined)));
+				if (opened.length) await waitFor("worktree window closed without closing the test window", async () => {
+					const { targetInfos } = await devTools.request<{ targetInfos: { targetId: string }[] }>("Target.getTargets");
+					return opened.every(target => !targetInfos.some(info => info.targetId === target.targetId));
+				}, 5_000);
+			} finally {
+				devTools.close();
+			}
 		}
 	}
 

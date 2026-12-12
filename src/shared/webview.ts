@@ -194,7 +194,8 @@ export type ToWebview =
 	| { type: "queue"; queue: TaskQueue | null }
 	/** Chat presentation, busy Enter delivery and known configured defaults (sent on init/change). */
 	| { type: "chatConfig"; toolCardsCollapsed: boolean; sendWhileBusy: "steer" | "followUp"; settingDefaults: ChatSettingDefaults; readEvidence?: ReadEvidenceSettings; toolEvidence?: ToolEvidenceSettings }
-	| { type: "composerContext"; context: ComposerContext }
+	/** Only the named pending prompt still owns its outcome across this history refresh. */
+	| { type: "composerContext"; context: ComposerContext; retainPromptId?: number }
 	/** Admission only, not completion of the requested work. */
 	| { type: "promptResult"; requestId: number; accepted: boolean; message?: string }
 	| { type: "abortResult"; requestId: number; accepted: boolean; message?: string }

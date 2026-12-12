@@ -260,6 +260,7 @@ describe("Native context menus", function () {
 		`);
 		await compactAndVerify("usage popup", () => activatePopup('[data-context-compact]', "Compact now"));
 		await compactAndVerify("slash command", () => workbench.sendComposerMessage("/compact"));
+		await workbench.waitForDraft("");
 	});
 
 	describe("Terminal", function () {
@@ -321,6 +322,8 @@ describe("Native context menus", function () {
 		});
 
 		it("leaves an empty draft and the clipboard untouched when no terminal text is selected", async () => {
+			await workbench.clearDraft();
+			terminal.show();
 			assert.equal((await runInShell(terminal, "true")).exitCode, 0);
 			const originalClipboard = await vscode.env.clipboard.readText();
 			const clipboardText = "clipboard text unrelated to the terminal";

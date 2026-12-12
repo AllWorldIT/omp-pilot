@@ -295,10 +295,13 @@ async function listenHost(t: TestContext, root: string, onControlHello?: (socket
 	return { address, accepted: accepted.promise, stopped: stopped.promise, frames, nextConnection: () => waitFor(connections.event, () => true) };
 }
 
-function sendSnapshot(socket: net.Socket, dir: string, pid?: number): void {
+function hostSnapshot(dir: string, pid?: number): Extract<HostToClient, { t: "snapshot" }> {
 	const meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8")) as SessionMeta;
-	const snapshot: HostToClient = { t: "snapshot", protocolVersion: HOST_PROTOCOL_VERSION, meta: { ...meta, pid: pid ?? meta.pid, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } }, messages: [], inflight: null, runningTools: [], pendingUi: [], state: null, commands: [], changes: [], presentation: { statuses: {}, widgets: {} }, subagents: [] };
-	socket.write(`${JSON.stringify(snapshot)}\n`);
+	return { t: "snapshot", protocolVersion: HOST_PROTOCOL_VERSION, meta: { ...meta, pid: pid ?? meta.pid, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } }, messages: [], inflight: null, runningTools: [], pendingUi: [], state: null, commands: [], changes: [], presentation: { statuses: {}, widgets: {} }, subagents: [] };
+}
+
+function sendSnapshot(socket: net.Socket, dir: string, pid?: number): void {
+	socket.write(`${JSON.stringify(hostSnapshot(dir, pid))}\n`);
 }
 
 test("close releases only its originating surface and can reopen without losing the record", async t => {
@@ -343,6 +346,35 @@ test("the composer rejects former export slash commands without sending the draf
 	const result = await reply;
 	assert.equal(result.accepted, false);
 	assert.equal(result.message, "Conversation export is not available in Pilot.");
+});
+
+test("a reloaded webview cannot inherit an outstanding /compact request ID", { timeout: 2_000 }, async t => {
+	const h = await harness(t);
+	const host = await listenHost(t, h.root);
+	const snapshot = hostSnapshot(h.record("a", "idle", host.address));
+	snapshot.meta.ompSessionId = snapshot.conversationId = "native";
+	snapshot.contextActionGuards = true;
+	await h.refresh();
+	const socket = await host.accepted;
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	const initialized = webviewMessage(editor, "init");
+	editor.received.fire({ type: "ready" });
+	socket.write(`${JSON.stringify(snapshot)}\n`);
+	await initialized;
+	const origin = editor.messages.findLast(message => message.type === "composerContext");
+	assert.ok(origin);
+
+	// Reload synchronously before the host socket can deliver the old request's outcome.
+	const released = waitFor(editor.posted.event, message => message.type === "contextActions" && !message.state.compactPending);
+	const reset = webviewMessage(editor, "reset");
+	editor.received.fire({ type: "prompt", text: "/compact", requestId: 1, context: origin.context });
+	editor.received.fire({ type: "ready" });
+	socket.write(`${JSON.stringify({ t: "reset", conversationId: snapshot.conversationId, messages: [], state: null, inflight: null, runningTools: [], presentation: snapshot.presentation, subagents: [] } satisfies HostToClient)}\n`);
+	await Promise.all([reset, released]);
+	assert.ok(host.frames.some(frame => frame.t === "rpc" && frame.cmd.type === "compact"));
+	assert.ok(!editor.messages.some(message => message.type === "composerContext" && message.retainPromptId === 1));
+	assert.ok(!editor.messages.some(message => message.type === "promptResult" && message.requestId === 1));
 });
 
 for (const snapshotFirst of [true, false]) test(`selection inserts once into the cold draft with ${snapshotFirst ? "host snapshot" : "webview ready"} first`, { timeout: 2_000 }, async t => {

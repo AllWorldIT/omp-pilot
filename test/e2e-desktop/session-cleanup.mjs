@@ -78,7 +78,8 @@ function batchProcesses(tmp) {
 		return fs.readdirSync("/proc").flatMap(entry => {
 			if (!/^\d+$/.test(entry)) return [];
 			const pid = Number(entry);
-			return pidAlive(pid) && belongsToBatch(pid, tmp) ? [pid] : [];
+			// Shared runners expose other users' PIDs. Even kill(pid, 0) can fail with EPERM.
+			return belongsToBatch(pid, tmp) && pidAlive(pid) ? [pid] : [];
 		});
 	}
 	if (process.platform === "win32") {
@@ -143,22 +144,26 @@ function isOmpDaemonWorker(pid) {
 	return row.status === 0 && new RegExp(`\\s"?${worker}"?$`).test(row.stdout.trimEnd());
 }
 
-export async function reapSessionProcesses(sessionsRoot, tmp, { abnormal = false } = {}) {
+function sessionProcesses(sessionsRoot, tmp) {
 	const candidates = new Set();
 	if (fs.existsSync(sessionsRoot)) {
 		for (const id of fs.readdirSync(sessionsRoot)) {
 			const meta = readJson(path.join(sessionsRoot, id, "meta.json"));
-			for (const pid of [meta?.pid, meta?.ompPid]) if (pidAlive(pid)) candidates.add(pid);
+			candidates.add(meta?.pid);
+			candidates.add(meta?.ompPid);
 		}
 	}
+	const live = [...candidates].filter(pidAlive);
+	const unverified = live.filter(pid => !belongsToBatch(pid, tmp));
+	if (unverified.length) throw new Error(`Could not verify ownership of session processes for ${tmp}: ${unverified.join(", ")}`);
+	return live;
+}
+
+export async function reapSessionProcesses(sessionsRoot, tmp, { abnormal = false } = {}) {
 	const killed = new Set();
 	const stop = () => {
-		const liveCandidates = [...candidates].filter(pidAlive);
-		if (!abnormal) {
-			const unverified = liveCandidates.filter(pid => !belongsToBatch(pid, tmp));
-			if (unverified.length) throw new Error(`Could not verify ownership of session processes for ${tmp}: ${unverified.join(", ")}`);
-		}
-		const owned = abnormal ? batchProcesses(tmp) : liveCandidates;
+		// A crashed editor can leave both published and unpublished hosts. Discover them by ownership, not stale metadata.
+		const owned = abnormal ? batchProcesses(tmp) : sessionProcesses(sessionsRoot, tmp);
 		for (const pid of owned) {
 			try {
 				process.kill(pid, "SIGKILL");
@@ -186,6 +191,7 @@ export async function reapSessionProcesses(sessionsRoot, tmp, { abnormal = false
 	if (quietScans < 5) throw new Error(`Failed to stop processes owned by ${tmp}: ${[...killed].filter(pidAlive).join(", ")}`);
 	return [...killed];
 }
+
 /** This case deliberately leaves a host alive. It belongs to this batch until post-exit reattachment finishes. */
 export async function checkSurvivor(state, sessionsRoot, signal) {
 	const metaPath = path.join(sessionsRoot, state.id, "meta.json");

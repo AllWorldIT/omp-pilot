@@ -63,6 +63,7 @@ test("desktop deadline fails the run, retains diagnostics, and stops the editor 
 		assert.ok(retained, output);
 		const receipt = JSON.parse(fs.readFileSync(path.join(artifacts, "desktop-summary.json"), "utf8"));
 		assert.equal(receipt.passed, false);
+		assert.equal(receipt.batches[0].teardownError, undefined);
 		assert.match(receipt.batches[0].error, /Desktop deadline of 1500 ms exceeded/);
 		for (const dir of [retained, path.join(artifacts, "vscode", "sessions")]) {
 			assert.match(fs.readFileSync(path.join(dir, "editor.log"), "utf8"), /deadline fixture: editor and helpers started/);

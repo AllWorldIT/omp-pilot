@@ -42,7 +42,15 @@ test("live teardown stops only the daemon owned by this batch", {
 
 test("a failed editor shutdown preserves the suite receipt, even if diagnostics cannot be copied", {
 	skip: process.platform === "win32" ? "Uses a POSIX executable process fixture" : false,
-}, async () => {
+}, async t => {
+	if (process.platform === "linux") {
+		// Model a foreign process in /proc even when the test runner has a single UID.
+		const kill = process.kill;
+		t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+			if (pid === process.pid) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+			return kill(pid, signal);
+		});
+	}
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-batch-result-"));
 	try {
 		const executable = path.join(root, "receipt.mjs");
@@ -59,6 +67,7 @@ test("a failed editor shutdown preserves the suite receipt, even if diagnostics 
 			display: { env: {}, headless: true, wayland: false }, env: {}, timeoutMs: 5000, signal: new AbortController().signal,
 		});
 		assert.equal(receipt.passed, false);
+		assert.equal(receipt.teardownError, undefined);
 		assert.equal(receipt.selected, 3);
 		assert.deepEqual(receipt.editor, { name: "process fixture", version: "1", executable });
 		assert.ok(receipt.error);

@@ -15,6 +15,7 @@ import { ReviewJournal } from "../../src/host/review-journal";
 import { writeMetaFile } from "../../src/shared/launch";
 import { OrganizeStore } from "../../src/shared/organize";
 import { type SessionMeta, sessionDir } from "../../src/shared/protocol";
+import { EventEmitter, MarkdownString, ThemeIcon } from "./vscode-fixture";
 
 interface SessionsTreeProvider {
 	SessionManager: typeof SessionManager;
@@ -23,26 +24,14 @@ interface SessionsTreeProvider {
 
 // Bundle the real provider and manager, substituting only the VS Code API unavailable to node:test.
 async function loadProvider(t: TestContext): Promise<SessionsTreeProvider> {
-	class EventEmitter<T> {
-		private readonly listeners = new Set<(value: T) => void>();
-		readonly event = (listener: (value: T) => void) => {
-			this.listeners.add(listener);
-			return { dispose: () => this.listeners.delete(listener) };
-		};
-		fire(value: T) { for (const listener of this.listeners) listener(value); }
-		dispose() { this.listeners.clear(); }
-	}
 	const vscode = {
-		EventEmitter,
-		MarkdownString: class {
-			value = "";
-			appendMarkdown(text: string) { this.value += text; }
-		},
-		ThemeIcon: class { constructor(readonly id: string, readonly color?: unknown) {} },
+		EventEmitter, MarkdownString, ThemeIcon,
+		DataTransferItem: class { constructor(readonly value: unknown) {} },
 		ThemeColor: class { constructor(readonly id: string) {} },
 		TreeItem: class { constructor(readonly label: unknown, readonly collapsibleState: number) {} },
 		TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
 		Uri: { file: (fsPath: string) => ({ fsPath }), from: (uri: { scheme: string; path: string }) => uri },
+		window: { showErrorMessage: (message: string) => assert.fail(message) },
 		workspace: { getConfiguration: () => ({ get: () => undefined }) },
 	};
 	Reflect.set(globalThis, "sessionsTreeVscode", vscode);

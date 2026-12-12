@@ -106,7 +106,7 @@ async function extension(api: unknown): Promise<typeof Extension> {
 					'const api = Reflect.get(globalThis, "chatLifecycleVscode");',
 					...[
 						"window", "workspace", "commands", "env", "Uri", "EventEmitter", "ThemeIcon", "ThemeColor", "RelativePattern", "TreeItem", "TreeItemCollapsibleState", "ViewColumn", "StatusBarAlignment", "ExtensionMode", "QuickPickItemKind", "DiagnosticSeverity", "ConfigurationTarget", "ProgressLocation", "languages", "CodeActionKind", "OverviewRulerLane",
-						"LogLevel", "TerminalExitReason",
+						"LogLevel", "TerminalExitReason", "extensions",
 						"Disposable", "FileType", "Position", "Range", "SymbolKind", "Location", "MarkdownString", "SymbolInformation", "TabInputText", "TabInputTextDiff", "EndOfLine", "DocumentSymbol", "version", "Hover", "CodeAction", "Diagnostic", "CodeLens", "TreeItemCheckboxState", "DataTransferItem", "CancellationTokenSource",
 					].map(name => `export const ${name} = api[${JSON.stringify(name)}] ?? class { constructor() { throw new Error("Unexpected VS Code boundary: ${name}"); } };`),
 				].join("\n") }));
@@ -161,6 +161,7 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 		LogLevel: { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 },
 		Disposable: class { constructor(private readonly release: () => void) {} dispose(): void { this.release(); } },
 		FileType: { File: 1, Directory: 2 }, TreeItemCheckboxState: { Unchecked: 0, Checked: 1 }, version: "1.100.0",
+		extensions: { getExtension: (id: string) => assert.fail(`Unexpected extension lookup: ${id}`) },
 		languages: { registerCodeActionsProvider: disposable, registerCodeLensProvider: disposable, registerHoverProvider: disposable },
 		commands: {
 			registerCommand(name: string, fn: (...args: unknown[]) => unknown) { callbacks.set(name, fn); return disposable(); },

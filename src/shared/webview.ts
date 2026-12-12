@@ -240,6 +240,7 @@ export type PanelCommand =
 export type FromWebview =
 	| { type: "ready"; anchor?: string; followOutputId?: string }
 	| { type: "chatFocused" }
+	| { type: "chatBlurred" }
 	| { type: "scaleSample"; id: number; generation?: number; stats: ScaleStats }
 	| { type: "requestTranscriptPage"; generation: number; requestId: number; before: string | null; anchor?: string; direction?: TranscriptPageDirection }
 	| { type: "eventBatchStage"; receipt: number; stage: "received" | "applied"; at: number }

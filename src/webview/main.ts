@@ -1826,7 +1826,11 @@ window.addEventListener("focus", event => {
 	reportChatFocus(event);
 	queueMicrotask(focusEmptyChat);
 });
-window.addEventListener("blur", () => { reportedChatFocus = false; });
+window.addEventListener("blur", event => {
+	if (!event.isTrusted || !reportedChatFocus) return;
+	reportedChatFocus = false;
+	post({ type: "chatBlurred" });
+});
 document.addEventListener("focusin", reportChatFocus);
 document.addEventListener("pointerdown", reportChatFocus, { capture: true, passive: true });
 document.addEventListener("keydown", reportChatFocus, { capture: true });

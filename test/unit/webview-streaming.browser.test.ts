@@ -847,7 +847,14 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		const viewport = conversation();
 		viewport.style.inlineSize = "300px";
 		try {
-			const lines = [`printf '%s\\n' '${"x".repeat(300)}'`, "", "\t  printf 'command tail'  "];
+			const lines = [
+				`if [[ "$VALUE" == "a&b" ]]; then`,
+				`\tprintf '%s\\n' "<$VALUE>" > "$OUTPUT" # keep literal shell text`,
+				"fi",
+				`printf '%s\\n' '${"x".repeat(300)}'`,
+				"",
+				"\t  printf 'command tail'  ",
+			];
 			const command = lines.join("\n");
 			const output = "Bash stdout";
 			const call = { toolCallId: "complete-bash-command", toolName: "bash" };
@@ -872,6 +879,10 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 				equal(source.textContent, command, `${label}: the summary keeps the entire command verbatim`);
 				equal(source.innerText, command, `${label}: the displayed command preserves hard line breaks and whitespace`);
 				equal(bash.textContent?.split(command).length, 2, `${label}: the full command is rendered only once`);
+				check(source.querySelector(".hljs-keyword")?.textContent === "if", `${label}: Bash keywords are highlighted`);
+				check([...source.querySelectorAll(".hljs-string")].some(token => token.textContent?.includes("<$VALUE>")), `${label}: Bash strings keep literal markup characters`);
+				check(source.querySelector(".hljs-variable")?.textContent === "$VALUE", `${label}: Bash variables are highlighted`);
+				check(source.querySelector(".hljs-comment")?.textContent === "# keep literal shell text", `${label}: Bash comments are highlighted`);
 				check(visibleSourceLineCount(source, source, label) > lines.length, `${label}: the long token wraps onto additional lines`);
 				const commandBounds = source.getBoundingClientRect();
 				const summaryBounds = summary.getBoundingClientRect();

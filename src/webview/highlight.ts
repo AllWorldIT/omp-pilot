@@ -92,3 +92,11 @@ export function highlight(code: string, language: string | undefined): string | 
 		return undefined;
 	}
 }
+
+/** Render source without interpreting unhighlighted text as markup. */
+export function renderSourceCode(target: HTMLElement, code: string, language?: string): void {
+	const html = highlight(code, language ? languageFor(language) : undefined);
+	// Browsers normalize carriage returns and discard NULs when parsing highlighted HTML.
+	if (html === undefined || code.includes("\r") || code.includes("\0")) target.textContent = code;
+	else target.innerHTML = html;
+}

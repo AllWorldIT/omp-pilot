@@ -57,6 +57,8 @@ prompt and pause **Follow output**. **Jump to latest** still goes to the last
 output. With the transcript focused, use `Home` or `End` to reach either edge.
 [Navigate the transcript and search its history](docs/sessions-and-chat.md#read-evidence-and-recover-history).
 
+Expand a Bash or Eval card to read the full script with [syntax highlighting](docs/sessions-and-chat.md#read-evidence-and-recover-history).
+
 [Editor context and chat controls](docs/sessions-and-chat.md#give-omp-editor-context) · [Permission modes](docs/how-it-works.md#workspace-trust-and-permissions)
 
 ### Arm a one-shot model handoff

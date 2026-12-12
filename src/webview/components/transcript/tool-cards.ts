@@ -21,7 +21,7 @@ import type { FileChange, OmpFrame, RunningTool } from "../../../shared/protocol
 import type { SubagentIngestion } from "../../subagent-ingestion";
 import { retainedPlacement } from "../../subagent-placement";
 import { contentText, receivedDataText, setStatusPill, updateOwnedText } from "./received-text";
-import { appendContentSearchText, markdownSearchText, renderMarkdownInto, updateEvidence, updatePriorDiagnostics, renderContentInto, outputBlock } from "./content-blocks";
+import { appendContentSearchText, bashCommand, markdownSearchText, renderMarkdownInto, updateEvidence, updatePriorDiagnostics, renderContentInto, outputBlock } from "./content-blocks";
 import type { TranscriptRowSink } from "./transcript-rows";
 
 const TOOL_ICONS: Readonly<Record<string, string>> = {
@@ -145,7 +145,7 @@ interface ToolSummaryItem {
 	text: string;
 	path?: string;
 	className?: string;
-	code?: boolean;
+	code?: "plain" | "bash";
 }
 
 export function createToolCards({ session, changesByTool, diffsByTool, inlineDiffSources, requestDiff, getSubagents, getSink, queueScroll, shortPath, absPath, onDiffRowsChanged }: {
@@ -252,11 +252,11 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 				return out;
 			}
 			case "bash":
-				return [{ text: str(a.command), code: true, className: "bash-command no-link" }];
+				return [{ text: str(a.command), code: "bash" }];
 			case "grep":
-				return [{ text: str(a.pattern), code: true }, ...(a.path ? [{ text: ` in ${str(a.path)}`, className: "dim" }] : [])];
+				return [{ text: str(a.pattern), code: "plain" }, ...(a.path ? [{ text: ` in ${str(a.path)}`, className: "dim" }] : [])];
 			case "glob":
-				return [{ text: str(a.path) || str(a.pattern), code: true }];
+				return [{ text: str(a.path) || str(a.pattern), code: "plain" }];
 			case "web_search":
 				return [{ text: str(a.query) }];
 			case "task": {
@@ -829,7 +829,11 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		if (!sameValue(cardSummaryValues.get(card.summary), summaryValues)) {
 			cardSummaryValues.set(card.summary, summaryValues);
 			const summary = read ? [read.summary] : waitState !== undefined ? [h("span", { class: "wait-summary" }, waitState)]
-				: toolSummary(card, directTarget?.path, askBrief).map(({ text, path, code, className }) => path ? fileLink(path, text) : h(code ? "code" : "span", { class: className }, text));
+				: toolSummary(card, directTarget?.path, askBrief).map(({ text, path, code, className }) => {
+					if (path) return fileLink(path, text);
+					if (code === "bash") return bashCommand(text);
+					return h(code ? "code" : "span", { class: className }, text);
+				});
 			card.summary.replaceChildren(...(card.intent ? [h("span", { class: "intent" }, card.intent)] : []), ...summary);
 			card.readBadges.replaceChildren();
 			if (read?.failures) card.readBadges.append(h("span", { class: "status-pill warning" }, `${read.failures} failed`));

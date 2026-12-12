@@ -47,7 +47,7 @@ jobs:
   desktop-vscode:
     name: desktop (VS Code)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 180
     env:
       E2E_EDITOR: vscode
     steps: &desktop-steps
@@ -82,7 +82,8 @@ jobs:
           OMP_E2E_TEST_DISPLAY: '1'
         run: node --test test/e2e-desktop/display.test.mjs
       - name: Run deterministic desktop batches
-        timeout-minutes: 40
+        # Four sequential 30-minute batches need 120 minutes; the job covers provisioning, setup, shutdown, and diagnostics.
+        timeout-minutes: 150
         env:
           OMP_E2E_VSCODE_VERSION: stable
           OMP_E2E_VSCODIUM_VERSION: stable
@@ -99,7 +100,7 @@ jobs:
   desktop-vscodium:
     name: desktop (VSCodium)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 180
     env:
       E2E_EDITOR: vscodium
     steps: *desktop-steps

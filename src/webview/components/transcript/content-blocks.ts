@@ -7,7 +7,7 @@ import { OrderedDiagnostics, sameReceived as sameValue, type DiagnosticHistory }
 import { projectServerTool, readableFields } from "../../../shared/transcript-presentation";
 import { hasAnsi, renderAnsi } from "../../ansi";
 import { cardIcon, copyButton, escapeHtml, h, icon, rec, str } from "../../dom";
-import { highlight, languageFor } from "../../highlight";
+import { highlight, languageFor, renderSourceCode } from "../../highlight";
 import { linkify, matchUncCitation } from "../../links";
 import { showImagePreview, zoomImage } from "../image-preview";
 import { findTextRuns } from "./find-text";
@@ -23,6 +23,12 @@ function remoteImageConsent(src: string, alt: string, label?: HTMLElement): HTML
 	if (label) load.append(...label.childNodes);
 	else load.textContent = `Load image from ${src}`;
 	return load;
+}
+
+export function bashCommand(command: string): HTMLElement {
+	const source = h("code", { class: "bash-command no-link hljs" });
+	renderSourceCode(source, command, "bash");
+	return source;
 }
 
 function markdownCode(token: Tokens.Code, color: boolean): string {

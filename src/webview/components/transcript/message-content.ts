@@ -14,7 +14,7 @@ import { isAnswerRequestMethod, isHostTranscriptType, SUBAGENT_STEERING_TYPE, ty
 import { cardIcon, copyButton, h, icon, post, rec, setCardIconState, str } from "../../dom";
 import { linkify } from "../../links";
 import { messageTime } from "../../time";
-import { outputBlock, renderMarkdownInto, renderText, updateEvidence, updateBlockEvidence, renderContentInto } from "./content-blocks";
+import { bashCommand, outputBlock, renderMarkdownInto, renderText, updateEvidence, updateBlockEvidence, renderContentInto } from "./content-blocks";
 import { assistantFailureText, contentText, setStatusPill, updateOwnedText, usageCost } from "./received-text";
 import { contextDivider } from "./transcript-viewport";
 import { renderThinkingSummary } from "./thinking-summary";
@@ -336,6 +336,7 @@ export function updateOwnedTranscript(element: HTMLDetailsElement, message: Reco
 export function bashCard(command: string, output: string, exitCode?: number, cancelled?: boolean): HTMLElement {
 	const outcome = h("span", { class: "tool-outcome dim small" }, cancelled ? "Cancelled" : typeof exitCode === "number" ? `Exited · ${exitCode}` : "Outcome unavailable");
 	setStatusPill(outcome, cancelled || exitCode === undefined ? "neutral" : exitCode === 0 ? "success" : "error");
+	const source = bashCommand(command);
 	const card = h(
 		"details",
 		{ class: "tool tool-bash user-bash", open: true },
@@ -347,7 +348,7 @@ export function bashCard(command: string, output: string, exitCode?: number, can
 				{ class: "thead" },
 				cardIcon("terminal", cancelled || exitCode === undefined ? "neutral" : exitCode === 0 ? "completed" : "error", outcome.textContent ?? undefined),
 				h("span", { class: "tname" }, "shell"),
-				h("code", { class: "tsummary bash-command no-link" }, command),
+				h("span", { class: "tsummary" }, source),
 				outcome,
 			),
 		),

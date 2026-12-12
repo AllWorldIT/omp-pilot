@@ -347,7 +347,7 @@ export function bashCard(command: string, output: string, exitCode?: number, can
 				{ class: "thead" },
 				cardIcon("terminal", cancelled || exitCode === undefined ? "neutral" : exitCode === 0 ? "completed" : "error", outcome.textContent ?? undefined),
 				h("span", { class: "tname" }, "shell"),
-				h("code", { class: "tsummary no-link" }, command),
+				h("code", { class: "tsummary bash-command no-link" }, command),
 				outcome,
 			),
 		),

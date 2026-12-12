@@ -9,7 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
+import { copyBrowserWebview, driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 import type * as Esbuild from "esbuild";
 import type { VscodeButton, VscodeRadio, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
 import type { ChatTranscriptPage, UiRequest } from "../../src/shared/protocol";
@@ -4325,6 +4325,23 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(close, "Help has no close action"); close.click();
 		check(!surface.open && surface.classList.contains("hidden"), "Close help did not dismiss shortcuts");
 	});
+	for (const outcome of ["accepted", "edited", "rejected", "unrelated request"] as const) {
+		run(`a compaction refresh reconciles only the submitted draft: ${outcome}`, async () => {
+			send({ type: "meta", meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
+			draft("/compact");
+			await updated();
+			element<VscodeButton>(".send").click();
+			const prompt = posts.find(post => post.type === "prompt");
+			check(prompt?.text === "/compact" && typeof prompt.requestId === "number", "Missing compaction request");
+			const retainPromptId = outcome === "unrelated request" ? prompt.requestId + 1 : prompt.requestId;
+			send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber + 1 }, retainPromptId });
+			if (outcome === "edited") draft("Newer draft");
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: outcome !== "rejected" });
+			await updated();
+			const expected = outcome === "accepted" ? "" : outcome === "edited" ? "Newer draft" : "/compact";
+			check(element<VscodeTextarea>(".input").value === expected, "Compaction acknowledgement reconciled the wrong draft");
+		});
+	}
 	run("pending admission retains newer edits and rejected delivery retains the original draft", async () => {
 		busy(); draft("Original request");
 		await updated();
@@ -5177,7 +5194,7 @@ test("root operational events and non-dialog extension UI reach production brows
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-events-dom-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
-	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
+	copyBrowserWebview(dir);
 	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
 	fs.copyFileSync(path.resolve("docs/images/pilot-banner.svg"), path.join(dir, "pilot-banner.svg"));
 	await build({

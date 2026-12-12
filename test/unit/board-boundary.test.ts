@@ -13,6 +13,7 @@ import type { BoardData, ToBoard } from "../../src/kanban/board";
 import { gitOk } from "../../src/ext/worktree-git";
 import { OrganizeStore, readOrgFile } from "../../src/shared/organize";
 import { listLeases, readScheduler, tryAcquireSlot, writeScheduler } from "../../src/shared/scheduler";
+import { EventEmitter } from "./vscode-fixture";
 
 test("board actions at the extension boundary", async t => {
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-board-"));
@@ -42,6 +43,7 @@ test("board actions at the extension boundary", async t => {
 		{ id: "another", cwd: other, status: "working" }, { id: "outside", cwd: home, status: "stopped" },
 	];
 	const vscode = {
+		EventEmitter,
 		Uri: { joinPath: () => ({}) }, ViewColumn: { Beside: 2, One: 1 },
 		commands: { registerCommand: (_id: string, cb: () => void) => { openBoard = cb; }, executeCommand: async (...args: string[]) => { commands.push(args); throw new Error("Could not resume session; retry from Sessions."); } },
 		workspace: { onDidChangeConfiguration: () => {}, onDidChangeWorkspaceFolders: () => {} },
@@ -63,7 +65,16 @@ test("board actions at the extension boundary", async t => {
 		plugins: [{ name: "board-boundary", setup(build) {
 			build.onResolve({ filter: /^vscode$/ }, () => ({ path: "vscode", namespace: "board" }));
 			build.onResolve({ filter: /^\.\/scheduler$/ }, args => args.importer.endsWith("/ext/board.ts") ? { path: "scheduler", namespace: "board" } : undefined);
-			build.onLoad({ filter: /.*/, namespace: "board" }, args => ({ contents: args.path === "scheduler" ? ["export const schedulerSnapshot = () => ({error: true});", "export const watchScheduler = () => undefined;"].join("\n") : ["const api = Reflect.get(globalThis, 'boardBoundaryVscode');", "export const Uri = api.Uri;", "export const ViewColumn = api.ViewColumn;", "export const commands = api.commands;", "export const workspace = api.workspace;", "export const window = api.window;"].join("\n"), loader: "js" }));
+			build.onLoad({ filter: /.*/, namespace: "board" }, args => ({
+				contents: (args.path === "scheduler" ? [
+					"export const schedulerSnapshot = () => ({error: true});",
+					"export const watchScheduler = () => undefined;",
+				] : [
+					"const api = Reflect.get(globalThis, 'boardBoundaryVscode');",
+					...Object.keys(vscode).map(name => `export const ${name} = api.${name};`),
+				]).join("\n"),
+				loader: "js",
+			}));
 		} }],
 	});
 	// The generated fixture supplies VS Code and scheduler event dependencies, not message behavior.

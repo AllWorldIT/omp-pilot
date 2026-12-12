@@ -3,15 +3,13 @@
 
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import type * as Esbuild from "esbuild";
 import type { ChatTranscriptPage } from "../../src/shared/protocol";
 import type { VscodeButton, VscodeTextarea } from "../../src/webview/controls";
-import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
+import { copyBrowserWebview, driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 
 type CaseResult = { name: string; error?: string };
 
@@ -366,8 +364,7 @@ test("last user prompt navigation in the production webview", async t => {
 	assert.ok(chromium, "Chromium is required; set CHROMIUM_BIN to its executable");
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-last-prompt-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
-	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
+	copyBrowserWebview(dir);
 	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
 	fs.writeFileSync(path.join(dir, "assertions.js"), [
 		`void (${checkLastPrompt.toString()})().then(`,

@@ -30,8 +30,6 @@ jobs:
             command: npm run test:unit
           - check: host
             command: npm run test:host
-          - check: desktop
-            command: dbus-run-session -- npm run test:e2e:desktop
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,11 +37,28 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
-      - name: Set up Bun for the real OMP desktop test
-        if: matrix.check == 'desktop'
-        uses: oven-sh/setup-bun@v2
+      - name: Install npm dependencies
+        run: |
+          npm install --global "npm@$NPM_VERSION"
+          npm ci --include=dev
+      - name: Run ${{ matrix.check }}
+        run: ${{ matrix.command }}
+
+  desktop-vscode:
+    name: desktop (VS Code)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      E2E_EDITOR: vscode
+    steps: &desktop-steps
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - uses: oven-sh/setup-bun@v2
       - name: Install desktop dependencies
-        if: matrix.check == 'desktop'
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
@@ -52,22 +67,57 @@ jobs:
             libgbm1 libglib2.0-0t64 libgtk-3-0t64 libnspr4 libnss3 libpango-1.0-0 \
             libudev1 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
             libxfixes3 libxkbcommon0 libxkbfile1 libxrandr2 xdg-utils
+      - name: Install display regression dependencies
+        if: env.E2E_EDITOR == 'vscode'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends dbus-bin ffmpeg xdotool x11-utils
       - name: Install npm dependencies
         run: |
           npm install --global "npm@$NPM_VERSION"
           npm ci --include=dev
-      - name: Run ${{ matrix.check }}
+      - name: Test private display and watch input isolation
+        if: env.E2E_EDITOR == 'vscode'
+        env:
+          OMP_E2E_TEST_DISPLAY: '1'
+        run: node --test test/e2e-desktop/display.test.mjs
+      - name: Run deterministic desktop batches
+        timeout-minutes: 40
         env:
           OMP_E2E_VSCODE_VERSION: stable
-          OMP_E2E_ARTIFACTS: ${{ runner.temp }}/omp-pilot-desktop
-        run: ${{ matrix.command }}
+          OMP_E2E_VSCODIUM_VERSION: stable
+          OMP_E2E_ARTIFACTS: ${{ runner.temp }}/omp-pilot-desktop-${{ env.E2E_EDITOR }}
+        run: npm run test:e2e:desktop -- --editor "$E2E_EDITOR"
       - uses: actions/upload-artifact@v7
-        if: failure() && matrix.check == 'desktop'
+        if: failure() || cancelled()
         with:
-          name: desktop-diagnostics
-          path: ${{ runner.temp }}/omp-pilot-desktop/
+          name: desktop-diagnostics-${{ env.E2E_EDITOR }}
+          path: ${{ runner.temp }}/omp-pilot-desktop-${{ env.E2E_EDITOR }}/
           if-no-files-found: ignore
           retention-days: 7
+
+  desktop-vscodium:
+    name: desktop (VSCodium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      E2E_EDITOR: vscodium
+    steps: *desktop-steps
+
+  desktop:
+    name: desktop
+    needs: [desktop-vscode, desktop-vscodium]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require both desktop products
+        env:
+          VSCODE_RESULT: ${{ needs.desktop-vscode.result }}
+          VSCODIUM_RESULT: ${{ needs.desktop-vscodium.result }}
+        run: |
+          printf 'VS Code: %s\nVSCodium: %s\n' "$VSCODE_RESULT" "$VSCODIUM_RESULT"
+          test "$VSCODE_RESULT" = success && test "$VSCODIUM_RESULT" = success
 
   commitlint:
     if: github.event_name == 'pull_request' || (github.ref_type == 'branch' && !github.ref_protected)

@@ -9,7 +9,7 @@ import { createInterface } from "node:readline";
 import * as vscode from "vscode";
 import { writeHistoryFixtures } from "./history-fixture";
 import { type ChatProbe, DevTools, sampleMemory } from "./history-probe";
-import { env, joinEditorGroups, pidAlive, readMeta, waitFor } from "./util";
+import { env, joinEditorGroups, pidAlive, readMeta, stopFixtureSession, waitFor } from "./util";
 
 const revisions = 120;
 const paceMs = 16;
@@ -365,10 +365,7 @@ describe("OMP Pilot history benchmark", () => {
 					!existingTabs.has(candidate) && candidate.input instanceof vscode.TabInputWebview && candidate.input.viewType.endsWith("ompPilot.chat"));
 				if (tabs.length) await vscode.window.tabGroups.close(tabs);
 				const meta = readMeta(fixture.id);
-				if (meta?.pid && meta.status !== "stopped") {
-					try { process.kill(meta.pid, "SIGTERM"); }
-					catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-				}
+				await stopFixtureSession(fixture.id);
 				if (meta?.pid) await waitFor(`stopped benchmark processes for ${fixture.id}`, () => !pidAlive(meta.pid) && !pidAlive(meta.ompPid));
 			}
 		}

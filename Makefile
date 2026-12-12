@@ -18,16 +18,16 @@ test:
 	npm run test:unit
 
 test-live:
-	OMP_E2E_VSCODE_VERSION=stable OMP_E2E_GREP= npm run test:e2e:live
+	OMP_E2E_GREP= npm run test:e2e:live
 
 test-perf:
-	OMP_E2E_VSCODE_VERSION=stable npm run test:perf
+	npm run test:perf
 
 test-all:
 	TEST_FILTER='.*' npm test
-	OMP_E2E_VSCODE_VERSION=stable OMP_E2E_GREP= npm run test:e2e:desktop
+	USE_HEADLESS_TESTS=yes OMP_E2E_GREP= npm run test:e2e:desktop -- --editor both
 
 test-all-watch:
 	USE_HEADLESS_TESTS=yes TEST_FILTER='\.browser\.test\.ts$$' npm test
-	USE_HEADLESS_TESTS=no OMP_E2E_VSCODE_VERSION=stable OMP_E2E_GREP= npm run test:e2e:desktop
-	$(MAKE) USE_HEADLESS_TESTS=no test-live
+	OMP_E2E_GREP= npm run test:e2e:desktop -- --editor both --watch
+	OMP_E2E_GREP= npm run test:e2e:live -- --watch

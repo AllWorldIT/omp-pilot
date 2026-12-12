@@ -195,3 +195,61 @@ for (const compatible of [true, false]) {
 		assert.deepEqual(received, compatible ? [{ t: "hello", client: "control", protocolVersion: HOST_PROTOCOL_VERSION }, { t: "stop" }] : [{ t: "hello", client: "control", protocolVersion: HOST_PROTOCOL_VERSION }]);
 	});
 }
+
+for (const { name, reply, result } of [
+	{ name: "sends the exact stop after accepting a compatible snapshot", reply: "idle", result: true },
+	{ name: "returns the declined waiting host snapshot despite its older version", reply: "waiting", result: "snapshot" },
+	{ name: "reports an explicitly confirmed older protocol without sending stop", reply: HOST_PROTOCOL_VERSION - 1, result: "older-protocol" },
+	{ name: "rejects a newer protocol error without sending stop", reply: HOST_PROTOCOL_VERSION + 1, result: false },
+	{ name: "rejects a disconnect without protocol evidence or sending stop", reply: null, result: false },
+] as const) {
+	test(`guarded control connection ${name}`, { timeout: 5000 }, async t => {
+		const home = isolatedHome(t);
+		const socket = process.platform === "win32" ? `\\\\.\\pipe\\omp-terminal-test-${process.pid}-guarded-${reply}` : path.join(home, "host.sock");
+		const meta: SessionMeta = { id: "session", cwd: home, title: "test", status: "idle", pid: 1, socket, createdAt: 0, updatedAt: 0, changedFiles: 0 };
+		const response = typeof reply === "number"
+			? { t: "protocol_error" as const, expected: reply, received: HOST_PROTOCOL_VERSION, message: "Protocol mismatch" }
+			: reply === null ? null : {
+				t: "snapshot" as const,
+				protocolVersion: reply === "waiting" ? HOST_PROTOCOL_VERSION - 1 : HOST_PROTOCOL_VERSION,
+				meta: { ...meta, status: reply, pid: reply === "waiting" ? 2 : meta.pid, updatedAt: 1 },
+			};
+		const received: { t: string }[] = [];
+		const server = net.createServer(sock => {
+			t.after(() => { sock.destroy(); });
+			const lines = readline.createInterface({ input: sock });
+			lines.on("line", line => {
+				const frame = JSON.parse(line) as { t: string };
+				received.push(frame);
+				if (frame.t !== "hello") return;
+				if (response === null) {
+					sock.end();
+					return;
+				}
+				const message = `${JSON.stringify(response)}\n`;
+				if (response.t === "protocol_error") sock.end(message);
+				else sock.write(message);
+			});
+			sock.on("close", () => lines.close());
+		});
+		t.after(() => { server.close(); });
+		server.listen(socket);
+		await once(server, "listening");
+
+		const checked: SessionMeta[] = [];
+		const actual = await sendToHost(meta, { t: "stop" }, snapshot => {
+			checked.push(snapshot);
+			return snapshot.status === "idle" && snapshot.pid === meta.pid;
+		});
+		// Drain the server side before asserting that no command came after the hello.
+		const closed = once(server, "close");
+		server.close();
+		await closed;
+
+		const snapshot = response?.t === "snapshot" ? response.meta : undefined;
+		assert.deepEqual(checked, snapshot ? [snapshot] : []);
+		assert.deepEqual(actual, result === "snapshot" ? snapshot : result);
+		assert.equal(received.shift()?.t, "hello");
+		assert.deepEqual(received, result === true ? [{ t: "stop" }] : []);
+	});
+}

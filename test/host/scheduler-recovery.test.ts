@@ -11,6 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { ServerClient } from "../../src/shared/server-client";
 import type { SessionMeta, TaskQueue } from "../../src/shared/protocol";
 import { until } from "./harness";
+import { fixtureProcessEnv } from "../fixture-env.mjs";
 
 test("scheduler remains available after queue recovery becomes unreadable during a sessions subscription", async t => {
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-scheduler-publication-"));
@@ -23,7 +24,7 @@ test("scheduler remains available after queue recovery becomes unreadable during
 	const queue: TaskQueue = { autoRun: false, tasks: [{ id: "pending", title: "pending work", status: "pending", createdAt: now, subtasks: [] }] };
 	fs.writeFileSync(path.join(directory, "meta.json"), JSON.stringify(meta));
 	fs.writeFileSync(path.join(directory, "queue.json"), JSON.stringify(queue));
-	const server = spawn(process.execPath, [process.env.OMP_TEST_SERVER_JS ?? ""], { env: { ...process.env, OMP_PILOT_HOME: home }, stdio: "ignore" });
+	const server = spawn(process.execPath, [process.env.OMP_TEST_SERVER_JS ?? ""], { env: fixtureProcessEnv(home, { OMP_PILOT_HOME: home }), stdio: "ignore" });
 	let client: ServerClient | undefined;
 	t.after(async () => {
 		client?.close();

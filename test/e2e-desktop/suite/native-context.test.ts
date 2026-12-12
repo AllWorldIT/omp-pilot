@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 import * as assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { type OmpFrame, sessionDir } from "../../../src/shared/protocol";
 import { DevTools } from "./history-probe";
-import { HostClient, env, hostPids, joinEditorGroups, readMeta, sessionIds, waitFor } from "./util";
+import { HostClient, env, fixtureChatTabs, hostPids, joinEditorGroups, readMeta, runCleanups, sessionIds, stopFixtureSession, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
@@ -16,7 +17,6 @@ const fixture = vscode.Uri.file(path.join(workspace, fixtureName));
 const fixtureLines = ["first fixture line", "broken setting", "deprecated setting", ""];
 const chatTitle = "Native context fixture";
 const terminalScreen = ".integrated-terminal .xterm-screen";
-const menuItem = ".monaco-menu .action-label";
 const fixFailure = "Fix Failed Command with omp";
 const fixHint = "omp: fix failed command?";
 const statusBarItem = ".statusbar .statusbar-item a";
@@ -30,6 +30,14 @@ function userPrompt(frame: OmpFrame): string | undefined {
 		if (part && typeof part === "object" && "type" in part && part.type === "text" && "text" in part && typeof part.text === "string") return [part.text];
 		return [];
 	}).join("");
+}
+
+function openTabs(): vscode.Tab[] {
+	return vscode.window.tabGroups.all.flatMap(group => group.tabs);
+}
+
+function findFixtureSession(cwd: string, previous: ReadonlySet<string>): string | undefined {
+	return sessionIds().find(id => !previous.has(id) && readMeta(id)?.cwd === cwd);
 }
 
 async function runInShell(terminal: vscode.Terminal, command: string): Promise<vscode.TerminalShellExecutionEndEvent> {
@@ -50,14 +58,24 @@ async function runInShell(terminal: vscode.Terminal, command: string): Promise<v
 	}
 }
 
-async function closeContextMenu(): Promise<void> {
-	const workbench = await DevTools.connect();
+async function removeFixtureSession(id: string, previousTabs: ReadonlySet<vscode.Tab>, client?: HostClient, ...titles: (string | undefined)[]): Promise<void> {
+	const title = readMeta(id)?.title;
+	let exited = false;
 	try {
-		for (const type of ["rawKeyDown", "keyUp"]) {
-			await workbench.request("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-		}
+		await stopFixtureSession(id, client);
+		await waitFor(`fixture host ${id} to exit`, () => hostPids(id).length === 0);
+		exited = true;
 	} finally {
-		workbench.close();
+		client?.close();
+		try {
+			const tabs = fixtureChatTabs(previousTabs, new Set([title, readMeta(id)?.title, ...titles]));
+			if (tabs.length) assert.ok(await vscode.window.tabGroups.close(tabs), `close fixture chat tabs for ${id}`);
+		} finally {
+			if (exited) {
+				fs.rmSync(sessionDir(id), { recursive: true, force: true });
+				await vscode.commands.executeCommand("ompPilot.refresh");
+			}
+		}
 	}
 }
 
@@ -76,20 +94,28 @@ describe("Native context menus", function () {
 	let workbench: Workbench;
 	let client: HostClient;
 	let session: string | undefined;
+	let initialTitle: string | undefined;
+	let previousSessions: Set<string> | undefined;
+	let previousTabs: Set<vscode.Tab>;
 	let fixtureCreated = false;
+	let promptFrameStart: number;
+	let clearDraftAfterCase = false;
+	let cleanupCaseFixture: (() => Promise<void>) | undefined;
 
 	before(async () => {
 		fs.writeFileSync(fixture.fsPath, fixtureLines.join("\n"), { flag: "wx" });
 		fixtureCreated = true;
 		await joinEditorGroups();
-		const previous = new Set(sessionIds());
+		previousTabs = new Set(openTabs());
+		const previous = previousSessions = new Set(sessionIds());
 		await vscode.commands.executeCommand("ompPilot.newSession", workspace);
-		session = await waitFor("native context session to start", () => sessionIds().find(id => !previous.has(id)));
+		session = await waitFor("native context session to start", () => findFixtureSession(workspace, previous));
 		const id = session;
 		const meta = await waitFor("native context session ready for prompts", () => {
 			const current = readMeta(id);
 			return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
 		});
+		initialTitle = meta.title;
 		({ client } = await HostClient.connect(meta.socket, "e2e-native-context"));
 		client.send({ t: "rename", title: chatTitle });
 		await client.next("native context session title", frame => frame.t === "meta" && frame.meta.title === chatTitle);
@@ -98,28 +124,72 @@ describe("Native context menus", function () {
 		await workbench.waitForDraft("");
 	});
 
-	after(async () => {
-		workbench?.close();
-		for (const tab of vscode.window.tabGroups.all.flatMap(group => group.tabs)) {
-			if ((tab.input instanceof vscode.TabInputText && tab.input.uri.fsPath === fixture.fsPath) || (tab.input instanceof vscode.TabInputWebview && tab.label === chatTitle)) {
-				await vscode.window.tabGroups.close(tab);
+	beforeEach(async () => {
+		await workbench.beginNativeCase();
+		promptFrameStart = client.received.length;
+	});
+
+	afterEach(async function () {
+		if (!workbench || !session) return;
+		const failed = this.currentTest?.state === "failed";
+		const cleanup = cleanupCaseFixture;
+		cleanupCaseFixture = undefined;
+		const clearDraft = clearDraftAfterCase;
+		clearDraftAfterCase = false;
+		const id = session;
+		try {
+			await workbench.finishNativeCase(failed);
+		} finally {
+			try {
+				await cleanup?.();
+			} finally {
+				try {
+					const status = readMeta(id)?.status;
+					if (failed && (status === "working" || status === "waiting")) {
+						const request = randomUUID();
+						client.send({ t: "rpc", cmd: { id: request, type: "abort" } });
+						const response = await client.next("interrupt unfinished fixture prompt", frame => frame.t === "response" && frame.res.id === request);
+						assert.ok(response.t === "response" && response.res.success, "fixture prompt should be interrupted");
+					}
+					await waitFor("native context fixture idle between cases", () => readMeta(id)?.status === "idle");
+				} finally {
+					if (clearDraft) {
+						await vscode.commands.executeCommand("ompPilot.openInEditor", id);
+						await workbench.clearDraft();
+					}
+				}
 			}
 		}
-		if (fixtureCreated) fs.unlinkSync(fixture.fsPath);
-		if (!session) return;
-		const id = session;
-		if (client) {
-			client.send({ t: "stop" });
-			client.close();
-		} else await vscode.commands.executeCommand("ompPilot.stopSession", id);
-		await waitFor("native context session to stop", () => readMeta(id)?.status === "stopped");
-		await waitFor("native context fixture host exited", () => hostPids(id).length === 0);
-		fs.rmSync(sessionDir(id), { recursive: true, force: true });
-		await vscode.commands.executeCommand("ompPilot.refresh");
+	});
+
+	after(async () => {
+		try {
+			const previous = previousSessions;
+			if (previous) {
+				const ids = sessionIds().filter(id => !previous.has(id));
+				if (session && !ids.includes(session)) ids.push(session);
+				await runCleanups(ids.map(id => () => removeFixtureSession(id, previousTabs, id === session ? client : undefined, chatTitle, initialTitle)));
+			}
+		} finally {
+			try {
+				if (fixtureCreated) {
+					try {
+						const tabs = openTabs().filter(tab => tab.input instanceof vscode.TabInputText && tab.input.uri.fsPath === fixture.fsPath);
+						if (tabs.length) assert.ok(await vscode.window.tabGroups.close(tabs), "close the fixture file tabs");
+					} finally {
+						fs.unlinkSync(fixture.fsPath);
+					}
+				}
+			} finally {
+				workbench?.close();
+			}
+		}
 	});
 
 	async function readPrompt(reader = client, source = "the native menu"): Promise<string> {
-		const event = await reader.next(`new user prompt from ${source}`, frame => frame.t === "event" && userPrompt(frame.ev) !== undefined);
+		const start = reader === client ? promptFrameStart : 0;
+		const event = await reader.next(`new user prompt from ${source}`, frame => frame.t === "event" && userPrompt(frame.ev) !== undefined
+			&& reader.received.includes(frame, start));
 		assert.ok(event.t === "event");
 		const text = userPrompt(event.ev);
 		assert.ok(text);
@@ -128,6 +198,7 @@ describe("Native context menus", function () {
 	}
 	it("manages context from the usage popup, session menu and slash command", async function () {
 		this.timeout(75_000);
+		clearDraftAfterCase = true;
 		async function state(label: string): Promise<{ autoCompactionEnabled?: boolean }> {
 			const request = `context-${label}-${Date.now()}`;
 			client.send({ t: "rpc", cmd: { id: request, type: "get_state" } });
@@ -247,24 +318,31 @@ describe("Native context menus", function () {
 		`);
 		await compactAndVerify("usage popup", () => activatePopup('[data-context-compact]', "Compact now"));
 		await compactAndVerify("slash command", () => workbench.sendComposerMessage("/compact"));
+		await workbench.waitForDraft("");
+		clearDraftAfterCase = false;
 	});
 
 	describe("Terminal", function () {
 		let terminal: vscode.Terminal;
 		const configuration = vscode.workspace.getConfiguration("terminal.integrated");
-		let previousRightClick: string | undefined;
-		let previousHideCondition: string | undefined;
+		let previousSettings: { rightClick: string | undefined; hideCondition: string | undefined } | undefined;
 
 		before(async () => {
-			previousRightClick = configuration.inspect<string>("rightClickBehavior")?.globalValue;
+			previousSettings = {
+				rightClick: configuration.inspect<string>("rightClickBehavior")?.globalValue,
+				hideCondition: configuration.inspect<string>("tabs.hideCondition")?.globalValue,
+			};
 			await configuration.update("rightClickBehavior", "default", vscode.ConfigurationTarget.Global);
-			previousHideCondition = configuration.inspect<string>("tabs.hideCondition")?.globalValue;
 			await configuration.update("tabs.hideCondition", "never", vscode.ConfigurationTarget.Global);
 		});
 
 		after(async () => {
-			await configuration.update("rightClickBehavior", previousRightClick, vscode.ConfigurationTarget.Global);
-			await configuration.update("tabs.hideCondition", previousHideCondition, vscode.ConfigurationTarget.Global);
+			if (!previousSettings) return;
+			try {
+				await configuration.update("rightClickBehavior", previousSettings.rightClick, vscode.ConfigurationTarget.Global);
+			} finally {
+				await configuration.update("tabs.hideCondition", previousSettings.hideCondition, vscode.ConfigurationTarget.Global);
+			}
 		});
 
 		function openTerminal(name: string, cwd = workspace): vscode.Terminal {
@@ -288,31 +366,35 @@ describe("Native context menus", function () {
 		}
 
 		beforeEach(() => {
-			terminal = openTerminal("Native shell context");
-		});
-
-		afterEach(async () => {
-			terminal.dispose();
-			await waitFor("native context terminal to close", () => !vscode.window.terminals.includes(terminal));
+			const opened = openTerminal("Native shell context");
+			terminal = opened;
+			cleanupCaseFixture = async () => {
+				opened.dispose();
+				await waitFor("native context terminal to close", () => !vscode.window.terminals.includes(opened));
+			};
 		});
 
 		it("does not offer a fix for a successful command", async () => {
 			assert.equal((await runInShell(terminal, "true")).exitCode, 0);
 			await workbench.useNativeControl(terminalScreen, undefined, "right");
-			await workbench.waitForNativeControl(menuItem, "Select All");
-			await workbench.waitForNativeControl(menuItem, fixFailure, false);
-			await closeContextMenu();
+			await workbench.assertNativeMenu(["Select All"], [fixFailure]);
+			await workbench.dismissNativeOverlay();
 
+			await workbench.prepareNotification();
 			await vscode.commands.executeCommand("ompPilot.fixLastFailedCommand");
 			await workbench.waitForNotification("No failed command recorded yet. omp watches commands that fail in a terminal inside a running session's folder (needs VS Code shell integration).");
 		});
 
 		it("leaves an empty draft and the clipboard untouched when no terminal text is selected", async () => {
+			clearDraftAfterCase = true;
+			await workbench.clearDraft();
+			terminal.show();
 			assert.equal((await runInShell(terminal, "true")).exitCode, 0);
 			const originalClipboard = await vscode.env.clipboard.readText();
 			const clipboardText = "clipboard text unrelated to the terminal";
 			try {
 				await vscode.env.clipboard.writeText(clipboardText);
+				await workbench.prepareNotification();
 				await workbench.useNativeControl(terminalScreen, undefined, "right");
 				await workbench.waitForNativeControl(".integrated-terminal .xterm-selection div", "", false);
 				await workbench.chooseNativeMenu(sendSelection);
@@ -325,6 +407,7 @@ describe("Native context menus", function () {
 		});
 
 		async function checkTerminalSelection(activate: () => Promise<void>): Promise<void> {
+			clearDraftAfterCase = true;
 			// Each placement appends to the same chat, so start with an empty composer.
 			await workbench.clearDraft();
 			terminal.show();
@@ -333,7 +416,7 @@ describe("Native context menus", function () {
 			const originalClipboard = await vscode.env.clipboard.readText();
 			try {
 				await workbench.useNativeControl(terminalScreen, undefined, "right");
-				await workbench.waitForNativeControl(menuItem, "Select All");
+				await workbench.assertNativeMenu(["Select All"]);
 				await workbench.chooseNativeMenu("Select All");
 
 				await vscode.env.clipboard.writeText("");
@@ -361,8 +444,8 @@ describe("Native context menus", function () {
 			await workbench.chooseNativeMenu(sendSelection);
 		}));
 
-		for (const [source, activate] of [["Command Palette", chooseEditorCommand], ["Command Center", chooseCenterCommand]] as const) {
-			it(`sends the terminal selection from the ${source} without replacing the clipboard`, () => checkTerminalSelection(() => activate(sendSelection)));
+		for (const [source, route] of [["Command Palette", "palette"], ["Command Center", "center-from-palette"]] as const) {
+			it(`sends the terminal selection from the ${source} without replacing the clipboard`, () => checkTerminalSelection(() => workbench.choosePilotCommand(sendSelection, route)));
 		}
 
 		it("sends the failed command, exit code and output from every Terminal fix entry point", async () => {
@@ -380,8 +463,8 @@ describe("Native context menus", function () {
 					["the terminal screen menu", failedTerminal, () => chooseTerminalFix(terminalScreen)],
 					// Keep another terminal active so only the clicked tab identifies the failure.
 					["the terminal tab menu", terminal, () => chooseTerminalFix(failedTab)],
-					["the Command Palette", failedTerminal, () => chooseEditorCommand(fixFailure)],
-					["the Command Center", failedTerminal, () => chooseCenterCommand(fixFailure)],
+					["the Command Palette", failedTerminal, () => workbench.choosePilotCommand(fixFailure, "palette")],
+					["the Command Center", failedTerminal, () => workbench.choosePilotCommand(fixFailure, "center-from-palette")],
 				] as const;
 				for (const [source, active, activate] of entryPoints) {
 					if (active) await focusTerminal(active);
@@ -399,15 +482,16 @@ describe("Native context menus", function () {
 			await focusTerminal(terminal);
 			assert.equal((await runInShell(terminal, "true")).exitCode, 0);
 			await workbench.useNativeControl(terminalScreen, undefined, "right");
-			await workbench.waitForNativeControl(menuItem, "Select All");
-			await workbench.waitForNativeControl(menuItem, fixFailure, false);
-			await closeContextMenu();
+			await workbench.assertNativeMenu(["Select All"], [fixFailure]);
+			await workbench.dismissNativeOverlay();
 		});
 
 		it("sends a native terminal fix only to its captured live session", async () => {
 			// The nested session wins capture by folder, but the parent chat can still be a routing fallback.
 			const cwd = fs.mkdtempSync(path.join(workspace, "native-failed-command-"));
-			const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
+			const previous = new Set(sessionIds());
+			const previousTabs = new Set(openTabs());
+			let failedSession: string | undefined;
 			let failedClient: HostClient | undefined;
 			let failedTerminal: vscode.Terminal | undefined;
 			const promptCount = (reader: HostClient) => reader.received.filter(frame => frame.t === "event" && userPrompt(frame.ev) !== undefined).length;
@@ -421,7 +505,7 @@ describe("Native context menus", function () {
 			}
 			try {
 				await vscode.commands.executeCommand("ompPilot.newSession", cwd);
-				const id = await waitFor("failed-command session to start", () => sessionIds().find(id => readMeta(id)?.cwd === cwd));
+				const id = failedSession = await waitFor("failed-command session to start", () => findFixtureSession(cwd, previous));
 				const meta = await waitFor("failed-command session ready for prompts", () => {
 					const current = readMeta(id);
 					return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
@@ -441,6 +525,7 @@ describe("Native context menus", function () {
 				assert.equal(promptCount(failedClient), 1);
 				assert.equal(promptCount(client), otherPrompts);
 
+				await workbench.prepareNotification();
 				await focusOtherChat();
 				// Use A's actual terminal screen; the selected chat and B's capture are unchanged.
 				await chooseFix(terminal);
@@ -456,34 +541,26 @@ describe("Native context menus", function () {
 				assert.equal(promptCount(failedClient), 2);
 				assert.equal(promptCount(client), otherPrompts);
 
-				await vscode.commands.executeCommand("ompPilot.stopSession", id);
-				await waitFor("captured session to stop", () => readMeta(id)?.status === "stopped");
+				await stopFixtureSession(id, failedClient);
 				await vscode.commands.executeCommand("ompPilot.refresh");
+				await workbench.prepareNotification();
 				await focusOtherChat();
 				await chooseFix(failedTerminal);
 				await workbench.waitForNotification("the omp session recorded for this failed command is no longer running", "contains");
 				assert.equal(promptCount(client), otherPrompts);
 			} finally {
-				const terminalToClose = failedTerminal;
-				if (terminalToClose) {
-					terminalToClose.dispose();
-					await waitFor("failing terminal to close", () => !vscode.window.terminals.includes(terminalToClose));
+				try {
+					const terminalToClose = failedTerminal;
+					if (terminalToClose) {
+						terminalToClose.dispose();
+						await waitFor("failing terminal to close", () => !vscode.window.terminals.includes(terminalToClose));
+					}
+				} finally {
+					const ids = sessionIds().filter(id => !previous.has(id));
+					if (failedSession && !ids.includes(failedSession)) ids.push(failedSession);
+					await runCleanups(ids.map(id => () => removeFixtureSession(id, previousTabs, id === failedSession ? failedClient : undefined)));
+					fs.rmSync(cwd, { recursive: true, force: true });
 				}
-				const id = sessionIds().find(id => readMeta(id)?.cwd === cwd);
-				if (id && readMeta(id)?.status !== "stopped") {
-					if (failedClient) failedClient.send({ t: "stop" });
-					else await vscode.commands.executeCommand("ompPilot.stopSession", id);
-					await waitFor("failed-command session to stop", () => readMeta(id)?.status === "stopped");
-				}
-				failedClient?.close();
-				const opened = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview);
-				if (opened.length) await vscode.window.tabGroups.close(opened);
-				if (id) {
-					await waitFor("failed-command host to exit", () => hostPids(id).length === 0);
-					fs.rmSync(sessionDir(id), { recursive: true, force: true });
-					await vscode.commands.executeCommand("ompPilot.refresh");
-				}
-				fs.rmSync(cwd, { recursive: true, force: true });
 			}
 		});
 	});
@@ -510,15 +587,14 @@ describe("Native context menus", function () {
 			await workbench.waitForNativeControl(`${row} .label-name`, repository);
 			await workbench.waitForNativeListSettled(changes);
 			await workbench.useNativeControl(row, undefined, "hover");
-			await workbench.activateNativeControlWithKeyboard(`${row} > .actions .action-label.codicon-toolbar-more`);
-			await workbench.chooseNativeMenu(label);
+			await workbench.chooseToolbarAction(`${row} > .actions .action-label.codicon-toolbar-more`, label);
 		}
 
 		async function chooseScmCenterCommand(label: string): Promise<void> {
 			// Repository commands do not need chat focus. Keep the chat hidden
 			// during the transition from the palette to the Command Center picker.
 			await vscode.window.showTextDocument(fixture, { preview: false });
-			await chooseCenterCommand(label);
+			await workbench.choosePilotCommand(label, "center-from-palette");
 		}
 
 		for (const { label, expected } of [
@@ -527,7 +603,11 @@ describe("Native context menus", function () {
 			{ label: "Review Uncommitted Changes with omp", expected: ["file:line references", "most severe first", "Don't change files."] },
 			{ label: "Write PR Description with omp", expected: ["Write a pull request title and description", "against the merge base", "testing done, risks", "Don't push or open anything."] },
 		]) {
-			for (const [source, activate] of [["Source Control menu", chooseScmMenu], ["Command Palette", chooseEditorCommand], ["Command Center", chooseScmCenterCommand]] as const) {
+			for (const [source, activate] of [
+				["Source Control menu", chooseScmMenu],
+				["Command Palette", (command: string) => workbench.choosePilotCommand(command, "palette")],
+				["Command Center", chooseScmCenterCommand],
+			] as const) {
 				it(`sends the repository prompt from ${label} in the ${source}`, async () => {
 					await activate(label);
 					const prompt = await readPrompt();
@@ -558,27 +638,19 @@ describe("Native context menus", function () {
 						});
 					});
 				} finally {
-					for (const terminal of vscode.window.terminals.filter(terminal => !previous.has(terminal) && terminal.name === terminalName)) terminal.dispose();
+					const opened = vscode.window.terminals.filter(terminal => !previous.has(terminal) && terminal.name === terminalName);
+					for (const terminal of opened) terminal.dispose();
+					if (opened.length) await waitFor(`${terminalName} fixture terminals to close`, () => opened.every(terminal => !vscode.window.terminals.includes(terminal)));
 				}
 			}
 			const action = `${label}${choice ? ` → ${choice}` : ""}`;
 			it(`launches the repository terminal from ${action} in Source Control`, () => checkTerminal(chooseScmMenu));
 			if (!choice || choice === "Dry Run") {
-				it(`launches the repository terminal from ${action} in the Command Palette`, () => checkTerminal(chooseEditorCommand));
+				it(`launches the repository terminal from ${action} in the Command Palette`, () => checkTerminal(command => workbench.choosePilotCommand(command, "palette")));
 				it(`launches the repository terminal from ${action} in the Command Center`, () => checkTerminal(chooseScmCenterCommand));
 			}
 		}
 	});
-
-	async function chooseEditorCommand(label: string): Promise<void> {
-		await vscode.commands.executeCommand("workbench.action.showCommands");
-		await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${label}`);
-	}
-
-	async function chooseCenterCommand(label: string): Promise<void> {
-		await chooseEditorCommand("Command Center");
-		await workbench.pickByPlaceholder("omp: search every omp command", label);
-	}
 
 	describe("Editor actions", () => {
 		it("hides mutation actions for a read-only file and hides selection actions at an empty caret", async () => {
@@ -592,28 +664,19 @@ describe("Native context menus", function () {
 			const ask = "Ask omp about Selection…";
 			async function openMenu(selection: vscode.Range): Promise<void> {
 				await vscode.window.showTextDocument(fixture, { preview: false, selection });
-				await vscode.commands.executeCommand("editor.action.showContextMenu");
-				await workbench.waitForNativeControl(menuItem, "Write Tests with omp");
+				await workbench.openEditorContextMenu();
 			}
 			try {
 				await config.update("readonlyInclude", { ...include, [`**/${fixtureName}`]: true }, target);
 				await openMenu(new vscode.Range(1, 0, 1, fixtureLines[1].length));
-				try {
-					for (const label of [send, explain, ask]) await workbench.waitForNativeControl(menuItem, label);
-					for (const label of [edit, addDocs]) await workbench.waitForNativeControl(menuItem, label, false);
-				} finally {
-					await closeContextMenu();
-				}
+				await workbench.assertNativeMenu(["Write Tests with omp", send, explain, ask], [edit, addDocs]);
+				await workbench.dismissNativeOverlay();
 			} finally {
 				await config.update("readonlyInclude", include, target);
 			}
 			await openMenu(new vscode.Range(1, 0, 1, 0));
-			try {
-				for (const label of [edit, addDocs]) await workbench.waitForNativeControl(menuItem, label);
-				for (const label of [send, explain, ask]) await workbench.waitForNativeControl(menuItem, label, false);
-			} finally {
-				await closeContextMenu();
-			}
+			await workbench.assertNativeMenu(["Write Tests with omp", edit, addDocs], [send, explain, ask]);
+			await workbench.dismissNativeOverlay();
 		});
 
 		for (const [label, firstLine, instruction] of [
@@ -626,10 +689,9 @@ describe("Native context menus", function () {
 				it(`sends the selected lines from ${label} in the ${source}`, async () => {
 					await vscode.window.showTextDocument(fixture, { preview: false, selection: new vscode.Range(1, 0, 1, fixtureLines[1].length) });
 					if (source === "editor context menu") {
-						await vscode.commands.executeCommand("editor.action.showContextMenu");
+						await workbench.openEditorContextMenu();
 						await workbench.chooseNativeMenu(label);
-					} else if (source === "Command Palette") await chooseEditorCommand(label);
-					else await chooseCenterCommand(label);
+					} else await workbench.choosePilotCommand(label, source === "Command Palette" ? "palette" : "center-from-palette");
 					if (instruction) await workbench.quickInput(`Edit with omp — ${fixtureName}:2`, { text: instruction });
 					const prompt = await readPrompt();
 					assert.equal(prompt.split("\n")[0], firstLine);
@@ -655,21 +717,17 @@ describe("Native context menus", function () {
 			await vscode.commands.executeCommand("ompPilot.openInEditor", session);
 			const tab = `.tab[data-resource-name=${JSON.stringify(fixtureName)}]`;
 			await workbench.waitForNativeListSettled(`.tabs-container:has(${tab})`);
-			try {
-				await workbench.useNativeControl(`.tabs-container ${tab}`, undefined, "right");
-				await workbench.chooseNativeMenu("Explain File with omp");
-				const prompt = await readPrompt();
-				assert.ok(prompt.startsWith(`Explain ${fixtureName}:`), prompt);
-				assert.ok(prompt.endsWith("Do not change any files."), prompt);
-			} finally {
-				await workbench.dismissNativeOverlay();
-			}
+			await workbench.useNativeControl(`.tabs-container ${tab}`, undefined, "right");
+			await workbench.chooseNativeMenu("Explain File with omp");
+			const prompt = await readPrompt();
+			assert.ok(prompt.startsWith(`Explain ${fixtureName}:`), prompt);
+			assert.ok(prompt.endsWith("Do not change any files."), prompt);
 		});
 
-		for (const [source, activate] of [["Command Palette", chooseEditorCommand], ["Command Center", chooseCenterCommand]] as const) {
+		for (const [source, route] of [["Command Palette", "palette"], ["Command Center", "center-from-palette"]] as const) {
 			it(`explains the active editor file from the ${source}`, async () => {
 				await vscode.window.showTextDocument(fixture, { preview: false });
-				await activate("Explain File with omp");
+				await workbench.choosePilotCommand("Explain File with omp", route);
 				const prompt = await readPrompt();
 				assert.ok(prompt.startsWith(`Explain ${fixtureName}:`), prompt);
 				assert.ok(prompt.endsWith("Do not change any files."), prompt);
@@ -693,7 +751,9 @@ describe("Native context menus", function () {
 	describe("Explorer", () => {
 		it("starts a ready session from an Explorer folder context menu", async () => {
 			const previous = new Set(sessionIds());
-			const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
+			// Identify launches independently of the working directory under test.
+			const launched = () => sessionIds().filter(id => !previous.has(id));
+			const previousTabs = new Set(openTabs());
 			const folder = fs.mkdtempSync(path.join(workspace, "native-context-folder-"));
 			try {
 				const log = env("FAKE_OMP_LOG");
@@ -706,11 +766,9 @@ describe("Native context menus", function () {
 				await workbench.useNativeControl(explorerLabels, label, "right");
 				await workbench.chooseNativeMenu("New Session");
 
-				const id = await waitFor("Explorer session to start", () => sessionIds().find(candidate => !previous.has(candidate)));
+				const id = await waitFor("Explorer session to start", () => launched()[0]);
 				// The command opens the chat asynchronously; let it finish before stopping the host in cleanup.
-				await waitFor("Explorer session chat tab to open", () => vscode.window.tabGroups.all.some(group => group.tabs.some(tab =>
-					!previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview,
-				)));
+				await waitFor("Explorer session chat tab to open", () => fixtureChatTabs(previousTabs, new Set([readMeta(id)?.title])).length > 0);
 				const meta = await waitFor("Explorer session ready for prompts", () => {
 					const current = readMeta(id);
 					return current?.status === "idle" && current.ompPid && current.permissionState?.status === "ready" ? current : undefined;
@@ -721,23 +779,10 @@ describe("Native context menus", function () {
 					.find(entry => entry.kind === "argv" && entry.pid === meta.ompPid);
 				assert.ok(startup?.cwd, "expected fake omp to record the session process working directory");
 				assert.equal(fs.realpathSync(startup.cwd), fs.realpathSync(folder));
+				assert.deepEqual(launched(), [id], "the Explorer action should launch just one session");
 			} finally {
-				try {
-					await workbench.dismissNativeOverlay();
-					const created = sessionIds().filter(id => !previous.has(id));
-					for (const id of created) {
-						await vscode.commands.executeCommand("ompPilot.stopSession", id);
-						await waitFor("Explorer session to stop", () => readMeta(id)?.status === "stopped");
-					}
-					const opened = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
-						!previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview,
-					);
-					if (opened.length) await vscode.window.tabGroups.close(opened);
-					for (const id of created) fs.rmSync(sessionDir(id), { recursive: true, force: true });
-					if (created.length) await vscode.commands.executeCommand("ompPilot.refresh");
-				} finally {
-					fs.rmSync(folder, { recursive: true, force: true });
-				}
+				await runCleanups(launched().map(id => () => removeFixtureSession(id, previousTabs)));
+				fs.rmSync(folder, { recursive: true, force: true });
 			}
 		});
 	});
@@ -746,22 +791,23 @@ describe("Native context menus", function () {
 		let diagnostics: vscode.DiagnosticCollection;
 
 		beforeEach(async () => {
-			diagnostics = diagnosticsFixture();
+			const collection = diagnosticsFixture();
+			diagnostics = collection;
+			let openedProblems = false;
+			cleanupCaseFixture = async () => {
+				collection.dispose();
+				if (openedProblems) await vscode.commands.executeCommand("workbench.action.closePanel");
+			};
 			await vscode.window.showTextDocument(fixture);
 			await vscode.commands.executeCommand("workbench.panel.markers.view.focus");
-		});
-
-		afterEach(async () => {
-			diagnostics.dispose();
-			await vscode.commands.executeCommand("workbench.action.closePanel");
+			openedProblems = true;
 		});
 
 		for (const source of ["Problems toolbar", "Command Palette", "Command Center"] as const) {
 			it(`sends workspace errors, but not warnings, from the ${source}`, async () => {
 				await workbench.waitForNativeControl(".markers-panel .marker-message", "Deprecated fixture setting");
 				if (source === "Problems toolbar") await workbench.useNativeControl(".part.panel .action-label.codicon-wrench", fixWorkspace);
-				else if (source === "Command Palette") await chooseEditorCommand(fixWorkspace);
-				else await chooseCenterCommand(fixWorkspace);
+				else await workbench.choosePilotCommand(fixWorkspace, source === "Command Palette" ? "palette" : "center-from-palette");
 				const prompt = await readPrompt();
 				assert.ok(prompt.includes(`### ${fixtureName}\n- L2:1 error (fixture CTX01): Invalid fixture setting\n  \`broken setting\``), prompt);
 				assert.ok(!prompt.includes("Deprecated fixture setting"), prompt);
@@ -773,6 +819,7 @@ describe("Native context menus", function () {
 			diagnostics.set(fixture, warnings);
 			await workbench.waitForNativeControl(".markers-panel .marker-message", "Deprecated fixture setting");
 			await workbench.waitForNativeControl(".markers-panel .marker-message", "Invalid fixture setting", false);
+			await workbench.prepareNotification();
 			await workbench.useNativeControl(".part.panel .action-label.codicon-wrench", fixWorkspace);
 			await workbench.waitForNotification("No errors in the workspace.");
 		});
@@ -789,6 +836,7 @@ describe("Native context menus", function () {
 		});
 
 		async function checkCursorDiagnostics(activate: (label: string) => Promise<void>): Promise<void> {
+			await workbench.prepareNotification();
 			const editor = await vscode.window.showTextDocument(fixture, { preview: false });
 			for (const line of [0, 1]) {
 				editor.selection = new vscode.Selection(line, 2, line, 2);
@@ -801,18 +849,17 @@ describe("Native context menus", function () {
 			assert.ok(!prompt.includes("Deprecated fixture setting"), prompt);
 		}
 
-		it("fixes only diagnostics at the active editor cursor from the Command Palette", () => checkCursorDiagnostics(chooseEditorCommand));
-		it("fixes only diagnostics at the active editor cursor from the Command Center", () => checkCursorDiagnostics(chooseCenterCommand));
+		for (const [source, route] of [["Command Palette", "palette"], ["Command Center", "center-from-palette"]] as const) {
+			it(`fixes only diagnostics at the active editor cursor from the ${source}`, () => checkCursorDiagnostics(label => workbench.choosePilotCommand(label, route)));
+		}
 
 		for (const source of ["editor context menu", "editor tab", "Explorer file", "Command Palette", "Command Center"] as const) {
 			it(`sends one file's errors and warnings from the ${source}`, async () => {
 				await vscode.window.showTextDocument(fixture, { preview: false });
 				if (source === "editor context menu") {
-					await vscode.commands.executeCommand("editor.action.showContextMenu");
-				} else if (source === "Command Palette") {
-					await chooseEditorCommand("Fix File Problems with omp");
-				} else if (source === "Command Center") {
-					await chooseCenterCommand("Fix File Problems with omp");
+					await workbench.openEditorContextMenu();
+				} else if (source === "Command Palette" || source === "Command Center") {
+					await workbench.choosePilotCommand("Fix File Problems with omp", source === "Command Palette" ? "palette" : "center-from-palette");
 				} else {
 					// A webview, not the fixture editor, is active; the menu must pass the selected resource.
 					await vscode.commands.executeCommand("ompPilot.openInEditor", session);

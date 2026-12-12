@@ -11,9 +11,9 @@ import { TasksProvider } from "../../../src/ext/tasks";
 import { launchHost, readHostVersion, sendToHost } from "../../../src/shared/launch";
 import { type QueueSubtask, type QueueTask, type SessionMeta, type TaskQueue, sessionDir } from "../../../src/shared/protocol";
 import { queueSummary } from "../../../src/shared/queue";
-import { stopServer } from "../../../src/shared/server-client";
+import { ServerClient, stopServer } from "../../../src/shared/server-client";
 import { formatStartTime } from "../../../src/shared/task-text";
-import { HostClient, env, hostPids, joinEditorGroups, readMeta, readQueue, waitFor } from "./util";
+import { HostClient, env, fixtureChatTabs, hostPids, joinEditorGroups, readMeta, readQueue, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
@@ -24,6 +24,8 @@ const taskLabels = `${taskRows} .monaco-icon-name-container`;
 const hoveredTaskActions = `${taskRows}:hover .action-label`;
 const tasksToolbar = '.pane-header [aria-label="Tasks actions"]';
 const doneTaskLabels = `${taskRows}:has(.custom-view-tree-node-item-icon.codicon-pass-filled) .monaco-icon-name-container`;
+const failedTaskLabels = `${taskRows}:has(.custom-view-tree-node-item-icon.codicon-error) .monaco-icon-name-container`;
+const pendingTaskLabels = `${taskRows}:has(.custom-view-tree-node-item-icon.codicon-circle-large-outline) .monaco-icon-name-container`;
 const sessionsTree = '.customview-tree [role="tree"][aria-label="Sessions"]';
 const sessionLabels = `${sessionsTree} [role="treeitem"] .monaco-icon-name-container`;
 const dialogButtons = ".monaco-dialog-box .monaco-button";
@@ -48,6 +50,8 @@ function subtask(title: string, done = false): QueueSubtask {
 
 describe("OMP Pilot — Native queue", () => {
 	let workbench: Workbench;
+	let connected = false;
+	let originalTabs: Set<vscode.Tab>;
 	const fixtures = new Map<string, string>();
 
 	async function showQueue(tasks: QueueTask[], { title = sessionTitle, autoRun = false, startAt, reply }: {
@@ -128,28 +132,43 @@ describe("OMP Pilot — Native queue", () => {
 	}
 
 	beforeEach(async () => {
+		connected = false;
+		originalTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
 		workbench = await Workbench.connect();
+		connected = true;
+		await workbench.beginNativeCase();
 	});
 
-	afterEach(async () => {
-		await workbench?.dismissNativeOverlay();
-		workbench?.close();
-		if (!fixtures.size) return;
-		const titles = new Set(fixtures.values());
-		for (const id of fixtures.keys()) {
-			const meta = readMeta(id);
-			if (meta && meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
-			await waitFor(`native queue fixture host ${id} exited`, () => hostPids(id).length === 0, 15_000);
-		}
-		const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
-			titles.has(tab.label) && tab.input instanceof vscode.TabInputWebview,
-		);
+	afterEach(async function () {
 		try {
-			if (tabs.length) await vscode.window.tabGroups.close(tabs);
+			if (connected) await workbench.finishNativeCase(this.currentTest?.state === "failed");
 		} finally {
-			for (const id of fixtures.keys()) fs.rmSync(sessionDir(id), { recursive: true, force: true });
-			fixtures.clear();
-			await vscode.commands.executeCommand("ompPilot.refresh");
+			try {
+				if (fixtures.size) {
+					const titles = new Set(fixtures.values());
+					for (const id of fixtures.keys()) {
+						const title = readMeta(id)?.title;
+						if (title) titles.add(title);
+					}
+					const tabs = fixtureChatTabs(originalTabs, titles);
+					try {
+						if (tabs.length) await vscode.window.tabGroups.close(tabs);
+					} finally {
+						const results = await Promise.allSettled([...fixtures.keys()].map(async id => {
+							const meta = readMeta(id);
+							if (meta && meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
+							await waitFor(`native queue fixture host ${id} exited`, () => hostPids(id).length === 0, 15_000);
+							fs.rmSync(sessionDir(id), { recursive: true, force: true });
+						}));
+						fixtures.clear();
+						await vscode.commands.executeCommand("ompPilot.refresh");
+						const failures = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+						if (failures.length) throw new AggregateError(failures, `Native queue cleanup failed: ${failures.map(String).join("; ")}`);
+					}
+				}
+			} finally {
+				if (connected) workbench.close();
+			}
 		}
 	});
 
@@ -318,9 +337,8 @@ describe("OMP Pilot — Native queue", () => {
 				const other = pendingTask("Unselected status task");
 				const id = await showQueue([task, other]);
 				await openTaskMenu(task.title);
-				for (const label of [markDone, markPending, skip]) {
-					await workbench.waitForNativeControl(".monaco-menu .action-label", label, actions.some(([available]) => available === label));
-				}
+				const available: string[] = actions.map(([label]) => label);
+				await workbench.assertNativeMenu(available, [markDone, markPending, skip].filter(label => !available.includes(label)));
 				await workbench.chooseNativeMenu(action);
 				await waitFor("selected task status saved", () => readQueue(id)?.tasks.find(row => row.id === task.id)?.status === expected);
 				assert.deepEqual(readQueue(id)?.tasks.find(row => row.id === other.id), other);
@@ -384,18 +402,15 @@ describe("OMP Pilot — Native queue", () => {
 
 	for (const placement of ["Tasks toolbar", "Command Palette", "Command Center"] as const) {
 		async function activate(label: string): Promise<void> {
-			if (placement === "Command Palette") {
-				await vscode.commands.executeCommand("workbench.action.showCommands");
-				await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${label}`);
-			} else if (placement === "Command Center") {
-				await workbench.pressPilotShortcut("p");
-				await workbench.pickByPlaceholder("omp: search every omp command", label);
+			if (placement !== "Tasks toolbar") {
+				await workbench.choosePilotCommand(label, placement === "Command Palette" ? "palette" : "center-shortcut");
 			} else {
-				await vscode.commands.executeCommand("ompPilot.tasks.focus");
 				if (label === "Clear Finished Tasks") {
-					await workbench.useNativeControl(`${tasksToolbar} .codicon-toolbar-more`);
-					await workbench.chooseNativeMenu(label);
-				} else await workbench.useNativeControl(`${tasksToolbar} .action-label`, label);
+					await workbench.chooseViewAction("Tasks", label, "pointer");
+				} else {
+					await vscode.commands.executeCommand("ompPilot.tasks.focus");
+					await workbench.useNativeControl(`${tasksToolbar} .action-label`, label);
+				}
 			}
 		}
 
@@ -442,15 +457,20 @@ describe("OMP Pilot — Native queue", () => {
 
 		await vscode.commands.executeCommand("ompPilot.tasks.focus");
 		await workbench.expandNativeTreeRow(taskLabels, sessionTitle);
+		// queue.json can lead both the task icon and the session's auto-run controls.
+		// Wait for the failed child under the paused queue, not the old row with the same title.
+		const pausedCounts = `${taskRows}:has(.action-label[aria-label="Start Queue"]) .label-description`;
+		await workbench.waitForNativeChild(`${pausedCounts}, ${failedTaskLabels}`, "0/2 done", task.title);
 		await useTaskMenu(task.title, "Rename…");
 		const title = "echo native-queue-recovered";
 		await workbench.quickInput("Task", { text: title });
-		await workbench.waitForNativeControl(taskLabels, title);
+		await workbench.waitForNativeControl(failedTaskLabels, title);
 		assert.equal(readQueue(id)?.tasks[0]?.status, "failed", "correcting a task should not requeue it");
 
 		await useTaskMenu(sessionTitle, "Retry Failed Tasks");
 		await waitFor("failed task returned to pending", () => readQueue(id)?.tasks[0]?.status === "pending");
 		assert.deepEqual(readQueue(id), { autoRun: false, tasks: [{ ...task, title }, skipped] });
+		await workbench.waitForNativeControl(pendingTaskLabels, title);
 
 		await useInlineAction(sessionTitle, "Start Queue");
 		const done = await waitFor("retried task completed with fake OMP output", () => {
@@ -484,15 +504,8 @@ describe("OMP Pilot — Native queue", () => {
 			const runningTaskIcon = `${taskRows}[aria-level="2"] .custom-view-tree-node-item-icon.codicon-loading`;
 			await workbench.waitForNativeListSettled(tasksTree);
 			await workbench.useNativeControl(runningTaskIcon, undefined, "right");
-			try {
-				const menu = ".monaco-menu .action-label";
-				await workbench.waitForNativeControl(menu, "Open Chat");
-				for (const label of [markDone, markPending, skip, "Delete"]) {
-					await workbench.waitForNativeControl(menu, label, false);
-				}
-			} finally {
-				await workbench.dismissNativeOverlay();
-			}
+			await workbench.assertNativeMenu(["Open Chat"], [markDone, markPending, skip, "Delete"]);
+			await workbench.dismissNativeOverlay();
 			await workbench.useNativeControl(runningTaskIcon, undefined, "hover");
 			await workbench.waitForNativeControl(hoveredTaskActions, "Add Subtask…");
 			await workbench.waitForNativeControl(hoveredTaskActions, "Run Now", false);
@@ -635,16 +648,12 @@ describe("OMP Pilot — Native queue", () => {
 		const item = { ...pendingTask("Move reviewed work"), notes: "Keep the acceptance criteria", subtasks: [subtask("Reviewed", true)], options: { retries: 2 } };
 		const source = await showQueue([blocked, item]);
 		await resumeSelectionFixtures(target);
+		await workbench.prepareNotification();
 		// Monaco accepts the gesture; only the queue owner can reject the interrupted task.
 		await dropTask(blocked.title, anchor.title);
-		// VS Code can suppress a toast in a burst of notices, but keeps the warning in the center.
-		await vscode.commands.executeCommand("notifications.showList");
-		try {
-			await workbench.waitForNativeControl(".notifications-center .notification-list-item-message",
-				`Could not move tasks from “${sessionTitle}” (${source}) to “${targetTitle}” (${target}): Running or interrupted tasks cannot be moved.`);
-		} finally {
-			await vscode.commands.executeCommand("notifications.hideList");
-		}
+		await workbench.waitForNotification(
+			`Could not move tasks from “${sessionTitle}” (${source}) to “${targetTitle}” (${target}): Running or interrupted tasks cannot be moved.`,
+			"exact", 7_000);
 		assert.deepEqual(readQueue(source)?.tasks, [blocked, item]);
 		assert.deepEqual(readQueue(target)?.tasks, [anchor]);
 		await dropTask(item.title, anchor.title);
@@ -726,7 +735,11 @@ describe("OMP Pilot — Native queue", () => {
 
 		// Desktop runs disable server auto-start. Start the isolated scheduler only after
 		// the two original hosts have exited, so any later run is a scheduler relaunch.
+		const runningServer = await ServerClient.connect();
+		runningServer?.close();
+		assert.equal(runningServer, undefined, "desktop fixture should not auto-start the scheduler");
 		try {
+			await workbench.prepareNotification();
 			await vscode.commands.executeCommand("ompPilot.server.start");
 			const completed = await waitFor("the scheduler relaunches the queue whose schedule Stop Session preserved", () => {
 				const current = readQueue(id)?.tasks[0];
@@ -739,6 +752,9 @@ describe("OMP Pilot — Native queue", () => {
 			assert.deepEqual(readQueue(pausedId), disarmed);
 		} finally {
 			await stopServer();
+			const leftover = await ServerClient.connect();
+			leftover?.close();
+			assert.equal(leftover, undefined, "disposable scheduler should stop during cleanup");
 		}
 	});
 
@@ -816,7 +832,7 @@ describe("OMP Pilot — Native queue", () => {
 
 		await workbench.waitForNativeControl(`${taskRows} .label-description`, `3 pending · 0/3 done · ⏰ starts ${formatStartTime(initial)}`);
 		await openTaskMenu(sessionTitle);
-		await workbench.waitForNativeControl(".monaco-menu .action-label", "Schedule Queue Start…");
+		await workbench.assertNativeMenu(["Schedule Queue Start…"]);
 		// Keep the menu open across a visible update from the running host.
 		const meta = readMeta(id);
 		assert.ok(meta && await sendToHost(meta, { t: "rename", title }));

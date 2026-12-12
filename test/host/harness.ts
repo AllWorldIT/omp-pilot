@@ -13,6 +13,7 @@ import type { TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { canConnect } from "../../src/shared/launch";
 import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type OmpFrame, type SessionMeta } from "../../src/shared/protocol";
+import { fixtureProcessEnv } from "../fixture-env.mjs";
 
 function requiredEnv(name: string): string {
 	const value = process.env[name];
@@ -195,16 +196,15 @@ export class Host {
 		this.root = fs.mkdtempSync(path.join(tmp, "omp-vsc-test-"));
 		this.home = home ?? path.join(this.root, "home");
 		this.cwd = path.join(this.root, "work");
-		this.sessions = path.join(this.root, "omp-pilot");
+		this.sessions = env.FAKE_OMP_SESSIONS || path.join(this.root, "omp-pilot");
 		this.fakeLog = path.join(this.root, "fake-omp.log");
 		fs.mkdirSync(this.cwd, { recursive: true });
 		this.dir = path.join(this.home, "sessions", id);
 	}
 
-	/** Runs the launcher (or host directly for a refusal check), resolving with its exit code. */
 	spawnLauncher(extraArgs: string[] = [], daemonize = true): Promise<number | null> {
 		const child = spawn(process.execPath, [HOST_JS, ...(daemonize ? ["--daemonize"] : []), "--id", this.id, "--cwd", this.cwd, "--omp", FAKE_OMP, ...extraArgs], {
-			env: { ...process.env, OMP_PILOT_HOME: this.home, FAKE_OMP_SESSIONS: this.sessions, FAKE_OMP_LOG: this.fakeLog, ...this.env },
+			env: fixtureProcessEnv(this.home, { ...this.env, OMP_PILOT_HOME: this.home, FAKE_OMP_SESSIONS: this.sessions, FAKE_OMP_LOG: this.fakeLog, FAKE_OMP_POLICY_ROOT: this.home }),
 			stdio: "ignore",
 		});
 		const { promise, resolve } = Promise.withResolvers<number | null>();

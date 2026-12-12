@@ -21,6 +21,7 @@ import { HostConnection } from "../../src/shared/host-conn";
 import type { QueueTask, SessionMeta, TaskQueue } from "../../src/shared/protocol";
 import { ServerClient, ensureServer, serviceKind, serviceUnitPaths, serviceUnitText, stopServer } from "../../src/shared/server-client";
 import { alive, launch, removeSocket, until } from "./harness";
+import { fixtureProcessEnv } from "../fixture-env.mjs";
 
 const SERVER_JS = process.env.OMP_TEST_SERVER_JS ?? "";
 const FAKE_OMP = process.env.OMP_TEST_FAKE_OMP ?? "";
@@ -71,7 +72,7 @@ test("server: queued sessions start by priority within the limit; done ones stop
 	};
 
 	const server: ChildProcess = spawn(process.execPath, [SERVER_JS], {
-		env: { ...process.env, OMP_PILOT_HOME: home, FAKE_OMP_SESSIONS: fake, OMP_PILOT_DONE_GRACE_MS: "300" },
+		env: fixtureProcessEnv(home, { OMP_PILOT_HOME: home, FAKE_OMP_POLICY_ROOT: home, FAKE_OMP_SESSIONS: fake, OMP_PILOT_DONE_GRACE_MS: "300" }),
 		stdio: "ignore",
 	});
 	let viewer: HostConnection | undefined;
@@ -116,8 +117,12 @@ test("server: queued sessions start by priority within the limit; done ones stop
 	assert.equal(settled?.tasks[0].status, "pending");
 	assert.equal(typeof settled?.tasks[0].interrupted, "number");
 	assert.equal(settled?.autoRun, false);
-
+	const previousHome = process.env.OMP_PILOT_HOME;
 	process.env.OMP_PILOT_HOME = home;
+	t.after(() => {
+		if (previousHome === undefined) delete process.env.OMP_PILOT_HOME;
+		else process.env.OMP_PILOT_HOME = previousHome;
+	});
 	const client = await ServerClient.connect();
 	assert.ok(client, "server answers on its socket");
 	const list = await client.request("list", {});
@@ -160,10 +165,9 @@ test("server started after a reboot: queued work resumes, interrupted work is no
 	const old = new Date(Date.now() - 60_000);
 	fs.utimesSync(path.join(home, "server.pid"), old, old);
 
-	const env = { ...process.env, OMP_PILOT_HOME: home, FAKE_OMP_SESSIONS: fake, OMP_PILOT_DONE_GRACE_MS: "300" };
-	// Started together, only one server keeps running.
-	const servers: ChildProcess[] = [0, 1, 2].map(() => spawn(process.execPath, [SERVER_JS], { env, stdio: "ignore" }));
+	const env = fixtureProcessEnv(home, { OMP_PILOT_HOME: home, FAKE_OMP_POLICY_ROOT: home, FAKE_OMP_SESSIONS: fake, OMP_PILOT_DONE_GRACE_MS: "300" });
 	const pids = new Set<number>();
+	const servers: ChildProcess[] = [0, 1, 2].map(() => spawn(process.execPath, [SERVER_JS], { env, stdio: "ignore" }));
 	t.after(async () => {
 		for (const s of servers) s.kill("SIGTERM");
 		for (const pid of pids) if (alive(pid)) process.kill(pid, "SIGKILL");
@@ -186,7 +190,12 @@ test("server started after a reboot: queued work resumes, interrupted work is no
 	assert.equal(mid?.autoRun, false);
 	assert.equal(meta("midtask")?.pid, deadPid, "never relaunched");
 
+	const previousHome = process.env.OMP_PILOT_HOME;
 	process.env.OMP_PILOT_HOME = home;
+	t.after(() => {
+		if (previousHome === undefined) delete process.env.OMP_PILOT_HOME;
+		else process.env.OMP_PILOT_HOME = previousHome;
+	});
 	const client = await ServerClient.connect();
 	assert.ok(client, "server answers on its socket");
 	const list = await client.request("list", {});

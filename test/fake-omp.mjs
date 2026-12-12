@@ -26,6 +26,7 @@
 //
 // Env:
 //   FAKE_OMP_SESSIONS  directory for transcript files (default: <tmp>/fake-omp-pilot)
+//   FAKE_OMP_POLICY_ROOT  required fixture-owned directory for policy synchronization files
 //   FAKE_OMP_LOG       append argv and every received command (JSONL) here, for assertions
 //   FAKE_OMP_DELAY     ms between streamed frames (default 15)
 //   FAKE_OMP_CHUNK_BYTES  protocol-v2 payload size (1..256 KiB); physical limit remains 1 MiB
@@ -203,16 +204,57 @@ if (process.env.FAKE_OMP_ACTIVE_SUBAGENT === "1") {
 	subagentSnapshots = [{ id: "writer", index: 0, agent: "writer", status: "running", ...(process.env.FAKE_OMP_ACTIVE_SUBAGENT_HISTORY ? { sessionFile: path.join(sessionsDir, "writer.jsonl") } : {}) }];
 }
 
+// The fake's policy files are fixture-owned; never infer authority from the pilot home or temp dir.
+function policyPaths() {
+	const names = ["OMP_PILOT_POLICY_STATE", "OMP_PILOT_POLICY_CONFIG", "OMP_PILOT_POLICY_ACK"];
+	const values = names.map(name => process.env[name]);
+	if (values.every(value => !value)) return undefined;
+	const rootValue = process.env.FAKE_OMP_POLICY_ROOT;
+	if (!rootValue || !path.isAbsolute(rootValue)) throw new Error("FAKE_OMP_POLICY_ROOT must be an explicit absolute fixture directory");
+	const root = fs.realpathSync(rootValue);
+	if (!fs.statSync(root).isDirectory()) throw new Error("FAKE_OMP_POLICY_ROOT must be a directory");
+	const inside = (directory, candidate) => {
+		const relative = path.relative(directory, candidate);
+		return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+	};
+	const checked = values.map((value, index) => {
+		if (!value || !path.isAbsolute(value)) throw new Error(`Missing or relative ${names[index]}`);
+		const resolved = path.resolve(value);
+		// macOS temp roots can have both a /var and a canonical /private/var spelling.
+		if (!inside(rootValue, resolved) && !inside(root, resolved)) throw new Error(`${names[index]} is outside FAKE_OMP_POLICY_ROOT`);
+		if (index === 2) {
+			const parent = fs.realpathSync(path.dirname(resolved));
+			if (!inside(root, parent)) throw new Error(`${names[index]} parent is outside FAKE_OMP_POLICY_ROOT`);
+			const target = path.join(parent, path.basename(resolved));
+			if (fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`${names[index]} must not be a symlink`);
+			return target;
+		}
+		const actual = fs.realpathSync(resolved);
+		if (!inside(root, actual)) throw new Error(`${names[index]} is outside FAKE_OMP_POLICY_ROOT`);
+		return actual;
+	});
+	return { state: checked[0], config: checked[1], ack: checked[2] };
+}
+
 // Capability emulator: the host still requires the same session-bound acknowledgement as real OMP.
 function synchronizePolicy() {
-	if (!process.env.OMP_PILOT_POLICY_STATE || process.env.FAKE_OMP_POLICY_MISSING === "1") return;
-	const policy = JSON.parse(fs.readFileSync(process.env.OMP_PILOT_POLICY_STATE, "utf8"));
-	const config = fs.readFileSync(process.env.OMP_PILOT_POLICY_CONFIG, "utf8");
+	const files = policyPaths();
+	if (!files || process.env.FAKE_OMP_POLICY_MISSING === "1") return;
+	const policy = JSON.parse(fs.readFileSync(files.state, "utf8"));
+	const config = fs.readFileSync(files.config, "utf8");
 	approvalMode = /approvalMode: (\S+)/.exec(config)?.[1] ?? process.env.FAKE_OMP_APPROVAL_DEFAULT ?? "yolo";
 	const ack = { ...policy, ompPid: process.pid, ompSessionId: sessionId, nativeMode: approvalMode, quiescent: true, extensionNonce: `fake-policy-extension-${process.pid}` };
 	if (process.env.FAKE_OMP_POLICY_STALE === "1") ack.nonce = "stale";
 	if (process.env.FAKE_OMP_POLICY_ERROR === "1") ack.error = "Unsupported OMP policy capability: settings.mirrorState unavailable";
-	fs.writeFileSync(process.env.OMP_PILOT_POLICY_ACK, JSON.stringify(ack), { mode: 0o600 });
+	// Replace the directory entry, not the contents of a potentially hard-linked ACK.
+	const temporary = `${files.ack}.${crypto.randomUUID()}.tmp`;
+	fs.writeFileSync(temporary, JSON.stringify(ack), { flag: "wx", mode: 0o600 });
+	try {
+		fs.renameSync(temporary, files.ack);
+	} catch (error) {
+		fs.rmSync(temporary, { force: true });
+		throw error;
+	}
 }
 synchronizePolicy();
 
@@ -412,10 +454,11 @@ async function executeToolCall(toolCallId, toolName, args, run, signal) {
 const APPROVAL_TIER = { write: "write", edit: "write", bash: "exec" };
 /** True when the call was denied; resolves once the host answers the approval select. */
 async function approve(toolName, args, signal) {
-	if (process.env.OMP_PILOT_POLICY_STATE) {
+	const files = policyPaths();
+	if (files) {
 		try {
-			const policy = JSON.parse(fs.readFileSync(process.env.OMP_PILOT_POLICY_STATE, "utf8"));
-			const ack = JSON.parse(fs.readFileSync(process.env.OMP_PILOT_POLICY_ACK, "utf8"));
+			const policy = JSON.parse(fs.readFileSync(files.state, "utf8"));
+			const ack = JSON.parse(fs.readFileSync(files.ack, "utf8"));
 			if (policy.blocked || policy.revision !== ack.revision || policy.nonce !== ack.nonce || policy.mode === "plan") return true;
 		} catch { return true; }
 	}
@@ -923,6 +966,7 @@ let holdBtwHistory = false;
 const heldBtwReplies = [];
 let holdNextState = false;
 let heldState;
+let holdNextHistoryPage = false;
 
 function compact(cmd) {
 	out({ type: "manual_compaction_start" });
@@ -982,6 +1026,9 @@ function handle(cmd) {
 			else compact(request);
 			return respond(cmd);
 		}
+		case "get_test_hold_history_page":
+			holdNextHistoryPage = true;
+			return respond(cmd);
 		case "get_test_hold_state":
 			holdNextState = true;
 			return respond(cmd);
@@ -1001,10 +1048,17 @@ function handle(cmd) {
 			respond(cmd, { closing: true });
 			closedInputForTest = true;
 			rl.close();
-			process.stdin.pause();
-			fs.closeSync(0);
-			out({ type: "notice", level: "info", message: "Fake input pipe closed" });
-			setInterval(() => {}, 1000);
+			process.stdin.once("close", () => {
+				// Detach libuv's watcher before closing fd 0; it can remain open after destroy().
+				try { fs.closeSync(0); } catch (error) { if (error.code !== "EBADF") throw error; }
+				const keepAlive = setInterval(() => {}, 1000);
+				if (cmd.frameOnSignal) process.once("SIGUSR2", () => {
+					out(cmd.frameOnSignal);
+					if (cmd.exitAfterSignal) clearInterval(keepAlive);
+				});
+				out({ type: "notice", level: "info", message: "Fake input pipe closed" });
+			});
+			process.stdin.destroy();
 			return;
 		case "get_test_emit":
 		case "test_emit":
@@ -1056,6 +1110,10 @@ function handle(cmd) {
 		case "get_messages":
 			return respond(cmd, { messages });
 		case "get_messages_page": {
+			if (holdNextHistoryPage) {
+				holdNextHistoryPage = false;
+				return;
+			}
 			if (cmd.cursor && process.env.FAKE_OMP_STALE_CURSOR === "1") {
 				return out({ type: "response", id: cmd.id, command: cmd.type, success: false, code: "stale_cursor", error: "RPC message cursor is stale" });
 			}

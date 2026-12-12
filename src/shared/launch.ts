@@ -486,25 +486,36 @@ export function launchHost(launcher: HostLauncher, opts: LaunchOptions): string 
 
 // ---------- host sockets ----------
 
-/** Fire-and-forget control message to a running host; false when it is unreachable. */
-export function sendToHost(meta: SessionMeta, msg: ClientToHost): Promise<boolean> {
-	const { promise, resolve } = Promise.withResolvers<boolean>();
+type GuardedSendResult = boolean | SessionMeta | "older-protocol";
+
+/** A guarded send returns the declined peer's metadata or a positively identified older protocol; transport failure is never either. */
+export function sendToHost(meta: SessionMeta, msg: ClientToHost): Promise<boolean>;
+export function sendToHost(meta: SessionMeta, msg: ClientToHost, accept: (snapshot: SessionMeta) => boolean): Promise<GuardedSendResult>;
+export function sendToHost(meta: SessionMeta, msg: ClientToHost, accept?: (snapshot: SessionMeta) => boolean): Promise<GuardedSendResult> {
+	const { promise, resolve } = Promise.withResolvers<GuardedSendResult>();
 	let sent = false;
 	const sock = net.createConnection(meta.socket, () => {
-		sock.write(`${JSON.stringify({ t: "hello", client: "control", protocolVersion: HOST_PROTOCOL_VERSION })}\n`);
+		sock.write(`${JSON.stringify({ t: "hello", client: "control", protocolVersion: HOST_PROTOCOL_VERSION, pagedTranscript: accept ? true : undefined })}\n`);
 	});
 	const rl = readline.createInterface({ input: sock, crlfDelay: Infinity });
 	rl.on("error", () => {});
+	const decline = (result: GuardedSendResult) => { resolve(result); sock.destroy(); };
 	rl.on("line", line => {
 		let frame: HostToClient;
 		try { frame = JSON.parse(line) as HostToClient; } catch { return; }
-		if (frame.t === "protocol_error" || (frame.t === "snapshot" && frame.protocolVersion !== HOST_PROTOCOL_VERSION)) {
-			resolve(false);
-			sock.destroy();
-		} else if (frame.t === "snapshot" && !sent) {
-			sent = true;
-			sock.end(`${JSON.stringify(msg)}\n`, () => resolve(true));
+		if (frame.t !== "protocol_error" && (frame.t !== "snapshot" || sent)) return;
+		if (frame.t === "snapshot" && accept) {
+			if (!frame.meta) return decline(false);
+			if (!accept(frame.meta)) return decline(frame.meta);
 		}
+		const version = frame.t === "protocol_error" ? frame.expected : frame.protocolVersion;
+		if (frame.t === "protocol_error" || version !== HOST_PROTOCOL_VERSION) {
+			// An unversioned snapshot is evidence of a legacy host only after its metadata passes the guard.
+			const older = (Number.isInteger(version) && version > 0 && version < HOST_PROTOCOL_VERSION) || (frame.t === "snapshot" && version === undefined);
+			return decline(accept && older ? "older-protocol" : false);
+		}
+		sent = true;
+		sock.end(`${JSON.stringify(msg)}\n`, () => resolve(true));
 	});
 	sock.setTimeout(3000, () => { sock.destroy(); resolve(false); });
 	sock.on("error", () => { sock.destroy(); resolve(false); });

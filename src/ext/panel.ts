@@ -217,7 +217,7 @@ export class ChatPanel implements vscode.Disposable {
 	private get snapshot(): Extract<HostToClient, { t: "snapshot" }> | undefined { return this.connection.mirror.current; }
 	private state: SlimState | null = null;
 	private contextHostReady = false;
-	private contextOperations?: Partial<Record<ContextAction, object>>;
+	private contextOperations?: Partial<Record<ContextAction, { promptId?: number }>>;
 	private lastContextActions?: ContextActionsState;
 	private serverCommands: SlashCommand[] = [];
 	private settingDefaults: ChatSettingDefaults = {};
@@ -630,8 +630,8 @@ export class ChatPanel implements vscode.Disposable {
 		this.connection.scale?.finishTiming("panelFlush", startedAt);
 	}
 
-	private postComposerContext(): void {
-		this.post({ type: "composerContext", context: { sessionId: this.sessionId, generation: this.composerGeneration } });
+	private postComposerContext(retainPromptId?: number): void {
+		this.post({ type: "composerContext", context: { sessionId: this.sessionId, generation: this.composerGeneration }, retainPromptId });
 	}
 
 	/** Identifies the panel before the host transcript exists, without replacing browser state. */
@@ -1016,13 +1016,14 @@ export class ChatPanel implements vscode.Disposable {
 				if (snap) this.sendSnapshot(snap);
 				else {
 					const page = this.bindTranscript(m.transcriptPage, true, m.conversationId || this.meta?.ompSessionId || this.sessionId);
-					this.postComposerContext();
+					// A /compact refresh can precede its acknowledgement. bindTranscript drops the reservation on a real switch.
+					this.postComposerContext(this.contextOperations?.compact?.promptId);
 					this.state = (m.state as SlimState) ?? null;
 					this.resetDiffSources(this.connection.mirror.changes ?? this.changes, page?.messages ?? m.messages);
 					this.post({ type: "reset", messages: page ? [] : m.messages.map(x => slimMessage(x)), state: this.state, changes: [...this.changes], diffGeneration: this.diffGeneration, inlineDiffSources: [...this.inlineDiffSources.values()], inflight: m.inflight ? { messageId: m.inflight.messageId, message: slimMessage(m.inflight.message) } : null, runningTools: m.runningTools.map(slimRunningTool), presentation: m.presentation, subagents: page ? [] : m.subagents, runtimeEvents: page ? undefined : m.runtimeEvents, transcriptPage: page, conversationId: m.conversationId });
 					this.postContextActions(true);
 				}
-				for (const msg of this.afterReset.splice(0)) this.commandContext.post(msg);
+				for (const msg of this.afterReset.splice(0)) this.commandContext().post(msg);
 				return;
 			}
 			case "response":
@@ -1268,7 +1269,7 @@ export class ChatPanel implements vscode.Disposable {
 		this.post({ type: "contextActions", state });
 	}
 
-	private reserveContextAction(name: ContextAction): ContextActionRequest | string {
+	private reserveContextAction(name: ContextAction, promptId?: number): ContextActionRequest | string {
 		const meta = this.contextMeta();
 		const client = this.client;
 		const actions = this.contextActions(meta);
@@ -1290,11 +1291,12 @@ export class ChatPanel implements vscode.Disposable {
 		}
 		const conversation = this.transcriptConversation;
 		const guard = { sessionId: meta.ompSessionId, sessionFile: meta.ompSessionFile };
-		const token = {};
+		const token = { promptId };
 		(this.contextOperations ??= {})[name] = token;
 		this.postContextActions();
 		const current = () => {
 			if (this.disposed || !client.connected || this.client !== client || this.transcriptConversation !== conversation || this.contextOperations?.[name] !== token) return false;
+			if (token.promptId !== promptId) return false;
 			const live = this.contextMeta();
 			return live?.ompSessionId === guard.sessionId;
 		};
@@ -1308,12 +1310,12 @@ export class ChatPanel implements vscode.Disposable {
 		};
 	}
 
-	private get commandContext(): CommandContext {
+	private commandContext(promptId?: number): CommandContext {
 		return {
 			client: this.client,
 			meta: this.meta,
 			state: this.state,
-			reserveContextAction: name => this.reserveContextAction(name),
+			reserveContextAction: name => this.reserveContextAction(name, promptId),
 			post: msg => {
 				this.post(msg);
 				if (msg.type === "notice") this.client?.write({ t: "note", level: msg.level, message: msg.text, markdown: msg.markdown });
@@ -1370,7 +1372,7 @@ export class ChatPanel implements vscode.Disposable {
 					const result = await client.editQueue([{ op: "add", title, subtasks, notes: rest.join("\n").trim() || undefined }], delivery && { sessionId: delivery.meta.ompSessionId, sessionFile: delivery.meta.ompSessionFile, busy: true });
 					if (!result.success) throw new Error(String(result.error ?? "Task queue rejected the draft."));
 				}
-				this.commandContext.post({ type: "notice", level: "info", text: `Queued task: ${title}` });
+				this.commandContext().post({ type: "notice", level: "info", text: `Queued task: ${title}` });
 			} else {
 				if (/^\s*[/!$]/.test(m.text) && attached && !matchSnippetCommand(m.text, this.snippets)) throw new Error("Command drafts cannot carry attachments. Remove them or send a message; nothing was discarded.");
 				let text = m.text;
@@ -1380,8 +1382,9 @@ export class ChatPanel implements vscode.Disposable {
 				if (attached && /^\s*[/!$]/.test(text)) throw new Error("Expanded command drafts cannot carry attachments; nothing was discarded.");
 				let commandError: string | undefined;
 				let abandoned = false;
-				const commandContext: CommandContext = { ...this.commandContext, post: msg => {
-					this.commandContext.post(msg);
+				const baseContext = this.commandContext(m.requestId);
+				const commandContext: CommandContext = { ...baseContext, post: msg => {
+					baseContext.post(msg);
 					if (msg.type === "error") commandError = msg.message;
 					if (msg.type === "notice" && (msg.level === "error" || msg.level === "warning")) commandError = msg.text;
 				} };
@@ -1551,6 +1554,8 @@ export class ChatPanel implements vscode.Disposable {
 				this.webviewReady = true;
 				this.composerBound = false;
 				// A reloaded webview cannot acknowledge deliveries to the previous instance.
+				// Request IDs restart on reload. Keep the compact reservation, not the old draft's claim on its result.
+				if (this.contextOperations?.compact) delete this.contextOperations.compact.promptId;
 				this.pendingEventBatch = undefined;
 				this.scheduleFlush(0);
 				// A reload may have captured its state before the explicit open reached the webview.
@@ -1795,7 +1800,7 @@ export class ChatPanel implements vscode.Disposable {
 		}
 	}
 
-	private async runCommand(name: PanelCommand, context = this.commandContext): Promise<void> {
+	private async runCommand(name: PanelCommand, context = this.commandContext()): Promise<void> {
 		if (this.disposed) return;
 		if (name === "closeSession") {
 			this.dispose();

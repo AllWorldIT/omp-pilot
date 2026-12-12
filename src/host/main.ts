@@ -1042,7 +1042,7 @@ function stderrText(text: string, final = false): void {
 }
 child.stderr.on("data", (data: Buffer) => stderrText(stderrDecoder.write(data)));
 child.stderr.on("end", () => stderrText(stderrDecoder.end(), true));
-child.stdout.on("error", err => failTransport(`stdout error: ${String(err)}`));
+child.stdout.on("error", err => failTransport(`stdout error: ${String(err)}`, "stdout"));
 child.stderr.on("error", err => log("stderr error", String(err)));
 child.on("error", err => {
 	log("child error", String(err));
@@ -1056,14 +1056,21 @@ child.on("close", (code, signal) => {
 		debugEvent("discarded an incomplete OMP frame at end of stream");
 		meta.exitReason ??= `OMP transport failed: ${err instanceof Error ? err.message : String(err)}`;
 	}
+	if (stdinFailure && child.killed && meta.exitReason === undefined) {
+		const reason = `OMP transport failed: ${stdinFailure}`;
+		addNotice("error", reason);
+		finish(code, reason);
+		return;
+	}
 	const diagnostic = stderrError || lastStderr;
 	const reason = signal ? `signal ${signal}` : code === 0 ? "exited" : diagnostic ? `exit code ${code}: ${diagnostic}` : `exit code ${code}`;
 	finish(code, readySeen ? reason : `${reason} (OMP exited before ready${resume ? "; could not resume requested conversation" : ""})`);
 });
-child.stdin.on("error", err => failTransport(`stdin error: ${String(err)}`));
+child.stdin.on("error", err => failStdin(String(err)));
 
 const frameDecoder = new RpcFrameDecoder();
 let transportFailed = false;
+let stdinFailure: string | undefined;
 let readySeen = false;
 let negotiated = false;
 let inputLimit = MAX_RPC_FRAME_BYTES;
@@ -1119,8 +1126,18 @@ function updateStartupDeadlines(): void {
 	for (const pending of startupRequests) pending[operation]();
 }
 
-function failTransport(detail: string): void {
-	if (transportFailed || finished) return;
+function failStdin(detail: string): void {
+	if (stopping || finished) return;
+	// A dead child can break a pending write before Node reports its exit. Drain stdout
+	// and use this reason only if the host has to signal a child that stays alive.
+	stdinFailure = `stdin error: ${detail}`;
+	void stop(stdinFailure);
+}
+
+type TransportSource = "local" | "stdout";
+function failTransport(detail: string, source: TransportSource = "local"): void {
+	// An RPC rejected during stdin teardown is not a new cause. Corrupt output still is.
+	if (transportFailed || finished || (stdinFailure && source !== "stdout")) return;
 	transportFailed = true;
 	meta.exitReason ??= `OMP transport failed: ${detail}`;
 	log(meta.exitReason);
@@ -1187,7 +1204,11 @@ function sendOmp(cmd: Record<string, unknown>, delivered?: (error?: Error | null
 			if (problem) return problem;
 		}
 	}
-	if (!child.stdin.writable || child.stdin.destroyed || finished) return "OMP is not accepting commands";
+	if (!child.stdin.writable || child.stdin.destroyed || finished) {
+		const error = "OMP is not accepting commands";
+		failStdin(error);
+		return error;
+	}
 	const contextKind = contextOperationKind(cmd);
 	if (contextKind) {
 		if (!initialized || !conversationId || conversationId !== meta.ompSessionId || transitionFrames) return "The active conversation is not ready for context changes";
@@ -1243,21 +1264,21 @@ function sendOmp(cmd: Record<string, unknown>, delivered?: (error?: Error | null
 }
 
 let hostSeq = 0;
-const hostPending = new Map<string, (res: OmpFrame) => void>();
+const hostPending = new Map<string, (res: OmpFrame, source: TransportSource) => void>();
 /** Apply snapshots inside the response handler, before later events in the same stdout buffer. */
 function request(cmd: Record<string, unknown>, apply?: (res: OmpFrame) => void): Promise<OmpFrame> {
 	if (finished || stopping) return Promise.resolve({ type: "response", success: false, command: cmd.type, error: "OMP is stopping" });
 	const id = `h:${++hostSeq}`;
 	const { promise, resolve } = Promise.withResolvers<OmpFrame>();
 	const timer = deadline(requestTimeout, () => {
-		hostPending.get(id)?.({ type: "response", id, command: cmd.type, success: false, error: "OMP request timed out" });
+		hostPending.get(id)?.({ type: "response", id, command: cmd.type, success: false, error: "OMP request timed out" }, "local");
 		failTransport(`request ${String(cmd.type)} timed out`);
 	});
 	if (!initialized) {
 		startupRequests.add(timer);
 		if (pendingUi.length > 0) timer.pause();
 	}
-	hostPending.set(id, res => {
+	hostPending.set(id, (res, source) => {
 		hostPending.delete(id);
 		timer.cancel();
 		startupRequests.delete(timer);
@@ -1265,13 +1286,13 @@ function request(cmd: Record<string, unknown>, apply?: (res: OmpFrame) => void):
 			apply?.(res);
 		} catch (err) {
 			resolve({ type: "response", id, command: cmd.type, success: false, error: String(err) });
-			failTransport(`invalid ${String(cmd.type)} response: ${String(err)}`);
+			failTransport(`invalid ${String(cmd.type)} response: ${String(err)}`, source);
 			return;
 		}
 		resolve(res);
 	});
 	const error = sendOmp({ ...cmd, id });
-	if (error) hostPending.get(id)?.({ type: "response", id, command: cmd.type, success: false, error });
+	if (error) hostPending.get(id)?.({ type: "response", id, command: cmd.type, success: false, error }, "local");
 	return promise;
 }
 
@@ -1301,7 +1322,7 @@ child.stdout.on("data", (data: Buffer) => {
 		});
 	} catch (err) {
 		debugEvent("rejected OMP ingress after a framing or frame-processing error");
-		failTransport(err instanceof Error ? err.message : String(err));
+		failTransport(err instanceof Error ? err.message : String(err), "stdout");
 	} finally {
 		finishScaleTiming("hostStdoutIngest", startedAt);
 	}
@@ -2028,9 +2049,7 @@ function applyFrame(frame: OmpFrame): void {
 		case "response": {
 			const id = typeof frame.id === "string" ? frame.id : "";
 			if (id.startsWith("h:")) {
-				const resolve = hostPending.get(id);
-				hostPending.delete(id);
-				resolve?.(frame);
+				hostPending.get(id)?.(frame, "stdout");
 				return;
 			}
 			if (isVoiceStart(frame.command) || frame.command === "live_stop") frame = normalizeVoiceResponse(id, frame);
@@ -2960,17 +2979,20 @@ function onClientMessage(c: Client, msg: ClientToHost): void {
 				removePending(msg.res.id); // Consume before forwarding: first valid answer wins.
 				let settled = false;
 				const output = transcriptOutput;
-				const completed = (error?: string): void => {
+				const completed = (error?: string, onFailure = failTransport): void => {
 					if (settled) return;
 					settled = true;
 					clearTimeout(timer);
 					if (output === transcriptOutput) publishTranscript(output.resolveQuestion(msg.res.id, error ? "failed" : msg.res.cancelled === true ? "cancelled" : "resolved", error ? undefined : msg.res, error ? { error } : undefined));
-					if (error) failTransport(error);
+					if (error) onFailure(error);
 					else if (!stopping && !finished) { markUserActive(); queueRunner.schedule(); }
 				};
 				const timer = setTimeout(() => completed("Timed out delivering the extension dialog answer to OMP"), requestTimeout);
 				try {
-					const error = sendOmp({ ...msg.res, type: "extension_ui_response" }, failure => completed(failure ? `Could not deliver the extension dialog answer: ${String(failure)}` : undefined));
+					const error = sendOmp({ ...msg.res, type: "extension_ui_response" }, failure => {
+						if (failure) completed(`Could not deliver the extension dialog answer: ${String(failure)}`, failStdin);
+						else completed();
+					});
 					if (error) completed(error);
 				} catch (failure) { completed(String(failure)); }
 			}
@@ -3161,12 +3183,15 @@ async function stop(reason: string): Promise<void> {
 	stopping = true;
 	setScaleWorkEnabled(false);
 	log("stopping:", reason);
-	meta.exitReason ??= "stopped";
+	if (!stdinFailure) meta.exitReason ??= "stopped";
 	if (setAwaitingAsyncWork(false)) publishMeta();
 	startupDeadline.cancel();
-	for (const frame of transcriptOutput.interrupt()) publishTranscript(frame);
 	clearTimeout(stateTimer);
-	sendOmp({ type: "abort" });
+	// After stdin fails, OMP can still settle a dialog on stdout. Interrupt the rest in finish().
+	if (!stdinFailure) {
+		for (const frame of transcriptOutput.interrupt()) publishTranscript(frame);
+		sendOmp({ type: "abort" });
+	}
 	setTimeout(() => child.stdin.end(), 300);
 	setTimeout(() => child.kill("SIGTERM"), 6000).unref();
 	setTimeout(() => child.kill("SIGKILL"), 10000).unref();
@@ -3192,7 +3217,7 @@ function finish(code: number | null, reason: string): void {
 		const { contextUsage, responseUsage } = state as SessionUsage;
 		if (contextUsage || responseUsage) meta.stoppedUsage = { contextUsage, responseUsage };
 	}
-	for (const [id, resolve] of hostPending) resolve({ type: "response", id, success: false, error: `OMP stopped: ${reason}` });
+	for (const [id, resolve] of hostPending) resolve({ type: "response", id, success: false, error: `OMP stopped: ${reason}` }, "local");
 	meta.status = "stopped";
 	delete meta.awaitingAsyncWork;
 	delete meta.historyLoad;

@@ -562,9 +562,16 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 
 	function onContext(msg: Extract<ToWebview, { type: "composerContext" }>): void {
 		if (!sameValue(composerContext, msg.context)) {
-			if (pendingPrompt) setPromptStatus("Session context changed before admission was reconciled. Your draft and attachments are retained; inspect the transcript before resending.");
+			if (pendingPrompt) {
+				if (pendingPrompt.requestId === msg.retainPromptId && pendingPrompt.context.sessionId === msg.context.sessionId) {
+					pendingPrompt.context = msg.context;
+				} else {
+					pendingPrompt = undefined;
+					setPromptStatus("Session context changed before admission was reconciled. Your draft and attachments are retained; inspect the transcript before resending.");
+				}
+			}
 			pendingReplacement = undefined;
-			pendingPrompt = undefined; interruption = undefined; deliveryChooser.invalidate();
+			interruption = undefined; deliveryChooser.invalidate();
 			pendingStarter = undefined; starterDialog.close();
 		}
 		composerContext = msg.context; updateSendState();

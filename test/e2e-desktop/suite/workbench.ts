@@ -1,11 +1,15 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
-import * as fs from "node:fs";
+import * as assert from "node:assert/strict";
+import { appendFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { marked } from "marked";
 import * as vscode from "vscode";
-import { env, waitFor } from "./util";
+import { type MenuObservation, type MenuSource, type MenuTrace, observeNativeMenu } from "./native-menu";
+import { waitFor } from "./util";
+import { primaryWorkbenchSocket } from "./workbench-target";
 
 interface Reply {
 	id?: number;
@@ -23,6 +27,13 @@ interface Reply {
 }
 
 class RequestTimeoutError extends Error {}
+
+export interface SessionPrompts {
+	dialogs: { message: string; buttons: string[] }[];
+	pickers: { title: string; prompt: string; placeholder: string; choices: string[] }[];
+}
+
+const promptSocketTimeout = 1_000;
 
 interface ChatFrame {
 	frameId: string;
@@ -46,6 +57,57 @@ interface ChatPointer {
 const describeElement = `(el) => el && ({ tag: el.localName, id: el.id, class: el.getAttribute('class'),
 	name: el.getAttribute('name'), label: el.getAttribute('aria-label') })`;
 const visibleDialogs = `[...document.querySelectorAll('.monaco-dialog-box')].filter(el => el.checkVisibility()).map(el => el.innerText)`;
+const sessionPromptSnapshot = `(() => {
+	const visible = el => el?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+	const shown = (root, selector, limit) => {
+		const elements = [];
+		for (const el of root.querySelectorAll(selector)) {
+			if (!visible(el)) continue;
+			elements.push(el);
+			if (elements.length === limit) break;
+		}
+		return elements;
+	};
+	const clip = text => text?.trim().slice(0, 200) ?? '';
+	const label = el => clip(el.innerText) || clip(el.getAttribute('aria-label'));
+	const field = (root, selector) => {
+		const el = root.querySelector(selector);
+		return visible(el) ? label(el) : '';
+	};
+	return {
+		dialogs: shown(document, '.monaco-dialog-box', 4).map(dialog => ({
+			message: clip(shown(dialog, '.dialog-message-text, .dialog-message-detail', 2).map(label).join(' ')),
+			buttons: shown(dialog, '.dialog-buttons .monaco-button', 8).map(label),
+		})),
+		pickers: shown(document, '.quick-input-widget', 4).map(picker => {
+			const input = picker.querySelector('input[placeholder]');
+			return {
+				title: field(picker, '.quick-input-title'),
+				prompt: field(picker, '.quick-input-message'),
+				placeholder: visible(input) ? clip(input.getAttribute('placeholder')) : '',
+				choices: shown(picker, '.quick-input-list .monaco-list-row', 8).map(row => field(row, '.label-name')),
+			};
+		}),
+	};
+})()`;
+const nativeOverlay = `(() => {
+	let active = document.activeElement;
+	while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+	const selector = '.monaco-dialog-box, .quick-input-widget, .monaco-menu [role="menu"]';
+	const visible = el => el.checkVisibility() && !el.closest('[inert]');
+	const focused = active?.closest(selector);
+	const overlay = focused && visible(focused) ? focused : [...document.querySelectorAll(selector)].find(visible);
+	return overlay && { kind: overlay.getAttribute('role') ?? overlay.className, picker: overlay.matches('.quick-input-widget'),
+		focused: overlay === focused && document.hasFocus() };
+})()`;
+
+const menuKeys = { Home: 36, End: 35, ArrowDown: 40, ArrowUp: 38, Enter: 13 };
+
+// Batch-root JSONL is retained on failure. No input values, document contents or message bodies.
+function recordNativeEvent(event: object): void {
+	const result = process.env.OMP_E2E_RESULT;
+	if (result) appendFileSync(join(dirname(result), "native-menu.jsonl"), JSON.stringify({ at: Date.now(), ...event }) + "\n");
+}
 
 const iframeContentBox = `(iframe) => {
 	const rect = iframe.getBoundingClientRect();
@@ -174,25 +236,58 @@ function dividerChecks(label: string, style: "dashed" | "solid", themeColor: str
 /** Inspect and drive the isolated workbench without replacing the VS Code API. */
 export class Workbench {
 	private seq = 0;
+	private menuSource?: MenuSource;
+	private caseStarted = false;
 
-	private constructor(private readonly ws: WebSocket, private readonly chatTarget?: string | { cwd: string }) {}
+	private constructor(private readonly ws: WebSocket, private chatTarget?: string | { cwd: string }) {}
 
 	static async connect(chatTarget?: string | { cwd: string }): Promise<Workbench> {
-		const url = await waitFor("isolated workbench debugging socket", async () => {
-			const port = Number(fs.readFileSync(env("OMP_E2E_DEVTOOLS"), "utf8").split("\n", 1)[0]);
-			if (!Number.isInteger(port) || port < 1 || port > 65535) return;
-			const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) });
-			const pages = (await response.json()) as { url: string; webSocketDebuggerUrl: string }[];
-			return pages.find(p => p.url.startsWith("vscode-file://") && p.url.includes("/workbench/"))?.webSocketDebuggerUrl;
-		});
-		const ws = new WebSocket(url);
+		const workbench = new Workbench(await Workbench.openSocket(), chatTarget);
+		try {
+			await workbench.bringToFront();
+			return workbench;
+		} catch (error) {
+			workbench.close();
+			throw error;
+		}
+	}
+
+	/** Inspect a failed test without bringing a window forward or targeting a particular chat. */
+	static async forDiagnostics(): Promise<Workbench> {
+		return new Workbench(await Workbench.openSocket(promptSocketTimeout));
+	}
+
+	async sessionPrompts(): Promise<SessionPrompts> {
+		const prompts = await this.evaluateNative<SessionPrompts | undefined>(sessionPromptSnapshot);
+		if (!prompts) throw new Error("The workbench did not return a session prompt snapshot");
+		return prompts;
+	}
+
+	private static async openSocket(timeoutMs?: number): Promise<WebSocket> {
+		const ws = new WebSocket(await primaryWorkbenchSocket());
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
-		ws.addEventListener("open", () => resolve(), { once: true });
-		ws.addEventListener("error", () => reject(new Error("Could not connect to the isolated workbench")), { once: true });
-		await promise;
-		const workbench = new Workbench(ws, chatTarget);
-		await workbench.bringToFront();
-		return workbench;
+		const listeners = new AbortController();
+		const options = { once: true, signal: listeners.signal };
+		ws.addEventListener("open", () => resolve(), options);
+		ws.addEventListener("error", () => reject(new Error("Could not connect to the isolated workbench")), options);
+		const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+			reject(new RequestTimeoutError("Timed out opening the diagnostic workbench connection"));
+		}, timeoutMs);
+		try {
+			await promise;
+			return ws;
+		} catch (error) {
+			ws.close();
+			throw error;
+		} finally {
+			clearTimeout(timer);
+			listeners.abort();
+		}
+	}
+
+	/** Keep the case's CDP connection and overlay ownership when a new chat's title can change. */
+	targetChatByDirectory(cwd: string): void {
+		this.chatTarget = { cwd };
 	}
 
 	async bringToFront(): Promise<void> {
@@ -218,8 +313,46 @@ export class Workbench {
 			reject(new RequestTimeoutError(`Timed out: ${method}`));
 		}, 3000);
 		this.ws.addEventListener("message", receive);
-		this.ws.send(JSON.stringify({ id, method, params, sessionId }));
+		try {
+			this.ws.send(JSON.stringify({ id, method, params, sessionId }));
+		} catch (error) {
+			cleanup();
+			reject(error);
+		}
 		return promise;
+	}
+
+	private async evaluateNative<T>(expression: string): Promise<T> {
+		const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
+		return result?.result?.value as T;
+	}
+
+	async beginNativeCase(): Promise<void> {
+		const overlay = await this.evaluateNative(nativeOverlay);
+		if (overlay) throw new Error(`Previous case left native UI open: ${JSON.stringify(overlay)}`);
+		this.caseStarted = true;
+	}
+
+	async finishNativeCase(failed: boolean): Promise<void> {
+		if (!this.caseStarted) return;
+		this.caseStarted = false;
+		await this.stopMenu(failed ? "case failed" : "inspection");
+		const overlay = await this.evaluateNative<{ kind: string; focused: boolean; picker: boolean } | undefined>(nativeOverlay);
+		if (failed) recordNativeEvent({ outcome: "case failed", overlay, ...await this.evaluateNative<object>(`({
+			windowFocused: document.hasFocus(), focus: document.activeElement?.localName,
+			picker: !!document.querySelector('.quick-input-widget')?.checkVisibility(),
+			dialog: !!document.querySelector('.monaco-dialog-box')?.checkVisibility(),
+		})`) });
+		if (!overlay) return;
+		if (failed && overlay.picker && !overlay.focused) {
+			// ignoreFocusOut inputs can survive a window switch. Cancel only the fixture's quick input,
+			// never send Escape to whatever took focus.
+			await vscode.commands.executeCommand("workbench.action.closeQuickOpen");
+		} else {
+			if (!overlay.focused) throw new Error(`Cannot dismiss unfocused ${overlay.kind}`);
+			await this.dismissNativeOverlay();
+		}
+		await waitFor(`fixture ${overlay.kind} to close`, async () => !(await this.evaluateNative(nativeOverlay)), 7_000);
 	}
 
 	private async click(selector: string, label: string, details: string[] = []): Promise<void> {
@@ -247,16 +380,7 @@ export class Workbench {
 	}
 
 	private nativeControls(selector: string): string {
-		const query = JSON.stringify(selector);
-		if (!selector.startsWith(".monaco-menu")) return `[...document.querySelectorAll(${query})]`;
-		// Toolbar popovers can render their context menu in a shadow root, unlike editor context menus.
-		return `(() => {
-			const controls = [...document.querySelectorAll(${query})];
-			for (const node of document.querySelectorAll('*')) {
-				if (node.shadowRoot) controls.push(...node.shadowRoot.querySelectorAll(${query}));
-			}
-			return controls;
-		})()`;
+		return `[...document.querySelectorAll(${JSON.stringify(selector)})]`;
 	}
 
 	private nativeControl(selector: string, label?: string): string {
@@ -309,7 +433,7 @@ export class Workbench {
 		}, 7_000);
 	}
 
-	async waitForNativeListSettled(selector: string): Promise<void> {
+	async waitForNativeListSettled(selector: string, relatedTree?: string): Promise<void> {
 		const result = await this.request("Runtime.evaluate", {
 			expression: `(() => {
 				const list = document.querySelector(${JSON.stringify(selector)});
@@ -318,11 +442,14 @@ export class Workbench {
 				const complete = ready => { observer.disconnect(); clearTimeout(quiet); clearTimeout(deadline); resolve(ready); };
 				// VS Code debounces tree provider refreshes. An old row can remain
 				// visible while its command handle is being replaced.
-				const arm = () => setTimeout(() => complete(list.isConnected), 300);
+				const arm = () => setTimeout(() => complete(list.isConnected && list.checkVisibility()), 300);
 				let quiet = arm();
 				const deadline = setTimeout(() => complete(false), 2000);
 				const observer = new MutationObserver(() => { clearTimeout(quiet); quiet = arm(); });
 				observer.observe(list, { childList: true, subtree: true });
+				${relatedTree ? `// Watch the tree as well as the header; a fresh empty view may show only welcome content.
+				const tree = document.querySelector(${JSON.stringify(relatedTree)});
+				if (tree) observer.observe(tree, { childList: true, subtree: true });` : ""}
 				return promise;
 			})()`,
 			awaitPromise: true,
@@ -380,7 +507,9 @@ export class Workbench {
 		});
 	}
 
-	async useNativeControl(selector: string, label?: string, action: "left" | "right" | "hover" = "left", modifiers = 0): Promise<void> {
+	async useNativeControl(selector: string, label?: string, action: "left" | "right" | "hover" | "overflow" = "left", modifiers = 0): Promise<void> {
+		const source = action === "right" ? "context" : action === "overflow" ? "view" : undefined;
+		if (source) await this.stopMenu("inspection");
 		const expression = `(() => {
 			const element = ${this.nativeControl(selector, label)};
 			if (!element) return { blocked: 'no visible matching control' };
@@ -394,13 +523,6 @@ export class Workbench {
 			const x = Math.min(right, innerWidth) - Math.max(left, 0);
 			const y = Math.min(bottom, innerHeight) - Math.max(top, 0);
 			if (x <= 0 || y <= 0) return { blocked: 'outside viewport', bounds: bounds.toJSON(), viewport: [innerWidth, innerHeight] };
-			if (row && ${action === "right"}) {
-				// Address the exact rendered row even if list chrome overlaps the label.
-				const point = { x: Math.max(left, 0) + x / 2, y: Math.max(top, 0) + y / 2 };
-				element.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true,
-					button: 2, clientX: point.x, clientY: point.y }));
-				return { ...point, dispatched: true };
-			}
 			let blockers;
 			for (const fraction of [0.45, 0.3, 0.6, 0.15, 0.8]) {
 				const point = { x: Math.max(left, 0) + x * fraction, y: Math.max(top, 0) + y / 2 };
@@ -409,33 +531,60 @@ export class Workbench {
 					(blockers ??= new Set()).add(hit);
 					continue;
 				}
-				if (${action === "left" && modifiers === 0} && element.matches('.action-label') && element.closest('[role="treeitem"]')) {
-					// A tree refresh can replace the hovered action between CDP press and release.
-					element.click();
-					return { ...point, dispatched: true };
-				}
 				return point;
 			}
-			return { blocked: 'no usable hit', bounds: bounds.toJSON(), hits: [...blockers].map(${describeElement}), dialogs: ${visibleDialogs} };
+			const blocked = [...blockers].some(hit => hit?.closest('.monaco-hover')) ? 'tooltip' : 'no usable hit';
+			return { blocked, bounds: bounds.toJSON(), hits: [...blockers].map(${describeElement}), dialogs: ${visibleDialogs} };
 		})()`;
 		let lastBlock: { blocked: string } | undefined;
 		const point = await waitFor(`pointer target ${label ? `“${label}” in ` : ""}${selector}`, async () => {
 			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
-			const probe = result?.result?.value as (PointerPoint & { dispatched?: true }) | { blocked: string } | undefined;
+			const probe = result?.result?.value as PointerPoint | { blocked: string } | undefined;
 			if (probe && "blocked" in probe) {
+				// Leave a tooltip's origin to unblock another row. For an inline action we already left
+				// that origin: moving off the new row would hide the very :hover action we need.
+				if (probe.blocked === "tooltip" && lastBlock?.blocked !== "tooltip" && !selector.includes(":hover")) await this.movePointerOffTree();
 				lastBlock = probe;
 				return;
 			}
-			return probe;
+			if (!probe) return;
+			await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...probe });
+			if (action === "hover") return probe;
+			// Hover may reveal inline actions, scroll the list or replace the row. Recheck the actual hit.
+			const blocked = await this.evaluateNative<string | undefined>(`(() => {
+				const element = ${this.nativeControl(selector, label)};
+				if (!element) return 'target replaced after hover';
+				// A primary click can itself restore workbench focus after closing a webview.
+				// Menu openers, unlike that click, must own focus before the keyboard handoff.
+				if (${!!source} && !document.hasFocus()) return 'unfocused window';
+				const row = element.matches('.monaco-icon-name-container') ? element.closest('[role="treeitem"]') : null;
+				const target = row ?? element;
+				const hit = document.elementFromPoint(${probe.x}, ${probe.y});
+				if (!target.contains(hit) || (row && hit.closest('.monaco-tl-twistie, .actions'))) return 'hit changed after hover';
+				${source ? this.startMenu(source, "target") : ""}
+			})()`);
+			if (!blocked) return probe;
+			if (blocked === "unfocused window" && lastBlock?.blocked !== blocked) await this.bringToFront();
+			lastBlock = { blocked };
 		}, 7_000).catch((error: unknown) => {
 			if (!lastBlock) throw error;
 			throw new Error(`${String(error)}; pointer: ${JSON.stringify(lastBlock)}`, { cause: error });
 		});
-		if (point.dispatched) return;
-		await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+		if (source) this.menuSource = source;
 		if (action === "hover") return;
-		await this.request("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: action, buttons: action === "left" ? 1 : 2, clickCount: 1, modifiers });
-		await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: action, buttons: 0, clickCount: 1, modifiers });
+		const button = action === "overflow" ? "left" : action;
+		try {
+			await this.request("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button, buttons: button === "left" ? 1 : 2, clickCount: 1, modifiers });
+			await this.request("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button, buttons: 0, clickCount: 1, modifiers });
+		} catch (error) {
+			if (source) await this.stopMenu("opener failed");
+			throw error;
+		}
+	}
+
+	/** Let the previous row's tooltip close before hit-testing the next tree gesture. */
+	async movePointerOffTree(): Promise<void> {
+		await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
 	}
 
 	async coverNativeChildWithTooltip(selector: string, parent: string, child: string): Promise<void> {
@@ -501,9 +650,7 @@ export class Workbench {
 			if (!result || 'blocked' in result) throw new Error(result?.blocked ?? 'no row observation');
 			return result;
 		};
-		// A hover from the previous row can cover this one indefinitely while the
-		// pointer stays put. Leave the tree before waiting for a hit-testable point.
-		await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+		await this.movePointerOffTree();
 		const sourceExpression = pointFor(from, true);
 		const start = await waitFor(`${drag}: hit-testable draggable source after hover`, async () => {
 			const point = await dragPoint<PointerPoint>(sourceExpression);
@@ -514,6 +661,8 @@ export class Workbench {
 		}, 7_000);
 		const activation = { x: start.moveX, y: start.y };
 		const targetExpression = pointFor(to, false);
+		const targetRow = `(${this.nativeControl(selector, to)})?.closest('[role="treeitem"]')`;
+		const acceptance = "globalThis.__ompNativeRowDrag";
 		let intercepted: InterceptedDragData | undefined;
 		const receive = (event: MessageEvent) => {
 			const message = JSON.parse(String(event.data)) as { method?: string; params?: { data: InterceptedDragData } };
@@ -537,20 +686,45 @@ export class Workbench {
 			phase = "negotiating the destination";
 			let entered = false;
 			const mimeTypes = data.items.map(item => item.mimeType).join(", ");
-			const target = `(${this.nativeControl(selector, to)})?.closest('[role="treeitem"].drop-target')`;
+			// Tree refreshes can clear Monaco's .drop-target presentation while
+			// the list still accepts the same destination index. Observe native events instead.
 			release = await waitFor(`Monaco to accept the destination (drag MIME types: ${mimeTypes || "none"})`, async () => {
 				// A refresh or drag auto-scroll can move the target while the gesture is active.
 				const point = await dragPoint<PointerPoint>(targetExpression);
 				if (!entered) {
+					const observing = await evaluate<boolean>(`(() => {
+						const list = (${targetRow})?.closest('.monaco-list');
+						if (!list) return false;
+						${acceptance}?.controller.abort();
+						const state = { controller: new AbortController() };
+						${acceptance} = state;
+						const observe = event => {
+							const row = ${targetRow};
+							state[event.type] = row && event.isTrusted && event.defaultPrevented &&
+								event.dataTransfer?.dropEffect === 'move' && event.target.closest('[role="treeitem"]') === row ? row : undefined;
+						};
+						const options = { passive: true, signal: state.controller.signal };
+						list.addEventListener('dragover', observe, options);
+						list.addEventListener('drop', observe, options);
+						return true;
+					})()`);
+					if (!observing) return;
 					await this.request("Input.dispatchDragEvent", { type: "dragEnter", ...point, data });
 					entered = true;
 				}
 				await this.request("Input.dispatchDragEvent", { type: "dragOver", ...point, data });
-				if (await evaluate<boolean>(`${target}?.contains(document.elementFromPoint(${point.x}, ${point.y})) === true`)) return point;
+				const accepted = await evaluate<boolean>(`(() => {
+					const row = ${acceptance}.dragover;
+					${acceptance}.dragover = undefined;
+					return !!row && row === (${targetRow}) && row.contains(document.elementFromPoint(${point.x}, ${point.y}));
+				})()`);
+				if (accepted) return point;
 			}, 7_000);
 			phase = "dispatching the accepted drop";
 			await this.request("Input.dispatchDragEvent", { type: "drop", ...release, data });
 			dropped = true;
+			// The list only prevents the default drop action after accepting the gesture.
+			assert.equal(await evaluate<boolean>(`!!${acceptance}.drop`), true, "Monaco did not handle the native drop on the destination row");
 		} catch (error) {
 			failure = new Error(`${drag}: ${phase}: ${String(error)}`, { cause: error });
 		} finally {
@@ -559,6 +733,7 @@ export class Workbench {
 			const cleanup = (method: string, params: Record<string, unknown>) => this.request(method, params).catch((error: unknown) => {
 				cleanupErrors.push(error);
 			});
+			await cleanup("Runtime.evaluate", { expression: `${acceptance}?.controller.abort(); delete ${acceptance};` });
 			if (intercepted && !dropped) {
 				await cleanup("Input.dispatchDragEvent", { type: "dragCancel", ...activation, data: intercepted });
 			}
@@ -574,18 +749,50 @@ export class Workbench {
 		if (failure) throw failure;
 	}
 
-	async activateNativeControlWithKeyboard(selector: string): Promise<void> {
+	async chooseViewAction(view: "Sessions" | "Tasks", label: string, opener: "keyboard" | "pointer" = "keyboard"): Promise<void> {
+		await vscode.commands.executeCommand(view === "Sessions" ? "ompPilot.sessions.focus" : "ompPilot.tasks.focus");
+		const header = `.pane-header:has([aria-label="${view} actions"])`;
+		await this.waitForNativeListSettled(header, `.customview-tree [role="tree"][aria-label="${view}"]`);
+		// Header actions are hidden until hover in a fresh profile.
+		await this.useNativeControl(header, undefined, "hover");
+		const selector = `${header} [aria-label="${view} actions"] .codicon-toolbar-more`;
+		if (opener === "pointer") {
+			await this.useNativeControl(selector, undefined, "overflow");
+			await this.chooseNativeMenu(label);
+		} else await this.chooseToolbarAction(selector, label, "view");
+	}
+
+	async chooseToolbarAction(selector: string, label: string, source: "view" | "toolbar" = "toolbar"): Promise<void> {
+		await this.stopMenu("inspection");
 		const expression = `(() => {
 			const element = ${this.nativeControl(selector)};
-			if (!element) return false;
+			if (!element || element.closest('.disabled, [aria-disabled="true"]')) return false;
 			element.focus();
-			return document.activeElement === element;
+			if (!document.hasFocus() || document.activeElement !== element) return false;
+			${this.startMenu(source, "element")}
+			return true;
 		})()`;
-		await waitFor(`keyboard focus on ${selector}`, async () => {
-			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
-			return result?.result?.value === true;
-		}, 7_000);
-		await this.pressQuickInputKey("Enter");
+		await waitFor(`keyboard focus on ${selector}`, () => this.evaluateNative<boolean>(expression), 7_000);
+		this.menuSource = source;
+		try {
+			await this.pressQuickInputKey("Enter");
+		} catch (error) {
+			await this.stopMenu("opener failed", label);
+			throw error;
+		}
+		await this.chooseNativeMenu(label);
+	}
+
+	async openEditorContextMenu(): Promise<void> {
+		await this.stopMenu("inspection");
+		await this.evaluateNative(this.startMenu("editor", "document.activeElement"));
+		this.menuSource = "editor";
+		try {
+			await vscode.commands.executeCommand("editor.action.showContextMenu");
+		} catch (error) {
+			await this.stopMenu("opener failed");
+			throw error;
+		}
 	}
 
 	async commitInSourceControl(repository: string, message: string): Promise<void> {
@@ -609,32 +816,67 @@ export class Workbench {
 		}
 	}
 
+	private startMenu(source: MenuSource, element: string): string {
+		return `window.__pilotMenu?.stop(); window.__pilotMenu = (${observeNativeMenu})(${element}, '${source}'); true;`;
+	}
+
+	private async stopMenu(outcome: string, action?: string): Promise<void> {
+		if (!this.menuSource) return;
+		const source = this.menuSource;
+		this.menuSource = undefined;
+		const trace = await this.evaluateNative<MenuTrace>(`(() => {
+			const trace = window.__pilotMenu.stop();
+			delete window.__pilotMenu;
+			return trace;
+		})()`);
+		recordNativeEvent({ source, action, outcome, ...trace });
+		if (outcome === "activation" && (!trace.delivered || trace.error)) {
+			throw new Error(`Menu item “${action}”: ${trace.error ?? "Enter did not reach the focused action"}`);
+		}
+	}
+
+	private async readMenu(action?: string) {
+		if (!this.menuSource) throw new Error("No native menu opener was recorded");
+		const expression = `window.__pilotMenu.read(${JSON.stringify(action)})`;
+		// Only poll for initial focus. Advancing navigation or arming Enter is not a repeatable observation.
+		let state = await this.evaluateNative<MenuObservation | undefined>(expression);
+		if (!state) {
+			await waitFor("original native menu to receive focus", () => this.evaluateNative<boolean>("window.__pilotMenu.ready()"), 7_000);
+			state = await this.evaluateNative<MenuObservation>(expression);
+		}
+		if (state.error) throw new Error(state.error);
+		return state;
+	}
+
+	async assertNativeMenu(required: readonly string[], forbidden: readonly string[] = []): Promise<void> {
+		try {
+			// Absence only counts while the same menu still shows the positive controls.
+			const { labels } = await this.readMenu();
+			assert.ok(labels);
+			for (const label of required) assert.ok(labels.includes(label), `Missing menu item “${label}”: ${JSON.stringify(labels)}`);
+			for (const label of forbidden) assert.ok(!labels.includes(label), `Unexpected menu item “${label}”`);
+		} catch (error) {
+			await this.stopMenu("assertion failed");
+			throw error;
+		}
+	}
+
 	async chooseNativeMenu(label: string): Promise<void> {
 		try {
-			const selector = '.monaco-menu .action-label';
-			await this.waitForNativeControl(selector, label);
-			const result = await this.request("Runtime.evaluate", {
-				expression: `(async () => {
-					const label = ${this.nativeControl(selector, label)};
-					const row = label?.closest('.action-item');
-					if (!row || row.classList.contains('disabled')) return false;
-					// The workbench attaches this handler 100 ms after rendering a menu
-					// to avoid activating it with the release that opened the menu.
-					await new Promise(resolve => setTimeout(resolve, 110));
-					if (!row.isConnected || !label.checkVisibility()) return false;
-					label.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
-					return true;
-				})()`,
-				awaitPromise: true,
-				returnByValue: true,
-			});
-			if (result?.result?.value !== true) throw new Error(`Menu item “${label}” disappeared before activation`);
-		} catch (error) {
-			const result = await this.request("Runtime.evaluate", {
-				expression: `${this.nativeControls('.monaco-menu .action-label')}.filter(item => item.checkVisibility()).map(item => item.textContent.trim())`,
-				returnByValue: true,
-			});
-			throw new Error(`${String(error)}; visible menu items: ${JSON.stringify(result?.result?.value)}`, { cause: error });
+			// Monaco arms mouseup after 100 ms. Its keyboard path is immediate; check the
+			// original menu, enabled row and actual focus again after every navigation key.
+			const deadline = Date.now() + 7_000;
+			for (;;) {
+				const { key } = await this.readMenu(label);
+				if (!key || Date.now() >= deadline) throw new Error("keyboard navigation did not reach the target");
+				await this.dispatchKeyPress({ key, code: key, windowsVirtualKeyCode: menuKeys[key] });
+				if (key === "Enter") break;
+			}
+			await waitFor(`menu to close after “${label}”`, () => this.evaluateNative<boolean>("window.__pilotMenu.closed()"), 7_000);
+			await this.stopMenu("activation", label);
+		} catch (cause) {
+			await this.stopMenu("failed", label);
+			throw new Error(`Cannot activate menu item “${label}”: ${String(cause)}`, { cause });
 		}
 	}
 
@@ -711,6 +953,16 @@ export class Workbench {
 			returnByValue: true,
 		});
 		return result?.result?.value as { title: string; original: string; modified: string } | undefined;
+	}
+
+	async focusSourceEditor(file: vscode.Uri, line: string): Promise<vscode.TextEditor> {
+		const editor = await vscode.window.showTextDocument(file, { preview: false });
+		// An active editor tab does not mean Monaco owns the keyboard.
+		const monaco = ".part.editor .monaco-editor";
+		await this.useNativeControl(`${monaco} .view-line`, line);
+		await this.waitForNativeControl(`${monaco}:focus-within .view-line`, line);
+		assert.equal(vscode.window.activeTextEditor, editor);
+		return editor;
 	}
 
 	async pressPilotShortcut(key: "e" | "k" | "o" | "p"): Promise<void> {
@@ -852,31 +1104,59 @@ export class Workbench {
 		`);
 	}
 
-	async waitForNotification(text: string, match: "exact" | "contains" = "exact"): Promise<void> {
-		const expected = JSON.stringify(text);
-		const matches = match === "exact" ? `item.textContent === ${expected}` : `item.textContent.includes(${expected})`;
-		const expression = `[...document.querySelectorAll('.notification-toast-container .notification-list-item-message')].some(item => item.checkVisibility() && ${matches})`;
-		await waitFor(`notification: ${text}`, async () => {
-			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
-			return result?.result?.value === true;
-		});
+	/** Establish a fresh baseline before triggering a notice in this disposable window. */
+	async prepareNotification(): Promise<void> {
+		await vscode.commands.executeCommand("notifications.clearAll");
 	}
 
-	async activateNotificationAction(text: string, action: string): Promise<void> {
+	async waitForToast(text: string): Promise<void> {
+		const expression = `!!(${this.nativeControl(".notification-toast-container .notification-list-item-message", text)})`;
+		await waitFor(`visible toast: ${text}`, () => this.evaluateNative<boolean>(expression));
+	}
+
+	waitForNotification(text: string, match: "exact" | "contains" = "exact", timeoutMs = 20_000): Promise<void> {
+		return this.findNotification(text, match, timeoutMs);
+	}
+
+	activateNotificationAction(text: string, action: string, options: { match?: "exact" | "contains"; pointer?: boolean } = {}): Promise<void> {
+		return this.findNotification(text, options.match ?? "exact", 7_000, action, options.pointer);
+	}
+
+	private async findNotification(text: string, match: "exact" | "contains", timeoutMs: number, action?: string, pointer = false): Promise<void> {
+		const expected = JSON.stringify(text);
+		const matches = match === "exact" ? `item.textContent === ${expected}` : `item.textContent.includes(${expected})`;
 		const expression = `(() => {
-			const message = [...document.querySelectorAll('.notification-toast-container .notification-list-item-message')].find(item =>
-				item.checkVisibility() && item.textContent === ${JSON.stringify(text)});
-			const button = [...(message?.closest('.notification-list-item')?.querySelectorAll('.monaco-button') ?? [])].find(item =>
+			const message = [...document.querySelectorAll(':is(.notification-toast-container, .notifications-center) .notification-list-item-message')]
+				.find(item => item.checkVisibility() && ${matches});
+			if (!message || ${action === undefined}) return !!message;
+			const button = [...message.closest('.notification-list-item').querySelectorAll('.monaco-button')].find(item =>
 				item.checkVisibility() && item.textContent.trim() === ${JSON.stringify(action)});
-			if (!button) return false;
+			if (!button || button.closest('.disabled, [aria-disabled="true"]') || !document.hasFocus()) return false;
+			if (${pointer}) {
+				const { left, top, width, height } = button.getBoundingClientRect();
+				const point = { x: left + width / 2, y: top + height / 2 };
+				return button.contains(document.elementFromPoint(point.x, point.y)) && point;
+			}
 			button.focus();
-			return document.activeElement === button;
+			return document.hasFocus() && document.activeElement === button;
 		})()`;
-		await waitFor(`keyboard focus on notification action “${action}” for ${text}`, async () => {
-			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
-			return result?.result?.value === true;
-		}, 7_000);
-		await this.pressQuickInputKey("Enter");
+		const found = () => this.evaluateNative<boolean | PointerPoint>(expression);
+		let target = await found();
+		const center = !target;
+		try {
+			if (center) {
+				// Bursts can suppress toasts entirely. The center retains the actual notification and its actions.
+				await vscode.commands.executeCommand("notifications.showList");
+				target = await waitFor(`notification: ${text}${action ? ` / ${action}` : ""}`, found, timeoutMs);
+			}
+			if (typeof target === "object") {
+				for (const type of ["mousePressed", "mouseReleased"]) {
+					await this.request("Input.dispatchMouseEvent", { type, ...target, button: "left", clickCount: 1 });
+				}
+			} else if (action) await this.pressQuickInputKey("Enter");
+		} finally {
+			if (center) await vscode.commands.executeCommand("notifications.hideList");
+		}
 	}
 
 	pick(label: string): Promise<void> {
@@ -899,6 +1179,21 @@ export class Workbench {
 		await this.pickByPlaceholder("Model", name);
 	}
 
+	async choosePilotCommand(label: string, route: "palette" | "center-shortcut" | "center-from-palette"): Promise<void> {
+		if (route === "center-shortcut") {
+			await this.pressPilotShortcut("p");
+		} else {
+			await vscode.commands.executeCommand("workbench.action.showCommands");
+			await this.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${route === "palette" ? label : "Command Center"}`);
+			if (route === "palette") return;
+		}
+		await this.pickCommandCenterCommand(label);
+	}
+
+	pickCommandCenterCommand(label: string): Promise<void> {
+		return this.pickByPlaceholder("omp: search every omp command", label);
+	}
+
 	async pickByPlaceholder(placeholder: string, label: string, acceptWithPointer = false): Promise<void> {
 		// Raise the window before opening the picker, not here: focus changes can dismiss it.
 		const picker = `(() => {
@@ -907,7 +1202,7 @@ export class Workbench {
 			const input = widget?.querySelector('input');
 			if (!input?.checkVisibility()) return false;
 			if (document.activeElement !== input) input.focus();
-			if (document.activeElement !== input) return false;
+			if (!document.hasFocus() || document.activeElement !== input) return false;
 			input.setSelectionRange(input.value.startsWith('>') ? 1 : 0, input.value.length);
 			return true;
 		})()`;
@@ -917,6 +1212,7 @@ export class Workbench {
 		}, 7_000).catch(async (error: unknown) => {
 			throw new Error(`${String(error)}; workbench: ${JSON.stringify(await this.nativeContext())}`, { cause: error });
 		});
+		recordNativeEvent({ outcome: "picker focused", by: "placeholder" });
 		await this.request("Input.insertText", { text: label });
 		if (acceptWithPointer) {
 			// Click the exact filtered option in this picker; the focused option may
@@ -928,6 +1224,7 @@ export class Workbench {
 		const selected = `(() => {
 			const widget = [...document.querySelectorAll('.quick-input-widget')].find(widget =>
 				widget.checkVisibility() && widget.querySelector('input')?.placeholder.endsWith(${JSON.stringify(placeholder)}));
+			if (!document.hasFocus() || !widget || widget.querySelector('input') !== document.activeElement) return;
 			const rows = [...(widget?.querySelectorAll('.quick-input-list .monaco-list-row') ?? [])];
 			const target = rows.findIndex(row => row.querySelector('.label-name')?.textContent.trim() === ${JSON.stringify(label)});
 			const focused = rows.findIndex(row => row.classList.contains('focused'));
@@ -952,7 +1249,7 @@ export class Workbench {
 
 	async quickInput(title: string, action: { text: string; accept?: false } | { key: "Enter" | "Escape"; focusedItem?: string }): Promise<void> {
 		const focusedItem = "key" in action ? action.focusedItem : undefined;
-		const expression = `(() => {
+		const expression = (focus: boolean) => `(() => {
 			const widget = [...document.querySelectorAll('.quick-input-widget')].find(widget => {
 				const title = ${JSON.stringify(title)};
 				return widget.checkVisibility() && (widget.querySelector('.quick-input-title')?.textContent.trim() === title ||
@@ -961,17 +1258,19 @@ export class Workbench {
 			if (!widget || (${focusedItem !== undefined} && widget.querySelector('.quick-input-list .monaco-list-row.focused .label-name')?.textContent.trim() !== ${JSON.stringify(focusedItem ?? "")})) return false;
 			const input = widget.querySelector('input');
 			if (!input?.checkVisibility()) return false;
-			if (document.activeElement !== input) input.focus();
-			return document.activeElement === input;
+			if (${focus} && document.activeElement !== input) input.focus();
+			return document.hasFocus() && document.activeElement === input;
 		})()`;
-		await waitFor(`focused quick input “${title}”${focusedItem ? ` on “${focusedItem}”` : ""}`, async () => {
-			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
-			return result?.result?.value === true;
-		}, 7_000).catch(async (error: unknown) => {
+		await waitFor(`focused quick input “${title}”${focusedItem ? ` on “${focusedItem}”` : ""}`,
+			() => this.evaluateNative<boolean>(expression(true)), 7_000).catch(async (error: unknown) => {
 			const result = await this.request("Runtime.evaluate", { expression: "[...document.querySelectorAll('.quick-input-widget, .notification-toast-container')].filter(e => e.checkVisibility()).map(e => e.innerText)", returnByValue: true });
 			throw new Error(`${String(error)}; visible workbench prompts: ${JSON.stringify(result?.result?.value)}`, { cause: error });
 		});
+		recordNativeEvent({ outcome: "picker focused", by: "title" });
 		if ("text" in action) await this.request("Input.insertText", { text: action.text });
+		if ("text" in action && action.accept !== false && !await this.evaluateNative<boolean>(expression(false))) {
+			throw new Error(`Quick input “${title}” lost focus after insertion`);
+		}
 		if ("text" in action && action.accept === false) return;
 		await this.pressQuickInputKey("key" in action ? action.key : "Enter");
 	}
@@ -981,8 +1280,9 @@ export class Workbench {
 		return this.dispatchKeyPress({ key, code: key, windowsVirtualKeyCode });
 	}
 
-	dismissNativeOverlay(observeClose?: () => Promise<void>): Promise<void> {
-		return this.dispatchKeyPress({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, undefined, observeClose);
+	async dismissNativeOverlay(observeClose?: () => Promise<void>): Promise<void> {
+		await this.dispatchKeyPress({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, undefined, observeClose);
+		if (this.menuSource) await this.stopMenu("dismissed");
 	}
 
 	confirm(label: string, ...details: string[]): Promise<void> {

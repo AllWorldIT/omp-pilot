@@ -11,7 +11,8 @@ import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
 import { HOST_CRASHED, isOutdated, settleDeadHost } from "../shared/health";
-import { canConnect, hostAlive as hostIsAlive, readRawMeta, sendToHost, writeMetaFile } from "../shared/launch";
+import { canConnect, hostAlive as hostIsAlive, hostLockPath, readMeta, readRawMeta, sendToHost, writeMetaFile } from "../shared/launch";
+import { lockOwner, stampAlive } from "../shared/process-lock";
 import { type SessionMeta, sessionDir, sessionsRoot } from "../shared/protocol";
 import type { OmpApi } from "./api";
 import {
@@ -33,6 +34,11 @@ const HIDE_MISSING_KEY = "ompPilot.doctor.hideOmpMissing";
 const SEEN_VERSION_KEY = "ompPilot.doctor.seenVersion";
 const LEARN_MORE = "https://omp.sh";
 const IS_WINDOWS = process.platform === "win32";
+
+function sameHost(expected: SessionMeta, current: SessionMeta): boolean {
+	return current.id === expected.id && current.pid === expected.pid && current.socket === expected.socket &&
+		(!expected.hostProcess?.start || expected.hostProcess.start === current.hostProcess?.start);
+}
 
 /** Folders GUI-launched editors often lack on PATH, where Bun/npm put omp and Bun itself. */
 function extraBinDirs(): string[] {
@@ -140,8 +146,8 @@ export function registerDoctor(api: OmpApi, server: ServerControl): void {
 	let missingShown = false;
 	let installWatch: NodeJS.Timeout | undefined;
 	let doctorPanel: vscode.WebviewPanel | undefined;
-	/** Busy sessions to restart on the current host as soon as they are idle. */
-	const upgradeWhenIdle = new Set<string>();
+	/** A deferred restart belongs to this host, not a future host resuming the same session ID. */
+	const upgradeWhenIdle = new Map<string, SessionMeta>();
 	const authNotified = new Set<string>();
 	context.subscriptions.push({ dispose: () => clearInterval(installWatch) });
 
@@ -230,10 +236,15 @@ export function registerDoctor(api: OmpApi, server: ServerControl): void {
 
 	// ---------- crash recovery ----------
 	context.subscriptions.push(
+		sessions.onDidRemove(id => upgradeWhenIdle.delete(id)),
 		sessions.onDidTransition(({ meta, from }) => {
-			if (upgradeWhenIdle.has(meta.id) && meta.status === "idle") {
-				upgradeWhenIdle.delete(meta.id);
-				void restartOnCurrentHost(meta);
+			const pending = upgradeWhenIdle.get(meta.id);
+			if (pending) {
+				if (meta.status === "stopped" || !sameHost(pending, meta)) upgradeWhenIdle.delete(meta.id);
+				else if (meta.status === "idle") {
+					upgradeWhenIdle.delete(meta.id);
+					void restartOnCurrentHost(meta);
+				}
 			}
 			if (meta.status !== "stopped" || from === "stopped" || meta.exitReason !== HOST_CRASHED || !sessions.notifies(meta)) return;
 			void vscode.window.showWarningMessage(plain(`The omp session "${meta.title}" stopped unexpectedly mid-turn (its host process died).`), "Resume and Continue", "Show Output").then(a => {
@@ -262,9 +273,32 @@ export function registerDoctor(api: OmpApi, server: ServerControl): void {
 
 	// ---------- host upgrades ----------
 	/** Stops the session's host and resumes it on this extension's host. */
-	async function restartOnCurrentHost(meta: SessionMeta): Promise<boolean> {
+	async function restartOnCurrentHost(meta: SessionMeta, policy: "single" | "defer" | "leave" | "restart" = "defer"): Promise<"upgraded" | "busy" | "failed"> {
+		const skipped = (current: SessionMeta) => {
+			if (!sameHost(meta, current) || current.status === "stopped") return "failed";
+			if (policy === "defer" || policy === "single") upgradeWhenIdle.set(meta.id, current);
+			return "busy";
+		};
 		return vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `omp: restarting "${meta.title}" on host ${sessions.version}` }, async () => {
-			if (!(await sendToHost(meta, { t: "stop" }))) {
+			const sent = await sendToHost(meta, { t: "stop" }, current => sameHost(meta, current) && current.status !== "stopped" && (policy === "restart" || current.status === "idle"));
+			if (typeof sent === "object") return skipped(sent);
+			if (!sent) {
+				void vscode.window.showWarningMessage(plain(`Could not verify the running host for "${meta.title}". No restart was requested.`));
+				return "failed";
+			}
+			if (sent === "older-protocol") {
+				// No compatible live state: never substitute SIGTERM for an idle-only upgrade.
+				if (policy === "single") {
+					const pick = await vscode.window.showWarningMessage(plain(`Cannot verify that the older host for "${meta.title}" is idle.`),
+						{ modal: true, detail: "Restarting now may interrupt a turn or pending question." }, "Restart Now");
+					if (pick !== "Restart Now") return "failed";
+				} else if (policy !== "restart") {
+					void vscode.window.showWarningMessage(plain(`Cannot verify that the older host for "${meta.title}" is idle. Use Upgrade Session Host to confirm a restart.`));
+					return "failed";
+				}
+				const disk = readMeta(meta.id);
+				const owner = lockOwner(hostLockPath(meta.id)) ?? disk?.hostProcess;
+				if (!disk || disk.status === "stopped" || !sameHost(meta, disk) || owner?.pid !== meta.pid || !stampAlive(owner)) return "failed";
 				try {
 					process.kill(meta.pid, "SIGTERM");
 				} catch {
@@ -277,26 +311,29 @@ export function registerDoctor(api: OmpApi, server: ServerControl): void {
 				if (sessions.get(meta.id)?.status !== "stopped") await sleep(200);
 				else break;
 			}
-			if (sessions.get(meta.id)?.status !== "stopped") {
+			const stopped = sessions.get(meta.id);
+			if (stopped?.status !== "stopped") {
 				void vscode.window.showErrorMessage(plain(`"${meta.title}" did not stop within 15 s; it still runs on the old host.`), "Show Output").then(a => a && vscode.commands.executeCommand("ompPilot.showOutput"));
-				return false;
+				return "failed";
 			}
+			if (!sameHost(meta, stopped)) return "failed";
 			try {
 				sessions.launch({ cwd: meta.cwd, id: meta.id });
 			} catch (err) {
 				void vscode.window.showErrorMessage(plain(`Could not restart "${meta.title}": ${(err as Error).message}`));
-				return false;
+				return "failed";
 			}
 			const ok = await sessions.waitForSocket(meta.id);
 			if (!ok) {
 				const reason = sessions.get(meta.id)?.exitReason;
 				void vscode.window.showErrorMessage(plain(`"${meta.title}" did not come back up${reason ? `: ${reason}` : ""}.`), "Show Output").then(a => a && vscode.commands.executeCommand("ompPilot.showOutput"));
 			}
-			return ok;
+			return ok ? "upgraded" : "failed";
 		});
 	}
 
 	reg("ompPilot.upgradeSession", async (arg?: unknown) => {
+		sessions.refresh();
 		const id = api.idFrom(arg) ?? (await api.pickSession("Upgrade which session's host?", m => isOutdated(m, sessions.version)));
 		const meta = id ? sessions.get(id) : undefined;
 		if (!meta) {
@@ -312,7 +349,9 @@ export function registerDoctor(api: OmpApi, server: ServerControl): void {
 			if (!again) return;
 		}
 		if (meta.status === "idle") {
-			if (await restartOnCurrentHost(meta)) void vscode.window.showInformationMessage(plain(`"${meta.title}" now runs host ${sessions.version}.`));
+			const result = await restartOnCurrentHost(meta, "single");
+			if (result === "upgraded") void vscode.window.showInformationMessage(plain(`"${meta.title}" now runs host ${sessions.version}.`));
+			else if (result === "busy") void vscode.window.showInformationMessage(plain(`"${meta.title}" will restart on the current host when it is idle.`));
 			return;
 		}
 		const pick = await vscode.window.showWarningMessage(
@@ -322,12 +361,13 @@ export function registerDoctor(api: OmpApi, server: ServerControl): void {
 			"Restart Now",
 		);
 		if (pick === "Upgrade When Idle") {
-			upgradeWhenIdle.add(meta.id);
+			upgradeWhenIdle.set(meta.id, meta);
 			void vscode.window.showInformationMessage(plain(`"${meta.title}" will restart on the current host when it is idle.`));
-		} else if (pick === "Restart Now") await restartOnCurrentHost(meta);
+		} else if (pick === "Restart Now") await restartOnCurrentHost(meta, "restart");
 	});
 
 	async function upgradeAll(includeBusy: boolean): Promise<void> {
+		sessions.refresh();
 		const outdated = sessions.all().filter(m => isOutdated(m, sessions.version));
 		if (outdated.length === 0) {
 			void vscode.window.showInformationMessage(`All running sessions use the current host (${sessions.version}).`);
@@ -335,11 +375,13 @@ export function registerDoctor(api: OmpApi, server: ServerControl): void {
 		}
 		const idle = outdated.filter(m => m.status === "idle");
 		const busy = outdated.filter(m => m.status !== "idle");
-		if (includeBusy) for (const m of busy) upgradeWhenIdle.add(m.id);
-		const results = await Promise.all(idle.map(m => restartOnCurrentHost(m)));
-		const done = results.filter(Boolean).length;
-		const parts = [`Upgraded ${done} of ${idle.length} idle session(s) to host ${sessions.version}.`];
-		if (busy.length) parts.push(includeBusy ? `${busy.length} busy session(s) will restart when idle.` : `${busy.length} busy session(s) left as they are.`);
+		if (includeBusy) for (const m of busy) upgradeWhenIdle.set(m.id, m);
+		const results = await Promise.all(idle.map(m => restartOnCurrentHost(m, includeBusy ? "defer" : "leave")));
+		const done = results.filter(result => result === "upgraded").length;
+		const becameBusy = results.filter(result => result === "busy").length;
+		const busyCount = busy.length + becameBusy;
+		const parts = [`Upgraded ${done} of ${idle.length - becameBusy} idle session(s) to host ${sessions.version}.`];
+		if (busyCount) parts.push(includeBusy ? `${busyCount} busy session(s) will restart when idle.` : `${busyCount} busy session(s) left as they are.`);
 		void vscode.window.showInformationMessage(parts.join(" "));
 		await runDoctor(false);
 	}

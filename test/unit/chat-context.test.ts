@@ -40,6 +40,8 @@ async function expandProblems(t: TestContext, cwd: string | undefined, workspace
 		Uri: { file: (fsPath: string) => uri("file", fsPath) },
 		workspace: { workspaceFolders: workspaceUri ? [{ uri: workspaceUri }] : undefined },
 		languages: { getDiagnostics: () => diagnostics },
+		window: { activeTextEditor: undefined, visibleTextEditors: [], activeTerminal: undefined },
+		commands: { executeCommand: (id: string) => assert.fail(`Unexpected command while expanding @problems: ${id}`) },
 	});
 	t.after(() => { Reflect.deleteProperty(globalThis, "chatContextVscode"); });
 	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
@@ -50,7 +52,7 @@ async function expandProblems(t: TestContext, cwd: string | undefined, workspace
 			build.onLoad({ filter: /.*/, namespace: "chat-context" }, () => ({
 				contents: [
 					"const vscode = Reflect.get(globalThis, 'chatContextVscode');",
-					"export const { DiagnosticSeverity, Uri, env, languages, workspace } = vscode;",
+					"export const { DiagnosticSeverity, Uri, commands, env, languages, window, workspace } = vscode;",
 				].join("\n"),
 				loader: "js",
 			}));

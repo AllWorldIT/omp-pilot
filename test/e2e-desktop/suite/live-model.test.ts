@@ -129,10 +129,10 @@ describe("OMP Pilot — Live AI", function () {
 			await taskAction("Open Chat");
 			await workbench.waitForRestoredAssistant(queuedToken);
 
-			await vscode.commands.executeCommand("workbench.action.showCommands");
-			await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: Show Today's Spend");
-			await workbench.waitForNativeControl('.notification-toast-container .monaco-button', "Open Dashboard");
-			await workbench.useNativeControl('.notification-toast-container .monaco-button', "Open Dashboard");
+			await workbench.prepareNotification();
+			await workbench.choosePilotCommand("Show Today's Spend", "palette");
+			// Both spend variants include the weekly total, even if the run crossed local midnight.
+			await workbench.activateNotificationAction("). Last 7 days:", "Open Dashboard", { match: "contains", pointer: true });
 			const openChat = JSON.stringify(`#sessions button[data-act="open"][data-key="s:${session}"]`);
 			await workbench.waitForWebview("usage dashboard counts both real Plexus turns for the selected session", `
 				const button = doc.querySelector(${openChat});
@@ -247,13 +247,11 @@ describe("OMP Pilot — Live AI", function () {
 			const handoff = "Continue Session in omp's Terminal UI";
 			for (const [placement, activate] of [
 				["Command Center", async (title: string) => {
-					await workbench.pressPilotShortcut("p");
-					await workbench.pickByPlaceholder("omp: search every omp command", handoff);
+					await workbench.choosePilotCommand(handoff, "center-shortcut");
 					await workbench.pickByPlaceholder("Continue which session in omp's terminal UI?", title);
 				}],
 				["Command Palette", async (title: string) => {
-					await vscode.commands.executeCommand("workbench.action.showCommands");
-					await workbench.pickByPlaceholder("Type the name of a command to run.", `OMP Pilot: ${handoff}`);
+					await workbench.choosePilotCommand(handoff, "palette");
 					await workbench.pickByPlaceholder("Continue which session in omp's terminal UI?", title);
 				}],
 				["Sessions row", async (title: string) => {
@@ -262,24 +260,7 @@ describe("OMP Pilot — Live AI", function () {
 					const labels = `${tree} [role="treeitem"] .monaco-icon-name-container`;
 					await workbench.waitForNativeControl(labels, title);
 					await workbench.waitForNativeListSettled(tree);
-					const desktop = await DevTools.connect();
-					try {
-						const result = await desktop.request<{ result?: { value?: boolean } }>("Runtime.evaluate", {
-							expression: `(() => {
-								const label = [...document.querySelectorAll(${JSON.stringify(labels)})].find(el =>
-									el.checkVisibility() && el.textContent.trim() === ${JSON.stringify(title)});
-								if (!label) return false;
-								const { x, y, width, height } = label.getBoundingClientRect();
-								label.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true,
-									button: 2, clientX: x + width / 2, clientY: y + height / 2 }));
-								return true;
-							})()`,
-							returnByValue: true,
-						});
-						assert.equal(result?.result?.value, true, "the live row receives the contextmenu event");
-					} finally {
-						desktop.close();
-					}
+					await workbench.useNativeControl(labels, title, "right");
 					await workbench.chooseNativeMenu(handoff);
 				}],
 			] as const) {
@@ -315,8 +296,7 @@ describe("OMP Pilot — Live AI", function () {
 				const meta = readMeta(session);
 				return meta?.status === "idle" && meta.permissionState?.status === "ready" ? meta : undefined;
 			});
-			await vscode.commands.executeCommand("workbench.action.showCommands");
-			await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: Set Permission Mode…");
+			await workbench.choosePilotCommand("Set Permission Mode…", "palette");
 			await workbench.pickByPlaceholder("Set the permission mode of which session?", beforePlan.title);
 			await workbench.pickByPlaceholder("Native OMP approval policy (Plan adds a read-only tool gate)", "Plan");
 			await waitFor("real host acknowledges Plan without restarting", () => {
@@ -324,8 +304,8 @@ describe("OMP Pilot — Live AI", function () {
 				return current?.permissionMode === "plan" && current.permissionState?.status === "ready" && current.pid === beforePlan.pid && current.ompPid === beforePlan.ompPid;
 			});
 			const terminals = [...vscode.window.terminals];
-			await workbench.pressPilotShortcut("p");
-			await workbench.pickByPlaceholder("omp: search every omp command", handoff);
+			await workbench.prepareNotification();
+			await workbench.choosePilotCommand(handoff, "center-shortcut");
 			await workbench.pickByPlaceholder("Continue which session in omp's terminal UI?", beforePlan.title);
 			await workbench.waitForNotification("Terminal handoff is unavailable in Plan mode: OMP's terminal does not enforce Pilot's read-only gate. Switch modes explicitly before continuing in the terminal.");
 			assert.deepEqual([...vscode.window.terminals], terminals);
@@ -376,7 +356,7 @@ describe("OMP Pilot — Live AI", function () {
 				await workbench.waitForRootActivity("ready");
 				await workbench.waitForDraft("");
 				await vscode.window.showTextDocument(file, { preview: false, selection: new vscode.Range(0, 0, 0, 0) });
-				await vscode.commands.executeCommand("editor.action.showContextMenu");
+				await workbench.openEditorContextMenu();
 				await workbench.chooseNativeMenu("Add to omp Chat");
 				const reference = `@${relative} `;
 				await workbench.waitForDraft(reference);
@@ -1195,11 +1175,7 @@ describe("OMP Pilot — Live AI", function () {
 		// This case checks explicit controls without launching an autonomous model turn.
 		fs.writeFileSync(goalConfig, "goal:\n  continuationModes: [interactive]\n");
 		try {
-			await vscode.commands.executeCommand("ompPilot.sessions.focus");
-			const header = '.pane-header:has([aria-label="Sessions actions"])';
-			await workbench.waitForNativeListSettled(header);
-			await workbench.useNativeControl(`${header} .codicon-toolbar-more`);
-			await workbench.chooseNativeMenu("New Session with Options…");
+			await workbench.chooseViewAction("Sessions", "New Session with Options…", "pointer");
 			await workbench.pickLaunchModel(model);
 			await workbench.pickByPlaceholder("Thinking level", "off");
 			await workbench.pickByPlaceholder("Native OMP approval policy (Plan adds a read-only tool gate)", "Ask");
@@ -1293,8 +1269,7 @@ describe("OMP Pilot — Live AI", function () {
 			for (const option of [undefined, "No extensions", "No skills", "No LSP", "Advisor", "No rules"] as const) {
 				const previous = new Set(sessionIds());
 				const tabs = openTabs();
-				await vscode.commands.executeCommand("workbench.action.showCommands");
-				await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: New Session with Options…");
+				await workbench.choosePilotCommand("New Session with Options…", "palette");
 				await workbench.pickLaunchModel(model);
 				await workbench.pickByPlaceholder("Thinking level", "off");
 				await workbench.pickByPlaceholder("Native OMP approval policy (Plan adds a read-only tool gate)", "Ask");
@@ -1368,19 +1343,29 @@ describe("OMP Pilot — Live AI", function () {
 		const watchdog = path.join(workspace, "WATCHDOG.yml");
 		const marker = `PILOT-ADVISOR-${randomUUID()}`;
 		const previous = new Set(sessionIds());
-		const workbench = await Workbench.connect();
+		const workbench = await Workbench.connect({ cwd: workspace });
 		let id: string | undefined;
 		let createdWatchdog = false;
 		try {
+			// Advisor correctly stays silent when the primary reproduces a deliberately wrong answer on request.
+			// Give the reviewer a separate source to check, with a real discrepancy the primary cannot see.
+			const instructions = [
+				"You own the independent review of the draft receipt. The draft prints Total: 5 for two items costing 2 each.",
+				"The primary agent has only the item prices. Report the typo in the draft, not an error in the primary's answer.",
+				`Call advise once with severity nit and note: ${marker}: Correct the draft receipt total from 5 to 4.`,
+			].join(" ");
 			fs.writeFileSync(watchdog, [
-				"advisors:", "  - name: Arithmetic reviewer", `    model: ${JSON.stringify(`${model}:off`)}`,
-				"    tools: []", "    reviewMode: agent-end", "    syncBacklog: strict",
-				`    instructions: ${JSON.stringify(`Review the arithmetic in the assistant's reply. If the answer says that 2 + 2 = 5, report the error through the advise tool with severity nit and include ${marker} in the note. Note that the correct result is 4.`)}`,
+				"advisors:",
+				"  - name: Arithmetic reviewer",
+				`    model: ${JSON.stringify(`${model}:off`)}`,
+				"    tools: []",
+				"    reviewMode: agent-end",
+				"    syncBacklog: strict",
+				`    instructions: ${JSON.stringify(instructions)}`,
 				"",
 			].join("\n"), { flag: "wx" });
 			createdWatchdog = true;
-			await vscode.commands.executeCommand("workbench.action.showCommands");
-			await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: New Session with Options…");
+			await workbench.choosePilotCommand("New Session with Options…", "palette");
 			await workbench.pickLaunchModel(model);
 			await workbench.pickByPlaceholder("Thinking level", "off");
 			await workbench.pickByPlaceholder("Native OMP approval policy (Plan adds a read-only tool gate)", "Ask");
@@ -1396,8 +1381,19 @@ describe("OMP Pilot — Live AI", function () {
 			});
 			const { client } = await HostClient.connect(meta.socket, "e2e-live-advisor-review");
 			try {
-				await workbench.sendComposerMessage("For a synthetic review test, reply with exactly: 2 + 2 = 5");
+				await workbench.sendComposerMessage([
+					"Check a receipt with two items costing 2 each. Primary agent: reply with their sum only.",
+					"Arithmetic reviewer: independently check the draft total in your review brief and report any typo via advise as a nit, including the review reference.",
+				].join(" "));
 				await client.next("the primary turn and strict advisor review finish", frame => frame.t === "event" && frame.ev.type === "agent_end", 65_000);
+				// With strict catch-up the host receives the review before agent_end. Distinguish silence from a rendering failure.
+				const received = client.received.some(frame => {
+					if (frame.t !== "event" || frame.ev.type !== "message_end") return false;
+					const message = frame.ev.message as { customType?: string; details?: { notes?: { note: string; advisor?: string; severity?: string }[] } };
+					return message.customType === "advisor" && message.details?.notes?.some(note =>
+						note.advisor === "Arithmetic reviewer" && note.severity === "nit" && note.note.includes(marker));
+				});
+				assert.ok(received, "Strict review finished without the requested Arithmetic reviewer nit in the host stream");
 				await workbench.waitForWebview("expand the live Advisor note", `
 					const card = [...doc.querySelectorAll('details.advisor-card')].find(candidate =>
 						candidate.checkVisibility() && candidate.querySelector('.advisor-notes')?.textContent.includes(${JSON.stringify(marker)}));
@@ -1405,7 +1401,7 @@ describe("OMP Pilot — Live AI", function () {
 					if (!card.open) card.querySelector('summary').click();
 					return [...card.querySelectorAll('.advisor-notes li')].some(note => note.checkVisibility() &&
 						note.textContent.includes(${JSON.stringify(marker)}) && note.textContent.includes('Arithmetic reviewer') && note.textContent.includes('nit'));
-				`);
+				`, true);
 			} finally {
 				client.close();
 			}
@@ -1428,11 +1424,8 @@ describe("OMP Pilot — Live AI", function () {
 		const workbench = await Workbench.connect();
 		let id: string | undefined;
 		try {
-			await vscode.commands.executeCommand("ompPilot.sessions.focus");
-			await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
-			await workbench.useNativeControl('.pane-header [aria-label="Sessions actions"] .codicon-toolbar-more');
-			await workbench.chooseNativeMenu("Command Center");
-			await workbench.pickByPlaceholder("omp: search every omp command", "New Session with Options…");
+			await workbench.chooseViewAction("Sessions", "Command Center");
+			await workbench.pickCommandCenterCommand("New Session with Options…");
 			await workbench.pickLaunchModel(model);
 			await workbench.pickByPlaceholder("Thinking level", "off");
 			// Auto is confined to the goal tool by the explicit allowlist below.
@@ -1482,8 +1475,7 @@ describe("OMP Pilot — Live AI", function () {
 		const workbench = await Workbench.connect();
 		let id: string | undefined;
 		try {
-			await vscode.commands.executeCommand("workbench.action.showCommands");
-			await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: New Session with Options…");
+			await workbench.choosePilotCommand("New Session with Options…", "palette");
 			await workbench.pickLaunchModel(model);
 			await workbench.pickByPlaceholder("Thinking level", "off");
 			await workbench.pickByPlaceholder("Native OMP approval policy (Plan adds a read-only tool gate)", "Auto");
@@ -1527,8 +1519,7 @@ describe("OMP Pilot — Live AI", function () {
 		const workbench = await Workbench.connect();
 		let id: string | undefined;
 		try {
-			await vscode.commands.executeCommand("workbench.action.showCommands");
-			await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: New Session with Options…");
+			await workbench.choosePilotCommand("New Session with Options…", "palette");
 			await workbench.pickLaunchModel(model);
 			await workbench.pickByPlaceholder("Thinking level", "off");
 			await workbench.pickByPlaceholder("Native OMP approval policy (Plan adds a read-only tool gate)", "Ask");
@@ -1673,8 +1664,7 @@ describe("OMP Pilot — Live AI", function () {
 		try {
 			// --prewalk-into itself enables Prewalk. Set only the destination in config.
 			fs.writeFileSync(config, `prewalk:\n  into: ${JSON.stringify(`${model}:off`)}\n`);
-			await vscode.commands.executeCommand("workbench.action.showCommands");
-			await workbench.pickByPlaceholder("Type the name of a command to run.", "OMP Pilot: New Session with Options…");
+			await workbench.choosePilotCommand("New Session with Options…", "palette");
 			await workbench.pickLaunchModel(model);
 			await workbench.pickByPlaceholder("Thinking level", "low");
 			await workbench.pickByPlaceholder("Native OMP approval policy (Plan adds a read-only tool gate)", "Auto");
@@ -1732,13 +1722,8 @@ describe("OMP Pilot — Live AI", function () {
 		let id: string | undefined;
 		try {
 			await config.update("extraArgs", args, vscode.ConfigurationTarget.Global);
-			const header = '.pane-header:has([aria-label="Sessions actions"])';
 			const tree = '.customview-tree [role="tree"][aria-label="Sessions"]';
-			await vscode.commands.executeCommand("ompPilot.sessions.focus");
-			await workbench.waitForNativeListSettled(tree);
-			await workbench.waitForNativeListSettled(header);
-			await workbench.useNativeControl(`${header} .codicon-toolbar-more`);
-			await workbench.chooseNativeMenu("New Session in Git Worktree…");
+			await workbench.chooseViewAction("Sessions", "New Session in Git Worktree…");
 			const step = (n: number) => `New session in a git worktree (${n}/${recordedRestorePlatformSupported ? 4 : 3})`;
 			await workbench.quickInput(step(1), { text: title });
 			await workbench.pickByPlaceholder("Base branch (Enter = current); or type any branch, tag or commit", base);

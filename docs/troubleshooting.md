@@ -71,12 +71,13 @@ machine, verify `omp --version`, and stop/resume the affected session so a fresh
 OMP process reads the updated executable. A new client window does not hot-swap
 OMP or the detached OMP Pilot host.
 
-An **Incompatible Pilot session host** error is a private IPC mismatch. Use
-**Upgrade Session Host** or **Upgrade All Session Hosts**. Wait for idle if
-possible: **Restart Now** interrupts the current turn, which must be continued
-explicitly after checking its effects. For stopped sessions, **Resume Session**
-starts the current host version. For a scheduler mismatch use **Restart
-omp-pilot Server** instead. Do not delete state or weaken compatibility checks.
+An **Incompatible Pilot session host** error is a private IPC mismatch. **Upgrade
+All Session Hosts** leaves a host running if it cannot verify that the host is
+idle. For an older host, use **Upgrade Session Host** to confirm an individual
+restart. **Restart Now** can interrupt a turn or pending question; check what
+completed before continuing it. For stopped sessions, **Resume Session** starts
+the current host version. For a scheduler mismatch use **Restart omp-pilot
+Server** instead. Do not delete state or weaken compatibility checks.
 An open Doctor report refreshes in the background after the initial bulk pass
 without taking focus from chat. Choose **Re-run** after an individual upgrade
 or after a deferred restart finishes, whether it was queued with **Upgrade

@@ -6,13 +6,11 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { createServer } from "node:http";
-import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import type * as Esbuild from "esbuild";
-import { driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
+import { copyBrowserWebview, driveBrowser, readBrowserResult, type BrowserStep } from "../browser-result";
 import { rpcFrameNames } from "./event-output-cases";
 import { representativeTranscriptFixture, type TranscriptPresentationFixture } from "../fixtures/transcript-presentation";
 import type { ReadEvidenceSettings, ToolEvidenceSettings } from "../../src/shared/webview";
@@ -145,6 +143,16 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		equal(posted.length, before + 1, "Copy must reach the host once");
 		equal(posted.at(-1)?.type, "copy", "Copy transport type");
 		equal(posted.at(-1)?.text, expected, "Copied output must be complete");
+	}
+	function visibleSourceLineCount(source: HTMLElement, pane: HTMLElement, label: string): number {
+		const range = document.createRange();
+		range.selectNodeContents(source);
+		const rects = [...range.getClientRects()];
+		const bounds = pane.getBoundingClientRect();
+		check(rects.length && rects.every(rect => rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1
+			&& rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1), `${label}: all text, including the last line, fits inside the source pane`);
+		check(pane.scrollWidth <= pane.clientWidth + 1 && pane.scrollHeight <= pane.clientHeight + 1, `${label}: the source pane does not need its own scrolling`);
+		return new Set(rects.map(rect => rect.top)).size;
 	}
 	run("background output batches keep literal matches grouped under their task owner", () => {
 		const owned = owner();
@@ -835,6 +843,45 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		}
 	});
 
+	run("expanded Bash cards show the entire command in a narrow Conversation", () => {
+		const viewport = conversation();
+		viewport.style.inlineSize = "300px";
+		try {
+			const lines = [`printf '%s\\n' '${"x".repeat(300)}'`, "", "\t  printf 'command tail'  "];
+			const command = lines.join("\n");
+			const output = "Bash stdout";
+			const call = { toolCallId: "complete-bash-command", toolName: "bash" };
+			event({ ...call, type: "tool_execution_start", args: { command } });
+			event({ ...call, type: "tool_execution_end", result: { content: [{ type: "text", text: output }] } });
+			const tool = card(call.toolCallId);
+			check(!tool.open, "Tool Bash starts collapsed");
+			window.dispatchEvent(new MessageEvent("message", { data: { type: "bashResult", command, output, exitCode: 0 } }));
+			flush();
+			const shell = element<HTMLDetailsElement>(".user-bash", viewport);
+			if (shell.open) element(":scope > summary", shell).click();
+
+			for (const [label, bash] of [["Tool Bash", tool], ["User Bash", shell]] as const) {
+				const summary = element(":scope > summary", bash);
+				const source = element("code", summary);
+				const previewHeight = source.getBoundingClientRect().height;
+				const lineHeight = Number.parseFloat(getComputedStyle(source).lineHeight);
+				check(!bash.open && previewHeight > 0 && Math.abs(previewHeight - lineHeight) <= 1, `${label}: the collapsed command is one visual line`);
+
+				summary.click();
+				check(bash.open && element("code", summary) === source, `${label}: opening the card expands the same command`);
+				equal(source.textContent, command, `${label}: the summary keeps the entire command verbatim`);
+				equal(source.innerText, command, `${label}: the displayed command preserves hard line breaks and whitespace`);
+				equal(bash.textContent?.split(command).length, 2, `${label}: the full command is rendered only once`);
+				check(visibleSourceLineCount(source, source, label) > lines.length, `${label}: the long token wraps onto additional lines`);
+				const commandBounds = source.getBoundingClientRect();
+				const summaryBounds = summary.getBoundingClientRect();
+				check(commandBounds.right <= summaryBounds.right + 1 && commandBounds.bottom <= summaryBounds.bottom + 1, `${label}: the expanded summary does not clip the command`);
+				equal(element(".out", bash).textContent, output, `${label}: stdout is unchanged`);
+			}
+			check(viewport.scrollWidth <= viewport.clientWidth + 1, "Expanded Bash commands fit without panning Conversation");
+		} finally { viewport.style.removeProperty("inline-size"); }
+	});
+
 	for (const type of ["message_start", "message_update", "message_end"] as const) {
 		run(`nested ${type}: stable role-aware owned message`, () => {
 			const owned = owner();
@@ -1171,9 +1218,17 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 			equal(element("pre.out", outputs[position]).textContent, output, `Reported output for cell ${index}`);
 		}
 	});
-	run("live eval completion preserves source selection, focus, and scroll", async () => {
+	const longEvalLines = ["if True:", ...Array.from({ length: 60 }, (_, index) => `    print(${index})`), `    # ${"x".repeat(300)}`, "    print('last')"];
+	const longEvalCode = longEvalLines.join("\n");
+	function checkLongEvalSource(source: HTMLElement): void {
+		const pane = element("pre", source);
+		const code = element("code", pane);
+		equal(code.textContent, longEvalCode, "The expanded eval source is complete");
+		check(visibleSourceLineCount(code, pane, "Eval") > longEvalLines.length, "The expanded eval source preserves every line and wraps the long token");
+	}
+	run("live eval completion preserves full source, selection, and copy focus", async () => {
 		const id = "eval-live-source-interaction";
-		const code = ["if True:", ...Array.from({ length: 60 }, (_, index) => `    print(${index})`)].join("\n");
+		const code = longEvalCode;
 		event({ type: "tool_execution_start", toolCallId: id, toolName: "eval", args: { code, language: "py" } });
 		const tool = card(id);
 		tool.open = true;
@@ -1191,12 +1246,9 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		range.selectNodeContents(keyword);
 		selection.removeAllRanges();
 		selection.addRange(range);
-		const scrollTop = 48;
-		const pane = element("pre", source);
-		pane.scrollTop = scrollTop;
 		equal(document.activeElement, button, "Copy code is focused before completion");
 		equal(selection.toString(), "if", "Highlighted source is selected before completion");
-		equal(pane.scrollTop, scrollTop, "Live eval source scrolls before completion");
+		checkLongEvalSource(source);
 
 		const notice = "Evaluation finished with new metadata";
 		const output = "Finished printing";
@@ -1207,11 +1259,12 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		toolStatus(completed, "done", "Completed");
 		check(element(".tool-presentation", completed).textContent?.includes(notice), "Completion renders new eval metadata");
 		const completedSource = element(".eval-source", completed);
-		equal(element("code", completedSource).textContent, code, "Completion preserves the source text");
+		equal(completedSource, source, "Completion retains the original source DOM");
 		equal(selection.toString(), "if", "Completion preserves selected source text");
 		check(completedSource.contains(selection.anchorNode) && completedSource.contains(selection.focusNode), "Selection remains in the displayed source");
-		equal(document.activeElement, element(buttonSelector, completedSource), "Completion preserves Copy code focus");
-		equal(element("pre", completedSource).scrollTop, scrollTop, "Completion preserves source scroll");
+		equal(document.activeElement, button, "Completion preserves Copy code focus");
+		checkLongEvalSource(completedSource);
+		copy(completedSource, code, "Copy code");
 	});
 	run("eval cards refresh changed result-only source", () => {
 		const id = "eval-changed-result-source";
@@ -1229,10 +1282,9 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 	});
 	run("changing the first eval source preserves interaction with the second cell", async () => {
 		const id = "eval-first-source-refresh";
-		const secondCode = ["if True:", ...Array.from({ length: 60 }, (_, index) => `    print(${index})`)].join("\n");
 		const cells = [
 			{ index: 3, code: "print(1)", language: "py", status: "complete", output: "1" },
-			{ index: 8, code: secondCode, language: "py", status: "complete", output: "second" },
+			{ index: 8, code: longEvalCode, language: "py", status: "complete", output: "second" },
 		];
 		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells } } });
 		const tool = card(id);
@@ -1248,9 +1300,7 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		range.selectNodeContents(keyword);
 		selection.removeAllRanges();
 		selection.addRange(range);
-		const pane = element("pre", second);
-		pane.scrollTop = 48;
-		equal(pane.scrollTop, 48, "Second eval source scrolls before the first source changes");
+		checkLongEvalSource(second);
 
 		const changedFirst = { ...cells[0], code: "print(2)" };
 		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells: [changedFirst, cells[1]] } } });
@@ -1261,7 +1311,7 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		equal(document.activeElement, button, "Changing the first source preserves second-cell copy focus");
 		equal(selection.toString(), "if", "Changing the first source preserves second-cell selection");
 		check(second.contains(selection.anchorNode) && second.contains(selection.focusNode), "Selection remains in the unchanged second source");
-		equal(element("pre", second).scrollTop, 48, "Changing the first source preserves second-cell scroll");
+		checkLongEvalSource(second);
 		const emptyFirst = { ...changedFirst, code: "" };
 		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells: [emptyFirst, cells[1]] } } });
 		await updated();
@@ -1270,7 +1320,7 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		equal(remainingSources[0], second, "Removing the first source does not detach the second");
 		equal(document.activeElement, button, "Removing the first source preserves second-cell copy focus");
 		equal(selection.toString(), "if", "Removing the first source preserves second-cell selection");
-		equal(element("pre", second).scrollTop, 48, "Removing the first source preserves second-cell scroll");
+		checkLongEvalSource(second);
 	});
 
 	run("identical structured running waits compact without losing original calls", () => {
@@ -3597,8 +3647,7 @@ test("production streaming and nested RpcAgentEvent browser coverage", { timeout
 	const dir = process.env.PRESENTATION_BROWSER_DIR ? path.resolve(process.env.PRESENTATION_BROWSER_DIR) : fs.mkdtempSync(path.join(os.tmpdir(), "omp-streaming-browser-"));
 	fs.mkdirSync(dir, { recursive: true });
 	if (!process.env.PRESENTATION_BROWSER_DIR) t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
-	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
+	copyBrowserWebview(dir);
 	fs.copyFileSync(path.resolve("src/webview/style.css"), path.join(dir, "webview.css"));
 	const imageRequests = new Map<string, number>();
 	const imagePath = "/pilot-image.png";

@@ -18,6 +18,7 @@ import { type UsageRecord, parseUsageLine } from "../../src/shared/cost";
 import type { SessionMeta } from "../../src/shared/protocol";
 import { type TranscriptFile, TranscriptCache, listSubagentTranscripts, parseHead, scanLines } from "../../src/shared/transcript-files";
 import { type MessageText, buildSnippet, dayKey, formatCost, formatTokens, matchTerms, parseQuery, parseTextLine, searchMessages, startOfDay, summarize } from "../../src/ext/transcripts";
+import { EventEmitter, MarkdownString, ThemeIcon } from "./vscode-fixture";
 
 // Day bucketing must follow local time; pin a zone with DST and a non-zero UTC offset.
 process.env.TZ = "America/New_York";
@@ -388,6 +389,7 @@ async function dashboardHarness(t: TestContext, listTranscripts: () => Promise<T
 		return created;
 	};
 	const vscode = {
+		EventEmitter, MarkdownString, ThemeIcon,
 		ConfigurationTarget: { Workspace: "workspace", Global: "global" }, ViewColumn: { Active: 1 }, StatusBarAlignment: { Left: 1 }, ProgressLocation: { Window: 1 },
 		Uri: { joinPath: path.join },
 		commands: { registerCommand: (id: string, fn: () => unknown) => { commands.set(id, fn); return dispose(); } },
@@ -426,7 +428,7 @@ async function dashboardHarness(t: TestContext, listTranscripts: () => Promise<T
 				builder.onResolve({ filter: /^\.\.\/shared\/transcript-files$/ }, args => args.importer === entry ? { path: "listing", namespace: "dashboard" } : undefined);
 				builder.onLoad({ filter: /.*/, namespace: "dashboard" }, args => ({ loader: "js", contents: [
 					'const boundary = Reflect.get(globalThis, "ompDashboardHostTest");',
-					args.path === "listing" ? "export const { listTranscripts } = boundary;" : "export const { ConfigurationTarget, ViewColumn, StatusBarAlignment, ProgressLocation, Uri, commands, workspace, window } = boundary.vscode;",
+					args.path === "listing" ? "export const { listTranscripts } = boundary;" : `export const { ${Object.keys(vscode).join(", ")} } = boundary.vscode;`,
 				].join("\n") }));
 			} }],
 		});

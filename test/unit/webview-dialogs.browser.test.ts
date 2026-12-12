@@ -4,16 +4,14 @@
 // Requires Chromium: CHROMIUM_BIN=/path/to/chromium TEST_FILTER=webview-dialogs.browser npm run test:unit
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import type * as Esbuild from "esbuild";
 import type { VscodeButton, VscodeCheckbox, VscodeRadio, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
 import type { UiRequest } from "../../src/shared/protocol";
 import { TranscriptOutput, type TranscriptOutputFrame } from "../../src/shared/transcript-output";
-import { readBrowserResult } from "../browser-result";
+import { copyBrowserWebview, readBrowserResult } from "../browser-result";
 
 function chromium(): string {
 	if (process.env.CHROMIUM_BIN) return process.env.CHROMIUM_BIN;
@@ -478,8 +476,7 @@ test("extension UI dialog methods use actual production interactions", async t =
 	const executable = chromium();
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-dialog-dom-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	const { build } = createRequire(import.meta.url)("esbuild") as typeof Esbuild;
-	await build({ entryPoints: [path.resolve("src/webview/main.ts")], outfile: path.join(dir, "webview.js"), bundle: true, platform: "browser", target: "es2022", format: "iife", logLevel: "silent" });
+	copyBrowserWebview(dir);
 	const request: UiRequest = { type: "extension_ui_request", id: "parallel-form", method: "form", html: [
 		"<form>",
 		"<h2>Pick a sample label</h2>",

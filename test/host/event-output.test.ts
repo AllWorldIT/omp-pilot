@@ -1265,7 +1265,9 @@ test("host asynchronous input-pipe failure never records an undelivered question
 	await client.event("notice", event => event.message === "Fake input pipe closed");
 	const from = client.mark();
 	client.send({ t: "ui_response", res: { id: "async-failure", value: "never-delivered-answer" } });
-	await client.waitFor("meta", value => value.meta.status === "stopped", from);
+	const stopped = await client.waitFor("meta", value => value.meta.status === "stopped", from);
+	assert.match(stopped.meta.exitReason ?? "", /^OMP transport failed: stdin error: /);
+	assert.equal(h.meta().exitReason, stopped.meta.exitReason);
 	const reset = await client.waitFor("reset", () => true, from);
 	const question = reset.messages.filter(isRecord).find(message => message.customType === "pilot-question");
 	assert.ok(question && isRecord(question.record));

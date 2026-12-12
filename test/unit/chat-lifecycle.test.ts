@@ -20,6 +20,7 @@ import { lockOwner, processStamp, stampAlive } from "../../src/shared/process-lo
 import { writeLaunchArgs } from "../../src/shared/session-config";
 import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type SessionMeta } from "../../src/shared/protocol";
 import type { ToWebview } from "../../src/shared/webview";
+import { readSessionLifecycle, resumeStoppedSession, seededSessionReady } from "../e2e-desktop/suite/session-lifecycle";
 
 class Emitter<T> {
 	private listeners = new Set<(value: T) => unknown>();
@@ -106,7 +107,7 @@ async function extension(api: unknown): Promise<typeof Extension> {
 					'const api = Reflect.get(globalThis, "chatLifecycleVscode");',
 					...[
 						"window", "workspace", "commands", "env", "Uri", "EventEmitter", "ThemeIcon", "ThemeColor", "RelativePattern", "TreeItem", "TreeItemCollapsibleState", "ViewColumn", "StatusBarAlignment", "ExtensionMode", "QuickPickItemKind", "DiagnosticSeverity", "ConfigurationTarget", "ProgressLocation", "languages", "CodeActionKind", "OverviewRulerLane",
-						"LogLevel", "TerminalExitReason",
+						"LogLevel", "TerminalExitReason", "extensions",
 						"Disposable", "FileType", "Position", "Range", "SymbolKind", "Location", "MarkdownString", "SymbolInformation", "TabInputText", "TabInputTextDiff", "EndOfLine", "DocumentSymbol", "version", "Hover", "CodeAction", "Diagnostic", "CodeLens", "TreeItemCheckboxState", "DataTransferItem", "CancellationTokenSource",
 					].map(name => `export const ${name} = api[${JSON.stringify(name)}] ?? class { constructor() { throw new Error("Unexpected VS Code boundary: ${name}"); } };`),
 				].join("\n") }));
@@ -161,6 +162,7 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 		LogLevel: { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 },
 		Disposable: class { constructor(private readonly release: () => void) {} dispose(): void { this.release(); } },
 		FileType: { File: 1, Directory: 2 }, TreeItemCheckboxState: { Unchecked: 0, Checked: 1 }, version: "1.100.0",
+		extensions: { getExtension: (id: string) => assert.fail(`Unexpected extension lookup: ${id}`) },
 		languages: { registerCodeActionsProvider: disposable, registerCodeLensProvider: disposable, registerHoverProvider: disposable },
 		commands: {
 			registerCommand(name: string, fn: (...args: unknown[]) => unknown) { callbacks.set(name, fn); return disposable(); },
@@ -242,7 +244,7 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 		return view;
 	};
 	const waitForConnection = (id: string) => waitFor(logs.event, message => message.startsWith(`[lifecycle] [${id}] host connected `));
-	return { root, panels, errors, warnings, errorShown, terminal, settings, workspaceState, record, recordHandoff, refresh, resolve, openSidebar, close, command, waitForConnection, sidebarRequested: sidebarRequested.promise, confirm: (fn: typeof warning) => { warning = fn; } };
+	return { root, panels, errors, warnings, errorShown, terminal, settings, workspaceState, record, recordHandoff, refresh, resolve, openSidebar, close, command, executeCommand: api.commands.executeCommand, onLog: logs.event, waitForConnection, sidebarRequested: sidebarRequested.promise, confirm: (fn: typeof warning) => { warning = fn; } };
 }
 
 function waitFor<T>(event: (listener: (value: T) => void) => { dispose(): void }, match: (value: T) => boolean): Promise<T> {
@@ -294,10 +296,13 @@ async function listenHost(t: TestContext, root: string, onControlHello?: (socket
 	return { address, accepted: accepted.promise, stopped: stopped.promise, frames, nextConnection: () => waitFor(connections.event, () => true) };
 }
 
-function sendSnapshot(socket: net.Socket, dir: string, pid?: number): void {
+function hostSnapshot(dir: string, pid?: number): Extract<HostToClient, { t: "snapshot" }> {
 	const meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8")) as SessionMeta;
-	const snapshot: HostToClient = { t: "snapshot", protocolVersion: HOST_PROTOCOL_VERSION, meta: { ...meta, pid: pid ?? meta.pid, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } }, messages: [], inflight: null, runningTools: [], pendingUi: [], state: null, commands: [], changes: [], presentation: { statuses: {}, widgets: {} }, subagents: [] };
-	socket.write(`${JSON.stringify(snapshot)}\n`);
+	return { t: "snapshot", protocolVersion: HOST_PROTOCOL_VERSION, meta: { ...meta, pid: pid ?? meta.pid, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } }, messages: [], inflight: null, runningTools: [], pendingUi: [], state: null, commands: [], changes: [], presentation: { statuses: {}, widgets: {} }, subagents: [] };
+}
+
+function sendSnapshot(socket: net.Socket, dir: string, pid?: number): void {
+	socket.write(`${JSON.stringify(hostSnapshot(dir, pid))}\n`);
 }
 
 test("close releases only its originating surface and can reopen without losing the record", async t => {
@@ -342,6 +347,35 @@ test("the composer rejects former export slash commands without sending the draf
 	const result = await reply;
 	assert.equal(result.accepted, false);
 	assert.equal(result.message, "Conversation export is not available in Pilot.");
+});
+
+test("a reloaded webview cannot inherit an outstanding /compact request ID", { timeout: 2_000 }, async t => {
+	const h = await harness(t);
+	const host = await listenHost(t, h.root);
+	const snapshot = hostSnapshot(h.record("a", "idle", host.address));
+	snapshot.meta.ompSessionId = snapshot.conversationId = "native";
+	snapshot.contextActionGuards = true;
+	await h.refresh();
+	const socket = await host.accepted;
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	const initialized = webviewMessage(editor, "init");
+	editor.received.fire({ type: "ready" });
+	socket.write(`${JSON.stringify(snapshot)}\n`);
+	await initialized;
+	const origin = editor.messages.findLast(message => message.type === "composerContext");
+	assert.ok(origin);
+
+	// Reload synchronously before the host socket can deliver the old request's outcome.
+	const released = waitFor(editor.posted.event, message => message.type === "contextActions" && !message.state.compactPending);
+	const reset = webviewMessage(editor, "reset");
+	editor.received.fire({ type: "prompt", text: "/compact", requestId: 1, context: origin.context });
+	editor.received.fire({ type: "ready" });
+	socket.write(`${JSON.stringify({ t: "reset", conversationId: snapshot.conversationId, messages: [], state: null, inflight: null, runningTools: [], presentation: snapshot.presentation, subagents: [] } satisfies HostToClient)}\n`);
+	await Promise.all([reset, released]);
+	assert.ok(host.frames.some(frame => frame.t === "rpc" && frame.cmd.type === "compact"));
+	assert.ok(!editor.messages.some(message => message.type === "composerContext" && message.retainPromptId === 1));
+	assert.ok(!editor.messages.some(message => message.type === "promptResult" && message.requestId === 1));
 });
 
 for (const snapshotFirst of [true, false]) test(`selection inserts once into the cold draft with ${snapshotFirst ? "host snapshot" : "webview ready"} first`, { timeout: 2_000 }, async t => {
@@ -511,6 +545,74 @@ for (const closure of ["refreshed stop", "saved stop", "live disconnect"] as con
 	else assert.equal(stopAt, -1);
 });
 
+test("seeded Stop waits for both window turns and persisted changes, then sends one stop without confirmation", { timeout: 2_000 }, async t => {
+	const h = await harness(t);
+	// The Stop command may fall back to SIGTERM if IPC fails; never advertise this test's PID.
+	const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+	const exited = once(child, "exit");
+	t.after(async () => { child.kill(); await exited; });
+	await once(child, "spawn");
+	assert.ok(child.pid);
+	const id = "survival";
+	const controlEnds: Promise<unknown>[] = [];
+	const host = await listenHost(t, h.root, socket => {
+		controlEnds.push(once(socket, "end"));
+		sendSnapshot(socket, dir);
+	});
+	const dir = h.recordHandoff(id, { status: "idle", socket: host.address, pid: child.pid, hostProcess: processStamp(child.pid) });
+	const startup = readRawMeta(id);
+	assert.ok(startup);
+	const log: string[] = [];
+	const subscription = h.onLog(message => log.push(message));
+	t.after(() => subscription.dispose());
+	const observe = () => readSessionLifecycle(id, log.join("\n"));
+	await h.refresh();
+	const socket = await host.accepted;
+	await h.command("openInEditor", id);
+	const editor = h.panels[0]!;
+	const initialized = webviewMessage(editor, "init");
+	editor.received.fire({ type: "ready" });
+	sendSnapshot(socket, dir);
+	await initialized;
+	assert.equal(seededSessionReady(readRawMeta(id), observe()), false, "startup idle is not a seeded session");
+
+	// The seed observer has finished both turns; release the queued frames to the window separately.
+	const first: SessionMeta = { ...startup, changedFiles: 1, updatedAt: startup.updatedAt + 2 };
+	const finished: SessionMeta = { ...startup, changedFiles: 2, updatedAt: startup.updatedAt + 4 };
+	const deliver = (frame: HostToClient, marker: string) => {
+		const delivered = waitFor(h.onLog, message => message.startsWith(`[lifecycle] [${id}] ${marker}`));
+		socket.write(`${JSON.stringify(frame)}\n`);
+		return delivered;
+	};
+	const beginTurn = (completed: SessionMeta) => {
+		const meta: SessionMeta = { ...completed, status: "working", changedFiles: completed.changedFiles - 1, updatedAt: completed.updatedAt - 1 };
+		return deliver({ t: "meta", meta }, "window status=idle->working ");
+	};
+	const settlement = { t: "event", ev: { type: "session_settled" } } satisfies HostToClient;
+	await beginTurn(first);
+	await deliver({ t: "meta", meta: first }, "window status=working->idle ");
+	await deliver(settlement, "host session_settled");
+	const firstIdle = observe();
+	await beginTurn(finished);
+	const latestWorking = observe();
+	await deliver({ t: "meta", meta: finished }, "window status=working->idle ");
+	const latestUnsettled = observe();
+	await deliver(settlement, "host session_settled");
+	const current = observe();
+	assert.equal(seededSessionReady(readRawMeta(id), current), false, "the window finished, but startup idle is still on disk");
+
+	writeMetaFile(id, finished);
+	const persisted = readRawMeta(id);
+	assert.equal(seededSessionReady(persisted, firstIdle), false, "persisted changes do not make the first idle current");
+	assert.equal(seededSessionReady(persisted, latestWorking), false, "persisted changes do not clear the window's working status");
+	assert.equal(seededSessionReady(persisted, latestUnsettled), false, "both idle edges still need both settlements");
+	assert.equal(seededSessionReady(persisted, current), true);
+	await h.command("stopSession", id);
+	assert.deepEqual(h.warnings, []);
+	await Promise.all([host.stopped, ...controlEnds]);
+	assert.deepEqual(host.frames.filter(frame => frame.t === "stop"), [{ t: "stop" }]);
+});
+
 for (const current of ["stopped", "idle"] as const) test(`in-place Resume uses the current ${current} record before the Sessions watcher refreshes`, { timeout: 2_000 }, async t => {
 	const h = await harness(t);
 	h.settings.path = process.execPath;
@@ -530,6 +632,38 @@ for (const current of ["stopped", "idle"] as const) test(`in-place Resume uses t
 	assert.deepEqual(h.errors, []);
 	assert.deepEqual(h.panels, []);
 	assert.equal(sidebar.reveals, reveals);
+});
+
+test("ordinary Resume launches and reopens the chat before the Sessions watcher notices the stop", { timeout: 2_000 }, async t => {
+	const h = await harness(t);
+	h.settings.path = process.execPath;
+	const host = await listenHost(t, h.root);
+	const id = "survival";
+	const dir = h.record(id, "idle", host.address);
+	await h.refresh();
+	await h.command("openInEditor", id);
+	const original = h.panels[0]!;
+	original.dispose();
+	const launch = path.join(dir, "launch.json");
+	assert.equal(fs.existsSync(launch), false);
+	// Resume must consult the stopped record written in this turn, not the still-running index.
+	h.record(id, "stopped", host.address, 1);
+	await resumeStoppedSession(id, (name, ...args) => {
+		const result = h.executeCommand(name, ...args);
+		// The fake host advertises readiness only after the real launcher requests a new start.
+		if (fs.existsSync(launch)) h.record(id, "idle", host.address);
+		return result;
+	});
+	assert.deepEqual(h.errors, []);
+	assert.equal(fs.existsSync(launch), true, "Resume must launch, not merely open the indexed running chat");
+	assert.equal(h.panels.length, 2);
+	const reopened = h.panels[1]!;
+	assert.notEqual(reopened, original);
+	const bound = webviewMessage(reopened, "bootstrap");
+	reopened.received.fire({ type: "ready" });
+	const { meta } = await bound;
+	assert.equal(meta.id, id);
+	assert.equal(meta.status, "idle");
 });
 
 for (const removeCommand of ["deleteSession", "organize.deleteSelected"]) for (const location of ["sidebar", "editor", "both"] as const) {

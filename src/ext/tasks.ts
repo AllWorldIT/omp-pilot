@@ -5,11 +5,13 @@
 // one by one, plus omp's own todo plan. Native TreeView: drag & drop to sort (also across
 // sessions), checkboxes to complete, inline run/pause. Being a regular view, it can be moved to
 // the panel or the secondary side bar.
+import { isDeepStrictEqual } from "node:util";
 import * as vscode from "vscode";
 import { sendToHost } from "../shared/launch";
 import type { QueueMove, QueueMoveResult, QueueOp, QueueSubtask, QueueTask, SessionMeta } from "../shared/protocol";
 import { describeOptions, formatDuration, formatStartTime } from "../shared/task-text";
 import type { OmpApi } from "./api";
+import { ageBucket, relTime } from "./relative-time";
 import type { SessionManager } from "./sessions";
 import { registerTaskExtras } from "./task-extras";
 
@@ -22,6 +24,8 @@ export type TaskNode =
 	| { kind: "subtask"; sessionId: string; taskId: string; sub: QueueSubtask; index: number }
 	| { kind: "plan"; sessionId: string; phases: PlanPhase[] }
 	| { kind: "planItem"; sessionId: string; phaseIndex: number; itemIndex: number; item: PlanPhase["tasks"][number]; phaseName: string };
+
+type SessionRow = Extract<TaskNode, { kind: "session" }>;
 
 const MIME = "application/vnd.code.tree.omp-pilot.tasks";
 
@@ -39,10 +43,9 @@ export function isNode(v: unknown): v is TaskNode {
 	return !!v && typeof v === "object" && "kind" in v && typeof v.kind === "string";
 }
 
-function fmtAgo(ts?: number): string {
-	if (!ts) return "";
-	const s = Math.max(0, (Date.now() - ts) / 1000);
-	return s < 60 ? "just now" : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`;
+function taskAge(task: QueueTask, now: number): number | undefined {
+	const ts = task.status === "running" ? task.startedAt : task.status === "done" || task.status === "failed" ? task.finishedAt : undefined;
+	return ts ? ageBucket(ts, now) : undefined;
 }
 
 /** "Title :: sub one; sub two" quick syntax for adding a task with subtasks. */
@@ -56,12 +59,13 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 	readonly onDidChangeTreeData = this.emitter.event;
 	readonly dragMimeTypes = [MIME];
 	readonly dropMimeTypes = [MIME];
-	private sessionRows?: Extract<TaskNode, { kind: "session" }>[];
+	private sessionRows?: SessionRow[];
+	private readonly renderedTasks = new WeakMap<SessionRow, { tasks: QueueTask[]; children: TaskNode[]; at: number }>();
 
 	constructor(private readonly sessions: SessionManager) {
 		sessions.onDidChange(change => {
 			const rows = this.sessionRows;
-			if (!rows) return;
+			if (!rows || "recordedReviewId" in change) return;
 			const metas = this.roots();
 			if (rows.length !== metas.length || metas.some((meta, i) => meta.id !== rows[i].meta.id)) {
 				this.refresh();
@@ -72,11 +76,41 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 			const changed: TaskNode[] = [];
 			for (const [i, meta] of metas.entries()) {
 				const row = rows[i];
+				if (change.force) changed.push(row);
+				else if (change.ids.has(meta.id)) this.collectChanges(row, meta, changed);
 				row.meta = meta;
-				if ("ids" in change ? change.force || change.ids.has(meta.id) : change.recordedReviewId === meta.id) changed.push(row);
 			}
 			if (changed.length) this.emitter.fire(changed);
 		});
+	}
+
+	// Refreshing a session drops its children's command handles before the editor replaces
+	// the visible rows. A late cost or state update must not break an open task menu.
+	private collectChanges(row: SessionRow, next: SessionMeta, changed: TaskNode[]): void {
+		const previous = row.meta;
+		const rendered = this.renderedTasks.get(row);
+		const start = next.queue?.startAt;
+		if (!rendered || previous.title !== next.title || previous.cwd !== next.cwd || previous.status !== next.status ||
+			previous.queueError !== next.queueError || !isDeepStrictEqual(previous.queue, next.queue) || !isDeepStrictEqual(previous.plan, next.plan) ||
+			(start && formatStartTime(start, new Date(rendered.at)) !== formatStartTime(start)) ||
+			(previous.updatedAt !== next.updatedAt && this.tasksChanged(next.id, rendered.tasks))) {
+			changed.push(row);
+			return;
+		}
+
+		// A relative age rolling over only changes that task, not its siblings or parent.
+		const now = Date.now();
+		for (let i = 0; i < rendered.tasks.length; i++) {
+			const task = rendered.tasks[i];
+			if (taskAge(task, rendered.at) !== taskAge(task, now)) changed.push(rendered.children[i]);
+		}
+		rendered.at = now;
+	}
+
+	// Renames, edits and reordering can leave every queue count unchanged.
+	private tasksChanged(id: string, rendered: QueueTask[]): boolean {
+		try { return !isDeepStrictEqual(rendered, this.sessions.queue(id).tasks); }
+		catch { return true; } // Let getChildren display the queue storage error.
 	}
 
 	refresh(): void {
@@ -96,8 +130,10 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				const q = this.sessions.queue(node.meta.id);
 				const out: TaskNode[] = q.tasks.map((task, index) => ({ kind: "task", sessionId: node.meta.id, task, index }));
 				if (node.meta.plan?.some(p => p.tasks.length)) out.push({ kind: "plan", sessionId: node.meta.id, phases: node.meta.plan });
+				this.renderedTasks.set(node, { tasks: q.tasks, children: out, at: Date.now() });
 				return out;
 			} catch (err) {
+				this.renderedTasks.delete(node);
 				return [{ kind: "queueError", sessionId: node.meta.id, message: String(err) }];
 			}
 		}
@@ -156,12 +192,13 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				item.checkboxState = t.status === "done" ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
 				const results = t.status === "done" || t.status === "failed" ? [t.durationMs ? formatDuration(t.durationMs) : "", t.cost ? `$${t.cost.toFixed(t.cost < 0.01 ? 4 : 2)}` : ""] : [];
 				const retrying = t.status === "pending" && t.attempts ? `↻ retry ${t.attempts}/${t.options?.retries ?? t.attempts}` : "";
+				const age = taskAge(t, Date.now());
 				item.description = [
 					t.status === "pending" ? "" : t.status,
 					t.interrupted !== undefined ? "held" : "",
 					retrying,
 					t.subtasks.length ? `${subsDone}/${t.subtasks.length}` : "",
-					t.status === "done" || t.status === "failed" ? fmtAgo(t.finishedAt) : t.status === "running" ? fmtAgo(t.startedAt) : "",
+					age === undefined ? "" : relTime(age),
 					...results,
 					...describeOptions(t.options),
 				]

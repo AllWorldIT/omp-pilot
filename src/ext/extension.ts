@@ -82,11 +82,13 @@ class SessionHosts implements vscode.Disposable {
 			const meta = this.sessions.get(id);
 			if (!meta || meta.status === "stopped") {
 				if (client) { for (const sub of subscriptions) sub.dispose(); subscriptions = []; client.dispose(); client = undefined; scale.hostChanged(); dialogs.update([], false); connections.fire(false); }
+				this.sessions.hostDisconnected(id);
 				return;
 			}
 			if (client?.socketPath === meta.socket) return;
 			for (const sub of subscriptions) sub.dispose();
 			client?.dispose();
+			this.sessions.hostDisconnected(id);
 			dialogs.update([], false);
 			mirror.clear();
 			client = new HostClient(meta.socket, () => this.sessions.get(id)?.status !== "stopped", this.pilotLog, this.capture, true, scale);
@@ -107,8 +109,16 @@ class SessionHosts implements vscode.Disposable {
 				const dispatchStartedAt = scale.startTiming();
 				messages.fire(message);
 				scale.finishTiming("panelDispatch", dispatchStartedAt);
+				if (message.t === "snapshot" || message.t === "meta") this.sessions.acceptHostMeta(message.meta, message.t === "snapshot");
 				if (message.t === "recorded_review") this.sessions.refreshSession(id);
-			}), client.onConnection(connected => { scale.hostChanged(); if (!connected) dialogs.update(mirror.pendingUi, false); connections.fire(connected); })];
+			}), client.onConnection(connected => {
+				scale.hostChanged();
+				if (!connected) {
+					this.sessions.hostDisconnected(id);
+					dialogs.update(mirror.pendingUi, false);
+				}
+				connections.fire(connected);
+			})];
 		};
 		// Registration precedes the next asynchronous socket frame, including startup questions.
 		const changes = this.sessions.onDidChange(attach);
@@ -116,12 +126,6 @@ class SessionHosts implements vscode.Disposable {
 		entry.dispose = () => { changes.dispose(); dispose(); };
 		attach();
 		return entry;
-	}
-	currentStatus(meta: SessionMeta): SessionMeta["status"] {
-		const entry = this.entries.get(meta.id);
-		const live = entry?.client?.connected ? entry.mirror.meta : undefined;
-		// Live status can arrive before the host flushes meta.json.
-		return live?.pid === meta.pid && live.updatedAt >= meta.updatedAt ? live.status : meta.status;
 	}
 	private refresh(): void {
 		for (const meta of this.sessions.all()) if (meta.status !== "stopped") this.get(meta.id);
@@ -539,7 +543,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		const id = idFrom(arg) ?? (await pickSession("Stop which session?", m => m.status !== "stopped"));
 		const meta = id ? readMeta(id) : undefined;
 		if (!meta || meta.status === "stopped") return;
-		const status = hosts.currentStatus(meta);
+		const status = sessions.currentMeta(meta).status;
 		if (status === "stopped") return;
 		const busy = status === "working" || status === "waiting";
 		let queueWarning: string | undefined;
@@ -885,21 +889,22 @@ export function activate(context: vscode.ExtensionContext): void {
 
 	// ---------- notifications ----------
 	context.subscriptions.push(
-		sessions.onDidTransition(({ meta, from }) => {
+		sessions.onDidTransition(({ meta, from, snapshot }) => {
 			const attended = vscode.window.state.focused && (
 				!!panels.get(meta.id)?.isVisible || (sideChat?.sessionId === meta.id && sideChat.isVisible)
 			);
 			pilotLog.info(`[lifecycle] [${meta.id}] window status=${from}->${meta.status} attended=${attended}`);
+			const finished = !snapshot && meta.status === "idle" && from === "working";
 			// The change event after this transition will refresh the row and its unread state together.
-			if (!attended && (meta.status === "waiting" || (meta.status === "idle" && from === "working"))) setUnread(meta.id, true, false);
+			if (!attended && (meta.status === "waiting" || finished)) setUnread(meta.id, true, false);
 			if (!vscode.workspace.getConfiguration("ompPilot").get<boolean>("notifications", true)) return;
 			if (!sessions.notifies(meta)) return;
 			if (attended) return;
 			let message: string | undefined;
-			if (meta.status === "idle" && from === "working") message = `omp finished: ${meta.title}`;
+			if (finished) message = `omp finished: ${meta.title}`;
 			else if (meta.status === "stopped" && from !== "stopped" && meta.exitCode && meta.exitCode !== 0) message = `omp session exited (${meta.exitReason}): ${meta.title}`;
 			if (!message) return;
-			if (meta.status === "idle") pilotLog.info(`[lifecycle] [${meta.id}] window notification=finished`);
+			if (finished) pilotLog.info(`[lifecycle] [${meta.id}] window notification=finished`);
 			void vscode.window.showInformationMessage(plain(message), "Open").then(a => {
 				if (a) return openPanel(meta.id);
 			});

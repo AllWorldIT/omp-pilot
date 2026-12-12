@@ -944,6 +944,25 @@ test("Context disconnect and replacement drop stale actions without settling the
 	assert.equal(h.contextActions().autoCompactionPending, false);
 });
 
+test("a same-conversation transcript reset does not invalidate the pending slash compaction draft", async () => {
+	const h = await harness();
+	h.showContext({ isCompacting: false });
+	const result = Promise.withResolvers<OmpFrame>();
+	h.setRpc(() => result.promise);
+	const requestId = 19;
+	const submission = h.send({ type: "prompt", text: "/compact", requestId, context });
+	assert.equal(h.calls.at(-1)?.command.type, "compact");
+	h.replaceContext(h.meta, { isCompacting: false });
+	assert.ok(h.posts.some(post => post.type === "reset" && post.conversationId === h.meta.ompSessionId));
+	const refresh = h.posts.findLast(post => post.type === "composerContext");
+	assert.ok(refresh);
+	assert.notEqual(refresh.context.generation, context.generation, "Other actions must still invalidate on reset");
+	assert.equal(refresh.retainPromptId, requestId);
+	result.resolve({ type: "response", success: true });
+	await submission;
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId, accepted: true });
+});
+
 test("Context transcript replacement discards the old slash outcome and keeps the successor's compaction pending", async () => {
 	const h = await harness();
 	h.showContext({ isCompacting: false });
@@ -953,6 +972,10 @@ test("Context transcript replacement discards the old slash outcome and keeps th
 	assert.equal(h.contextActions().compactPending, true);
 	const successor = { ...h.meta, ompSessionId: "successor-native", ompSessionFile: "/successor.jsonl" };
 	h.replaceContext(successor, { isCompacting: false });
+	const nextComposer = h.posts.findLast(post => post.type === "composerContext");
+	assert.ok(nextComposer);
+	assert.notDeepEqual(nextComposer.context, context);
+	assert.equal(nextComposer.retainPromptId, undefined);
 	assert.equal(h.contextActions().compactPending, false);
 	const latest = Promise.withResolvers<OmpFrame>();
 	h.setRpc(() => latest.promise);

@@ -10,6 +10,7 @@ import type { SessionMeta } from "../shared/protocol";
 import { sessionSettingsChip } from "../shared/session-config";
 import { agentState } from "../shared/session-report";
 import { orgThemeColor } from "./organize";
+import { ageBucket, relTime } from "./relative-time";
 import { retainedReview } from "./retained-review";
 import { type SessionManager, projectRoot } from "./sessions";
 import { headOf } from "./worktree-git";
@@ -25,24 +26,6 @@ const NO_QUEUE: NonNullable<SessionMeta["queue"]> = { pending: 0, running: 0, do
 
 export function isNode(v: unknown): v is Node {
 	return !!v && typeof v === "object" && "kind" in v && typeof v.kind === "string";
-}
-
-const MINUTE_MS = 60_000;
-const HOUR_MS = 60 * MINUTE_MS;
-const DAY_MS = 24 * HOUR_MS;
-
-/** Compare displayed ages without formatting every row on each update. */
-function ageBucket(ts: number, now: number): number {
-	const elapsed = Math.max(0, now - ts);
-	const unit = elapsed < HOUR_MS ? MINUTE_MS : elapsed < DAY_MS ? HOUR_MS : DAY_MS;
-	return Math.floor(elapsed / unit) * unit;
-}
-
-function relTime(age: number): string {
-	if (age === 0) return "just now";
-	if (age < HOUR_MS) return `${age / MINUTE_MS}m ago`;
-	if (age < DAY_MS) return `${age / HOUR_MS}h ago`;
-	return `${age / DAY_MS}d ago`;
 }
 
 const STATUS_ICON: Record<SessionMeta["status"], vscode.ThemeIcon> = {

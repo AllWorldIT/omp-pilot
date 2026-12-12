@@ -24,6 +24,8 @@ const taskLabels = `${taskRows} .monaco-icon-name-container`;
 const hoveredTaskActions = `${taskRows}:hover .action-label`;
 const tasksToolbar = '.pane-header [aria-label="Tasks actions"]';
 const doneTaskLabels = `${taskRows}:has(.custom-view-tree-node-item-icon.codicon-pass-filled) .monaco-icon-name-container`;
+const failedTaskLabels = `${taskRows}:has(.custom-view-tree-node-item-icon.codicon-error) .monaco-icon-name-container`;
+const pendingTaskLabels = `${taskRows}:has(.custom-view-tree-node-item-icon.codicon-circle-large-outline) .monaco-icon-name-container`;
 const sessionsTree = '.customview-tree [role="tree"][aria-label="Sessions"]';
 const sessionLabels = `${sessionsTree} [role="treeitem"] .monaco-icon-name-container`;
 const dialogButtons = ".monaco-dialog-box .monaco-button";
@@ -455,15 +457,20 @@ describe("OMP Pilot — Native queue", () => {
 
 		await vscode.commands.executeCommand("ompPilot.tasks.focus");
 		await workbench.expandNativeTreeRow(taskLabels, sessionTitle);
+		// queue.json can lead both the task icon and the session's auto-run controls.
+		// Wait for the failed child under the paused queue, not the old row with the same title.
+		const pausedCounts = `${taskRows}:has(.action-label[aria-label="Start Queue"]) .label-description`;
+		await workbench.waitForNativeChild(`${pausedCounts}, ${failedTaskLabels}`, "0/2 done", task.title);
 		await useTaskMenu(task.title, "Rename…");
 		const title = "echo native-queue-recovered";
 		await workbench.quickInput("Task", { text: title });
-		await workbench.waitForNativeControl(taskLabels, title);
+		await workbench.waitForNativeControl(failedTaskLabels, title);
 		assert.equal(readQueue(id)?.tasks[0]?.status, "failed", "correcting a task should not requeue it");
 
 		await useTaskMenu(sessionTitle, "Retry Failed Tasks");
 		await waitFor("failed task returned to pending", () => readQueue(id)?.tasks[0]?.status === "pending");
 		assert.deepEqual(readQueue(id), { autoRun: false, tasks: [{ ...task, title }, skipped] });
+		await workbench.waitForNativeControl(pendingTaskLabels, title);
 
 		await useInlineAction(sessionTitle, "Start Queue");
 		const done = await waitFor("retried task completed with fake OMP output", () => {

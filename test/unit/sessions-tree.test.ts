@@ -10,16 +10,20 @@ import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import type { SessionManager } from "../../src/ext/sessions";
+import type { TaskNode, TasksProvider } from "../../src/ext/tasks";
 import type { Node, SessionTree } from "../../src/ext/tree";
 import { ReviewJournal } from "../../src/host/review-journal";
 import { writeMetaFile } from "../../src/shared/launch";
 import { OrganizeStore } from "../../src/shared/organize";
-import { type SessionMeta, sessionDir } from "../../src/shared/protocol";
+import { type QueueTask, type SessionMeta, type TaskQueue, sessionDir } from "../../src/shared/protocol";
+import { applyQueueOps, queueSummary, writeQueueFile } from "../../src/shared/queue";
+import { queueFilePath } from "../../src/shared/stopped-queue";
 import { EventEmitter, MarkdownString, ThemeIcon } from "./vscode-fixture";
 
 interface SessionsTreeProvider {
 	SessionManager: typeof SessionManager;
 	SessionTree: typeof SessionTree;
+	TasksProvider: typeof TasksProvider;
 }
 
 // Bundle the real provider and manager, substituting only the VS Code API unavailable to node:test.
@@ -29,6 +33,7 @@ async function loadProvider(t: TestContext): Promise<SessionsTreeProvider> {
 		DataTransferItem: class { constructor(readonly value: unknown) {} },
 		ThemeColor: class { constructor(readonly id: string) {} },
 		TreeItem: class { constructor(readonly label: unknown, readonly collapsibleState: number) {} },
+		TreeItemCheckboxState: { Unchecked: 0, Checked: 1 },
 		TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
 		Uri: { file: (fsPath: string) => ({ fsPath }), from: (uri: { scheme: string; path: string }) => uri },
 		window: { showErrorMessage: (message: string) => assert.fail(message) },
@@ -42,6 +47,7 @@ async function loadProvider(t: TestContext): Promise<SessionsTreeProvider> {
 			contents: [
 				'export { SessionManager } from "./src/ext/sessions";',
 				'export { SessionTree } from "./src/ext/tree";',
+				'export { TasksProvider } from "./src/ext/tasks";',
 			].join("\n"),
 			resolveDir: path.resolve("."),
 		},
@@ -274,5 +280,69 @@ test("Sessions tree provider", async t => {
 
 		assert.deepEqual(targets, [row]);
 		assert.deepEqual(tree.getChildren(row).map(child => child.kind === "file" ? child.file : "unexpected"), [file, secondFile]);
+	});
+
+	await t.test("keeps an expanded failed task's Rename target through unrelated session updates", t => {
+		let now = Date.now();
+		t.mock.method(Date, "now", () => now);
+		const { a, b, sessions, update } = fixture(t, provider);
+		const failed: QueueTask = { id: "failed-task", title: "Fix the build", status: "failed", createdAt: a.createdAt, finishedAt: now, subtasks: [] };
+		const done: QueueTask = { id: "done-task", title: "Check the build", status: "done", createdAt: now - 60_000, finishedAt: now - 59_999, subtasks: [] };
+		const queue: TaskQueue = { tasks: [failed, done], autoRun: false };
+		const updateQueue = (meta: SessionMeta, next: TaskQueue) => {
+			writeQueueFile(queueFilePath(meta.id), next);
+			const stored = { ...meta, queue: queueSummary(next) };
+			update(stored);
+			return stored;
+		};
+		const paused = updateQueue(a, queue);
+		const tasks = new provider.TasksProvider(sessions);
+		const targets: (TaskNode | undefined)[] = [];
+		const subscription = tasks.onDidChangeTreeData(target => targets.push(...(target === undefined || "kind" in target ? [target] : target)));
+		t.after(() => subscription.dispose());
+		const roots = tasks.getChildren();
+		assert.deepEqual(roots.map(row => tasks.getTreeItem(row).label), [a.title, b.title]);
+		const [branch] = roots;
+		const [failedRow, doneRow] = tasks.getChildren(branch);
+		assert.equal(tasks.getTreeItem(failedRow).label, failed.title);
+		assert.equal(tasks.getTreeItem(failedRow).contextValue, "tasks.task.failed");
+		assert.match(String(tasks.getTreeItem(doneRow).description), / · just now$/);
+
+		// A root or parent refresh also drops the task handle backing the open menu.
+		const refreshesBranch = (row: TaskNode) => targets.includes(branch) || targets.includes(row);
+		const assertMenuRetained = (source: string) => {
+			assert.ok(!targets.includes(undefined), `${source} invalidated the root`);
+			assert.ok(!refreshesBranch(failedRow), `${source} invalidated the open Rename target`);
+		};
+		sessions.refreshSession(a.id);
+		assertMenuRetained("recorded review");
+		now++;
+		const withCost = { ...paused, cost: 1.25 };
+		update(withCost);
+		assertMenuRetained("late session cost");
+		assert.ok(targets.includes(doneRow), "only the other task's relative age changed");
+		assert.match(String(tasks.getTreeItem(doneRow).description), / · 1m ago$/);
+		const later = { ...withCost, updatedAt: withCost.updatedAt + 1 };
+		update(later);
+		assertMenuRetained("state timestamp");
+
+		const title = "Fix the release build";
+		const renamedQueue = applyQueueOps(queue, [{ op: "update", id: failed.id, title }]);
+		const renamed = updateQueue({ ...later, updatedAt: later.updatedAt + 1 }, renamedQueue);
+		assert.deepEqual(renamed.queue, paused.queue);
+		assert.ok(!targets.includes(undefined), "a task rename should not invalidate the root");
+		assert.ok(refreshesBranch(failedRow), "a task rename should update the expanded queue");
+		const [renamedRow] = tasks.getChildren(branch);
+		assert.equal(tasks.getTreeItem(renamedRow).label, title);
+
+		targets.length = 0;
+		updateQueue(renamed, applyQueueOps(renamedQueue, [{ op: "update", id: failed.id, status: "pending" }]));
+		assert.ok(refreshesBranch(renamedRow), "requeueing a failed task should update the expanded queue");
+		const [pendingRow] = tasks.getChildren(branch);
+		assert.equal(tasks.getTreeItem(pendingRow).contextValue, "tasks.task.pending");
+
+		targets.length = 0;
+		sessions.refresh(true);
+		assert.ok(targets.includes(undefined) || refreshesBranch(pendingRow), "a forced refresh should invalidate the rendered queue");
 	});
 });

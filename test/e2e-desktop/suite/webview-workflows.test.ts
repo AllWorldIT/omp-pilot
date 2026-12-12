@@ -23,8 +23,6 @@ const workspace = env("OMP_E2E_WORKSPACE");
 const board = 'main[aria-label="Sessions board"]';
 const global = vscode.ConfigurationTarget.Global;
 const workspaceTarget = vscode.ConfigurationTarget.Workspace;
-const sessionHeader = '.pane-header:has([aria-label="Sessions actions"])';
-const sessionOverflow = `${sessionHeader} .action-item:has(.codicon-toolbar-more)`;
 
 function webviewTabs(...labels: string[]): vscode.Tab[] {
 	return vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
@@ -44,21 +42,28 @@ function clickControl(workbench: Workbench, what: string, selector: string, matc
 
 describe("OMP Pilot — Webview workflows", () => {
 	let workbench: Workbench;
+	let nativeCase: Workbench | undefined;
+	let cleanupBoardCase: (() => Promise<void>) | undefined;
 
 	beforeEach(async () => {
 		await joinEditorGroups();
-		workbench = await Workbench.connect();
+		nativeCase = workbench = await Workbench.connect();
+		await workbench.beginNativeCase();
 	});
 
-	afterEach(() => workbench?.close());
-
-	async function openFromSessions(label: string): Promise<void> {
-		await vscode.commands.executeCommand("ompPilot.sessions.focus");
-		await workbench.waitForNativeListSettled(sessionHeader);
-		await workbench.useNativeControl(sessionHeader, undefined, "hover");
-		await workbench.useNativeControl(sessionOverflow);
-		await workbench.chooseNativeMenu(label);
-	}
+	afterEach(async function () {
+		try {
+			await nativeCase?.finishNativeCase(this.currentTest?.state === "failed");
+		} finally {
+			try {
+				await cleanupBoardCase?.();
+			} finally {
+				cleanupBoardCase = undefined;
+				nativeCase?.close();
+				nativeCase = undefined;
+			}
+		}
+	});
 
 	function waitForChatView(what: string, body: string): Promise<void> {
 		return workbench.waitForWebview(what, body, true);
@@ -85,8 +90,7 @@ describe("OMP Pilot — Webview workflows", () => {
 				const candidate = session();
 				return candidate?.status === "idle" && candidate.permissionState?.status === "ready" && candidate.ompPid ? candidate : undefined;
 			});
-			workbench.close();
-			workbench = await Workbench.connect({ cwd });
+			workbench.targetChatByDirectory(cwd);
 			await workbench.waitForRootActivity("ready");
 			await run(meta.id, cwd);
 		} finally {
@@ -308,6 +312,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			await waitFor("only the second old host is working", () => readMeta(busyId)?.status === "working" && readMeta(idleId)?.status === "idle");
 			await vscode.commands.executeCommand("ompPilot.refresh");
 			await vscode.commands.executeCommand("ompPilot.doctor");
+			await workbench.prepareNotification();
 			await workbench.activateWebviewLink('a[href="command:ompPilot.doctor.upgradeIdleSessions"]', "Upgrade idle sessions");
 			await workbench.waitForNotification(`Upgraded 1 of 1 idle session(s) to host ${launcher.hostVersion}. 1 busy session(s) left as they are.`);
 			const replacement = await waitForFixtureHost(idleId);
@@ -710,8 +715,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			});
 			id = meta.id;
 			const tab = await waitFor("editor tab created for the tree fixture", () => webviewTabs(title)[0]);
-			workbench.close();
-			workbench = await Workbench.connect({ cwd });
+			workbench.targetChatByDirectory(cwd);
 			await workbench.waitForRootActivity("ready");
 			observer = await observeOmp(meta);
 			// Real OMP can append activation metadata after the last message at startup.
@@ -1410,7 +1414,7 @@ describe("OMP Pilot — Webview workflows", () => {
 
 	describe("Sessions Board", () => {
 		const fixtureIds: string[] = [];
-		let laneName: string | undefined;
+		let fixtureLaneId: string | undefined;
 		const moreSlots = 'button[aria-label="More concurrent tasks"]';
 		const fewerSlots = 'button[aria-label="Fewer concurrent tasks"]';
 
@@ -1479,24 +1483,27 @@ describe("OMP Pilot — Webview workflows", () => {
 			return workbench.confirm(action, `Delete lane “${name}”?`, assignments, "The sessions themselves will be kept.");
 		}
 
-
-		afterEach(async () => {
+		async function cleanupBoard(): Promise<void> {
 			try {
 				await vscode.window.tabGroups.close(webviewTabs("OMP Pilot"));
 			} finally {
 				const ids = fixtureIds.splice(0);
-				const name = laneName;
-				laneName = undefined;
+				const laneId = fixtureLaneId;
+				fixtureLaneId = undefined;
 				const store = new OrganizeStore();
-				if (ids.some(id => id in store.data.sessions) || store.data.lanes.some(lane => lane.name === name)) {
+				if (ids.some(id => id in store.data.sessions) || store.data.lanes.some(lane => lane.id === laneId)) {
 					store.update(data => {
 						for (const id of ids) delete data.sessions[id];
-						data.lanes = data.lanes.filter(lane => lane.name !== name);
+						data.lanes = data.lanes.filter(lane => lane.id !== laneId);
 					});
 				}
 				for (const id of ids) fs.rmSync(sessionDir(id), { recursive: true, force: true });
 				await vscode.commands.executeCommand("ompPilot.refresh");
 			}
+		}
+
+		beforeEach(() => {
+			cleanupBoardCase = cleanupBoard;
 		});
 
 		for (const [source, route] of [["Command Palette", "palette"], ["Command Center", "center-shortcut"]] as const) {
@@ -1623,14 +1630,14 @@ describe("OMP Pilot — Webview workflows", () => {
 			await expectCapacity(max);
 			await clickControl(workbench, "Lanes mode", 'button[role="tab"][aria-label="Columns by lanes"]');
 			await clickControl(workbench, "Add lane button", `${board} button[aria-label="Add lane"]`);
-			const name = laneName = `Keyboard lane ${randomUUID().slice(0, 8)}`;
+			const name = `Keyboard lane ${randomUUID().slice(0, 8)}`;
 			const laneInput = `${board} input[placeholder="Lane name"]`;
 			await workbench.insertText(name);
 			await focus(laneInput, "control.setSelectionRange(2, 7, 'backward');");
 			await expectFocusAfterBothPushes(laneInput, `control.value === ${JSON.stringify(name)} && control.selectionStart === 2
 				&& control.selectionEnd === 7 && control.selectionDirection === 'backward'`);
 			await workbench.pressActivationKey("Enter");
-			await waitFor("Enter saves the draft lane", () => new OrganizeStore().lanes().some(lane => lane.name === name));
+			fixtureLaneId = await waitFor("Enter saves the draft lane", () => new OrganizeStore().lanes().find(lane => lane.name === name)?.id);
 
 			await focus(archived);
 			await workbench.pressActivationKey("Enter");
@@ -1774,7 +1781,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			const selected = JSON.stringify(`${board} .card[data-id="${selectedId}"]`);
 			const comparison = JSON.stringify(`${board} .card[data-id="${comparisonId}"]`);
 			await vscode.commands.executeCommand("ompPilot.refresh");
-			await openFromSessions("Open Sessions Board");
+			await workbench.chooseViewAction("Sessions", "Open Sessions Board");
 			await workbench.waitForWebview("two unselected fixture cards in the Sessions Board", `
 				const card = doc.querySelector(${selected});
 				const other = doc.querySelector(${comparison});
@@ -1808,7 +1815,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			const title = "Board lane assignment fixture";
 			const id = stoppedSession(title);
 			await vscode.commands.executeCommand("ompPilot.refresh");
-			const name = laneName = `Webview lane ${randomUUID().slice(0, 8)}`;
+			const name = `Webview lane ${randomUUID().slice(0, 8)}`;
 			await vscode.commands.executeCommand("ompPilot.board");
 			await clickControl(workbench, "Lanes mode", 'button[role="tab"][aria-label="Columns by lanes"]');
 			await clickControl(workbench, "Add lane button", `${board} button[aria-label="Add lane"]`);
@@ -1821,6 +1828,7 @@ describe("OMP Pilot — Webview workflows", () => {
 				return true;
 			`);
 			const lane = await waitFor("new lane persisted in organize.json", () => new OrganizeStore().data.lanes.find(lane => lane.name === name));
+			fixtureLaneId = lane.id;
 			await workbench.waitForWebview("new lane header rendered in the board", `
 				return [...doc.querySelectorAll('${board} .col-head .col-title')].some(header =>
 					header.textContent === ${JSON.stringify(name)} && header.checkVisibility());
@@ -1852,7 +1860,6 @@ describe("OMP Pilot — Webview workflows", () => {
 				const store = new OrganizeStore();
 				return store.lanes().some(entry => entry.id === lane.id && entry.name === renamed) && store.session(id).lane === lane.id;
 			});
-			laneName = renamed;
 			const lanes = new OrganizeStore().lanes();
 			const previousLane = lanes[lanes.findIndex(entry => entry.id === lane.id) - 1];
 			assert.ok(previousLane);
@@ -1892,9 +1899,10 @@ describe("OMP Pilot — Webview workflows", () => {
 			const externalProject = fs.mkdtempSync(path.join(path.dirname(workspace), "board-project-"));
 			try {
 				const id = stoppedSession("External board lane assignment fixture", externalProject);
-				const name = laneName = `External lane ${randomUUID().slice(0, 8)}`;
+				const name = `External lane ${randomUUID().slice(0, 8)}`;
 				const store = new OrganizeStore();
 				const lane = store.createLane(name);
+				fixtureLaneId = lane.id;
 				store.setLane([id], lane.id);
 				await config.update("sessionScope", "all", global);
 				await vscode.commands.executeCommand("ompPilot.refresh");
@@ -1928,7 +1936,7 @@ describe("OMP Pilot — Webview workflows", () => {
 				const id = stoppedSession(title);
 				const other = stoppedSession("Other board lane picker fixture");
 				await vscode.commands.executeCommand("ompPilot.refresh");
-				await openFromSessions("Open Sessions Board");
+				await workbench.chooseViewAction("Sessions", "Open Sessions Board");
 				await clickControl(workbench, "Lanes mode", 'button[role="tab"][aria-label="Columns by lanes"]');
 				const [first, target] = new OrganizeStore().lanes();
 				assert.ok(first && target);
@@ -2037,7 +2045,7 @@ describe("OMP Pilot — Webview workflows", () => {
 					const comparisonButton = JSON.stringify(`button[data-act="open"][data-key="s:${comparison.id}"]`);
 					const comparisonRow = `const other = doc.querySelector(${comparisonButton})?.closest('tr');`;
 					await vscode.commands.executeCommand("ompPilot.refresh");
-					await openFromSessions("Usage Dashboard");
+					await workbench.chooseViewAction("Sessions", "Usage Dashboard");
 					// The initial Workspace value overrides Global. Only that Workspace value may change.
 					for (const include of [true, false, true]) {
 						await workbench.waitForWebview(`${include ? "enable" : "disable"} Include terminal sessions`, `
@@ -2129,7 +2137,7 @@ describe("OMP Pilot — Webview workflows", () => {
 							row.checkVisibility() && row.textContent.includes(${JSON.stringify(response)}));
 				`);
 				if (source === "Usage Dashboard") {
-					await openFromSessions("Usage Dashboard");
+					await workbench.chooseViewAction("Sessions", "Usage Dashboard");
 					await clickControl(workbench, "Open the managed session from the dashboard", `#sessions button[data-act="open"][data-key="s:${resumed.id}"]`);
 					await waitFor("the same chat becomes active without opening a second tab", () => {
 						const tabs = webviewTabs(title);
@@ -2224,12 +2232,13 @@ describe("OMP Pilot — Webview workflows", () => {
 				await expectDashboard();
 
 				await closeDashboard();
-				const toastMessage = '.notification-toast-container .notification-list-item-message';
+				const toastMessage = ".notification-toast-container .notification-list-item-message";
+				await workbench.prepareNotification();
 				await workbench.waitForNativeControl(toastMessage, notice, false);
 				await workbench.choosePilotCommand("Show Today's Spend", route);
 				await workbench.waitForNotification(notice);
 				assert.equal(webviewTabs("omp Usage").length, 0, "The spend summary should offer the dashboard without opening it");
-				await workbench.activateNotificationAction(notice, "Open Dashboard");
+				await workbench.activateNotificationAction(notice, "Open Dashboard", { pointer: true });
 				await workbench.waitForNativeControl(toastMessage, notice, false);
 				await expectDashboard();
 			} finally {

@@ -13,37 +13,21 @@ import { permissionModeInArgs } from "../../../src/shared/permissions";
 import { OrganizeStore, readOrgFile } from "../../../src/shared/organize";
 import { lockOwner } from "../../../src/shared/process-lock";
 import { type SessionMeta, sessionDir } from "../../../src/shared/protocol";
-import { readScheduler, writeScheduler } from "../../../src/shared/scheduler";
+import { readScheduler, schedulerPath, writeScheduler } from "../../../src/shared/scheduler";
 import { SYSTEMD_UNIT, ServerClient, serviceUnitPaths, stopServer } from "../../../src/shared/server-client";
 import { readLaunchArgs, writeLaunchArgs } from "../../../src/shared/session-config";
 import { DevTools } from "./history-probe";
-import { HostClient, env, hostPids, joinEditorGroups, pidAlive, readMeta, readQueue, sessionIds, waitFor } from "./util";
+import { HostClient, env, fixtureChatTabs, hostPids, joinEditorGroups, pidAlive, readMeta, readQueue, runCleanups, sessionIds, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
 const subject = "Menu fixture Amber";
 const comparison = "Menu fixture Cobalt";
 const viewActions = ".pane-header .actions .action-label";
-const sessionOverflow = '.pane-header [aria-label="Sessions actions"] .codicon-toolbar-more';
 const treeRows = (view: string) => `.customview-tree [role="tree"][aria-label=${JSON.stringify(view)}] [role="treeitem"]`;
 const treeLabels = (view: string) => `${treeRows(view)} .monaco-icon-name-container`;
 const sessionLabels = treeLabels("Sessions");
 const taskLabels = treeLabels("Tasks");
-
-function createStoppedSession(title: string, cwd: string, now: number): string {
-	const id = randomUUID();
-	const dir = sessionDir(id);
-	const meta: SessionMeta = {
-		id, title, cwd, status: "stopped", pid: 0, socket: path.join(dir, "s.sock"), createdAt: now, updatedAt: now, changedFiles: 0,
-	};
-	fs.mkdirSync(dir, { recursive: true });
-	fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta));
-	return id;
-}
-
-function subjectTabs(): vscode.Tab[] {
-	return vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.label === subject && tab.input instanceof vscode.TabInputWebview);
-}
 
 describe("OMP Pilot — Native menus", () => {
 	const settings = [
@@ -56,29 +40,60 @@ describe("OMP Pilot — Native menus", () => {
 	const originalSettings = new Map<string, unknown>();
 	const global = vscode.ConfigurationTarget.Global;
 	let workbench: Workbench;
+	let connected = false;
 	let fixture: string;
 	let sessions: string[];
+	let fixtureSessionTitles: Set<string>;
 	let fixtureGroupNames: string[];
+	let originalTabs: Set<vscode.Tab>;
+	let originalGroups: Set<string>;
 	let outside: string | undefined;
 
 	async function addSession(title: string, cwd = workspace, timestamp = Date.now()): Promise<string> {
-		const id = createStoppedSession(title, cwd, timestamp);
+		const id = randomUUID();
 		sessions.push(id);
+		fixtureSessionTitles.add(title);
+		const dir = sessionDir(id);
+		const meta: SessionMeta = {
+			id, title, cwd, status: "stopped", pid: 0, socket: path.join(dir, "s.sock"), createdAt: timestamp, updatedAt: timestamp, changedFiles: 0,
+		};
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta));
 		await vscode.commands.executeCommand("ompPilot.refresh");
 		return id;
+	}
+
+	function caseWebviewTabs(viewType: "ompPilot.chat" | "ompPilot.doctor"): vscode.Tab[] {
+		return vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
+			!originalTabs.has(tab) && tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith(viewType));
+	}
+
+	function subjectTabs(): vscode.Tab[] {
+		return caseWebviewTabs("ompPilot.chat").filter(tab => tab.label === subject);
+	}
+
+	async function closeSessionTabs(id: string): Promise<void> {
+		const title = readMeta(id)?.title;
+		const tabs = caseWebviewTabs("ompPilot.chat").filter(tab => tab.label === title);
+		if (tabs.length) await vscode.window.tabGroups.close(tabs);
+	}
+
+	async function closeFixtureReport(document: vscode.TextDocument): Promise<void> {
+		const uri = document.uri.toString();
+		const tab = vscode.window.tabGroups.all.flatMap(group => group.tabs).find(candidate =>
+			!originalTabs.has(candidate) && candidate.input instanceof vscode.TabInputText && candidate.input.uri.toString() === uri);
+		if (!tab) return;
+		if (vscode.window.activeTextEditor?.document !== document) {
+			await vscode.window.showTextDocument(document, { viewColumn: tab.group.viewColumn });
+		}
+		assert.equal(vscode.window.activeTextEditor?.document, document);
+		await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
 	}
 
 	async function showSessions(): Promise<void> {
 		await vscode.commands.executeCommand("ompPilot.sessions.focus");
 		await workbench.waitForNativeControl(sessionLabels, subject);
 		await workbench.waitForNativeListSettled('.customview-tree [role="tree"][aria-label="Sessions"]');
-	}
-
-	async function chooseSessionOverflow(label: string): Promise<void> {
-		// A tree refresh can rebuild the toolbar while Monaco is arming its mouseup handler.
-		await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Sessions actions"])');
-		await workbench.activateNativeControlWithKeyboard(sessionOverflow);
-		await workbench.chooseNativeMenuWithKeyboard(label);
 	}
 
 	async function sessionMenu(label: string, row = subject): Promise<void> {
@@ -109,8 +124,7 @@ describe("OMP Pilot — Native menus", () => {
 	}
 
 	async function chooseCenterCommandFromSessions(label: string): Promise<void> {
-		await workbench.waitForNativeListSettled('.customview-tree [role="tree"][aria-label="Sessions"]');
-		await chooseSessionOverflow("Command Center");
+		await workbench.chooseViewAction("Sessions", "Command Center");
 		await workbench.pickCommandCenterCommand(label);
 	}
 
@@ -123,47 +137,69 @@ describe("OMP Pilot — Native menus", () => {
 	});
 
 	after(async () => {
-		for (const [key, value] of originalSettings) await vscode.workspace.getConfiguration().update(key, value, global);
+		const config = vscode.workspace.getConfiguration();
+		await runCleanups([...originalSettings].map(([key, value]) => () => config.update(key, value, global)));
 	});
 
 	beforeEach(async () => {
+		connected = false;
+		fixture = "";
 		sessions = [];
+		fixtureSessionTitles = new Set();
 		fixtureGroupNames = [];
 		outside = undefined;
-		const temp = fs.mkdtempSync(path.join(workspace, "native-menu-"));
-		fixture = temp;
+		originalTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
+		originalGroups = new Set(readOrgFile().groups.map(group => group.id));
+		fixture = fs.mkdtempSync(path.join(workspace, "native-menu-"));
 		workbench = await Workbench.connect(subject);
+		connected = true;
+		await workbench.beginNativeCase();
 	});
 
-	afterEach(async () => {
+	afterEach(async function () {
 		try {
-			await workbench.dismissNativeOverlay();
-			const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
-				tab.input instanceof vscode.TabInputText && path.dirname(tab.input.uri.fsPath) === fixture,
-			);
-			await vscode.window.tabGroups.close([...subjectTabs(), ...tabs]);
+			if (connected) await workbench.finishNativeCase(this.currentTest?.state === "failed");
 		} finally {
-			workbench?.close();
-			if (fixtureGroupNames.length) {
-				const store = new OrganizeStore();
-				for (const { id, name } of store.data.groups) {
-					if (fixtureGroupNames.includes(name)) store.deleteGroup(id);
+			try {
+				if (fixture) {
+					const config = vscode.workspace.getConfiguration();
+					const outsideFixture = outside;
+					await runCleanups([
+						async () => {
+							for (const id of sessions) {
+								const title = readMeta(id)?.title;
+								if (title) fixtureSessionTitles.add(title);
+							}
+							const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
+								!originalTabs.has(tab) && tab.input instanceof vscode.TabInputText && tab.input.uri.fsPath.startsWith(fixture + path.sep));
+							tabs.push(...fixtureChatTabs(originalTabs, fixtureSessionTitles), ...caseWebviewTabs("ompPilot.doctor"));
+							if (tabs.length) await vscode.window.tabGroups.close(tabs);
+						},
+						() => {
+							if (!fixtureGroupNames.length) return;
+							const store = new OrganizeStore();
+							for (const { id, name } of store.data.groups) {
+								if (!originalGroups.has(id) && fixtureGroupNames.includes(name)) store.deleteGroup(id);
+							}
+						},
+						...sessions.map(id => async () => {
+							const meta = readMeta(id);
+							if (meta && meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
+							if (hostPids(id).length) await waitFor(`native menu fixture host ${id} exited`, () => hostPids(id).length === 0, 15_000);
+							fs.rmSync(sessionDir(id), { recursive: true, force: true });
+						}),
+						() => fs.rmSync(fixture, { recursive: true, force: true }),
+						() => { if (outsideFixture) fs.rmSync(outsideFixture, { recursive: true, force: true }); },
+						() => vscode.commands.executeCommand("ompPilot.organize.clearFilter"),
+						...settings.map(([key, value]) => () => {
+							if (config.inspect(key)?.globalValue !== value) return config.update(key, value, global);
+						}),
+						() => vscode.commands.executeCommand("ompPilot.refresh"),
+					]);
 				}
+			} finally {
+				if (connected) workbench.close();
 			}
-			for (const id of sessions) {
-				const meta = readMeta(id);
-				if (meta && meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
-				if (hostPids(id).length) await waitFor(`native menu fixture host ${id} exited`, () => hostPids(id).length === 0, 15_000);
-				fs.rmSync(sessionDir(id), { recursive: true, force: true });
-			}
-			if (fixture) fs.rmSync(fixture, { recursive: true, force: true });
-			if (outside) fs.rmSync(outside, { recursive: true, force: true });
-			await vscode.commands.executeCommand("ompPilot.organize.clearFilter");
-			const configuration = vscode.workspace.getConfiguration("ompPilot");
-			for (const [key, value] of [["groupBy", "none"], ["sortBy", "activity"]] as const) {
-				if (configuration.get(key) !== value) await configuration.update(key, value, global);
-			}
-			await vscode.commands.executeCommand("ompPilot.refresh");
 		}
 	});
 
@@ -341,6 +377,7 @@ describe("OMP Pilot — Native menus", () => {
 		const savedNested = fs.readFileSync(nested);
 
 		await showSessions();
+		await workbench.prepareNotification();
 		await sessionMenu("Remove Session");
 		await workbench.confirm("Remove", subject);
 		await workbench.waitForNotification(nested, "contains");
@@ -376,6 +413,7 @@ describe("OMP Pilot — Native menus", () => {
 			await configuration.update("openMode", "doubleClick", global);
 			await showSessions();
 			await workbench.waitForNativeOrder(sessionLabels, [subject, comparison]);
+			await workbench.prepareNotification();
 			await workbench.useNativeControl(sessionLabels, subject);
 			await workbench.useNativeControl(sessionLabels, comparison, "left", 8); // CDP Shift selects the range.
 			await sessionMenu("Remove Selected Stopped Sessions…");
@@ -408,7 +446,7 @@ describe("OMP Pilot — Native menus", () => {
 
 	it("searches transcript contents from the Sessions overflow and opens a stopped result read-only", () => checkHistorySearch(async () => {
 		await showSessions();
-		await chooseSessionOverflow("Search Session History…");
+		await workbench.chooseViewAction("Sessions", "Search Session History…");
 	}));
 
 	it("searches transcript contents through the Command Palette and opens a stopped result read-only", () =>
@@ -543,6 +581,7 @@ describe("OMP Pilot — Native menus", () => {
 		assert.equal(permissionModeInArgs(readLaunchArgs(id) ?? []), undefined);
 		await vscode.commands.executeCommand("ompPilot.refresh");
 		const previous = [...vscode.window.terminals];
+		await workbench.prepareNotification();
 		await vscode.commands.executeCommand("ompPilot.continueInTerminal", id);
 		await workbench.waitForNotification("unavailable in Plan mode", "contains");
 		assert.deepEqual([...vscode.window.terminals], previous);
@@ -639,11 +678,7 @@ describe("OMP Pilot — Native menus", () => {
 
 	it("runs Doctor and opens a local diagnostics report from the Sessions overflow", async () => {
 		await addSession(subject);
-		const chooseFromOverflow = async (label: string) => {
-			await showSessions();
-			await chooseSessionOverflow(label);
-		};
-		await chooseFromOverflow("Run Doctor");
+		await workbench.chooseViewAction("Sessions", "Run Doctor");
 		const doctor = await waitFor("active Doctor tab", () => {
 			const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
 			return tab?.input instanceof vscode.TabInputWebview && tab.label === "OMP Pilot Doctor" ? tab : undefined;
@@ -652,15 +687,15 @@ describe("OMP Pilot — Native menus", () => {
 			await workbench.waitForWebview("Doctor reports the configured fixture executable", `
 				return doc.querySelector('h1')?.textContent === 'OMP Pilot Doctor' && doc.body.innerText.includes('omp 19.0.0');
 			`);
-			await checkLocalIssueReport(() => chooseFromOverflow("Report Issue…"));
+			await checkLocalIssueReport(() => workbench.chooseViewAction("Sessions", "Report Issue…"));
 		} finally {
-			await vscode.window.tabGroups.close(doctor);
+			if (!originalTabs.has(doctor)) await vscode.window.tabGroups.close(doctor);
 		}
 	});
 
 	async function checkLocalIssueReport(openReport: () => Promise<void>): Promise<void> {
 		// All three entry points use the same notice. Require a fresh one for this invocation.
-		await vscode.commands.executeCommand("notifications.clearAll");
+		await workbench.prepareNotification();
 		await openReport();
 		const report = await waitFor("local Markdown diagnostics", () => {
 			const document = vscode.window.activeTextEditor?.document;
@@ -670,13 +705,10 @@ describe("OMP Pilot — Native menus", () => {
 			assert.equal(report.languageId, "markdown");
 			assert.match(report.getText(), /omp 19\.0\.0/);
 			assert.ok(!report.getText().includes(env("HOME")));
-			// VS Code retains notifications in the center even when it suppresses a burst of toasts.
-			await vscode.commands.executeCommand("notifications.showList");
-			await workbench.waitForNativeControl(".notifications-center .notification-list-item-message",
-				"Local OMP Pilot diagnostics are open. Review them before saving or sharing; no report has been submitted.");
+			await workbench.waitForNotification(
+				"Local OMP Pilot diagnostics are open. Review them before saving or sharing; no report has been submitted.", "exact", 7_000);
 		} finally {
-			await vscode.commands.executeCommand("notifications.hideList");
-			await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
+			await closeFixtureReport(report);
 		}
 	}
 
@@ -689,6 +721,7 @@ describe("OMP Pilot — Native menus", () => {
 			const clipboard = await vscode.env.clipboard.readText();
 			try {
 				await vscode.env.clipboard.writeText("");
+				await workbench.prepareNotification();
 				await activate("Copy Diagnostics");
 				const copied = await waitFor("redacted diagnostics copied to clipboard", async () => {
 					const value = await vscode.env.clipboard.readText();
@@ -719,7 +752,7 @@ describe("OMP Pilot — Native menus", () => {
 			await waitFor("Doctor persisted the repaired state", () => (JSON.parse(fs.readFileSync(metaFile, "utf8")) as SessionMeta).status === "stopped");
 			assert.equal(fs.readFileSync(transcript, "utf8"), originalTranscript);
 		} finally {
-			await vscode.window.tabGroups.close(doctor);
+			if (!originalTabs.has(doctor)) await vscode.window.tabGroups.close(doctor);
 		}
 	}
 
@@ -732,21 +765,21 @@ describe("OMP Pilot — Native menus", () => {
 		await showSessions();
 		await workbench.waitForNativeOrder(sessionLabels, [comparison, subject]);
 
-		await chooseSessionOverflow("Group Sessions By…");
+		await workbench.chooseViewAction("Sessions", "Group Sessions By…");
 		await workbench.pickByPlaceholder("Group the Sessions view by", "Status");
 		await workbench.waitForNativeControl(sessionLabels, "Stopped");
 		await workbench.expandNativeTreeRow(sessionLabels, "Stopped");
 		await workbench.waitForNativeOrder(sessionLabels, [comparison, subject]);
 
-		await chooseSessionOverflow("Sort Sessions By…");
+		await workbench.chooseViewAction("Sessions", "Sort Sessions By…");
 		await workbench.pickByPlaceholder("Sort sessions within each group by", "Name");
 		await workbench.waitForNativeOrder(sessionLabels, [subject, comparison]);
 
-		await chooseSessionOverflow("Group Sessions By…");
+		await workbench.chooseViewAction("Sessions", "Group Sessions By…");
 		await workbench.pickByPlaceholder("Group the Sessions view by", "None");
 		await workbench.waitForNativeControl(sessionLabels, "Stopped", false);
 
-		await chooseSessionOverflow("Sort Sessions By…");
+		await workbench.chooseViewAction("Sessions", "Sort Sessions By…");
 		await workbench.pickByPlaceholder("Sort sessions within each group by", "Last Activity");
 		await workbench.waitForNativeOrder(sessionLabels, [comparison, subject]);
 	});
@@ -891,13 +924,16 @@ describe("OMP Pilot — Native menus", () => {
 			await workbench.waitForNativeControl(sessionLabels, "Unselected fixture");
 			assert.equal(readMeta(untouched)?.status, "stopped");
 		} finally {
-			for (const selected of [id, other]) {
-				const meta = readMeta(selected);
-				if (!meta || meta.status === "stopped") continue;
-				await vscode.commands.executeCommand("ompPilot.stopSession", selected);
-				await waitFor("bulk lifecycle fixture stopped", () => readMeta(selected)?.status === "stopped");
+			try {
+				for (const selected of [id, other]) {
+					const meta = readMeta(selected);
+					if (!meta || meta.status === "stopped") continue;
+					await vscode.commands.executeCommand("ompPilot.stopSession", selected);
+					await waitFor("bulk lifecycle fixture stopped", () => readMeta(selected)?.status === "stopped");
+				}
+			} finally {
+				await configuration.update("openMode", initialOpenMode, global);
 			}
-			await configuration.update("openMode", initialOpenMode, global);
 		}
 	});
 
@@ -958,48 +994,42 @@ describe("OMP Pilot — Native menus", () => {
 		const id = await addSession(subject);
 		const names = ["Order group Amber", "Order group Cobalt", "Order group Indigo"];
 		const [amber, cobalt, indigo] = names;
+		fixtureGroupNames.push(...names);
 		await showSessions();
-		try {
-			await sessionMenu("New Group…");
-			await workbench.quickInput("New group name", { text: amber });
-			const group = await waitFor("the first group owns the session", () => {
+		await sessionMenu("New Group…");
+		await workbench.quickInput("New group name", { text: amber });
+		const group = await waitFor("the first group owns the session", () => {
+			const state = readOrgFile();
+			return state.groups.find(entry => entry.name === amber && state.sessions[id]?.groupId === entry.id);
+		});
+		for (const name of [cobalt, indigo]) {
+			await workbench.chooseViewAction("Sessions", "New Group…");
+			await workbench.quickInput("New group name", { text: name });
+			await workbench.waitForNativeControl(sessionLabels, name);
+		}
+		await workbench.expandNativeTreeRow(sessionLabels, amber);
+		await sessionMenu("Move to Group…");
+		await workbench.pickByPlaceholder("Move 1 session to…", amber);
+		await waitFor("the session is in Amber before reordering", () => readOrgFile().sessions[id]?.groupId === group.id);
+		await workbench.waitForNativeOrder(sessionLabels, names);
+		for (const [command, row, order] of [
+			["Move Up", cobalt, [cobalt, amber, indigo]],
+			["Move Down", cobalt, names],
+			["Move to Top", indigo, [indigo, amber, cobalt]],
+		] satisfies [string, string, string[]][]) {
+			await sessionMenu(command, row);
+			await workbench.waitForNativeOrder(sessionLabels, order);
+			await waitFor(`persisted group order after ${command}`, () => {
 				const state = readOrgFile();
-				return state.groups.find(entry => entry.name === amber && state.sessions[id]?.groupId === entry.id);
+				const saved = state.groups.filter(entry => names.includes(entry.name)).sort((a, b) => a.order - b.order);
+				return saved.length === order.length && saved.every((entry, index) => entry.name === order[index]);
 			});
-			for (const name of [cobalt, indigo]) {
-				await chooseSessionOverflow("New Group…");
-				await workbench.quickInput("New group name", { text: name });
-				await workbench.waitForNativeControl(sessionLabels, name);
-			}
-			await workbench.expandNativeTreeRow(sessionLabels, amber);
-			await sessionMenu("Move to Group…");
-			await workbench.pickByPlaceholder("Move 1 session to…", amber);
-			await waitFor("the session is in Amber before reordering", () => readOrgFile().sessions[id]?.groupId === group.id);
-			await workbench.waitForNativeOrder(sessionLabels, names);
-			for (const [command, row, order] of [
-				["Move Up", cobalt, [cobalt, amber, indigo]],
-				["Move Down", cobalt, names],
-				["Move to Top", indigo, [indigo, amber, cobalt]],
-			] satisfies [string, string, string[]][]) {
-				await sessionMenu(command, row);
-				await workbench.waitForNativeOrder(sessionLabels, order);
-				await waitFor(`persisted group order after ${command}`, () => {
-					const state = readOrgFile();
-					const saved = state.groups.filter(entry => names.includes(entry.name)).sort((a, b) => a.order - b.order);
-					return saved.length === order.length && saved.every((entry, index) => entry.name === order[index]);
-				});
-				assert.equal(readOrgFile().sessions[id]?.groupId, group.id);
-			}
-		} finally {
-			for (const name of names) {
-				const state = readOrgFile();
-				const group = state.groups.find(entry => entry.name === name);
-				if (!group) continue;
-				await workbench.dismissNativeOverlay();
-				await sessionMenu("Delete Group…", name);
-				if (state.sessions[id]?.groupId === group.id) await workbench.confirm("Delete Group", name);
-				await workbench.waitForNativeControl(sessionLabels, name, false);
-			}
+			assert.equal(readOrgFile().sessions[id]?.groupId, group.id);
+		}
+		for (const name of names) {
+			await sessionMenu("Delete Group…", name);
+			if (name === amber) await workbench.confirm("Delete Group", name);
+			await workbench.waitForNativeControl(sessionLabels, name, false);
 		}
 	});
 
@@ -1007,6 +1037,7 @@ describe("OMP Pilot — Native menus", () => {
 		await vscode.workspace.getConfiguration("ompPilot").update("groupBy", "group", global);
 		const id = await addSession(subject);
 		const groupName = "Native menu custom group";
+		fixtureGroupNames.push(groupName);
 		await showSessions();
 		await sessionMenu("New Group…");
 		await workbench.quickInput("New group name", { text: groupName });
@@ -1023,6 +1054,7 @@ describe("OMP Pilot — Native menus", () => {
 		await waitFor("selected session moved back into the group", () => readOrgFile().sessions[id]?.groupId === group.id);
 
 		const renamed = "Renamed native group";
+		fixtureGroupNames.push(renamed);
 		await sessionMenu("Rename Group…", groupName);
 		await workbench.quickInput("Group name", { text: renamed });
 		await workbench.waitForNativeOrder(sessionLabels, [renamed, subject]);
@@ -1030,6 +1062,7 @@ describe("OMP Pilot — Native menus", () => {
 		await workbench.pickByPlaceholder(`Icon of “${renamed}”`, "rocket");
 		await waitFor("group name and icon persisted", () => readOrgFile().groups.some(entry => entry.id === group.id && entry.name === renamed && entry.icon === "rocket"));
 		const subgroup = "Native nested group";
+		fixtureGroupNames.push(subgroup);
 		await sessionMenu("New Sub-group…", renamed);
 		await workbench.quickInput(`New group inside “${renamed}”`, { text: subgroup });
 		const child = await waitFor("nested group saved under the selected parent", () =>
@@ -1057,8 +1090,7 @@ describe("OMP Pilot — Native menus", () => {
 		} finally {
 			await vscode.commands.executeCommand("ompPilot.stopSession", newId);
 			await waitFor("grouped fixture host stopped", () => readMeta(newId)?.status === "stopped");
-			const tabs = vscode.window.tabGroups.all.flatMap(view => view.tabs).filter(tab => !previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview);
-			if (tabs.length) await vscode.window.tabGroups.close(tabs);
+			await closeSessionTabs(newId);
 		}
 
 		await sessionMenu("Delete Group…", renamed);
@@ -1102,15 +1134,13 @@ describe("OMP Pilot — Native menus", () => {
 			if (id) {
 				await vscode.commands.executeCommand("ompPilot.stopSession", id);
 				await waitFor("group fixture host stopped", () => hostPids(id).length === 0);
+				await closeSessionTabs(id);
 			}
-			await vscode.window.tabGroups.close(vscode.window.tabGroups.all.flatMap(view => view.tabs).filter(tab => !tabs.has(tab) && tab.input instanceof vscode.TabInputWebview));
 		}
 	}
 
-	it("creates an empty group from the Sessions toolbar and launches into it from its inline action", () => checkNewGroup(async () => {
-		await workbench.waitForNativeListSettled('.customview-tree [role="tree"][aria-label="Sessions"]');
-		await chooseSessionOverflow("New Group…");
-	}, name => sessionInline("New Session in Group…", name)));
+	it("creates an empty group from the Sessions toolbar and launches into it from its inline action", () => checkNewGroup(
+		() => workbench.chooseViewAction("Sessions", "New Group…"), name => sessionInline("New Session in Group…", name)));
 
 	for (const [placement, activate] of [["Command Palette", clickPaletteCommand], ["Command Center", chooseCenterCommand]] as const) {
 		it(`creates an empty group and launches into it from the ${placement}`, () => checkNewGroup(() => activate("New Group…"), async name => {
@@ -1202,7 +1232,7 @@ describe("OMP Pilot — Native menus", () => {
 	});
 
 	for (const [placement, activateArchive, activateFinished] of [
-		["Sessions title controls", chooseSessionOverflow, (label: string) => workbench.useNativeControl(viewActions, label)],
+		["Sessions title controls", (label: string) => workbench.chooseViewAction("Sessions", label), (label: string) => workbench.useNativeControl(viewActions, label)],
 		["Command Palette", clickPaletteCommand, clickPaletteCommand],
 		["Command Center", chooseCenterCommand, chooseCenterCommand],
 	] as const) {
@@ -1285,7 +1315,7 @@ describe("OMP Pilot — Native menus", () => {
 			await showSessions();
 			await activate("Open Session…");
 			await workbench.pickByPlaceholder("Open omp session", comparison);
-			const tabs = () => vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.input instanceof vscode.TabInputWebview && tab.label === comparison);
+			const tabs = () => caseWebviewTabs("ompPilot.chat").filter(tab => tab.label === comparison);
 			try {
 				await waitFor("Open Session reveals the other selected chat", () => tabs().some(tab => tab.isActive));
 				assert.equal(readMeta(id)?.status, "stopped");
@@ -1441,8 +1471,7 @@ describe("OMP Pilot — Native menus", () => {
 		assert.notEqual(currentVersion, outdatedVersion);
 		const token = `retained after host upgrade ${randomUUID()}`;
 		const { id, transcript } = await addTranscript(token, fixture);
-		workbench.close();
-		workbench = await Workbench.connect({ cwd: fixture });
+		workbench.targetChatByDirectory(fixture);
 		const waitForReply = (text: string) => workbench.waitForWebview(`visible retained assistant response: ${text}`, `
 			return [...doc.querySelectorAll('.transcript .msg.assistant:not([data-agent-id])')].some(row =>
 				row.checkVisibility() && row.textContent.includes(${JSON.stringify(text)}));
@@ -1480,6 +1509,7 @@ describe("OMP Pilot — Native menus", () => {
 				await workbench.sendComposerMessage("ask");
 				await waitFor("the fixture turn is waiting for an answer", () => readMeta(id)?.status === "waiting");
 			}
+			await workbench.prepareNotification();
 			await launchUpgrade();
 			if (deferred) {
 				await workbench.waitForNotification(`Upgraded 0 of 0 idle session(s) to host ${currentVersion}. 1 busy session(s) will restart when idle.`);
@@ -1620,7 +1650,7 @@ describe("OMP Pilot — Native menus", () => {
 		} finally {
 			await vscode.commands.executeCommand("ompPilot.stopSession", id);
 			await waitFor("palette fixture host exits", () => hostPids(id).length === 0);
-			await vscode.window.tabGroups.close(vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview));
+			await closeSessionTabs(id);
 		}
 	}
 
@@ -1649,7 +1679,6 @@ describe("OMP Pilot — Native menus", () => {
 
 	async function checkConfiguredLaunch(expectedCwd: string, openOptions: () => Promise<void>, options: LaunchOptions = {}): Promise<void> {
 		const previous = new Set(sessionIds());
-		const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
 		await openOptions();
 		await chooseLaunchOptions(options);
 		const id = await waitFor("configured session created", () => sessionIds().find(candidate => !previous.has(candidate)));
@@ -1692,8 +1721,7 @@ describe("OMP Pilot — Native menus", () => {
 		} finally {
 			await vscode.commands.executeCommand("ompPilot.stopSession", id);
 			await waitFor("configured session stopped", () => readMeta(id)?.status === "stopped");
-			const opened = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview);
-			await vscode.window.tabGroups.close(opened);
+			await closeSessionTabs(id);
 		}
 	}
 
@@ -1701,10 +1729,7 @@ describe("OMP Pilot — Native menus", () => {
 		checkConfiguredLaunch(fixture, () => explorerFolderMenu("New Session with Options…")));
 
 	it("launches the workspace with options selected through the Sessions toolbar", () =>
-		checkConfiguredLaunch(workspace, async () => {
-			await vscode.commands.executeCommand("ompPilot.sessions.focus");
-			await chooseSessionOverflow("New Session with Options…");
-		}, { selectFlags: true }));
+		checkConfiguredLaunch(workspace, () => workbench.chooseViewAction("Sessions", "New Session with Options…"), { selectFlags: true }));
 
 	it("launches the workspace with options selected through the Command Palette", () =>
 		checkConfiguredLaunch(workspace, () => clickPaletteCommand("New Session with Options…")));
@@ -1722,7 +1747,6 @@ describe("OMP Pilot — Native menus", () => {
 		for (const configure of [false, true]) {
 			await showSessions();
 			const previous = new Set(sessionIds());
-			const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
 			if (configure) {
 				await sessionMenu("New Session with Options…", project);
 				await chooseLaunchOptions();
@@ -1747,8 +1771,7 @@ describe("OMP Pilot — Native menus", () => {
 			} finally {
 				await vscode.commands.executeCommand("ompPilot.stopSession", id);
 				await waitFor("project fixture host exited", () => hostPids(id).length === 0);
-				const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview);
-				if (tabs.length) await vscode.window.tabGroups.close(tabs);
+				await closeSessionTabs(id);
 			}
 		}
 	});
@@ -1756,7 +1779,6 @@ describe("OMP Pilot — Native menus", () => {
 	async function checkLaunchDefaults(activate: (label: string) => Promise<void>): Promise<void> {
 		const original = readLauncherSettings();
 		const previous = new Set(sessionIds());
-		const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
 		let started: string | undefined;
 		try {
 			await activate("Set Default Model for New Sessions…");
@@ -1782,9 +1804,8 @@ describe("OMP Pilot — Native menus", () => {
 				await vscode.commands.executeCommand("ompPilot.stopSession", started);
 				const id = started;
 				await waitFor("default settings fixture host exited", () => hostPids(id).length === 0);
+				await closeSessionTabs(id);
 			}
-			const opened = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview);
-			if (opened.length) await vscode.window.tabGroups.close(opened);
 		}
 	}
 
@@ -1809,7 +1830,6 @@ describe("OMP Pilot — Native menus", () => {
 
 	async function checkLaunchSelectedModel(activate: (label: string) => Promise<void>): Promise<void> {
 		const previous = new Set(sessionIds());
-		const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
 		await activate("Browse Models…");
 		await workbench.pickByPlaceholder("2 models — pick one to start a session with it or copy its id", "Fake Mini");
 		await workbench.pickByPlaceholder("fake/fake-mini", "New Session with This Model");
@@ -1832,7 +1852,7 @@ describe("OMP Pilot — Native menus", () => {
 		} finally {
 			await vscode.commands.executeCommand("ompPilot.stopSession", id);
 			await waitFor("model browser session stopped", () => readMeta(id)?.status === "stopped");
-			await vscode.window.tabGroups.close(vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previousTabs.has(tab) && tab.input instanceof vscode.TabInputWebview));
+			await closeSessionTabs(id);
 		}
 	}
 
@@ -1854,6 +1874,7 @@ describe("OMP Pilot — Native menus", () => {
 		}
 		const saved = fs.readFileSync(transcript);
 		for (const action of ["Cancel", "Delete Snapshots"]) {
+			if (action === "Delete Snapshots") await workbench.prepareNotification();
 			await activate("Clean Up File Snapshots…");
 			await workbench.quickInput("Clean up file snapshots", { text: "30" });
 			await workbench.confirm(action, subject);
@@ -1982,9 +2003,11 @@ describe("OMP Pilot — Native menus", () => {
 		}
 		assert.equal(await serverPid(), undefined, "desktop fixture should not auto-start the server");
 		try {
+			await workbench.prepareNotification();
 			await activate("Start omp-pilot Server");
 			const before = await waitFor("started scheduler responds over its private socket", serverPid);
 			assert.ok(pidAlive(before));
+			await workbench.prepareNotification();
 			await activate("Restart omp-pilot Server");
 			const after = await waitFor("replacement scheduler responds over its private socket", async () => {
 				const pid = await serverPid();
@@ -2052,6 +2075,7 @@ describe("OMP Pilot — Native menus", () => {
 			await workbench.confirm("Cancel", "Install OMP Pilot's login service?");
 			assert.ok(!fs.existsSync(unit));
 			assert.equal(config.inspect<boolean>(installSetting)?.globalValue, installBefore);
+			await workbench.prepareNotification();
 			await activate("Install omp-pilot Login Service");
 			await workbench.confirm("Install", "Install OMP Pilot's login service?");
 			await waitFor("login-service preference saved with a unit", () => config.inspect<boolean>(installSetting)?.globalValue === true && fs.existsSync(unit));
@@ -2115,12 +2139,15 @@ describe("OMP Pilot — Native menus", () => {
 			await vscode.window.showTextDocument(file, { preview: false });
 			await activate("VS Code Bridge: Show Status");
 			const report = await waitFor("bridge self-test report includes the active file's real diagnostic", () => {
-				const editor = vscode.window.activeTextEditor;
-				const text = editor?.document.getText();
-				return text?.startsWith("# omp ↔ VS Code bridge") && text.includes("### ✓ diagnostics") && text.includes(diagnostic.message) ? text : undefined;
+				const document = vscode.window.activeTextEditor?.document;
+				const text = document?.getText();
+				return text?.startsWith("# omp ↔ VS Code bridge") && text.includes("### ✓ diagnostics") && text.includes(diagnostic.message) ? document : undefined;
 			});
-			assert.ok(report.includes(path.basename(file.fsPath)));
-			await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
+			try {
+				assert.ok(report.getText().includes(path.basename(file.fsPath)));
+			} finally {
+				await closeFixtureReport(report);
+			}
 		} finally {
 			diagnostics.dispose();
 		}
@@ -2137,13 +2164,17 @@ describe("OMP Pilot — Native menus", () => {
 		const executable = path.join(env("HOME"), name);
 		fs.copyFileSync(original, executable, fs.constants.COPYFILE_EXCL);
 		try {
+			await workbench.prepareNotification();
 			await activate("Set omp Executable Path…");
 			await workbench.pick(name);
 			await waitFor("launcher syncs the selected executable path", () => readLauncherSettings().ompPath === executable);
 			await workbench.waitForNotification(`Using omp 19.0.0 at ${executable}.`);
 		} finally {
-			await config.update("path", original, global);
-			fs.rmSync(executable);
+			try {
+				await config.update("path", original, global);
+			} finally {
+				fs.rmSync(executable);
+			}
 		}
 	}
 
@@ -2183,7 +2214,8 @@ describe("OMP Pilot — Native menus", () => {
 			});
 		} finally {
 			desktop.close();
-			await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
+			const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+			if (tab?.label === "Keyboard Shortcuts" && !originalTabs.has(tab)) await vscode.window.tabGroups.close(tab);
 		}
 	}
 
@@ -2220,21 +2252,26 @@ describe("OMP Pilot — Native menus", () => {
 		assert.equal(readMeta(id)?.status, "stopped", "editing the queue should not start its session");
 	});
 
-	it("sets the queue concurrency limit and pauses or resumes scheduling from Tasks overflow", async () => {
-		await addSession(subject);
+	async function withSchedulerFixture(exercise: (limit: number) => Promise<void>): Promise<void> {
+		const file = schedulerPath();
+		const existed = fs.existsSync(file);
 		const original = readScheduler();
 		const limit = original.maxConcurrent === 3 ? 4 : 3;
-		writeScheduler({ ...original, paused: false });
 		try {
+			writeScheduler({ ...original, paused: false });
+			await exercise(limit);
+		} finally {
+			if (existed) writeScheduler(original);
+			else fs.rmSync(file, { force: true });
+		}
+	}
+
+	it("sets the queue concurrency limit and pauses or resumes scheduling from Tasks overflow", async () => {
+		await addSession(subject);
+		await withSchedulerFixture(async limit => {
 			await vscode.commands.executeCommand("ompPilot.tasks.focus");
 			await workbench.waitForNativeControl(taskLabels, subject);
-			const overflow = '.pane-header [aria-label="Tasks actions"] .codicon-toolbar-more';
-			async function schedulerMenu(label: string): Promise<void> {
-				await workbench.waitForNativeListSettled('.pane-header:has([aria-label="Tasks actions"])');
-				await workbench.useNativeControl(overflow);
-				await workbench.chooseNativeMenu(label);
-			}
-			await schedulerMenu("Set Max Concurrent Queued Tasks…");
+			await workbench.chooseViewAction("Tasks", "Set Max Concurrent Queued Tasks…", "pointer");
 			await workbench.quickInput("Concurrently running queued tasks", { text: String(limit) });
 			await waitFor("concurrency limit persisted", () => readScheduler().maxConcurrent === limit);
 			await clickPaletteCommand("Increase Concurrent Queued Tasks");
@@ -2242,47 +2279,38 @@ describe("OMP Pilot — Native menus", () => {
 			await clickPaletteCommand("Decrease Concurrent Queued Tasks");
 			await waitFor("decrease removes only one slot", () => readScheduler().maxConcurrent === limit);
 
-			await schedulerMenu("Pause / Resume Queued Tasks");
+			await workbench.prepareNotification();
+			await workbench.chooseViewAction("Tasks", "Pause / Resume Queued Tasks", "pointer");
 			await workbench.waitForNotification("No new queued task will start (running ones finish). Run the command again to resume.");
 			assert.equal(readScheduler().paused, true);
 
-			await schedulerMenu("Pause / Resume Queued Tasks");
+			await workbench.prepareNotification();
+			await workbench.chooseViewAction("Tasks", "Pause / Resume Queued Tasks", "pointer");
 			await workbench.waitForNotification("Queued tasks may start again.");
 			assert.notEqual(readScheduler().paused, true);
 			assert.equal(readScheduler().maxConcurrent, limit);
-		} finally {
-			writeScheduler(original);
-		}
+		});
 	});
 
 	for (const [placement, activate] of [["Command Palette", clickPaletteCommand], ["Command Center", chooseCenterCommand]] as const) {
-		it(`persists scheduler capacity and pause controls from the ${placement}`, async () => {
-			const original = readScheduler();
-			const limit = original.maxConcurrent === 3 ? 4 : 3;
-			writeScheduler({ ...original, paused: false });
-			try {
-				await activate("Set Max Concurrent Queued Tasks…");
-				await workbench.quickInput("Concurrently running queued tasks", { text: String(limit) });
-				await waitFor("concurrency limit persisted", () => readScheduler().maxConcurrent === limit);
-				await activate("Increase Concurrent Queued Tasks");
-				await waitFor("increase persists one additional slot", () => readScheduler().maxConcurrent === limit + 1);
-				await activate("Decrease Concurrent Queued Tasks");
-				await waitFor("decrease removes only one slot", () => readScheduler().maxConcurrent === limit);
-				await activate("Pause / Resume Queued Tasks");
-				await waitFor("scheduler pause persisted", () => readScheduler().paused === true);
-				await activate("Pause / Resume Queued Tasks");
-				await waitFor("scheduler resumes without changing capacity", () => !readScheduler().paused && readScheduler().maxConcurrent === limit);
-			} finally {
-				writeScheduler(original);
-			}
-		});
+		it(`persists scheduler capacity and pause controls from the ${placement}`, () => withSchedulerFixture(async limit => {
+			await activate("Set Max Concurrent Queued Tasks…");
+			await workbench.quickInput("Concurrently running queued tasks", { text: String(limit) });
+			await waitFor("concurrency limit persisted", () => readScheduler().maxConcurrent === limit);
+			await activate("Increase Concurrent Queued Tasks");
+			await waitFor("increase persists one additional slot", () => readScheduler().maxConcurrent === limit + 1);
+			await activate("Decrease Concurrent Queued Tasks");
+			await waitFor("decrease removes only one slot", () => readScheduler().maxConcurrent === limit);
+			await workbench.prepareNotification();
+			await activate("Pause / Resume Queued Tasks");
+			await waitFor("scheduler pause persisted", () => readScheduler().paused === true);
+			await workbench.prepareNotification();
+			await activate("Pause / Resume Queued Tasks");
+			await waitFor("scheduler resumes without changing capacity", () => !readScheduler().paused && readScheduler().maxConcurrent === limit);
+		}));
 	}
 
 	async function addLiveDraftSession(): Promise<{ id: string; transcript: string }> {
-		// Only the fixture chat should compete for last-used focus in this workbench.
-		const otherChats = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
-			tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat"));
-		if (otherChats.length) assert.ok(await vscode.window.tabGroups.close(otherChats));
 		await joinEditorGroups();
 		await vscode.commands.executeCommand("workbench.view.explorer");
 		const token = "A live draft target must not submit or rewrite this transcript.";
@@ -2345,13 +2373,12 @@ describe("OMP Pilot — Native menus", () => {
 			assert.equal(fs.readFileSync(transcript, "utf8"), originalTranscript, "the selection must remain an unsent draft");
 		} finally {
 			reader.close();
-			const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.label === comparison && tab.input instanceof vscode.TabInputWebview);
-			if (tabs.length) await vscode.window.tabGroups.close(tabs);
+			await closeSessionTabs(stopped);
 		}
 	}
 
 	it("drafts the selected editor text and its exact line range from the editor context menu", () => checkSelectionDraft(async label => {
-		await vscode.commands.executeCommand("editor.action.showContextMenu");
+		await workbench.openEditorContextMenu();
 		await workbench.chooseNativeMenu(label);
 	}));
 

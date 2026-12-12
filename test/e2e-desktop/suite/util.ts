@@ -39,6 +39,26 @@ export async function joinEditorGroups(): Promise<void> {
 	await waitFor("one editor group before opening the fixture", () => vscode.window.tabGroups.all.length === 1);
 }
 
+/** Chat titles have a status prefix while the fixture is working or waiting for input. */
+export function fixtureChatTabs(previous: ReadonlySet<vscode.Tab>, titles: ReadonlySet<string | undefined>): vscode.Tab[] {
+	return vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !previous.has(tab) && tab.input instanceof vscode.TabInputWebview
+		&& tab.input.viewType.endsWith("ompPilot.chat") && titles.has(tab.label.replace(/^[●◆] /, "")));
+}
+
+/** Attempt every independent cleanup without hiding errors from earlier ones. */
+export async function runCleanups(actions: readonly (() => void | PromiseLike<unknown>)[]): Promise<void> {
+	const errors: unknown[] = [];
+	for (const action of actions) {
+		try {
+			await action();
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (errors.length === 1) throw errors[0];
+	if (errors.length) throw new AggregateError(errors, `Fixture cleanup failed: ${errors.map(String).join("; ")}`);
+}
+
 export function readMeta(id: string): SessionMeta | undefined {
 	try {
 		return JSON.parse(fs.readFileSync(path.join(sessionDir(id), "meta.json"), "utf8")) as SessionMeta;

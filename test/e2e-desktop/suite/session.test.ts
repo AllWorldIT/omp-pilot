@@ -370,6 +370,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await waitFor("desktop window is focused", () => vscode.window.state.focused);
 			await sidebar.withRoomForSidebarChat(async () => {
 				await sidebar.waitForRootActivity("ready");
+				await sidebar.prepareNotification();
 				const lines = await completed("sidebar-visible", true);
 				assert.ok(!lines.some(line => line.includes("notification=finished")), "visible Sidebar Chat must not raise a completion toast");
 			});
@@ -382,21 +383,22 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const sidebarTitle = `${layout}[aria-expanded="true"] h3.title + .description`;
 			await vscode.commands.executeCommand("ompPilot.openInSidebar", liveEditor.id);
 			await sidebar.waitForNativeControl(sidebarTitle, liveEditor.title);
+			await sidebar.prepareNotification();
 			await completed("sidebar-showing-a-different-session");
 			await sidebar.waitForNativeControl(sidebarTitle, liveEditor.title);
-			await sidebar.waitForNotification(notification);
+			await sidebar.waitForToast(notification);
 			await sidebar.waitForSessionUnread(title, true);
 			await sidebar.waitForNativeControl(resultsBadge, "1");
-			await vscode.commands.executeCommand("notifications.clearAll");
-			await sidebar.waitForNativeControl(".notification-toast-container .notification-list-item-message", notification, false);
 			await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
 			await sidebar.waitForNativeControl(sidebarTitle, title);
 			await sidebar.waitForSessionUnread(title, false);
 
 			await sidebar.useNativeControl(`${layout}[aria-expanded="true"] h3.title`, "Chat");
 			await sidebar.waitForNativeControl(`${layout}[aria-expanded="false"] h3.title`, "Chat");
+			await sidebar.prepareNotification();
+			await sidebar.waitForNativeControl(".notification-toast-container .notification-list-item-message", notification, false);
 			await completed("sidebar-hidden");
-			await sidebar.waitForNotification(notification);
+			await sidebar.waitForToast(notification);
 			await sidebar.waitForSessionUnread(title, true);
 			await sidebar.waitForNativeControl(resultsBadge, "1");
 			await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
@@ -1574,6 +1576,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await setLevel("Info");
 			// Notifications are suppressed while the chat is attended. Leave its tab open.
 			await vscode.window.showTextDocument(vscode.Uri.file(existingFile));
+			await workbench.prepareNotification();
 			client.send({ t: "rpc", cmd: { id: "release-prompt", type: "get_test_release_prompt" } });
 			await client.next("model loop ended", m => m.t === "event" && m.ev.type === "agent_end");
 			await client.next("quiescent state refreshed", m => m.t === "state" && !!m.state && typeof m.state === "object" && "isSettled" in m.state && m.state.isSettled === true);
@@ -1725,7 +1728,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				}
 				client.send({ t: "rename", title: initialTitle });
 				await openChangesMenu(initialTitle);
-				await workbench.waitForNativeControl(".monaco-menu .action-label", "Show Changed Files…");
+				await workbench.assertNativeMenu(["Show Changed Files…"]);
 				// Update the clicked row while its menu is open. The action must still carry this session's identity.
 				client.send({ t: "rename", title });
 				await workbench.waitForNativeControl(labels, title);
@@ -2265,9 +2268,11 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.equal(vscode.workspace.getConfiguration("files", uri).get("autoSave"), "off");
 			if (!recordedRestorePlatformSupported) return;
 			stage = "cancel and reject confirmation of the canceled hunk preview";
+			await workbench.prepareNotification();
 			await pickActions("Hunk 1 of 3 — Replacement", "Restore Hunk…");
 			await workbench.waitForNotification("Inspect the restore preview. Nothing has been changed.");
 			await workbench.choosePilotCommand("Cancel Recorded Restore", "palette");
+			await workbench.prepareNotification();
 			await workbench.choosePilotCommand("Confirm Recorded Restore…", "palette");
 			await workbench.waitForNotification("No active, current recorded restore preview. Open the preview or select Restore again.");
 			assert.equal(document.getText(), reviewAfter);
@@ -2284,6 +2289,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				assert.equal(document.version, version);
 				assert.equal(document.isDirty, dirty);
 				assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
+				await workbench.prepareNotification();
 				await workbench.choosePilotCommand("Confirm Recorded Restore…", "palette");
 				await workbench.confirm("Restore in Editor", `${detail}. This edits the live editor and does not save the file.`);
 				await workbench.waitForNotification(`${path.basename(file)} — Restored ${restoredLabel} in editor; not saved by Pilot.`);
@@ -2318,6 +2324,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.equal(document.isDirty, true);
 			assert.equal(fs.readFileSync(file, "utf8"), reviewAfter);
 			stage = "recorded compare after disabling restore";
+			await workbench.prepareNotification();
 			await workbench.choosePilotCommand("Disable Recorded Restore for Session…", "palette");
 			await workbench.pickByPlaceholder("Disable recorded restore in which session?", meta.title);
 			await workbench.confirm("Disable Recorded Restore", "Permanently disable recorded restore for this session?");

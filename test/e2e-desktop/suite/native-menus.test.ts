@@ -8,7 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { gitOk } from "../../../src/ext/worktree-git";
-import { launchHost, readHostVersion, readLauncherSettings, sendToHost, sessionPermissionMode, terminalHandoffActive, terminalLockPath, writeLauncherSettings } from "../../../src/shared/launch";
+import { launchHost, readHostVersion, readLauncherSettings, sessionPermissionMode, terminalHandoffActive, terminalLockPath, writeLauncherSettings } from "../../../src/shared/launch";
 import { permissionModeInArgs } from "../../../src/shared/permissions";
 import { OrganizeStore, readOrgFile } from "../../../src/shared/organize";
 import { lockOwner } from "../../../src/shared/process-lock";
@@ -17,7 +17,7 @@ import { readScheduler, schedulerPath, writeScheduler } from "../../../src/share
 import { SYSTEMD_UNIT, ServerClient, serviceUnitPaths, stopServer } from "../../../src/shared/server-client";
 import { readLaunchArgs, writeLaunchArgs } from "../../../src/shared/session-config";
 import { DevTools } from "./history-probe";
-import { HostClient, env, fixtureChatTabs, hostPids, joinEditorGroups, pidAlive, readMeta, readQueue, runCleanups, sessionIds, waitFor } from "./util";
+import { HostClient, env, fixtureChatTabs, hostPids, joinEditorGroups, pidAlive, readMeta, readQueue, runCleanups, sessionIds, stopFixtureSession, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
@@ -42,6 +42,7 @@ describe("OMP Pilot — Native menus", () => {
 	let workbench: Workbench;
 	let connected = false;
 	let fixture: string;
+	let originalSessions: Set<string>;
 	let sessions: string[];
 	let fixtureSessionTitles: Set<string>;
 	let fixtureGroupNames: string[];
@@ -144,6 +145,7 @@ describe("OMP Pilot — Native menus", () => {
 	beforeEach(async () => {
 		connected = false;
 		fixture = "";
+		originalSessions = new Set(sessionIds());
 		sessions = [];
 		fixtureSessionTitles = new Set();
 		fixtureGroupNames = [];
@@ -164,9 +166,12 @@ describe("OMP Pilot — Native menus", () => {
 				if (fixture) {
 					const config = vscode.workspace.getConfiguration();
 					const outsideFixture = outside;
+					// Include launches that failed before the case captured their session ID.
+					const owned = new Set(sessions);
+					for (const id of sessionIds()) if (!originalSessions.has(id)) owned.add(id);
 					await runCleanups([
 						async () => {
-							for (const id of sessions) {
+							for (const id of owned) {
 								const title = readMeta(id)?.title;
 								if (title) fixtureSessionTitles.add(title);
 							}
@@ -182,14 +187,20 @@ describe("OMP Pilot — Native menus", () => {
 								if (!originalGroups.has(id) && fixtureGroupNames.includes(name)) store.deleteGroup(id);
 							}
 						},
-						...sessions.map(id => async () => {
-							const meta = readMeta(id);
-							if (meta && meta.status !== "stopped") await sendToHost(meta, { t: "stop" });
-							if (hostPids(id).length) await waitFor(`native menu fixture host ${id} exited`, () => hostPids(id).length === 0, 15_000);
-							fs.rmSync(sessionDir(id), { recursive: true, force: true });
-						}),
-						() => fs.rmSync(fixture, { recursive: true, force: true }),
-						() => { if (outsideFixture) fs.rmSync(outsideFixture, { recursive: true, force: true }); },
+						async () => {
+							await runCleanups([...owned].map(id => async () => {
+								// The handoff callback can resume the session when it releases this lease.
+								const lease = terminalLockPath(id);
+								if (fs.existsSync(lease)) await waitFor(`native menu fixture handoff ${id} released`, () => !fs.existsSync(lease));
+								await stopFixtureSession(id);
+								if (hostPids(id).length) await waitFor(`native menu fixture host ${id} exited`, () => hostPids(id).length === 0, 15_000);
+								fs.rmSync(sessionDir(id), { recursive: true, force: true });
+							}));
+							await runCleanups([
+								() => fs.rmSync(fixture, { recursive: true, force: true }),
+								() => { if (outsideFixture) fs.rmSync(outsideFixture, { recursive: true, force: true }); },
+							]);
+						},
 						() => vscode.commands.executeCommand("ompPilot.organize.clearFilter"),
 						...settings.map(([key, value]) => () => {
 							if (config.inspect(key)?.globalValue !== value) return config.update(key, value, global);
@@ -513,10 +524,12 @@ describe("OMP Pilot — Native menus", () => {
 		if (!existing) writeLaunchArgs(id, ["--approval-mode", "always-ask"]);
 		const log = env("FAKE_OMP_LOG");
 		const start = fs.existsSync(log) ? fs.statSync(log).size : 0;
+		const previousTerminals = new Set(vscode.window.terminals);
+		const findTerminal = () => vscode.window.terminals.find(tab => !previousTerminals.has(tab) && tab.name.includes(subject));
 		let terminal: vscode.Terminal | undefined;
 		try {
 			await open();
-			terminal = await waitFor("new transcript terminal", () => vscode.window.terminals.find(tab => tab.name.includes(subject)), 5_000).catch(async (error: unknown) => {
+			terminal = await waitFor("new transcript terminal", findTerminal, 5_000).catch(async (error: unknown) => {
 				throw new Error(`${String(error)}; workbench: ${JSON.stringify(await workbench.nativeContext())}; terminals: ${vscode.window.terminals.map(terminal => terminal.name).join(", ")}`, { cause: error });
 			});
 			const terminalPid = await terminal.processId;
@@ -538,11 +551,10 @@ describe("OMP Pilot — Native menus", () => {
 			});
 			assert.equal(resumed.ompSessionFile, transcript);
 		} finally {
-			terminal?.dispose();
-			if (readMeta(id)?.status !== "stopped") {
-				await vscode.commands.executeCommand("ompPilot.stopSession", id);
-				await waitFor("resumed handoff fixture stopped", () => readMeta(id)?.status === "stopped");
-			}
+			(terminal ?? findTerminal())?.dispose();
+			const lease = terminalLockPath(id);
+			if (fs.existsSync(lease)) await waitFor(`handoff fixture ${id} released`, () => !fs.existsSync(lease));
+			await stopFixtureSession(id);
 		}
 	}
 
@@ -571,8 +583,7 @@ describe("OMP Pilot — Native menus", () => {
 		} finally {
 			writeLauncherSettings({ mode: launcher.mode });
 		}
-		await vscode.commands.executeCommand("ompPilot.refresh");
-		await vscode.commands.executeCommand("ompPilot.stopSession", id);
+		await stopFixtureSession(id);
 		const stopped = await waitFor("the host exits and keeps its acknowledged policy", () => {
 			const meta = readMeta(id);
 			return meta?.status === "stopped" && !pidAlive(active.pid) ? meta : undefined;
@@ -925,12 +936,7 @@ describe("OMP Pilot — Native menus", () => {
 			assert.equal(readMeta(untouched)?.status, "stopped");
 		} finally {
 			try {
-				for (const selected of [id, other]) {
-					const meta = readMeta(selected);
-					if (!meta || meta.status === "stopped") continue;
-					await vscode.commands.executeCommand("ompPilot.stopSession", selected);
-					await waitFor("bulk lifecycle fixture stopped", () => readMeta(selected)?.status === "stopped");
-				}
+				await runCleanups([id, other].map(selected => () => stopFixtureSession(selected)));
 			} finally {
 				await configuration.update("openMode", initialOpenMode, global);
 			}
@@ -1088,8 +1094,7 @@ describe("OMP Pilot — Native menus", () => {
 			await waitFor("deleting the subgroup moves its running session to the parent", () => readOrgFile().sessions[newId]?.groupId === group.id);
 			assert.equal(readMeta(newId)?.pid, launched.pid);
 		} finally {
-			await vscode.commands.executeCommand("ompPilot.stopSession", newId);
-			await waitFor("grouped fixture host stopped", () => readMeta(newId)?.status === "stopped");
+			await stopFixtureSession(newId);
 			await closeSessionTabs(newId);
 		}
 
@@ -1132,7 +1137,7 @@ describe("OMP Pilot — Native menus", () => {
 		} finally {
 			const id = started;
 			if (id) {
-				await vscode.commands.executeCommand("ompPilot.stopSession", id);
+				await stopFixtureSession(id);
 				await waitFor("group fixture host stopped", () => hostPids(id).length === 0);
 				await closeSessionTabs(id);
 			}
@@ -1352,10 +1357,8 @@ describe("OMP Pilot — Native menus", () => {
 			assert.ok(fs.readFileSync(transcript, "utf8").includes(token));
 			assert.equal(readMeta(other)?.status, "stopped");
 		} finally {
-			if (hostPids(id).length) {
-				await vscode.commands.executeCommand("ompPilot.stopSession", id);
-				await waitFor("inline lifecycle fixture host exited", () => hostPids(id).length === 0);
-			}
+			await stopFixtureSession(id);
+			if (hostPids(id).length) await waitFor("inline lifecycle fixture host exited", () => hostPids(id).length === 0);
 		}
 	}
 
@@ -1453,11 +1456,10 @@ describe("OMP Pilot — Native menus", () => {
 				await exercise();
 			}
 		} finally {
-			await config.update("chatLocation", originalLocation, settingTarget);
-			if (readMeta(id)?.status !== "stopped") {
-				await vscode.commands.executeCommand("ompPilot.stopSession", id);
-				await waitFor("chat lifecycle fixture stopped", () => readMeta(id)?.status === "stopped");
-			}
+			await runCleanups([
+				() => config.update("chatLocation", originalLocation, settingTarget),
+				() => stopFixtureSession(id),
+			]);
 		}
 	});
 
@@ -1541,22 +1543,11 @@ describe("OMP Pilot — Native menus", () => {
 			assert.equal(vscode.window.tabGroups.activeTabGroup.activeTab, selected, "upgrade must keep the same transcript tab selected");
 		} finally {
 			try {
-				const signaled = new Set<number>();
-				const ompPids = new Set([originalOmpPid]);
+				const ompPids = new Set([originalOmpPid, readMeta(id)?.ompPid]);
+				await stopFixtureSession(id);
 				await waitFor("upgrade fixture host and OMP processes exited", () => {
 					ompPids.add(readMeta(id)?.ompPid);
-					// The session ID also identifies a replacement that has not published metadata yet.
-					const hosts = hostPids(id);
-					for (const pid of hosts) {
-						if (signaled.has(pid)) continue;
-						try {
-							process.kill(pid, "SIGTERM");
-						} catch (err) {
-							if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
-						}
-						signaled.add(pid);
-					}
-					return hosts.length === 0 && [...ompPids].every(pid => !pidAlive(pid));
+					return hostPids(id).length === 0 && [...ompPids].every(pid => !pidAlive(pid));
 				});
 			} finally {
 				await vscode.window.tabGroups.close([...subjectTabs(), ...doctorTabs().filter(tab => !originalDoctorTabs.has(tab))]);
@@ -1626,10 +1617,7 @@ describe("OMP Pilot — Native menus", () => {
 			assert.equal(resumed.ompSessionFile, meta.ompSessionFile);
 			await workbench.waitForRootActivity("ready");
 		} finally {
-			if (readMeta(id)?.status !== "stopped") {
-				await vscode.commands.executeCommand("ompPilot.stopSession", id);
-				await waitFor("toolbar fixture stopped", () => readMeta(id)?.status === "stopped");
-			}
+			await stopFixtureSession(id);
 		}
 	});
 
@@ -1648,7 +1636,7 @@ describe("OMP Pilot — Native menus", () => {
 			assert.equal(ready.cwd, workspace);
 			assert.ok(pidAlive(ready.pid));
 		} finally {
-			await vscode.commands.executeCommand("ompPilot.stopSession", id);
+			await stopFixtureSession(id);
 			await waitFor("palette fixture host exits", () => hostPids(id).length === 0);
 			await closeSessionTabs(id);
 		}
@@ -1719,8 +1707,7 @@ describe("OMP Pilot — Native menus", () => {
 				}
 			}
 		} finally {
-			await vscode.commands.executeCommand("ompPilot.stopSession", id);
-			await waitFor("configured session stopped", () => readMeta(id)?.status === "stopped");
+			await stopFixtureSession(id);
 			await closeSessionTabs(id);
 		}
 	}
@@ -1769,7 +1756,7 @@ describe("OMP Pilot — Native menus", () => {
 					`);
 				}
 			} finally {
-				await vscode.commands.executeCommand("ompPilot.stopSession", id);
+				await stopFixtureSession(id);
 				await waitFor("project fixture host exited", () => hostPids(id).length === 0);
 				await closeSessionTabs(id);
 			}
@@ -1801,7 +1788,7 @@ describe("OMP Pilot — Native menus", () => {
 		} finally {
 			writeLauncherSettings({ model: original.model, mode: original.mode });
 			if (started) {
-				await vscode.commands.executeCommand("ompPilot.stopSession", started);
+				await stopFixtureSession(started);
 				const id = started;
 				await waitFor("default settings fixture host exited", () => hostPids(id).length === 0);
 				await closeSessionTabs(id);
@@ -1850,8 +1837,7 @@ describe("OMP Pilot — Native menus", () => {
 			assert.ok(startup.argv.includes("--model"));
 			assert.equal(startup.argv[startup.argv.indexOf("--model") + 1], "fake/fake-mini");
 		} finally {
-			await vscode.commands.executeCommand("ompPilot.stopSession", id);
-			await waitFor("model browser session stopped", () => readMeta(id)?.status === "stopped");
+			await stopFixtureSession(id);
 			await closeSessionTabs(id);
 		}
 	}

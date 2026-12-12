@@ -8,6 +8,7 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
+import { hostAlive, sendToHost } from "../../../src/shared/launch";
 import { HOST_PROTOCOL_VERSION, type ClientToHost, type FileChange, type HostToClient, type SessionMeta, type TaskQueue, sessionDir, sessionsRoot } from "../../../src/shared/protocol";
 
 export function env(name: string): string {
@@ -213,4 +214,37 @@ export class HostClient {
 	close(): void {
 		this.sock.end();
 	}
+}
+
+/** Stop an owned fixture without invoking the workbench's Stop Session command. The caller owns `client`. */
+export async function stopFixtureSession(id: string, client?: HostClient): Promise<void> {
+	const connected = client?.received.find(message => message.t === "snapshot")?.meta;
+	const sameHost = (meta: SessionMeta, peer: SessionMeta | undefined): boolean =>
+		peer?.id === id && peer.pid === meta.pid && peer.hostProcess?.start === meta.hostProcess?.start;
+	const stop = { t: "stop" } as const;
+	const requested = await waitFor(`stop request to fixture session ${id}`, async () => {
+		const meta = readMeta(id);
+		// A PID can still pass the host lock's liveness check while it is a zombie.
+		if (meta?.id !== id || !hostAlive(meta) || !pidAlive(meta.pid)) return hostPids(id).length === 0;
+		// A successor can be starting while the previous host's stopped record is still on disk.
+		if (meta.status === "stopped") return hostPids(id).every(pid => pid === meta.pid);
+		if (!meta.socket) return false;
+		if (client && sameHost(meta, connected)) {
+			client.send(stop);
+			return meta;
+		}
+		// Retry startup/connect failures, but don't replay once the snapshot permits a write:
+		// shutdown can close the socket before the transport reports a completed write.
+		let attempted = false;
+		await sendToHost(meta, stop, peer => {
+			attempted = peer.status !== "stopped" && sameHost(meta, peer);
+			return attempted;
+		});
+		return attempted && meta;
+	});
+	if (typeof requested === "boolean") return;
+	await waitFor(`fixture session ${id} to stop`, () => {
+		const meta = readMeta(id);
+		return meta?.status === "stopped" && sameHost(requested, meta);
+	});
 }

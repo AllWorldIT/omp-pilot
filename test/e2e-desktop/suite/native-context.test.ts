@@ -6,10 +6,9 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { sendToHost } from "../../../src/shared/launch";
 import { type OmpFrame, sessionDir } from "../../../src/shared/protocol";
 import { DevTools } from "./history-probe";
-import { HostClient, env, fixtureChatTabs, hostPids, joinEditorGroups, readMeta, runCleanups, sessionIds, waitFor } from "./util";
+import { HostClient, env, fixtureChatTabs, hostPids, joinEditorGroups, readMeta, runCleanups, sessionIds, stopFixtureSession, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
@@ -39,21 +38,6 @@ function openTabs(): vscode.Tab[] {
 
 function findFixtureSession(cwd: string, previous: ReadonlySet<string>): string | undefined {
 	return sessionIds().find(id => !previous.has(id) && readMeta(id)?.cwd === cwd);
-}
-
-// Fixture stops must not open the user-facing Stop Session confirmation in the shared workbench.
-async function stopFixtureSession(id: string, client?: HostClient): Promise<void> {
-	if (client) {
-		if (readMeta(id)?.status === "stopped") return;
-		client.send({ t: "stop" });
-	} else {
-		// Setup may fail before the observer attaches or the host starts listening.
-		await waitFor(`stop request to fixture session ${id}`, () => {
-			const meta = readMeta(id);
-			return meta && (meta.status === "stopped" || sendToHost(meta, { t: "stop" }));
-		});
-	}
-	await waitFor(`fixture session ${id} to stop`, () => readMeta(id)?.status === "stopped");
 }
 
 async function runInShell(terminal: vscode.Terminal, command: string): Promise<vscode.TerminalShellExecutionEndEvent> {
@@ -180,8 +164,12 @@ describe("Native context menus", function () {
 
 	after(async () => {
 		try {
-			const id = session ?? (previousSessions && findFixtureSession(workspace, previousSessions));
-			if (id) await removeFixtureSession(id, previousTabs, client, chatTitle, initialTitle);
+			const previous = previousSessions;
+			if (previous) {
+				const ids = sessionIds().filter(id => !previous.has(id));
+				if (session && !ids.includes(session)) ids.push(session);
+				await runCleanups(ids.map(id => () => removeFixtureSession(id, previousTabs, id === session ? client : undefined, chatTitle, initialTitle)));
+			}
 		} finally {
 			try {
 				if (fixtureCreated) {
@@ -503,6 +491,7 @@ describe("Native context menus", function () {
 			const cwd = fs.mkdtempSync(path.join(workspace, "native-failed-command-"));
 			const previous = new Set(sessionIds());
 			const previousTabs = new Set(openTabs());
+			let failedSession: string | undefined;
 			let failedClient: HostClient | undefined;
 			let failedTerminal: vscode.Terminal | undefined;
 			const promptCount = (reader: HostClient) => reader.received.filter(frame => frame.t === "event" && userPrompt(frame.ev) !== undefined).length;
@@ -516,7 +505,7 @@ describe("Native context menus", function () {
 			}
 			try {
 				await vscode.commands.executeCommand("ompPilot.newSession", cwd);
-				const id = await waitFor("failed-command session to start", () => findFixtureSession(cwd, previous));
+				const id = failedSession = await waitFor("failed-command session to start", () => findFixtureSession(cwd, previous));
 				const meta = await waitFor("failed-command session ready for prompts", () => {
 					const current = readMeta(id);
 					return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
@@ -567,12 +556,10 @@ describe("Native context menus", function () {
 						await waitFor("failing terminal to close", () => !vscode.window.terminals.includes(terminalToClose));
 					}
 				} finally {
-					try {
-						const id = findFixtureSession(cwd, previous);
-						if (id) await removeFixtureSession(id, previousTabs, failedClient);
-					} finally {
-						fs.rmSync(cwd, { recursive: true, force: true });
-					}
+					const ids = sessionIds().filter(id => !previous.has(id));
+					if (failedSession && !ids.includes(failedSession)) ids.push(failedSession);
+					await runCleanups(ids.map(id => () => removeFixtureSession(id, previousTabs, id === failedSession ? failedClient : undefined)));
+					fs.rmSync(cwd, { recursive: true, force: true });
 				}
 			}
 		});

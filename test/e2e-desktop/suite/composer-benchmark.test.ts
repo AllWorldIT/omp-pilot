@@ -7,9 +7,9 @@ import { appendFile, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
-import type { OmpFrame } from "../../../src/shared/protocol";
+import type { OmpFrame, SessionMeta } from "../../../src/shared/protocol";
 import { type ChatProbe, DevTools } from "./history-probe";
-import { HostClient, env, joinEditorGroups, pidAlive, readMeta, sessionIds, waitFor } from "./util";
+import { HostClient, env, hostPids, joinEditorGroups, pidAlive, readMeta, runCleanups, sessionIds, stopFixtureSession, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const maxLiveLatencyMs = 250;
@@ -300,6 +300,24 @@ async function verifyHistoryNavigation(panel: ChatProbe, draft: string, result: 
 	result.draftAndFocus = true;
 }
 
+async function startBenchmarkSession(what: string): Promise<string> {
+	const previous = new Set(sessionIds());
+	try {
+		await vscode.commands.executeCommand("ompPilot.newSession", env("OMP_E2E_WORKSPACE"));
+		return await waitFor(what, () => sessionIds().find(id => !previous.has(id)));
+	} catch (error) {
+		try {
+			await runCleanups(sessionIds().filter(id => !previous.has(id)).map(id => async () => {
+				await stopFixtureSession(id);
+				await waitFor(`incomplete benchmark host ${id} exited`, () => hostPids(id).length === 0);
+			}));
+		} catch (cleanupError) {
+			throw new AggregateError([error, cleanupError], `Launch and cleanup failed: ${what}`);
+		}
+		throw error;
+	}
+}
+
 describe("OMP Pilot composer benchmark", function () {
 	this.bail(false);
 	this.timeout(270_000);
@@ -312,18 +330,28 @@ describe("OMP Pilot composer benchmark", function () {
 		this.timeout(80_000);
 		const prefix = "scale-fixture-";
 		const worker = `${prefix}worker`;
-		await joinEditorGroups();
-		const previous = new Set(sessionIds());
-		await vscode.commands.executeCommand("ompPilot.newSession", env("OMP_E2E_WORKSPACE"));
-		const session = await waitFor("new scale diagnostics session", () => sessionIds().find(id => !previous.has(id)));
-		const title = `Scale diagnostics (${session})`;
-		const meta = await waitFor("ready scale diagnostics host", () => {
-			const current = readMeta(session);
-			return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
-		});
-		const { client } = await HostClient.connect(meta.socket, "e2e-scale-diagnostics");
-		const scaleTag = `[scale] [${session}] `;
 		const channelLog = env("OMP_E2E_PILOT_LOG");
+		await joinEditorGroups();
+		const session = await startBenchmarkSession("new scale diagnostics session");
+		const title = `Scale diagnostics (${session})`;
+		let meta: SessionMeta;
+		let client: HostClient;
+		try {
+			meta = await waitFor("ready scale diagnostics host", () => {
+				const current = readMeta(session);
+				return current?.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
+			});
+			({ client } = await HostClient.connect(meta.socket, "e2e-scale-diagnostics"));
+		} catch (error) {
+			try {
+				await stopFixtureSession(session);
+				await waitFor("incomplete scale diagnostics host exited", () => hostPids(session).length === 0);
+			} catch (cleanupError) {
+				throw new AggregateError([error, cleanupError], "Scale diagnostics setup and cleanup failed");
+			}
+			throw error;
+		}
+		const scaleTag = `[scale] [${session}] `;
 		type Sample = Record<"extension" | "host" | "webview", Record<string, number> | null>;
 		const samples = () => readFileSync(channelLog, "utf8").split(/\r?\n/).flatMap(line => {
 			const index = line.indexOf(scaleTag);
@@ -383,14 +411,18 @@ describe("OMP Pilot composer benchmark", function () {
 			await workbench!.pick(value);
 			await selection;
 		};
-		const stop = async () => {
-			if (tab) {
-				assert.ok(await vscode.window.tabGroups.close(tab));
-				tab = undefined;
-			}
-			if (readMeta(session)?.status !== "stopped") client.send({ t: "stop" });
-			await waitFor("scale diagnostics host and OMP stopped", () => readMeta(session)?.status === "stopped" && !pidAlive(meta.pid) && !pidAlive(meta.ompPid));
-		};
+		const stop = () => runCleanups([
+			async () => {
+				if (tab) {
+					assert.ok(await vscode.window.tabGroups.close(tab));
+					tab = undefined;
+				}
+			},
+			async () => {
+				await stopFixtureSession(session, client);
+				await waitFor("scale diagnostics host and OMP stopped", () => readMeta(session)?.status === "stopped" && !pidAlive(meta.pid) && !pidAlive(meta.ompPid));
+			},
+		]);
 		try {
 			client.send({ t: "rename", title });
 			await waitFor("stable scale diagnostics title", () => readMeta(session)?.title === title);
@@ -540,9 +572,7 @@ describe("OMP Pilot composer benchmark", function () {
 
 	it("keeps typing responsive during duration-only child progress", async () => {
 		await joinEditorGroups();
-		const previous = new Set(sessionIds());
-		await vscode.commands.executeCommand("ompPilot.newSession", env("OMP_E2E_WORKSPACE"));
-		const session = await waitFor("new duration benchmark session", () => sessionIds().find(id => !previous.has(id)));
+		const session = await startBenchmarkSession("new duration benchmark session");
 		let tab: vscode.Tab | undefined;
 		let driver: DevTools | undefined;
 		let source: HostClient | undefined;
@@ -650,14 +680,21 @@ describe("OMP Pilot composer benchmark", function () {
 			})}\n`);
 			assert.ok(Math.max(...idle, ...elapsedOnly, ...withOutput) <= maxLiveLatencyMs, `Composer exceeded ${maxLiveLatencyMs} ms during duration benchmark`);
 		} finally {
-			driver?.close();
-			if (source) { source.send({ t: "stop" }); source.close(); }
-			else await vscode.commands.executeCommand("ompPilot.stopSession", session);
-			await waitFor("duration benchmark host stopped", () => {
-				const meta = readMeta(session);
-				return meta?.status === "stopped" && !pidAlive(meta.pid);
-			});
-			if (tab) assert.ok(await vscode.window.tabGroups.close(tab));
+			await runCleanups([
+				() => driver?.close(),
+				async () => {
+					try {
+						await stopFixtureSession(session, source);
+						await waitFor("duration benchmark host stopped", () => {
+							const meta = readMeta(session);
+							return meta?.status === "stopped" && !pidAlive(meta.pid);
+						});
+					} finally {
+						source?.close();
+					}
+				},
+				async () => { if (tab) assert.ok(await vscode.window.tabGroups.close(tab)); },
+			]);
 		}
 	});
 
@@ -671,9 +708,7 @@ describe("OMP Pilot composer benchmark", function () {
 			{ mark: "total", messages: expected },
 		].map(mark => ({ ...mark, appliedAtMs: null as number | null, inputLatencyMs: null as number | null,
 			sampledAtMessages: null as number | null, sampledAtIngress: null as number | null, sequence: null as number | null }));
-		const previous = new Set(sessionIds());
-		await vscode.commands.executeCommand("ompPilot.newSession", env("OMP_E2E_WORKSPACE"));
-		const session = await waitFor("new composer benchmark session", () => sessionIds().find(id => !previous.has(id)));
+		const session = await startBenchmarkSession("new composer benchmark session");
 		let devtools: DevTools | undefined;
 		let tab: vscode.Tab | undefined;
 		let progress: Progress | undefined;
@@ -817,18 +852,17 @@ describe("OMP Pilot composer benchmark", function () {
 					webviewHeap,
 				})}\n`);
 			} finally {
-				devtools?.close();
-				// Stop the isolated host directly; the UI stop command can show a modal while output is live.
-				const host = readMeta(session);
-				if (host?.pid && host.status !== "stopped") {
-					try { process.kill(host.pid, "SIGTERM"); }
-					catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-				}
-				if (tab) await vscode.window.tabGroups.close(tab);
-				await waitFor("composer benchmark host stopped", () => {
-					const meta = readMeta(session);
-					return meta?.status === "stopped" && !pidAlive(meta.pid);
-				});
+				await runCleanups([
+					() => devtools?.close(),
+					async () => {
+						await stopFixtureSession(session);
+						await waitFor("composer benchmark host stopped", () => {
+							const meta = readMeta(session);
+							return meta?.status === "stopped" && !pidAlive(meta.pid);
+						});
+					},
+					() => tab && vscode.window.tabGroups.close(tab),
+				]);
 			}
 		}
 	}

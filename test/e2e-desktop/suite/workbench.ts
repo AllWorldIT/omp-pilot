@@ -28,6 +28,13 @@ interface Reply {
 
 class RequestTimeoutError extends Error {}
 
+export interface SessionPrompts {
+	dialogs: { message: string; buttons: string[] }[];
+	pickers: { title: string; prompt: string; placeholder: string; choices: string[] }[];
+}
+
+const promptSocketTimeout = 1_000;
+
 interface ChatFrame {
 	frameId: string;
 	webviewName: string;
@@ -50,6 +57,39 @@ interface ChatPointer {
 const describeElement = `(el) => el && ({ tag: el.localName, id: el.id, class: el.getAttribute('class'),
 	name: el.getAttribute('name'), label: el.getAttribute('aria-label') })`;
 const visibleDialogs = `[...document.querySelectorAll('.monaco-dialog-box')].filter(el => el.checkVisibility()).map(el => el.innerText)`;
+const sessionPromptSnapshot = `(() => {
+	const visible = el => el?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+	const shown = (root, selector, limit) => {
+		const elements = [];
+		for (const el of root.querySelectorAll(selector)) {
+			if (!visible(el)) continue;
+			elements.push(el);
+			if (elements.length === limit) break;
+		}
+		return elements;
+	};
+	const clip = text => text?.trim().slice(0, 200) ?? '';
+	const label = el => clip(el.innerText) || clip(el.getAttribute('aria-label'));
+	const field = (root, selector) => {
+		const el = root.querySelector(selector);
+		return visible(el) ? label(el) : '';
+	};
+	return {
+		dialogs: shown(document, '.monaco-dialog-box', 4).map(dialog => ({
+			message: clip(shown(dialog, '.dialog-message-text, .dialog-message-detail', 2).map(label).join(' ')),
+			buttons: shown(dialog, '.dialog-buttons .monaco-button', 8).map(label),
+		})),
+		pickers: shown(document, '.quick-input-widget', 4).map(picker => {
+			const input = picker.querySelector('input[placeholder]');
+			return {
+				title: field(picker, '.quick-input-title'),
+				prompt: field(picker, '.quick-input-message'),
+				placeholder: visible(input) ? clip(input.getAttribute('placeholder')) : '',
+				choices: shown(picker, '.quick-input-list .monaco-list-row', 8).map(row => field(row, '.label-name')),
+			};
+		}),
+	};
+})()`;
 const nativeOverlay = `(() => {
 	let active = document.activeElement;
 	while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
@@ -202,15 +242,47 @@ export class Workbench {
 	private constructor(private readonly ws: WebSocket, private chatTarget?: string | { cwd: string }) {}
 
 	static async connect(chatTarget?: string | { cwd: string }): Promise<Workbench> {
-		const url = await primaryWorkbenchSocket();
-		const ws = new WebSocket(url);
+		const workbench = new Workbench(await Workbench.openSocket(), chatTarget);
+		try {
+			await workbench.bringToFront();
+			return workbench;
+		} catch (error) {
+			workbench.close();
+			throw error;
+		}
+	}
+
+	/** Inspect a failed test without bringing a window forward or targeting a particular chat. */
+	static async forDiagnostics(): Promise<Workbench> {
+		return new Workbench(await Workbench.openSocket(promptSocketTimeout));
+	}
+
+	async sessionPrompts(): Promise<SessionPrompts> {
+		const prompts = await this.evaluateNative<SessionPrompts | undefined>(sessionPromptSnapshot);
+		if (!prompts) throw new Error("The workbench did not return a session prompt snapshot");
+		return prompts;
+	}
+
+	private static async openSocket(timeoutMs?: number): Promise<WebSocket> {
+		const ws = new WebSocket(await primaryWorkbenchSocket());
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
-		ws.addEventListener("open", () => resolve(), { once: true });
-		ws.addEventListener("error", () => reject(new Error("Could not connect to the isolated workbench")), { once: true });
-		await promise;
-		const workbench = new Workbench(ws, chatTarget);
-		await workbench.bringToFront();
-		return workbench;
+		const listeners = new AbortController();
+		const options = { once: true, signal: listeners.signal };
+		ws.addEventListener("open", () => resolve(), options);
+		ws.addEventListener("error", () => reject(new Error("Could not connect to the isolated workbench")), options);
+		const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+			reject(new RequestTimeoutError("Timed out opening the diagnostic workbench connection"));
+		}, timeoutMs);
+		try {
+			await promise;
+			return ws;
+		} catch (error) {
+			ws.close();
+			throw error;
+		} finally {
+			clearTimeout(timer);
+			listeners.abort();
+		}
 	}
 
 	/** Keep the case's CDP connection and overlay ownership when a new chat's title can change. */
@@ -241,7 +313,12 @@ export class Workbench {
 			reject(new RequestTimeoutError(`Timed out: ${method}`));
 		}, 3000);
 		this.ws.addEventListener("message", receive);
-		this.ws.send(JSON.stringify({ id, method, params, sessionId }));
+		try {
+			this.ws.send(JSON.stringify({ id, method, params, sessionId }));
+		} catch (error) {
+			cleanup();
+			reject(error);
+		}
 		return promise;
 	}
 
@@ -464,8 +541,9 @@ export class Workbench {
 			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
 			const probe = result?.result?.value as PointerPoint | { blocked: string } | undefined;
 			if (probe && "blocked" in probe) {
-				// A previous control's hover can cover the entire next row indefinitely while the pointer stays put.
-				if (probe.blocked === "tooltip" && lastBlock?.blocked !== "tooltip") await this.movePointerOffTree();
+				// Leave a tooltip's origin to unblock another row. For an inline action we already left
+				// that origin: moving off the new row would hide the very :hover action we need.
+				if (probe.blocked === "tooltip" && lastBlock?.blocked !== "tooltip" && !selector.includes(":hover")) await this.movePointerOffTree();
 				lastBlock = probe;
 				return;
 			}

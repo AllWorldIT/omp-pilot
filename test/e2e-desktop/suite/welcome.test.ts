@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { sessionDir } from "../../../src/shared/protocol";
-import { env, pidAlive, readMeta, sessionIds, waitFor } from "./util";
+import { env, hostPids, pidAlive, readMeta, runCleanups, sessionIds, stopFixtureSession, waitFor } from "./util";
 import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
@@ -28,16 +28,17 @@ describe("OMP Pilot — Empty views", () => {
 		const directory = fs.mkdtempSync(path.join(env("HOME"), "welcome-transcripts-"));
 		async function removeCreatedSessions(): Promise<void> {
 			const ids = sessionIds().filter(id => !previous.has(id));
-			for (const id of ids) {
-				const meta = readMeta(id);
-				if (meta && meta.status !== "stopped") {
-					await vscode.commands.executeCommand("ompPilot.stopSession", id);
-					await waitFor("Welcome session processes exited", () => !pidAlive(meta.pid) && !pidAlive(meta.ompPid));
-				}
-			}
-			await vscode.window.tabGroups.close(vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !tabs.has(tab)));
-			for (const id of ids) fs.rmSync(sessionDir(id), { recursive: true, force: true });
-			await vscode.commands.executeCommand("ompPilot.refresh");
+			await runCleanups([
+				() => vscode.window.tabGroups.close(vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => !tabs.has(tab))),
+				...ids.map(id => async () => {
+					const initial = readMeta(id);
+					await stopFixtureSession(id);
+					await waitFor("Welcome session processes exited", () =>
+						hostPids(id).length === 0 && !pidAlive(initial?.pid) && !pidAlive(initial?.ompPid) && !pidAlive(readMeta(id)?.ompPid));
+					fs.rmSync(sessionDir(id), { recursive: true, force: true });
+				}),
+				() => vscode.commands.executeCommand("ompPilot.refresh"),
+			]);
 		}
 		try {
 			const title = "Welcome transcript fixture";
@@ -140,14 +141,15 @@ describe("OMP Pilot — Empty views", () => {
 			await workbench.waitForRootActivity("ready");
 			await workbench.waitForEmptyChatBanner();
 		} finally {
-			workbench.close();
-			try {
-				await removeCreatedSessions();
-			} finally {
-				await config.update("chatLocation", originalLocation, workspaceSettings);
-				await config.update("extraArgs", originalArgs, global);
-				fs.rmSync(directory, { recursive: true, force: true });
-			}
+			await runCleanups([
+				() => workbench.close(),
+				async () => {
+					await removeCreatedSessions();
+					fs.rmSync(directory, { recursive: true, force: true });
+				},
+				() => config.update("chatLocation", originalLocation, workspaceSettings),
+				() => config.update("extraArgs", originalArgs, global),
+			]);
 		}
 	});
 });

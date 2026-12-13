@@ -1684,7 +1684,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const steering = ["Compare <status> literally.", "  Keep **the draft**."].join("\n");
 			const launch = { toolCallId: "desktop-task-brief", toolName: "task" };
 			const brief = ["Review the reconnect label.", "  Report **where** it wraps."].join("\n");
-			client.send({ t: "rpc", cmd: { id: "desktop-outbound-frames", type: "test_emit", subagents: [{ id: "Builder", agent: "Builder", status: "running" }], frames: [
+			const frames: OmpFrame[] = [
 				{ type: "tool_execution_start", ...peer, args: { path: "agent://Builder", content: text } },
 				{ type: "tool_execution_end", ...peer, result: { content: [{ type: "text", text: "Delivered to Builder." }], details: { message: { op: "send", to: "Builder", receipts: [{ to: "Builder", outcome: "injected" }] } } } },
 				{ type: "tool_execution_start", ...direct, args: { path: "out://", content: "The **direct** check passed." } },
@@ -1695,16 +1695,28 @@ describe("OMP Pilot — local desktop extension host", () => {
 				{ type: "tool_execution_end", ...bridged, result: { content: [{ type: "text", text: "Finished checks." }], details: { replies: [reply, reply] } } },
 				{ type: "tool_execution_start", ...launch, args: { name: "LayoutReview", task: brief } },
 				{ type: "tool_execution_end", ...launch, result: { content: [{ type: "text", text: "Launch not admitted." }] }, isError: true },
-			] } });
-			client.send({ t: "rpc", cmd: { id: "desktop-steer-builder", type: "steer_subagent", subagentId: "Builder", message: steering } });
-			const check = async (chat: Workbench) => {
-				await chat.checkOutboundToolText(peer.toolCallId, ".tool-message-body", [text], { noFileActions: true, status: "Delivery confirmed" });
-				await chat.checkOutboundToolText(direct.toolCallId, ".tool-reply-body", ["The direct check passed."], { markdown: true, noFileActions: true, status: "Accepted reply" });
-				await chat.checkOutboundToolText(bridged.toolCallId, ".tool-reply-body", ["A repeated reply.", "A repeated reply."], { markdown: true });
-				await chat.checkOutboundToolText(launch.toolCallId, ".task-brief-text", [brief], { status: "Task brief" });
-				await chat.waitForAcceptedSteering("Builder", steering);
+			];
+			const emitId = "desktop-outbound-frames";
+			const emitted = client.next("outbound fixture emission response", m => m.t === "response" && m.res.id === emitId);
+			client.send({ t: "rpc", cmd: { id: emitId, type: "test_emit", subagents: [{ id: "Builder", agent: "Builder", status: "running" }], frames } });
+			const emission = await emitted;
+			assert.ok(emission.t === "response" && emission.res.success, `Outbound fixture emission failed: ${JSON.stringify(emission)}`);
+			assert.deepEqual(emission.res.data, { emitted: frames.length });
+
+			const steerId = "desktop-steer-builder";
+			const steered = client.next("Builder steering response", m => m.t === "response" && m.res.id === steerId);
+			client.send({ t: "rpc", cmd: { id: steerId, type: "steer_subagent", subagentId: "Builder", message: steering } });
+			const steeringResult = await steered;
+			assert.ok(steeringResult.t === "response" && steeringResult.res.success, `Builder steering failed: ${JSON.stringify(steeringResult)}`);
+
+			const check = async (chat: Workbench, phase: string) => {
+				await chat.checkOutboundToolText(phase, peer.toolCallId, ".tool-message-body", [text], { noFileActions: true, status: "Delivery confirmed" });
+				await chat.checkOutboundToolText(phase, direct.toolCallId, ".tool-reply-body", ["The direct check passed."], { markdown: true, noFileActions: true, status: "Accepted reply" });
+				await chat.checkOutboundToolText(phase, bridged.toolCallId, ".tool-reply-body", ["A repeated reply.", "A repeated reply."], { markdown: true });
+				await chat.checkOutboundToolText(phase, launch.toolCallId, ".task-brief-text", [brief], { status: "Task brief" });
+				await chat.waitForAcceptedSteering(phase, "Builder", steering);
 			};
-			await check(workbench);
+			await check(workbench, "live chat");
 			const tab = await waitFor("outbound chat tab", () => {
 				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
 				return active?.input instanceof vscode.TabInputWebview && active.label === title ? active : undefined;
@@ -1712,7 +1724,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.ok(await vscode.window.tabGroups.close(tab));
 			await vscode.commands.executeCommand("ompPilot.openSession", session);
 			await workbench.waitForTranscriptReady(false);
-			await check(workbench);
+			await check(workbench, "reopened chat");
 		} finally {
 			workbench?.close();
 			await stopAndClose(session, client);

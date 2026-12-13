@@ -2027,23 +2027,44 @@ export class Workbench {
 		`);
 	}
 
-	async checkOutboundToolText(toolCallId: string, selector: string, text: string[], options: { markdown?: boolean; noFileActions?: boolean; status?: string } = {}): Promise<void> {
-		await this.waitForChat(`visible outbound tool text for ${toolCallId}`, `
+	async checkOutboundToolText(phase: string, toolCallId: string, selector: string, text: string[], options: { markdown?: boolean; noFileActions?: boolean; status?: string } = {}): Promise<void> {
+		const probe = `
 			const card = [...doc.querySelectorAll('details[data-tool-call-id]')].find(node => node.dataset.toolCallId === ${JSON.stringify(toolCallId)});
-			const summary = card?.querySelector(':scope > summary');
-			if (!summary?.checkVisibility()) return false;
+			if (!card) return 'tool card not mounted';
+			const summary = card.querySelector(':scope > summary');
+			if (!summary?.checkVisibility()) return 'tool summary not visible';
 			if (!card.open) summary.click();
-			const content = [...card.querySelectorAll(${JSON.stringify(selector)})].filter(node => node.checkVisibility());
+			const matches = [...card.querySelectorAll(${JSON.stringify(selector)})];
+			const content = matches.filter(node => node.checkVisibility());
 			const expected = ${JSON.stringify(text)};
-			return content.length === expected.length && content.every((node, i) => node.textContent.trimEnd() === expected[i]
-				&& (${options.markdown === true} ? !!node.querySelector('strong') : !node.querySelector('a, strong, em')))
-				&& (!${options.noFileActions === true} || !card.querySelector('a, .file-block'))
-				&& (!${JSON.stringify(options.status ?? "")} || card.innerText.includes(${JSON.stringify(options.status ?? "")}));
-		`);
+			if (content.length !== expected.length) return 'visible bodies: ' + content.length + '/' + expected.length
+				+ ' (' + matches.length + ' mounted; card open: ' + card.open + ')';
+			if (!content.every((node, i) => node.textContent.trimEnd() === expected[i])) return 'body text mismatch';
+			if (!content.every(node => ${options.markdown === true} ? !!node.querySelector('strong') : !node.querySelector('a, strong, em'))) return 'unexpected body markup';
+			if (${options.noFileActions === true} && card.querySelector('a, .file-block')) return 'unexpected link or file action';
+			const status = ${JSON.stringify(options.status ?? "")};
+			if (status && !card.innerText.includes(status)) return 'missing status: ' + status
+				+ ' (outbound status: ' + (card.querySelector('.tool-message-status, .tool-reply-status')?.textContent ?? 'none') + ')';
+			return true;
+		`;
+		let last = "matching visible chat not found";
+		await waitFor(`${phase}: visible outbound tool text for ${toolCallId}`, async () => {
+			last = "matching visible chat not found";
+			const chat = await this.findChatFrame(async candidate => {
+				const result = await candidate.evaluate(probe);
+				if (typeof result === "string") last = result;
+				return result === true;
+			}, true);
+			if (!chat) return false;
+			await chat.detach?.();
+			return true;
+		}, 10_000).catch((cause: unknown) => {
+			throw new Error(`${String(cause)}; last DOM condition: ${last}`, { cause });
+		});
 	}
 
-	waitForAcceptedSteering(recipient: string, body: string): Promise<void> {
-		return this.waitForChat(`accepted steering to ${recipient}`, `
+	waitForAcceptedSteering(phase: string, recipient: string, body: string): Promise<void> {
+		return this.waitForChat(`${phase}: accepted steering to ${recipient}`, `
 			const records = [...doc.querySelectorAll('.pilot-subagent-steering')];
 			if (records.length !== 1) return false;
 			const [record] = records;

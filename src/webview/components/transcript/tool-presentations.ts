@@ -50,10 +50,19 @@ function strings(value: unknown): string[] {
 function number(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
-function fields(value: Record<string, unknown>, names: readonly string[]): string {
-	return names.flatMap(name => {
-		const item = value[name];
-		return typeof item === "string" || typeof item === "boolean" || number(item) !== undefined ? [`${name}: ${String(item)}`] : [];
+type MetadataField = string | readonly [key: string, label: string, unit: "ms" | "s"];
+
+function fields(value: Record<string, unknown>, names: readonly MetadataField[]): string {
+	return names.flatMap(field => {
+		if (typeof field === "string") {
+			const item = value[field];
+			return typeof item === "string" || typeof item === "boolean" || number(item) !== undefined ? [`${field}: ${String(item)}`] : [];
+		}
+		const [key, label, unit] = field;
+		const amount = number(value[key]);
+		if (amount === undefined || amount < 0) return [];
+		const ms = unit === "s" ? amount * 1_000 : amount;
+		return Number.isFinite(ms) ? [`${label}: ${formatToolDuration(ms)}`] : [];
 	}).join(" · ");
 }
 function resolvedPath(path: string, cwd: unknown): string {
@@ -65,7 +74,7 @@ function location(path: string, details: Record<string, unknown>, text = path, l
 	const target = resolvedPath(path, details.cwd);
 	return { text, path: target && !/^[a-z][a-z\d+.-]*:\/\//i.test(target) ? target : undefined, line, column };
 }
-function metadata(details: Record<string, unknown>, names: readonly string[]): PresentationRow[] {
+function metadata(details: Record<string, unknown>, names: readonly MetadataField[]): PresentationRow[] {
 	const text = fields(details, names);
 	return text ? [{ text }] : [];
 }
@@ -191,7 +200,7 @@ function taskPresentation(args: Record<string, unknown>, details: Record<string,
 	for (const [id, agent] of agents) {
 		const status = fields(agent, ["status"]);
 		const summary = [fields(agent, ["agent"]), status && `At launch: ${status}`,
-			fields(agent, ["description", "currentTool", "exitCode", "durationMs", "requests", "tokens"])].filter(Boolean).join(" · ");
+			fields(agent, ["description", "currentTool", "exitCode", ["durationMs", "duration", "ms"], "requests", "tokens"])].filter(Boolean).join(" · ");
 		rows.push({ agentId: id, agentTarget: targets.get(id), text: summary ? `${id} · ${summary}` : id });
 	}
 	if (!agents.size) {
@@ -200,7 +209,7 @@ function taskPresentation(args: Record<string, unknown>, details: Record<string,
 			if (text) rows.push({ text });
 		}
 	}
-	rows.push(...taskBriefs(args, assignments), ...metadata(details, ["totalDurationMs"]), ...background(details).map(row => ({ ...row, text: `At launch: ${row.text}` })));
+	rows.push(...taskBriefs(args, assignments), ...metadata(details, [["totalDurationMs", "total duration", "ms"]]), ...background(details).map(row => ({ ...row, text: `At launch: ${row.text}` })));
 	return { title: "Agents", rows };
 }
 
@@ -299,7 +308,7 @@ function evalPresentation(args: Record<string, unknown>, details: Record<string,
 	const argumentCells = Array.isArray(args.cells) ? records(args.cells) : [args];
 	const cells = Array.isArray(details.cells) ? resultCells : argumentCells;
 	for (const cell of cells) {
-		const text = fields(cell, ["index", "title", "language", "status", "durationMs", "exitCode"]);
+		const text = fields(cell, ["index", "title", "language", "status", ["durationMs", "duration", "ms"], "exitCode"]);
 		if (text) rows.push({ text });
 	}
 	const sources = argumentCells.some(cell => typeof cell.code === "string" && cell.code) ? argumentCells : resultCells;
@@ -322,7 +331,9 @@ function presentation(name: string, args: Record<string, unknown>, details: Reco
 		case "todo": return todoPresentation(details);
 		case "ask": return questionPresentation(args, details);
 		case "eval": return evalPresentation(args, details);
-		case "bash": return { title: "Shell execution", rows: [...metadata(details, ["cwd", "exitCode", "timedOut", "timeoutSeconds", "timeoutDisabled", "wallTimeMs", "terminalId"]), ...background(details)] };
+		case "bash": return { title: "Shell execution", rows: [...metadata(details, [
+			"cwd", "exitCode", "timedOut", ["timeoutSeconds", "timeout", "s"], "timeoutDisabled", ["wallTimeMs", "wall time", "ms"], "terminalId",
+		]), ...background(details)] };
 		default: return undefined;
 	}
 }

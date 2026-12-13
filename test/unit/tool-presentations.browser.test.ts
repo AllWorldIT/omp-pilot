@@ -143,8 +143,9 @@ async function browserAssertions(scenario: string): Promise<void> {
 				check(!text().includes(assignment), "A matching owned child duplicated the task brief");
 				contains("At launch: status: running"); host.querySelector<VscodeButton>(".tool-agent-link")!.click();
 				check(original.open && !wrong.open, "Task link guessed ancestry or missed stable original ID");
-				render(host, "task", args, { details: { progress: [{ id, status: "running" }], results: [{ id, agent: "scout", exitCode: 1, output: "full failure fallback", durationMs: 50 }] } }, "error", true, owned);
-				contains("exitCode: 1"); check(!text().includes("status: running") && !text().includes("full failure fallback"), "Final task retained stale progress or duplicated result");
+				render(host, "task", args, { details: { progress: [{ id, status: "running" }], results: [{ id, agent: "scout", exitCode: 1, output: "full failure fallback", durationMs: 50 }], totalDurationMs: 62_000 } }, "error", true, owned);
+				contains("exitCode: 1 · duration: 50ms"); contains("total duration: 1m2s");
+				check(!text().includes("status: running") && !text().includes("full failure fallback"), "Final task retained stale progress or duplicated result");
 				break;
 			}
 			case "task-brief": {
@@ -248,14 +249,16 @@ async function browserAssertions(scenario: string): Promise<void> {
 			}
 			case "eval": {
 				render(host, "eval", {}, { details: { cells: [{ index: 0, title: "Cell", language: "js", status: "error", durationMs: 40, exitCode: 1, output: "full output only in fallback" }], async: { jobId: "bg-eval", type: "eval", state: "cancelled" }, isError: true } }, "error");
-				contains("title: Cell"); contains("status: error"); contains("state: cancelled"); check(!text().includes("full output"), "Eval duplicated output pane");
+				contains("title: Cell"); contains("status: error · duration: 40ms"); contains("state: cancelled"); check(!text().includes("full output"), "Eval duplicated output pane");
 				break;
 			}
 			case "bash": {
-				render(host, "bash", { command: "command in args fallback" }, { details: { cwd: "/repo", timedOut: true, exitCode: 3, wallTimeMs: 90, async: { jobId: "bg-shell", type: "bash", state: "running" }, service: { name: "web", state: "starting", ready: false, timedOut: true, pid: 123 } } }, "running");
-				contains("state: running"); contains("ready: false"); contains("pid: 123"); contains("timedOut: true"); check(!text().includes("command in args"), "Shell duplicated command");
+				render(host, "bash", { command: "command in args fallback" }, { details: { cwd: "/repo", timedOut: true, exitCode: 3, timeoutSeconds: 30, wallTimeMs: 241.01808999999976, async: { jobId: "bg-shell", type: "bash", state: "running" }, service: { name: "web", state: "starting", ready: false, timedOut: true, pid: 123 } } }, "running");
+				contains("timedOut: true · timeout: 30s · wall time: 241ms");
+				contains("state: running"); contains("ready: false"); contains("pid: 123"); check(!text().includes("command in args"), "Shell duplicated command");
 				render(host, "bash", {}, { details: { async: { jobId: "bg-shell", type: "bash", state: "failed" }, exitCode: 3 } }, "error");
 				contains("state: failed"); contains("exitCode: 3");
+				check(!/timeout:|wall time:/.test(text()), "Missing shell durations retained stale values");
 				break;
 			}
 			case "stable-dom": {

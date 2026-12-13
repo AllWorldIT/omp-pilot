@@ -148,6 +148,35 @@ interface ToolSummaryItem {
 	code?: "plain" | "bash";
 }
 
+function evalLanguage(value: unknown) {
+	switch (str(value).toLowerCase()) {
+		case "js": case "javascript": return "JavaScript";
+		case "py": case "python": return "Python";
+	}
+}
+
+function toolLanguage(card: ToolCard) {
+	if (card.name === "bash") return "Bash";
+	if (card.name !== "eval") return;
+	const details = card.result?.details;
+	const language = str(card.args.language) || str(details?.language);
+	if (language) return evalLanguage(language);
+	// Result-only history can report the language on each cell instead of the call.
+	const cells = Array.isArray(details?.cells) ? details.cells : card.args.cells;
+	if (!Array.isArray(cells)) return;
+	const first = evalLanguage(rec(cells[0])?.language);
+	return first && cells.every(cell => evalLanguage(rec(cell)?.language) === first) ? first : undefined;
+}
+
+function updateToolName(element: HTMLElement, name: string, language: string | undefined): void {
+	if (element.textContent === name && element.querySelector(".ic")?.getAttribute("aria-label") === language) return;
+	element.textContent = name;
+	if (!language) return;
+	const logo = icon(language.toLowerCase());
+	setCardIconState(logo, "neutral", language);
+	element.append(logo);
+}
+
 export function createToolCards({ session, changesByTool, diffsByTool, inlineDiffSources, requestDiff, getSubagents, getSink, queueScroll, shortPath, absPath, onDiffRowsChanged }: {
 	session: SessionState;
 	changesByTool: ReadonlyMap<string, FileChange>;
@@ -268,6 +297,10 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			}
 			default: {
 				const first = Object.entries(a).find(([k, v]) => k !== "i" && typeof v === "string" && v.length < 200);
+				if (card.name === "eval" && first?.[0] === "language" && evalLanguage(first[1])) {
+					const title = str(a.title);
+					return title && title.length < 200 ? [{ text: title, className: "dim" }] : [];
+				}
 				return first ? [{ text: String(first[1]), className: "dim" }] : [];
 			}
 		}
@@ -824,7 +857,8 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		updateOwnedText(outcome, outcomeText);
 		card.durEl.hidden = card.startedAt === undefined;
 		card.durEl.textContent = card.startedAt === undefined ? "" : formatToolDuration((card.endedAt ?? Date.now()) - card.startedAt);
-		card.el.querySelector<HTMLElement>(".tname")!.textContent = !read ? card.name : state === "error" ? "Read failed" : card.status === "running" ? "Reading" : "Read";
+		const toolLabel = !read ? card.name : state === "error" ? "Read failed" : card.status === "running" ? "Reading" : "Read";
+		updateToolName(card.el.querySelector<HTMLElement>(".tname")!, toolLabel, toolLanguage(card));
 		const summaryValues = [card.name, card.args, card.intent, deviceDispatch, read?.summary, read?.failures, waitState, askBrief];
 		if (!sameValue(cardSummaryValues.get(card.summary), summaryValues)) {
 			cardSummaryValues.set(card.summary, summaryValues);

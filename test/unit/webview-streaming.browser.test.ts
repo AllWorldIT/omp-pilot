@@ -117,6 +117,21 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 	function card(id: string): HTMLDetailsElement {
 		return element<HTMLDetailsElement>(`[data-tool-call-id="${id}"]`);
 	}
+	function toolLanguageIcon(current: HTMLDetailsElement, toolName: string, language: string): void {
+		const name = element(":scope > summary .tname", current);
+		const status = element(":scope > summary .card-icon", current);
+		check(status.compareDocumentPosition(name) & Node.DOCUMENT_POSITION_FOLLOWING, "Tool status precedes the name and language icon");
+		const icons = name.querySelectorAll<HTMLElement>('[role="img"]');
+		const [icon] = icons;
+		check(icons.length === 1 && icon, `${language}: expected exactly one language icon`);
+		const label = name.firstChild;
+		check(label?.nodeType === Node.TEXT_NODE && label.textContent?.trim() === toolName && label.nextSibling === icon, `${language}: the icon immediately follows the tool name`);
+		equal(icon.getAttribute("aria-label"), language, "Language icon has an accessible name");
+		equal(icon.title, language, "Language icon has a matching tooltip");
+		check(!icon.closest('[aria-hidden="true"]'), "Language icon is exposed to assistive technology");
+		const bounds = icon.querySelector("svg")?.getBoundingClientRect();
+		check(bounds && bounds.width > 0 && bounds.height > 0, "Language icon renders an SVG");
+	}
 	function toolStatus(current: HTMLDetailsElement, state: "pending" | "running" | "partial" | "warning" | "error" | "done", label: string): void {
 		const tone = { pending: "pending", running: "busy", partial: "warning", warning: "warning", error: "error", done: "completed" }[state];
 		const status = element(`:scope > summary .card-icon[data-tone="${tone}"]`, current);
@@ -861,6 +876,8 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 			event({ ...call, type: "tool_execution_start", args: { command } });
 			event({ ...call, type: "tool_execution_end", result: { content: [{ type: "text", text: output }] } });
 			const tool = card(call.toolCallId);
+			toolLanguageIcon(tool, "bash", "Bash");
+			equal(element(".tsummary", tool).textContent, command, "Bash summary keeps the command without a language label");
 			check(!tool.open, "Tool Bash starts collapsed");
 			window.dispatchEvent(new MessageEvent("message", { data: { type: "bashResult", command, output, exitCode: 0 } }));
 			flush();
@@ -1237,6 +1254,42 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		equal(code.textContent, longEvalCode, "The expanded eval source is complete");
 		check(visibleSourceLineCount(code, pane, "Eval") > longEvalLines.length, "The expanded eval source preserves every line and wraps the long token");
 	}
+	run("eval language icons survive live, nested, and restored tool cards", () => {
+		const task = owner();
+		const intent = "Compute the result";
+		for (const [language, label, code, owned] of [["js", "JavaScript", "console.log(1)", undefined], ["py", "Python", "print(1)", task]] as const) {
+			const call = { toolCallId: `language-icon-${language}`, toolName: "eval" };
+			const send = owned?.raw ?? event;
+			const key = owned ? `${owned.id}:${call.toolCallId}` : call.toolCallId;
+			const content = [{ type: "text", text: "1" }];
+			for (const frame of [
+				{ ...call, type: "tool_execution_start", args: { language, code }, intent },
+				{ ...call, type: "tool_execution_update", partialResult: { content } },
+				{ ...call, type: "tool_execution_end", result: { content, details: { cells: [{ index: 0, language, code, output: "1", status: "complete" }] } } },
+			]) {
+				send(frame);
+				const current = card(key);
+				toolLanguageIcon(current, "eval", label);
+				const summary = element(".tsummary", current).textContent ?? "";
+				check(!summary.includes(language), `${label}: summary does not repeat the raw language`);
+				if (!owned) check(summary.includes(intent), "Eval summary keeps the tool intent");
+			}
+		}
+
+		const unknown = { toolCallId: "language-icon-unknown", toolName: "eval" };
+		event({ ...unknown, type: "tool_execution_start", args: { language: "unknown-lang", code: "sample" } });
+		const fallback = card(unknown.toolCallId);
+		check(!element(".tname", fallback).querySelector('[role="img"]'), "Unsupported language does not get an icon");
+		equal(element(".tsummary", fallback).textContent, "unknown-lang", "Unsupported language keeps its original summary text");
+
+		const restored = { toolCallId: "language-icon-restored", toolName: "eval" };
+		resetFixture({ conversationId: `${conversationId}-restored`, messages: [{
+			...restored, role: "toolResult", timestamp: ++sequence, content: [{ type: "text", text: "2" }],
+			details: { cells: [{ index: 0, language: "js", code: "console.log(2)", output: "2", status: "complete" }] },
+		}] });
+		toolLanguageIcon(card(restored.toolCallId), "eval", "JavaScript");
+	});
+
 	run("live eval completion preserves full source, selection, and copy focus", async () => {
 		const id = "eval-live-source-interaction";
 		const code = longEvalCode;

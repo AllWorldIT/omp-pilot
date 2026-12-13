@@ -495,9 +495,10 @@ the chat that retained it.
   **Complete arguments** and **Raw result evidence** disclosures are off by
   default; see [settings in the reference](reference.md). A summary is not the
   whole artifact; follow an available artifact link for more.
-- Expand a Bash or Eval card to read the full command or code. Syntax highlighting
-  helps distinguish strings, variables and comments. Long lines wrap in the chat
-  panel. The tool may still truncate its output.
+- The icon after **bash** or **eval** identifies Bash, JavaScript, or Python.
+  Hover over it for the language name. Expand the card to read the full command
+  or code with syntax highlighting. Long lines wrap in the chat panel. The tool
+  may still truncate its output.
 - In a final edit diff, activate a new-side line number to open that line in
   the current file. A deleted line has no current location; use the recorded
   comparison to inspect it. An omission without a count means the number of

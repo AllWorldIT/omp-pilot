@@ -21,7 +21,7 @@ import type { FileChange, OmpFrame, RunningTool } from "../../../shared/protocol
 import type { SubagentIngestion } from "../../subagent-ingestion";
 import { retainedPlacement } from "../../subagent-placement";
 import { contentText, receivedDataText, setStatusPill, updateOwnedText } from "./received-text";
-import { appendContentSearchText, bashCommand, markdownSearchText, renderMarkdownInto, updateEvidence, updatePriorDiagnostics, renderContentInto, outputBlock } from "./content-blocks";
+import { appendContentSearchText, bashCommand, markdownSearchText, renderMarkdownInto, updateEvidence, updatePriorDiagnostics, renderContentInto, outputBlock, toolSourceBlock } from "./content-blocks";
 import type { TranscriptRowSink } from "./transcript-rows";
 
 const TOOL_ICONS: Readonly<Record<string, string>> = {
@@ -38,6 +38,7 @@ const TOOL_ICONS: Readonly<Record<string, string>> = {
 };
 
 const TOOL_CARDS_PER_FRAME = 8;
+const BASH_SOURCE_LABEL = "Code · bash";
 
 function receivedPreview(name: string, current: unknown, update: unknown, completed: boolean, restoring: boolean): unknown {
 	if (editPreviewBatch(name, update) || editPreviewBatch(name, current)) return mergeEditPreview(name, current, update);
@@ -138,6 +139,7 @@ export interface ToolCardView {
 	body: HTMLElement;
 	durEl: HTMLElement;
 	open: boolean;
+	bash?: { code: HTMLElement; block?: HTMLDivElement };
 	renderInputs?: unknown[];
 }
 
@@ -297,7 +299,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			}
 			default: {
 				const first = Object.entries(a).find(([k, v]) => k !== "i" && typeof v === "string" && v.length < 200);
-				if (card.name === "eval" && first?.[0] === "language" && evalLanguage(first[1])) {
+				if (card.name === "eval" && (first?.[0] === "code" || first?.[0] === "language" && evalLanguage(first[1]))) {
 					const title = str(a.title);
 					return title && title.length < 200 ? [{ text: title, className: "dim" }] : [];
 				}
@@ -330,9 +332,25 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		return !!EDIT_TOOLS[name] || name === "ask" || !toolCardsCollapsed || !!card.acceptedReplies?.length;
 	}
 
+	/** Move the same highlighted command so Find sees it once, even on a collapsed card. */
+	function placeBashCommand(view: ToolCardView): void {
+		const bash = view.bash;
+		if (!bash) return;
+		if (view.el.open) {
+			if (bash.block?.parentElement === view.body) return;
+			if (bash.block) bash.block.querySelector("pre")!.append(bash.code);
+			else bash.block = toolSourceBlock(bash.code, BASH_SOURCE_LABEL, "Copy command");
+			view.body.prepend(bash.block);
+		} else if (bash.code.parentElement !== view.summary) {
+			bash.block?.remove();
+			view.summary.append(bash.code);
+		}
+	}
+
 	function setViewOpen(view: ToolCardView, open: boolean): void {
 		view.open = open;
 		view.el.open = open;
+		placeBashCommand(view);
 	}
 
 	/** Create a shell only when a row renderer owns its lifetime. */
@@ -361,6 +379,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		el.addEventListener("toggle", () => {
 			if (views.get(id) !== view) return;
 			if (view.open !== el.open) view.open = card.open = el.open;
+			placeBashCommand(view);
 			if (observedViews.has(view)) scheduleCard(card);
 		});
 		return view;
@@ -859,16 +878,22 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 		card.durEl.textContent = card.startedAt === undefined ? "" : formatToolDuration((card.endedAt ?? Date.now()) - card.startedAt);
 		const toolLabel = !read ? card.name : state === "error" ? "Read failed" : card.status === "running" ? "Reading" : "Read";
 		updateToolName(card.el.querySelector<HTMLElement>(".tname")!, toolLabel, toolLanguage(card));
-		const summaryValues = [card.name, card.args, card.intent, deviceDispatch, read?.summary, read?.failures, waitState, askBrief];
+		const summaryValues = [card.name, card.name === "bash" ? card.args.command : card.args, card.intent, deviceDispatch, read?.summary, read?.failures, waitState, askBrief];
 		if (!sameValue(cardSummaryValues.get(card.summary), summaryValues)) {
 			cardSummaryValues.set(card.summary, summaryValues);
+			view.bash?.block?.remove();
+			view.bash = undefined;
 			const summary = read ? [read.summary] : waitState !== undefined ? [h("span", { class: "wait-summary" }, waitState)]
 				: toolSummary(card, directTarget?.path, askBrief).map(({ text, path, code, className }) => {
 					if (path) return fileLink(path, text);
-					if (code === "bash") return bashCommand(text);
+					if (code === "bash" && text) {
+						view.bash = { code: bashCommand(text) };
+						return view.bash.code;
+					}
 					return h(code ? "code" : "span", { class: className }, text);
 				});
 			card.summary.replaceChildren(...(card.intent ? [h("span", { class: "intent" }, card.intent)] : []), ...summary);
+			placeBashCommand(view);
 			card.readBadges.replaceChildren();
 			if (read?.failures) card.readBadges.append(h("span", { class: "status-pill warning" }, `${read.failures} failed`));
 		}
@@ -1280,6 +1305,7 @@ export function createToolCards({ session, changesByTool, diffsByTool, inlineDif
 			text[0] = card.status === "error" || card.result?.isError ? "Read failed" : card.status === "running" ? "Reading" : "Read";
 			text.push(...read.text);
 		} else {
+			if (card.name === "bash" && str(card.args.command) && (state.open ?? defaultOpen(state))) text.push(BASH_SOURCE_LABEL);
 			if (card.name !== "wait") text.push(toolSummary(card, directTarget?.path).map(item => item.text).join(""));
 			const status = card.interrupted || card.name === "wait" && details?.interrupted === true ? "interrupted"
 				: card.name === "wait" && card.result?.isError === true ? "error"

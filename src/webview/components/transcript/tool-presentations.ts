@@ -6,10 +6,11 @@ import { sameReceived } from "../../../shared/tool-result";
 import { projectFormQuestions } from "../session/form-dialog";
 import { renderQuestionSummary } from "./question-summary-view";
 import { supportedLinkKind } from "../../../shared/link-kind";
-import { consumeButtonActivation, copyButton, h, rec, str } from "../../dom";
+import { consumeButtonActivation, h, rec, str } from "../../dom";
 import type { VscodeButton } from "../../controls";
-import { highlight, languageFor } from "../../highlight";
+import { renderSourceCode } from "../../highlight";
 import { fileLink } from "../../links";
+import { toolSourceBlock } from "./content-blocks";
 import { updateOwnedText } from "./received-text";
 import { formatToolDuration } from "./tool-duration";
 
@@ -39,7 +40,6 @@ export interface TaskAssignment {
 
 type OriginalAgentTarget = (id: string) => TaskAssignment["getTarget"] | undefined;
 const signatures = new WeakMap<HTMLElement, { view: Presentation | undefined; status: string; toolName: string; fileLinks: boolean }>();
-const evalSourceText = new WeakMap<HTMLElement, string>();
 
 function records(value: unknown): Record<string, unknown>[] {
 	return Array.isArray(value) ? value.flatMap(item => { const row = rec(item); return row ? [row] : []; }) : [];
@@ -416,12 +416,8 @@ function presentationItem(row: PresentationRow, fileLinks: boolean): HTMLLIEleme
 	if (row.source) {
 		const { code, language } = row.source;
 		const source = h("code", { class: "hljs" });
-		const html = highlight(code, language ? languageFor(language) : undefined);
-		if (html === undefined) source.textContent = code;
-		else source.innerHTML = html;
-		evalSourceText.set(source, code);
-		return h("li", { class: "eval-source" }, h("div", { class: "codeblock no-link" },
-			h("div", { class: "code-head" }, h("span", {}, row.text), copyButton(() => evalSourceText.get(source) ?? source.textContent ?? "", "Copy code")), h("pre", {}, source)));
+		renderSourceCode(source, code, language);
+		return h("li", { class: "eval-source" }, toolSourceBlock(source, row.text, "Copy code"));
 	}
 	const content = row.agentId && row.agentTarget ? agentLink(row.agentId, row.text, row.agentTarget)
 		: row.path && fileLinks ? fileLink(row.path, row.text, row.line) : h("span", {}, row.text);
@@ -434,7 +430,7 @@ function renderEvalPresentation(host: HTMLElement, view: Presentation, status: s
 	const title = root?.querySelector<HTMLElement>(".tool-presentation-title") ?? h("div", { class: "tool-presentation-title" });
 	const sources = root?.querySelector<HTMLUListElement>(".eval-source-list") ?? h("ul", { class: "eval-source-list" });
 	const rows = root?.querySelector<HTMLUListElement>(".eval-metadata") ?? h("ul", { class: "eval-metadata" });
-	if (!root) host.replaceChildren(h("div", { class: "tool-presentation", "data-tool-family": "eval" }, title, sources, rows));
+	if (!root) host.replaceChildren(h("div", { class: "tool-presentation", "data-tool-family": "eval" }, sources, title, rows));
 	const titleText = `${view.title} · ${status}`;
 	if (title.textContent !== titleText) title.textContent = titleText;
 	const sourceRows = view.rows.filter(row => row.source);
@@ -457,12 +453,7 @@ function renderEvalPresentation(host: HTMLElement, view: Presentation, status: s
 			if (label && label.textContent !== row.text) label.textContent = row.text;
 			if (before.source?.code !== sourceInfo.code || before.source?.language !== sourceInfo.language) {
 				const code = item.querySelector<HTMLElement>(".codeblock > pre > code");
-				if (code) {
-					evalSourceText.set(code, sourceInfo.code);
-					const html = highlight(sourceInfo.code, sourceInfo.language ? languageFor(sourceInfo.language) : undefined);
-					if (html === undefined) code.textContent = sourceInfo.code;
-					else code.innerHTML = html;
-				}
+				if (code) renderSourceCode(code, sourceInfo.code, sourceInfo.language);
 			}
 		}
 	}

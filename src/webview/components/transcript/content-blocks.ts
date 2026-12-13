@@ -27,8 +27,14 @@ function remoteImageConsent(src: string, alt: string, label?: HTMLElement): HTML
 
 export function bashCommand(command: string): HTMLElement {
 	const source = h("code", { class: "bash-command no-link hljs" });
-	renderSourceCode(source, command, "bash");
+	renderSourceCode(source, command, "bash-command");
 	return source;
+}
+
+export function toolSourceBlock(source: HTMLElement, label: string, copyTitle: string): HTMLDivElement {
+	return h("div", { class: "codeblock tool-source no-link" },
+		h("div", { class: "code-head" }, h("span", {}, label), copyButton(() => source.textContent ?? "", copyTitle)),
+		h("pre", {}, source));
 }
 
 function markdownCode(token: Tokens.Code, color: boolean): string {

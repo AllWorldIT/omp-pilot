@@ -241,6 +241,25 @@ async function checkLastPrompt(): Promise<CaseResult[]> {
 		}
 	});
 
+	await step("resuming a stopped transcript keeps one editable row per saved prompt", () => {
+		const id = "resume-recorded-prompts";
+		const prompts = [user("before-edit", 60, "Previous prompt"), user("later-prompt", 60, "Later prompt")];
+		const recorded = prompts.map(({ messageId, ...message }) => ({ ...message, pilotTreeEntryId: `disk-${messageId}` }));
+		snapshot(id, { status: "stopped", transcriptPage: page(0, recorded, null, null) });
+		const before = [...reader.querySelectorAll(".msg.user")];
+		check(before.length === 2, "Stopped chat must show both saved prompts");
+		const { messageId: _, ...previous } = prompts[0];
+		snapshot(id, { transcriptPage: { ...page(0, [previous, prompts[1]], null, null), generation: generation + 1 } });
+		const after = [...reader.querySelectorAll(".msg.user")];
+		check(after.length === 2 && after[0] === before[0] && after[1] === before[1], "Resuming must reuse both saved rows, not add editable copies");
+		const edit = after[0].querySelector<HTMLElement>('[aria-label^="Edit & resend from here"]');
+		check(edit, "The previous prompt must be editable after resuming");
+		const mark = posted.length;
+		edit.click();
+		const rewinds = posted.slice(mark).filter(msg => msg.type === "rewindTo");
+		check(rewinds.length === 1 && rewinds[0].text === previous.content, "Editing the previous prompt must request one rewind to that prompt");
+	});
+
 	await step("loading, empty and stopped excerpts without a prompt do not move the reader", () => {
 		snapshot("loading", { status: "starting" });
 		check(button.disabled && following(), "Loading must disable the jump without pausing Follow");

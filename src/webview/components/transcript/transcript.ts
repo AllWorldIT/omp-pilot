@@ -134,7 +134,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 
 	const messageVersions = new Map<string, { message: Record<string, unknown>; done: boolean; attempt: number; text: string; content: unknown }>();
 	const messageAliases = new Map<string, string>();
-	// Usually the temporal alias is unique. Keep every live key only when user timestamps collide.
+	// Usually the temporal alias is unique. Keep every user key only when timestamps collide.
 	const userTimestampCollisions = new Map<string, Set<string>>();
 	const promptKeys = new Set<string>();
 	// An isolated prompt in an unloaded interval rejoins its canonical page when that page is read.
@@ -189,17 +189,17 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		return id ? `tree-user:${id}` : undefined;
 	}
 
-	function liveKeyForRecording(message: Record<string, unknown>, temporal: string, index: number | undefined, canonical: boolean): string | undefined {
+	function userSnapshotCounterpart(message: Record<string, unknown>, temporal: string, index: number | undefined, canonical: boolean, recorded: boolean): string | undefined {
 		const primary = messageAliases.get(temporal) ?? temporal;
 		const matches = (key: string) => {
 			const prior = messageVersions.get(key)?.message;
-			return prior && !recordedUserKey(prior) && prior.attribution === message.attribution &&
+			return prior && !!recordedUserKey(prior) !== recorded && prior.attribution === message.attribution &&
 				!parentIrcRecord(prior) && sameValue(prior.content, message.content);
 		};
 		const collisions = userTimestampCollisions.get(temporal);
 		if (!collisions) {
 			const position = rows.messageIndex(`root:${primary}`);
-			return (position === undefined ? canonical : position === index) && matches(primary) ? primary : undefined;
+			return (position === undefined ? recorded && canonical : position === index) && matches(primary) ? primary : undefined;
 		}
 		// A partial page can start on the second of two identically worded messages.
 		// Prefer its logical position. Unindexed live receipts can bind once, in replay order.
@@ -207,7 +207,7 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 		for (const key of collisions) {
 			const position = rows.messageIndex(`root:${key}`);
 			if (index !== undefined && position === index && matches(key)) return key;
-			if (!unindexed && canonical && position === undefined && matches(key)) unindexed = key;
+			if (!unindexed && recorded && canonical && position === undefined && matches(key)) unindexed = key;
 		}
 		return unindexed;
 	}
@@ -224,7 +224,21 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			const alias = messageAliases.get(recorded);
 			if (alias) return alias;
 			if (rows.has(`root:${recorded}`)) return recorded;
-			if (!explicit) return (temporal && liveKeyForRecording(message, temporal, index, rememberAlias)) || recorded;
+			if (!explicit) return (temporal && userSnapshotCounterpart(message, temporal, index, rememberAlias, true)) || recorded;
+		} else if (message.role === "user" && temporal && !message.historyRevision) {
+			const alias = explicit && messageAliases.get(explicit);
+			if (alias) return alias;
+			// Resumed history may omit the journal entry ID carried by the stopped view.
+			if (index !== undefined) {
+				const counterpart = userSnapshotCounterpart(message, temporal, index, rememberAlias, false);
+				if (counterpart) {
+					if (explicit && rememberAlias) messageAliases.set(explicit, counterpart);
+					return counterpart;
+				}
+			}
+			const primary = messageAliases.get(temporal);
+			const prior = primary && messageVersions.get(primary)?.message;
+			if (prior && recordedUserKey(prior)) return explicit || temporal;
 		}
 		if (explicit && (ownedTranscriptType(message) || message.role === "notice")) return explicit;
 		if (explicit) {
@@ -774,15 +788,19 @@ export function createTranscript({ viewport, changesByTool, diffsByTool, inlineD
 			m = { ...m, content: previous.content };
 			text = previous.text;
 		}
+		if (role === "user" && previous?.message.pilotTreeEntryId !== undefined && m.pilotTreeEntryId === undefined) {
+			m = { ...m, pilotTreeEntryId: previous.message.pilotTreeEntryId };
+		}
 		if (previous?.done === !live && sameValue(previous.message, m)) return "accepted";
 		messageVersions.set(key, { message: m, done: !live, attempt, text, content: m.content });
 		if (role === "user") {
 			const recorded = recordedUserKey(m);
 			if (recorded) messageAliases.set(recorded, key);
-			else if (m.timestamp !== undefined) {
+			if (m.timestamp !== undefined) {
 				const temporal = `user:${String(m.timestamp)}`;
 				const primary = messageAliases.get(temporal) ?? temporal;
-				if (primary !== key && messageVersions.has(primary)) {
+				if (!messageVersions.has(primary)) messageAliases.set(temporal, key);
+				else if (primary !== key) {
 					let keys = userTimestampCollisions.get(temporal);
 					if (!keys) userTimestampCollisions.set(temporal, keys = new Set([primary]));
 					keys.add(key);

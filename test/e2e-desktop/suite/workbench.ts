@@ -2027,53 +2027,47 @@ export class Workbench {
 		`);
 	}
 
-	async checkOutboundToolText(phase: string, toolCallId: string, selector: string, text: string[], options: { markdown?: boolean; noFileActions?: boolean; status?: string } = {}): Promise<void> {
-		const probe = `
-			const card = [...doc.querySelectorAll('details[data-tool-call-id]')].find(node => node.dataset.toolCallId === ${JSON.stringify(toolCallId)});
-			if (!card) return 'tool card not mounted';
-			const summary = card.querySelector(':scope > summary');
-			if (!summary?.checkVisibility()) return 'tool summary not visible';
-			if (!card.open) summary.click();
-			const matches = [...card.querySelectorAll(${JSON.stringify(selector)})];
-			const content = matches.filter(node => node.checkVisibility());
-			const expected = ${JSON.stringify(text)};
-			if (content.length !== expected.length) return 'visible bodies: ' + content.length + '/' + expected.length
-				+ ' (' + matches.length + ' mounted; card open: ' + card.open + ')';
-			if (!content.every((node, i) => node.textContent.trimEnd() === expected[i])) return 'body text mismatch';
-			if (!content.every(node => ${options.markdown === true} ? !!node.querySelector('strong') : !node.querySelector('a, strong, em'))) return 'unexpected body markup';
-			if (${options.noFileActions === true} && card.querySelector('a, .file-block')) return 'unexpected link or file action';
-			const status = ${JSON.stringify(options.status ?? "")};
-			if (status && !card.innerText.includes(status)) return 'missing status: ' + status
-				+ ' (outbound status: ' + (card.querySelector('.tool-message-status, .tool-reply-status')?.textContent ?? 'none') + ')';
-			return true;
-		`;
-		let last = "matching visible chat not found";
-		await waitFor(`${phase}: visible outbound tool text for ${toolCallId}`, async () => {
-			last = "matching visible chat not found";
-			const chat = await this.findChatFrame(async candidate => {
-				const result = await candidate.evaluate(probe);
-				if (typeof result === "string") last = result;
-				return result === true;
-			}, true);
-			if (!chat) return false;
-			await chat.detach?.();
-			return true;
-		}, 10_000).catch((cause: unknown) => {
-			throw new Error(`${String(cause)}; last DOM condition: ${last}`, { cause });
-		});
-	}
-
-	waitForAcceptedSteering(phase: string, recipient: string, body: string): Promise<void> {
-		return this.waitForChat(`${phase}: accepted steering to ${recipient}`, `
-			const records = [...doc.querySelectorAll('.pilot-subagent-steering')];
-			if (records.length !== 1) return false;
-			const [record] = records;
-			const summary = record.querySelector('summary');
-			if (!summary?.checkVisibility() || !summary.textContent.includes(${JSON.stringify(recipient)})
-				|| !summary.textContent.includes('Accepted by OMP')) return false;
-			if (!record.open) summary.click();
-			const content = record.querySelector('.record-content');
-			return content?.checkVisibility() && content.textContent === ${JSON.stringify(body)} && !content.querySelector('a, strong');
+	checkOutboundTranscript(phase: string, tools: Record<string, {
+		selector: string; text: string[]; markdown?: boolean; noFileActions?: boolean; status?: string;
+	}>, recipient: string, steering: string): Promise<void> {
+		// Follow can unmount the first message before the last reply arrives. Check each row while it is in view.
+		return this.waitForTranscriptRows(`${phase}: outbound tool text and accepted steering to ${recipient}`, `
+			const tools = ${JSON.stringify(tools)};
+			const pending = new Map(Object.keys(tools).map(id => [id, 'tool card not mounted']));
+			function checkTool(card, { selector, text, markdown, noFileActions, status }) {
+				const summary = card.querySelector(':scope > summary');
+				if (!summary?.checkVisibility()) return 'tool summary not visible';
+				if (!card.open) summary.click();
+				const matches = [...card.querySelectorAll(selector)];
+				const content = matches.filter(node => node.checkVisibility());
+				if (content.length !== text.length) return 'visible bodies: ' + content.length + '/' + text.length
+					+ ' (' + matches.length + ' mounted; card open: ' + card.open + ')';
+				if (!content.every((node, i) => node.textContent.trimEnd() === text[i])) return 'body text mismatch';
+				if (!content.every(node => markdown ? !!node.querySelector('strong') : !node.querySelector('a, strong, em'))) return 'unexpected body markup';
+				if (noFileActions && card.querySelector('a, .file-block')) return 'unexpected link or file action';
+				if (status && !card.innerText.includes(status)) return 'missing status: ' + status
+					+ ' (outbound status: ' + (card.querySelector('.tool-message-status, .tool-reply-status')?.textContent ?? 'none') + ')';
+			}
+			let records = 0;
+			let accepted = false;
+			const scanned = yield* scan(row => {
+				for (const card of row.querySelectorAll('details[data-tool-call-id]')) {
+					const id = card.dataset.toolCallId;
+					if (!pending.has(id)) continue;
+					const problem = checkTool(card, tools[id]);
+					if (problem) pending.set(id, problem);
+					else pending.delete(id);
+				}
+				if (!row.matches('.pilot-subagent-steering')) return;
+				records++;
+				const summary = row.querySelector('summary');
+				if (!summary?.checkVisibility() || !summary.textContent.includes(${JSON.stringify(recipient)})
+					|| !summary.textContent.includes('Accepted by OMP')) return;
+				if (!row.open) summary.click();
+				const content = row.querySelector('.record-content');
+				accepted = !!content?.checkVisibility() && content.textContent === ${JSON.stringify(steering)} && !content.querySelector('a, strong');
+			});
+			return scanned && !pending.size && records === 1 && accepted || { pending: Object.fromEntries(pending), records, accepted };
 		`);
 	}
 

@@ -1709,14 +1709,13 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const steeringResult = await steered;
 			assert.ok(steeringResult.t === "response" && steeringResult.res.success, `Builder steering failed: ${JSON.stringify(steeringResult)}`);
 
-			const check = async (chat: Workbench, phase: string) => {
-				await chat.checkOutboundToolText(phase, peer.toolCallId, ".tool-message-body", [text], { noFileActions: true, status: "Delivery confirmed" });
-				await chat.checkOutboundToolText(phase, direct.toolCallId, ".tool-reply-body", ["The direct check passed."], { markdown: true, noFileActions: true, status: "Accepted reply" });
-				await chat.checkOutboundToolText(phase, bridged.toolCallId, ".tool-reply-body", ["A repeated reply.", "A repeated reply."], { markdown: true });
-				await chat.checkOutboundToolText(phase, launch.toolCallId, ".task-brief-text", [brief], { status: "Task brief" });
-				await chat.waitForAcceptedSteering(phase, "Builder", steering);
+			const tools = {
+				[peer.toolCallId]: { selector: ".tool-message-body", text: [text], noFileActions: true, status: "Delivery confirmed" },
+				[direct.toolCallId]: { selector: ".tool-reply-body", text: ["The direct check passed."], markdown: true, noFileActions: true, status: "Accepted reply" },
+				[bridged.toolCallId]: { selector: ".tool-reply-body", text: ["A repeated reply.", "A repeated reply."], markdown: true },
+				[launch.toolCallId]: { selector: ".task-brief-text", text: [brief], status: "Task brief" },
 			};
-			await check(workbench, "live chat");
+			await workbench.checkOutboundTranscript("live chat", tools, "Builder", steering);
 			const tab = await waitFor("outbound chat tab", () => {
 				const active = vscode.window.tabGroups.activeTabGroup.activeTab;
 				return active?.input instanceof vscode.TabInputWebview && active.label === title ? active : undefined;
@@ -1724,7 +1723,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.ok(await vscode.window.tabGroups.close(tab));
 			await vscode.commands.executeCommand("ompPilot.openSession", session);
 			await workbench.waitForTranscriptReady(false);
-			await check(workbench, "reopened chat");
+			await workbench.checkOutboundTranscript("reopened chat", tools, "Builder", steering);
 		} finally {
 			workbench?.close();
 			await stopAndClose(session, client);

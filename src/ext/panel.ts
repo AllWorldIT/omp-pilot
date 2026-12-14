@@ -211,6 +211,7 @@ export class ChatPanel implements vscode.Disposable {
 	private readonly dialogSurface: DialogSurface;
 	private readonly subs: vscode.Disposable[] = [];
 	private webviewReady = false;
+	private chatFocused = false;
 	private composerBound = false;
 	private deferredComposerActions: ComposerAction[] | undefined;
 	private followOutputId: string | undefined;
@@ -351,6 +352,7 @@ export class ChatPanel implements vscode.Disposable {
 			}),
 			pilotLog.onDidChangeLogLevel(() => { if (this.webviewReady) void this.postDiagnostic({ type: "eventDiagnostics", enabled: this.lifecycle.debugEnabled }); }),
 			surface.onDidChangeVisibility(() => {
+				if (!surface.visible) this.chatFocused = false;
 				if (surface.visible && this.webviewReady) {
 					this.connection.scale?.surfaceRevealed(this.scaleSurface);
 					void this.postDiagnostic({ type: "eventDiagnostics", enabled: this.lifecycle.debugEnabled });
@@ -498,7 +500,8 @@ export class ChatPanel implements vscode.Disposable {
 	}
 
 	reveal(): void {
-		if (!this.disposed) this.surface.reveal();
+		// Revealing a focused webview moves keyboard focus to its outer iframe.
+		if (!this.disposed && !(this.chatFocused && this.surface.visible)) this.surface.reveal();
 	}
 
 	followOutput(): void {
@@ -1198,7 +1201,7 @@ export class ChatPanel implements vscode.Disposable {
 
 	private postComposerAction(action: ComposerAction): void {
 		if (this.disposed || (action.type === "insertText" && (this.stoppedMeta || this.meta?.status === "stopped"))) return;
-		if (!this.composerBound) action.requireFocus = true;
+		if (!this.composerBound || (action.type === "insertText" && this.chatFocused)) action.requireFocus = true;
 		if (this.webviewReady) this.post(action);
 		else (this.deferredComposerActions ??= []).push(action);
 	}
@@ -1552,6 +1555,7 @@ export class ChatPanel implements vscode.Disposable {
 				return;
 			case "ready": {
 				this.webviewReady = true;
+				this.chatFocused = false;
 				this.composerBound = false;
 				// A reloaded webview cannot acknowledge deliveries to the previous instance.
 				// Request IDs restart on reload. Keep the compact reservation, not the old draft's claim on its result.
@@ -1581,7 +1585,11 @@ export class ChatPanel implements vscode.Disposable {
 				return;
 			}
 			case "chatFocused":
+				this.chatFocused = this.surface.visible;
 				this.focusEmitter.fire();
+				return;
+			case "chatBlurred":
+				this.chatFocused = false;
 				return;
 			case "requestTranscriptPage":
 				this.relayTranscriptPage(m);

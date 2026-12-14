@@ -6,10 +6,11 @@ import { sameReceived } from "../../../shared/tool-result";
 import { projectFormQuestions } from "../session/form-dialog";
 import { renderQuestionSummary } from "./question-summary-view";
 import { supportedLinkKind } from "../../../shared/link-kind";
-import { consumeButtonActivation, copyButton, h, rec, str } from "../../dom";
+import { consumeButtonActivation, h, rec, str } from "../../dom";
 import type { VscodeButton } from "../../controls";
-import { highlight, languageFor } from "../../highlight";
+import { renderSourceCode } from "../../highlight";
 import { fileLink } from "../../links";
+import { toolSourceBlock } from "./content-blocks";
 import { updateOwnedText } from "./received-text";
 import { formatToolDuration } from "./tool-duration";
 
@@ -39,7 +40,6 @@ export interface TaskAssignment {
 
 type OriginalAgentTarget = (id: string) => TaskAssignment["getTarget"] | undefined;
 const signatures = new WeakMap<HTMLElement, { view: Presentation | undefined; status: string; toolName: string; fileLinks: boolean }>();
-const evalSourceText = new WeakMap<HTMLElement, string>();
 
 function records(value: unknown): Record<string, unknown>[] {
 	return Array.isArray(value) ? value.flatMap(item => { const row = rec(item); return row ? [row] : []; }) : [];
@@ -50,10 +50,19 @@ function strings(value: unknown): string[] {
 function number(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
-function fields(value: Record<string, unknown>, names: readonly string[]): string {
-	return names.flatMap(name => {
-		const item = value[name];
-		return typeof item === "string" || typeof item === "boolean" || number(item) !== undefined ? [`${name}: ${String(item)}`] : [];
+type MetadataField = string | readonly [key: string, label: string, unit: "ms" | "s"];
+
+function fields(value: Record<string, unknown>, names: readonly MetadataField[]): string {
+	return names.flatMap(field => {
+		if (typeof field === "string") {
+			const item = value[field];
+			return typeof item === "string" || typeof item === "boolean" || number(item) !== undefined ? [`${field}: ${String(item)}`] : [];
+		}
+		const [key, label, unit] = field;
+		const amount = number(value[key]);
+		if (amount === undefined || amount < 0) return [];
+		const ms = unit === "s" ? amount * 1_000 : amount;
+		return Number.isFinite(ms) ? [`${label}: ${formatToolDuration(ms)}`] : [];
 	}).join(" · ");
 }
 function resolvedPath(path: string, cwd: unknown): string {
@@ -65,7 +74,7 @@ function location(path: string, details: Record<string, unknown>, text = path, l
 	const target = resolvedPath(path, details.cwd);
 	return { text, path: target && !/^[a-z][a-z\d+.-]*:\/\//i.test(target) ? target : undefined, line, column };
 }
-function metadata(details: Record<string, unknown>, names: readonly string[]): PresentationRow[] {
+function metadata(details: Record<string, unknown>, names: readonly MetadataField[]): PresentationRow[] {
 	const text = fields(details, names);
 	return text ? [{ text }] : [];
 }
@@ -191,7 +200,7 @@ function taskPresentation(args: Record<string, unknown>, details: Record<string,
 	for (const [id, agent] of agents) {
 		const status = fields(agent, ["status"]);
 		const summary = [fields(agent, ["agent"]), status && `At launch: ${status}`,
-			fields(agent, ["description", "currentTool", "exitCode", "durationMs", "requests", "tokens"])].filter(Boolean).join(" · ");
+			fields(agent, ["description", "currentTool", "exitCode", ["durationMs", "duration", "ms"], "requests", "tokens"])].filter(Boolean).join(" · ");
 		rows.push({ agentId: id, agentTarget: targets.get(id), text: summary ? `${id} · ${summary}` : id });
 	}
 	if (!agents.size) {
@@ -200,7 +209,7 @@ function taskPresentation(args: Record<string, unknown>, details: Record<string,
 			if (text) rows.push({ text });
 		}
 	}
-	rows.push(...taskBriefs(args, assignments), ...metadata(details, ["totalDurationMs"]), ...background(details).map(row => ({ ...row, text: `At launch: ${row.text}` })));
+	rows.push(...taskBriefs(args, assignments), ...metadata(details, [["totalDurationMs", "total duration", "ms"]]), ...background(details).map(row => ({ ...row, text: `At launch: ${row.text}` })));
 	return { title: "Agents", rows };
 }
 
@@ -299,7 +308,7 @@ function evalPresentation(args: Record<string, unknown>, details: Record<string,
 	const argumentCells = Array.isArray(args.cells) ? records(args.cells) : [args];
 	const cells = Array.isArray(details.cells) ? resultCells : argumentCells;
 	for (const cell of cells) {
-		const text = fields(cell, ["index", "title", "language", "status", "durationMs", "exitCode"]);
+		const text = fields(cell, ["index", "title", "language", "status", ["durationMs", "duration", "ms"], "exitCode"]);
 		if (text) rows.push({ text });
 	}
 	const sources = argumentCells.some(cell => typeof cell.code === "string" && cell.code) ? argumentCells : resultCells;
@@ -322,7 +331,9 @@ function presentation(name: string, args: Record<string, unknown>, details: Reco
 		case "todo": return todoPresentation(details);
 		case "ask": return questionPresentation(args, details);
 		case "eval": return evalPresentation(args, details);
-		case "bash": return { title: "Shell execution", rows: [...metadata(details, ["cwd", "exitCode", "timedOut", "timeoutSeconds", "timeoutDisabled", "wallTimeMs", "terminalId"]), ...background(details)] };
+		case "bash": return { title: "Shell execution", rows: [...metadata(details, [
+			"cwd", "exitCode", "timedOut", ["timeoutSeconds", "timeout", "s"], "timeoutDisabled", ["wallTimeMs", "wall time", "ms"], "terminalId",
+		]), ...background(details)] };
 		default: return undefined;
 	}
 }
@@ -416,12 +427,8 @@ function presentationItem(row: PresentationRow, fileLinks: boolean): HTMLLIEleme
 	if (row.source) {
 		const { code, language } = row.source;
 		const source = h("code", { class: "hljs" });
-		const html = highlight(code, language ? languageFor(language) : undefined);
-		if (html === undefined) source.textContent = code;
-		else source.innerHTML = html;
-		evalSourceText.set(source, code);
-		return h("li", { class: "eval-source" }, h("div", { class: "codeblock no-link" },
-			h("div", { class: "code-head" }, h("span", {}, row.text), copyButton(() => evalSourceText.get(source) ?? source.textContent ?? "", "Copy code")), h("pre", {}, source)));
+		renderSourceCode(source, code, language);
+		return h("li", { class: "eval-source" }, toolSourceBlock(source, row.text, "Copy code"));
 	}
 	const content = row.agentId && row.agentTarget ? agentLink(row.agentId, row.text, row.agentTarget)
 		: row.path && fileLinks ? fileLink(row.path, row.text, row.line) : h("span", {}, row.text);
@@ -434,7 +441,7 @@ function renderEvalPresentation(host: HTMLElement, view: Presentation, status: s
 	const title = root?.querySelector<HTMLElement>(".tool-presentation-title") ?? h("div", { class: "tool-presentation-title" });
 	const sources = root?.querySelector<HTMLUListElement>(".eval-source-list") ?? h("ul", { class: "eval-source-list" });
 	const rows = root?.querySelector<HTMLUListElement>(".eval-metadata") ?? h("ul", { class: "eval-metadata" });
-	if (!root) host.replaceChildren(h("div", { class: "tool-presentation", "data-tool-family": "eval" }, title, sources, rows));
+	if (!root) host.replaceChildren(h("div", { class: "tool-presentation", "data-tool-family": "eval" }, sources, title, rows));
 	const titleText = `${view.title} · ${status}`;
 	if (title.textContent !== titleText) title.textContent = titleText;
 	const sourceRows = view.rows.filter(row => row.source);
@@ -457,12 +464,7 @@ function renderEvalPresentation(host: HTMLElement, view: Presentation, status: s
 			if (label && label.textContent !== row.text) label.textContent = row.text;
 			if (before.source?.code !== sourceInfo.code || before.source?.language !== sourceInfo.language) {
 				const code = item.querySelector<HTMLElement>(".codeblock > pre > code");
-				if (code) {
-					evalSourceText.set(code, sourceInfo.code);
-					const html = highlight(sourceInfo.code, sourceInfo.language ? languageFor(sourceInfo.language) : undefined);
-					if (html === undefined) code.textContent = sourceInfo.code;
-					else code.innerHTML = html;
-				}
+				if (code) renderSourceCode(code, sourceInfo.code, sourceInfo.language);
 			}
 		}
 	}

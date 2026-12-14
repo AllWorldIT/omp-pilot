@@ -117,6 +117,27 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 	function card(id: string): HTMLDetailsElement {
 		return element<HTMLDetailsElement>(`[data-tool-call-id="${id}"]`);
 	}
+	async function toggleCard(current: HTMLDetailsElement): Promise<void> {
+		const toggled = Promise.withResolvers<void>();
+		current.addEventListener("toggle", () => toggled.resolve(), { once: true });
+		element(":scope > summary", current).click();
+		await toggled.promise;
+	}
+	function toolLanguageIcon(current: HTMLDetailsElement, toolName: string, language: string): void {
+		const name = element(":scope > summary .tname", current);
+		const status = element(":scope > summary .card-icon", current);
+		check(status.compareDocumentPosition(name) & Node.DOCUMENT_POSITION_FOLLOWING, "Tool status precedes the name and language icon");
+		const icons = name.querySelectorAll<HTMLElement>('[role="img"]');
+		const [icon] = icons;
+		check(icons.length === 1 && icon, `${language}: expected exactly one language icon`);
+		const label = name.firstChild;
+		check(label?.nodeType === Node.TEXT_NODE && label.textContent?.trim() === toolName && label.nextSibling === icon, `${language}: the icon immediately follows the tool name`);
+		equal(icon.getAttribute("aria-label"), language, "Language icon has an accessible name");
+		equal(icon.title, language, "Language icon has a matching tooltip");
+		check(!icon.closest('[aria-hidden="true"]'), "Language icon is exposed to assistive technology");
+		const bounds = icon.querySelector("svg")?.getBoundingClientRect();
+		check(bounds && bounds.width > 0 && bounds.height > 0, "Language icon renders an SVG");
+	}
 	function toolStatus(current: HTMLDetailsElement, state: "pending" | "running" | "partial" | "warning" | "error" | "done", label: string): void {
 		const tone = { pending: "pending", running: "busy", partial: "warning", warning: "warning", error: "error", done: "completed" }[state];
 		const status = element(`:scope > summary .card-icon[data-tone="${tone}"]`, current);
@@ -843,17 +864,54 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		}
 	});
 
-	run("expanded Bash cards show the entire command in a narrow Conversation", () => {
+	run("Bash keeps the highlighted invocation above streaming and final output", async () => {
+		const call = { toolCallId: "bash-cli", toolName: "bash" };
+		const command = "lsp --help";
+		event({ ...call, type: "tool_execution_start", args: { command } });
+		const tool = card(call.toolCallId);
+		const summary = element(":scope > summary", tool);
+		const source = element("code", summary);
+		tool.style.setProperty("--vscode-symbolIcon-functionForeground", "#b180d7");
+		tool.style.setProperty("--vscode-symbolIcon-variableForeground", "#75beff");
+		await toggleCard(tool);
+		equal(element(".tbody pre code", tool), source, "Opening moves the highlighted preview into the card body");
+		const program = element(".hljs-title", source);
+		const option = element(".hljs-attr", source);
+		equal(program.textContent, "lsp", "External command name is highlighted");
+		equal(option.textContent, "--help", "The entire option is highlighted");
+		check(getComputedStyle(program).color !== getComputedStyle(option).color, "Program and option use distinct syntax colors");
+		event({ ...call, type: "tool_execution_update", partialResult: { content: "partial help" } });
+		equal(element(".tbody pre code", tool), source, "Partial output preserves the command");
+		event({ ...call, type: "tool_execution_end", result: { content: "full help", details: { exitCode: 0 } } });
+		const output = element(".tool-output .out", tool);
+		check(source.checkVisibility() && source.getBoundingClientRect().bottom <= output.getBoundingClientRect().top, "The command stays visible above the result");
+		equal(source.textContent, command, "Completion preserves the invocation");
+		equal(output.textContent, "full help", "Output stays separate from the command");
+		copy(tool, command, "Copy command");
+		await toggleCard(tool);
+		equal(element("code", summary), source, "Collapsing restores the same preview");
+	});
+
+	run("expanded Bash cards show the entire command in a narrow Conversation", async () => {
 		const viewport = conversation();
 		viewport.style.inlineSize = "300px";
 		try {
-			const lines = [`printf '%s\\n' '${"x".repeat(300)}'`, "", "\t  printf 'command tail'  "];
+			const lines = [
+				`if [[ "$VALUE" == "a&b" ]]; then`,
+				`\tprintf '%s\\n' "<$VALUE>" > "$OUTPUT" # keep literal shell text`,
+				"fi",
+				`printf '%s\\n' '${"x".repeat(300)}'`,
+				"",
+				"\t  printf 'command tail'  ",
+			];
 			const command = lines.join("\n");
 			const output = "Bash stdout";
 			const call = { toolCallId: "complete-bash-command", toolName: "bash" };
 			event({ ...call, type: "tool_execution_start", args: { command } });
 			event({ ...call, type: "tool_execution_end", result: { content: [{ type: "text", text: output }] } });
 			const tool = card(call.toolCallId);
+			toolLanguageIcon(tool, "bash", "Bash");
+			equal(element(".tsummary", tool).textContent, command, "Bash summary keeps the command without a language label");
 			check(!tool.open, "Tool Bash starts collapsed");
 			window.dispatchEvent(new MessageEvent("message", { data: { type: "bashResult", command, output, exitCode: 0 } }));
 			flush();
@@ -867,15 +925,27 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 				const lineHeight = Number.parseFloat(getComputedStyle(source).lineHeight);
 				check(!bash.open && previewHeight > 0 && Math.abs(previewHeight - lineHeight) <= 1, `${label}: the collapsed command is one visual line`);
 
-				summary.click();
-				check(bash.open && element("code", summary) === source, `${label}: opening the card expands the same command`);
-				equal(source.textContent, command, `${label}: the summary keeps the entire command verbatim`);
+				await toggleCard(bash);
+				const pane = bash === tool ? element(".tbody .tool-source", bash) : summary;
+				check(bash.open && element("code", pane) === source, `${label}: opening the card expands the same command`);
+				equal(source.textContent, command, `${label}: the card keeps the entire command verbatim`);
 				equal(source.innerText, command, `${label}: the displayed command preserves hard line breaks and whitespace`);
 				equal(bash.textContent?.split(command).length, 2, `${label}: the full command is rendered only once`);
+				check(source.querySelector(".hljs-keyword")?.textContent === "if", `${label}: Bash keywords are highlighted`);
+				check([...source.querySelectorAll(".hljs-string")].some(token => token.textContent?.includes("<$VALUE>")), `${label}: Bash strings keep literal markup characters`);
+				check(source.querySelector(".hljs-variable")?.textContent === "$VALUE", `${label}: Bash variables are highlighted`);
+				check(source.querySelector(".hljs-comment")?.textContent === "# keep literal shell text", `${label}: Bash comments are highlighted`);
 				check(visibleSourceLineCount(source, source, label) > lines.length, `${label}: the long token wraps onto additional lines`);
 				const commandBounds = source.getBoundingClientRect();
-				const summaryBounds = summary.getBoundingClientRect();
-				check(commandBounds.right <= summaryBounds.right + 1 && commandBounds.bottom <= summaryBounds.bottom + 1, `${label}: the expanded summary does not clip the command`);
+				const paneBounds = pane.getBoundingClientRect();
+				check(commandBounds.right <= paneBounds.right + 1 && commandBounds.bottom <= paneBounds.bottom + 1, `${label}: the expanded card does not clip the command`);
+				if (bash === tool) {
+					const button = element<VscodeButton>('vscode-button[title="Copy command"]', pane);
+					await button.updateComplete;
+					const glyph = element("svg", button).getBoundingClientRect();
+					check(glyph.width > 0 && glyph.right <= paneBounds.right && glyph.bottom <= paneBounds.bottom, "Command copy icon is not clipped");
+					copy(pane, command, "Copy command");
+				}
 				equal(element(".out", bash).textContent, output, `${label}: stdout is unchanged`);
 			}
 			check(viewport.scrollWidth <= viewport.clientWidth + 1, "Expanded Bash commands fit without panning Conversation");
@@ -1226,6 +1296,74 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		equal(code.textContent, longEvalCode, "The expanded eval source is complete");
 		check(visibleSourceLineCount(code, pane, "Eval") > longEvalLines.length, "The expanded eval source preserves every line and wraps the long token");
 	}
+	run("eval language icons survive live, nested, and restored tool cards", () => {
+		const task = owner();
+		const intent = "Compute the result";
+		for (const [language, label, code, owned] of [["js", "JavaScript", "console.log(1)", undefined], ["py", "Python", "print(1)", task]] as const) {
+			const call = { toolCallId: `language-icon-${language}`, toolName: "eval" };
+			const send = owned?.raw ?? event;
+			const key = owned ? `${owned.id}:${call.toolCallId}` : call.toolCallId;
+			const content = [{ type: "text", text: "1" }];
+			for (const frame of [
+				{ ...call, type: "tool_execution_start", args: { language, code }, intent },
+				{ ...call, type: "tool_execution_update", partialResult: { content } },
+				{ ...call, type: "tool_execution_end", result: { content, details: { cells: [{ index: 0, language, code, output: "1", status: "complete" }] } } },
+			]) {
+				send(frame);
+				const current = card(key);
+				toolLanguageIcon(current, "eval", label);
+				const summary = element(".tsummary", current).textContent ?? "";
+				check(!summary.includes(language), `${label}: summary does not repeat the raw language`);
+				if (!owned) check(summary.includes(intent), "Eval summary keeps the tool intent");
+			}
+		}
+
+		const unknown = { toolCallId: "language-icon-unknown", toolName: "eval" };
+		event({ ...unknown, type: "tool_execution_start", args: { language: "unknown-lang", code: "sample" } });
+		const fallback = card(unknown.toolCallId);
+		check(!element(".tname", fallback).querySelector('[role="img"]'), "Unsupported language does not get an icon");
+		equal(element(".tsummary", fallback).textContent, "unknown-lang", "Unsupported language keeps its original summary text");
+
+		const restored = { toolCallId: "language-icon-restored", toolName: "eval" };
+		resetFixture({ conversationId: `${conversationId}-restored`, messages: [{
+			...restored, role: "toolResult", timestamp: ++sequence, content: [{ type: "text", text: "2" }],
+			details: { cells: [{ index: 0, language: "js", code: "console.log(2)", output: "2", status: "complete" }] },
+		}] });
+		toolLanguageIcon(card(restored.toolCallId), "eval", "JavaScript");
+	});
+
+	for (const [language, lines] of [
+		["bash", ["if true; then", "\tprintf '%s\\n' '<&>'", "fi"]],
+		["py", ["if True:", "\tprint('<&>')"]],
+		["js", ["if (true) {", "\tconsole.log('<&>');", "}"]],
+	] as const) {
+		for (const [variant, code] of [
+			["CRLF", lines.join("\r\n")],
+			["NUL", lines.join("\n").replace("<&>", "<\0&>")],
+		] as const) {
+			run(`${language} cards display and copy verbatim ${variant} source`, async () => {
+				const isBash = language === "bash";
+				const call = { toolCallId: `verbatim-source-${language}-${variant}`, toolName: isBash ? "bash" : "eval" };
+				const title = isBash ? "Copy command" : "Copy code";
+				event({ ...call, type: "tool_execution_start", args: isBash ? { command: code } : { code, language } });
+				const tool = card(call.toolCallId);
+				await toggleCard(tool);
+				const source = element(".tbody pre code", tool);
+				equal(source.textContent, code, "Running source is displayed verbatim");
+				if (variant === "CRLF") {
+					equal(source.querySelector(".hljs-keyword")?.textContent, "if", "CRLF source retains syntax highlighting");
+				}
+				copy(tool, code, title);
+
+				const details = isBash ? { exitCode: 0 } : { cells: [{ index: 0, code, language, status: "complete", output: "done" }] };
+				event({ ...call, type: "tool_execution_end", result: { content: [{ type: "text", text: "done" }], details } });
+				const completed = card(call.toolCallId);
+				equal(element(".tbody pre code", completed).textContent, code, "Completed source is displayed verbatim");
+				copy(completed, code, title);
+			});
+		}
+	}
+
 	run("live eval completion preserves full source, selection, and copy focus", async () => {
 		const id = "eval-live-source-interaction";
 		const code = longEvalCode;
@@ -1267,18 +1405,30 @@ async function browserAssertions(invalidNestedTypes: readonly string[], tinyPng:
 		copy(completedSource, code, "Copy code");
 	});
 	run("eval cards refresh changed result-only source", () => {
-		const id = "eval-changed-result-source";
-		const cell = { index: 3, code: "print(1)", language: "py", status: "complete", output: "1" };
-		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells: [cell] } } });
-		const tool = card(id);
-		tool.open = true;
-		equal(element(".eval-source code", tool).textContent, cell.code, "Initial result-only source is rendered");
+		for (const [language, print] of [["py", "print"], ["js", "console.log"]] as const) {
+			const id = `eval-changed-result-source-${language}`;
+			const update = (code: string) => {
+				const cell = { index: 3, code, language, status: "complete", output: "1" };
+				event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells: [cell] } } });
+			};
+			const initialCode = `${print}(1)`;
+			update(initialCode);
+			const tool = card(id);
+			tool.open = true;
+			equal(element(".eval-source code", tool).textContent, initialCode, `${language}: initial result-only source is rendered`);
 
-		const changedCode = "print(1 + 0)\r\nprint(2)";
-		event({ type: "tool_execution_end", toolCallId: id, toolName: "eval", result: { details: { cells: [{ ...cell, code: changedCode }] } } });
-		const source = element(".eval-source", card(id));
-		equal(element("code", source).textContent, changedCode.replace(/\r\n/g, "\n"), "Updated result-only source is rendered");
-		copy(source, changedCode, "Copy code");
+			const changedCode = [`${print}(1 + 0)`, `${print}('<&>')`].join("\r\n");
+			for (const [variant, code] of [["CRLF", changedCode], ["NUL", changedCode.replace("<&>", "<\0&>")]] as const) {
+				update(code);
+				const source = element(".eval-source", card(id));
+				const displayed = element("code", source);
+				equal(displayed.textContent, code, `${language}: refreshed ${variant} source is displayed verbatim`);
+				if (variant === "CRLF") {
+					equal(displayed.querySelector(".hljs-string")?.textContent, "'<&>'", `${language}: refreshed source retains syntax highlighting`);
+				}
+				copy(source, code, "Copy code");
+			}
+		}
 	});
 	run("changing the first eval source preserves interaction with the second cell", async () => {
 		const id = "eval-first-source-refresh";

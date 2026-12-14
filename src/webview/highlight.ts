@@ -31,7 +31,32 @@ import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 
-const LANGS = { bash, c, cpp, csharp, css, diff, dockerfile, go, ini, java, javascript, json, kotlin, lua, makefile, markdown, php, python, ruby, rust, scss, shell, sql, swift, typescript, xml, yaml };
+const bashCommands: typeof bash = (api) => {
+	const grammar = bash(api);
+	grammar.name = "Bash Command";
+	grammar.aliases = [];
+	grammar.disableAutodetect = true;
+	const keywords = new Set(Object.values(grammar.keywords ?? {}).flatMap((words) => (Array.isArray(words) ? words : [])));
+	// Keep the stock modes first, and let the root grammar color its own keywords.
+	grammar.contains.push(
+		{
+			scope: "title",
+			match: /(?=[A-Za-z_])(?<=^[ \t]*|(?<![\\>])[;|&][ \t]*)(?<!\\\n[ \t]*)[A-Za-z_][\w.-]*(?=$|[\s;|&<>])/,
+			relevance: 0,
+			"on:begin": (match, response) => {
+				if (keywords.has(match[0])) response.ignoreMatch();
+			},
+		},
+		{
+			scope: "attr",
+			match: /(?<=\s)(?<!\\[ \t])--?[A-Za-z][\w.-]*(?=$|[\s=;|&<>])/,
+			relevance: 0,
+		},
+	);
+	return grammar;
+};
+
+const LANGS = { bash, "bash-command": bashCommands, c, cpp, csharp, css, diff, dockerfile, go, ini, java, javascript, json, kotlin, lua, makefile, markdown, php, python, ruby, rust, scss, shell, sql, swift, typescript, xml, yaml };
 for (const [name, def] of Object.entries(LANGS)) hljs.registerLanguage(name, def);
 
 const ALIASES: Record<string, string> = {
@@ -91,4 +116,12 @@ export function highlight(code: string, language: string | undefined): string | 
 	} catch {
 		return undefined;
 	}
+}
+
+/** Keep textContent identical to the input for display, Find and Copy. */
+export function renderSourceCode(target: HTMLElement, code: string, language?: string): void {
+	// HTML parsing normalizes literal CRs and cannot represent a NUL, even as a character reference.
+	const html = code.includes("\0") ? undefined : highlight(code, language ? languageFor(language) : undefined);
+	if (html === undefined) target.textContent = code;
+	else target.innerHTML = html.replaceAll("\r", "&#13;");
 }

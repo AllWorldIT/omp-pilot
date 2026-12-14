@@ -267,27 +267,40 @@ function modelLabel(model: unknown): string | undefined {
 	return provider && id ? `${provider}/${id}` : undefined;
 }
 
+const META_WRITE_DELAY_MS = 150;
 let metaTimer: NodeJS.Timeout | undefined;
+let costOnFlush = false;
 /** `activity: false` for presence-only changes (who is attached): they must not look like the session did something. */
 function saveMeta(now = false, activity = true): void {
 	if (activity) meta.updatedAt = Date.now();
-	const write = () => {
-		metaTimer = undefined;
-		const tmp = `${metaPath}.${process.pid}.tmp`;
-		// A failed write (session folder deleted, disk full) must not throw out of shutdown and wedge the host.
-		try {
-			fs.writeFileSync(tmp, JSON.stringify(meta, null, 1));
-			fs.renameSync(tmp, metaPath);
-		} catch (err) {
-			log("meta write failed", String(err));
-		}
-	};
 	if (now) {
 		clearTimeout(metaTimer);
-		write();
-		return;
+		writeMeta();
+		if (costOnFlush) saveMeta(false, false);
+	} else metaTimer ??= setTimeout(flushMeta, META_WRITE_DELAY_MS);
+}
+
+async function flushMeta(): Promise<void> {
+	// Keep this flush armed while reading so the cost publication joins it, even on a slow disk.
+	const pending = metaTimer;
+	while (costOnFlush) {
+		costOnFlush = false;
+		await refreshCost();
+		if (metaTimer !== pending) return; // Forced persistence or a new turn superseded us.
 	}
-	metaTimer ??= setTimeout(write, 150);
+	writeMeta();
+}
+
+function writeMeta(): void {
+	metaTimer = undefined;
+	const tmp = `${metaPath}.${process.pid}.tmp`;
+	// A failed write (session folder deleted, disk full) must not throw out of shutdown and wedge the host.
+	try {
+		fs.writeFileSync(tmp, JSON.stringify(meta, null, 1));
+		fs.renameSync(tmp, metaPath);
+	} catch (err) {
+		log("meta write failed", String(err));
+	}
 }
 
 function publishMeta(activity = true): void {
@@ -715,26 +728,40 @@ function refreshResponseUsage(): Promise<void> {
 	return responseRefresh;
 }
 let costTimer: NodeJS.Timeout | undefined;
+let costRead: Promise<void> | undefined;
+let costDirty = false;
 
 /** Cost of every transcript this session used. */
 async function sessionCost(): Promise<number> {
 	return totalCost(await usage.records(sessionTranscripts(meta)));
 }
 
-function scheduleCost(): void {
+function scheduleCost(settled = false): void {
 	clearTimeout(costTimer);
-	costTimer = setTimeout(() => {
-		void refreshResponseUsage().catch(err => log("response usage", String(err)));
-		void usage.estimate(sessionTranscripts(meta)).then(
-			cost => {
-				if (cost === meta.cost) return;
+	// The caller publishes metadata in the same turn. Use its existing deadline, not a second timer.
+	if (settled) costOnFlush = true;
+	if (!costOnFlush) costTimer = setTimeout(refreshCost, 500).unref();
+}
+
+function refreshCost(): Promise<void> {
+	// A read already in flight may have scanned the transcript before the final message landed.
+	costDirty = true;
+	costRead ??= (async () => {
+		while (costDirty && !finished) {
+			costDirty = false;
+			void refreshResponseUsage().catch(err => log("response usage", String(err)));
+			try {
+				const cost = await usage.estimate(sessionTranscripts(meta));
+				if (finished || costDirty || cost === meta.cost) continue;
 				meta.cost = cost;
 				// Not activity: the turn that caused it already stamped updatedAt.
 				publishMeta(false);
-			},
-			err => log("cost", String(err)),
-		);
-	}, 500).unref();
+			} catch (err) {
+				log("cost", String(err));
+			}
+		}
+	})().finally(() => { costRead = undefined; });
+	return costRead;
 }
 
 /** omp now writes `file` (new/switched/forked session, or a sibling file): the previous one still counts for the cost. */
@@ -797,7 +824,18 @@ function recomputeStatus({ publish = true, phaseChanged = false } = {}): void {
 	const next = pendingUi.length > 0 ? "waiting" : agentActive || state?.isCompacting === true ? "working" : "idle";
 	if (next !== meta.status || phaseChanged) {
 		meta.status = next;
-		if (publish) publishMeta();
+		if (publish) {
+			// prompt_result and session_settled can publish idle before get_state returns.
+			if (next === "idle" && sessionSettled) scheduleCost(true);
+			else if (costOnFlush || costRead) {
+				// A new turn or question must not wait behind the previous turn's transcript I/O.
+				clearTimeout(metaTimer);
+				metaTimer = undefined;
+				costOnFlush = false;
+				scheduleCost();
+			}
+			publishMeta();
+		}
 	}
 }
 
@@ -1414,8 +1452,8 @@ function refreshState(checkSubagents = false): void {
 			meta.ompSessionId = str(next.sessionId) ?? meta.ompSessionId;
 			meta.plan = Array.isArray(next.todoPhases) ? (next.todoPhases as SessionMeta["plan"]) : meta.plan;
 			if (!userTitle && !runtimeTitle && typeof next.sessionName === "string" && next.sessionName && next.sessionName !== meta.title) meta.title = next.sessionName;
+			scheduleCost(quiescent && sessionSettled);
 			publishMeta();
-			scheduleCost();
 			if (prevSession && next.sessionId && prevSession !== next.sessionId) void resync();
 			else {
 				broadcast({ t: "state", state });
@@ -2494,9 +2532,14 @@ function applyFrame(frame: OmpFrame): void {
 			}
 			// Every native approval/safety dialog remains interactive, in every mode.
 			if (typeof frame.id === "string" && Object.hasOwn(DIALOG_METHODS, method)) {
+				const blocksStartup = !initialized && !stopping && !finished && pendingUi.length === 0;
 				if (!pendingUi.some(request => request.id === frame.id)) pendingUi.push(frame as unknown as UiRequest);
 				publishTranscript(transcriptOutput.question(frame as UiRequest));
 				updateStartupDeadlines();
+				// Early clients can have an empty starting snapshot. The ready snapshot waits for their answer.
+				if (blocksStartup) {
+					for (const c of clients) if (c.snapshotSent) sendCurrentSnapshot(c);
+				}
 				recomputeStatus();
 			} else if (method === "cancel") {
 				const status = frame.reason === "timeout" || frame.timedOut === true ? "timed-out" : "withdrawn";
@@ -3204,6 +3247,8 @@ function finish(code: number | null, reason: string): void {
 	setScaleWorkEnabled(false);
 	startupDeadline.cancel();
 	clearTimeout(stateTimer);
+	clearTimeout(costTimer);
+	costOnFlush = false;
 	stopSubtaskRosterLog();
 	if (transitionFrames) {
 		for (let index = 0; index < transitionFrames.length; index++) debugEvent("discarded a buffered conversation-transition event because the host stopped before replay");

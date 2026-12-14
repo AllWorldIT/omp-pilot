@@ -2076,7 +2076,7 @@
 		"@oh-my-pi/pi-coding-agent": "latest",
 		"@oh-my-pi/pi-utils": "latest",
 		"@types/mocha": "^10.0.10",
-		"@types/node": "^26.6.11",
+		"@types/node": "^26.6.12",
 		"@types/vscode": "1.140.0",
 		"@vscode-elements/elements": "2.5.1",
 		"@vscode/test-electron": "^3.1.0",

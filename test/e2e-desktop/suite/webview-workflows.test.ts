@@ -1250,7 +1250,8 @@ describe("OMP Pilot — Webview workflows", () => {
 	}
 
 	for (const [action, keepTarget] of [["Edit & resend from here", false], ["Fork:", true], ["Restore Checkpoint:", false]] as const) {
-		it(`applies ${action} to the selected earlier prompt, not the latest one`, () => withChat(async id => {
+		const edit = action === "Edit & resend from here";
+		const workflow = it(`applies ${action} to the selected earlier prompt${edit ? " after stop and resume" : ", not the latest one"}`, () => withChat(async id => {
 			const before = "Keep this earlier turn";
 			const target = "Select this middle turn";
 			const after = "Remove this later turn";
@@ -1261,6 +1262,27 @@ describe("OMP Pilot — Webview workflows", () => {
 			}
 			const original = readMeta(id)?.ompSessionFile;
 			assert.ok(original);
+			const originalPrompts = [before, target, after].map(text => `echo ${text}`);
+			function waitForVisiblePrompts(what: string, expected: string[], stopped = false): Promise<void> {
+				return waitForChatView(what, `
+					const prompts = [...doc.querySelectorAll('.msg.user .bubble')]
+						.filter(bubble => bubble.checkVisibility()).map(bubble => bubble.textContent.trim());
+					return doc.querySelector('vscode-textarea.input')?.disabled === ${stopped}
+						&& JSON.stringify(prompts) === ${JSON.stringify(JSON.stringify(expected))};
+				`);
+			}
+			if (edit) {
+				await workbench.chooseChatSessionAction("Stop session");
+				await waitFor("the original host is stopped and has exited", () => readMeta(id)?.status === "stopped" && hostPids(id).length === 0);
+				// Reopen while stopped so the webview reads the saved journal before seeing live history.
+				await workbench.chooseChatSessionAction("Close session");
+				await vscode.commands.executeCommand("ompPilot.openInEditor", id);
+				await waitForVisiblePrompts("read-only journal shows all three prompts", originalPrompts, true);
+				await workbench.activateChatControl(".banner vscode-button", "Resume");
+				assert.equal((await waitForFixtureHost(id)).ompSessionFile, original);
+				await workbench.waitForRootActivity("ready");
+				await waitForVisiblePrompts("resumed transcript shows each saved prompt once", originalPrompts);
+			}
 			function prompts(file: string): string[] {
 				return fs.readFileSync(file, "utf8").trimEnd().split("\n").flatMap(line => {
 					const { message } = JSON.parse(line) as { message?: { role: string; content: { text?: string }[] } };
@@ -1280,9 +1302,20 @@ describe("OMP Pilot — Webview workflows", () => {
 				return file && file !== original && fs.existsSync(file) ? file : undefined;
 			});
 			assert.deepEqual(prompts(branched), (keepTarget ? [before, target] : [before]).map(text => `echo ${text}`));
-			assert.deepEqual(prompts(original), [before, target, after].map(text => `echo ${text}`));
+			assert.deepEqual(prompts(original), originalPrompts);
 			await workbench.waitForRestoredAssistant(before);
 			await workbench.waitForDraft(keepTarget ? "" : `echo ${target}`);
+			if (edit) {
+				const replacement = "Edited middle turn";
+				const expected = [`echo ${before}`, `echo ${replacement}`];
+				await workbench.sendComposerMessage(`echo ${replacement}`);
+				await workbench.waitForRestoredAssistant(replacement);
+				await workbench.waitForRootActivity("ready");
+				await workbench.waitForDraft("");
+				assert.deepEqual(prompts(branched), expected);
+				assert.deepEqual(prompts(original), originalPrompts);
+				await waitForVisiblePrompts("edited branch shows only the retained and replacement prompts, once each", expected);
+			}
 			if (action !== "Restore Checkpoint:") return;
 			await workbench.waitForRootActivity("ready");
 			await clickControl(workbench, "redo from the header chip", 'vscode-button.chip-btn[title^="Bring back what the last checkpoint restore removed"]', true);
@@ -1303,6 +1336,7 @@ describe("OMP Pilot — Webview workflows", () => {
 			await workbench.waitForRestoredAssistant(after);
 			await workbench.waitForDraft("");
 		}));
+		if (edit) workflow.timeout(180_000);
 	}
 
 	it("starts, mutes, unmutes, and ends fixture voice from the chat controls", () => withChat(async id => {

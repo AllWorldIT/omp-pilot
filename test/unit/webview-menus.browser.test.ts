@@ -1120,6 +1120,12 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 					element(".transcript").dispatchEvent(drop);
 					check(drop.defaultPrevented && draftText().includes(`@${name}`) && visible(element(`[title="${name}"]`, chips)), `Explorer ${type} did not stage its path`);
 				}
+				send({ type: "insertText", text: '@"docs/meeting notes/" ' });
+				await updated();
+				const folder = element('[title="docs/meeting notes/"]', chips);
+				const folderGlyph = folder.querySelector('.draft-context-icon svg')?.innerHTML;
+				const fileGlyph = element('[title="README"]', chips).querySelector('.draft-context-icon svg')?.innerHTML;
+				check(visible(folder) && folderGlyph && fileGlyph && folderGlyph !== fileGlyph, "The folder pill did not show a distinct icon from the file pill");
 				expectPosts();
 				break;
 			}

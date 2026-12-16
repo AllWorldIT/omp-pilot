@@ -206,7 +206,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		mentionChips.classList.toggle("hidden", groups.size === 0);
 		mentionChips.replaceChildren(...Array.from(groups.values(), group => {
 			const first = group[0];
-			const display = "kind" in first ? CONTEXT_DISPLAY[first.kind] : { ...filePillLabel(first.path), glyph: "clip" };
+			const display = "kind" in first ? CONTEXT_DISPLAY[first.kind] : { ...filePillLabel(first.path), glyph: first.path.endsWith("/") ? "folder" : "clip" };
 			const reference = "kind" in first ? first.kind : first.path;
 			const title = "kind" in first ? `@${reference} · ${CONTEXT_MENTIONS.find(c => c.name === first.kind)?.description ?? ""}` : first.path;
 			return contextPill({

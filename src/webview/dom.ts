@@ -98,6 +98,7 @@ const ICONS: Record<string, string> = {
 	check: '<path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
 	diff: '<path d="M5 2v8M1 6h8M8 13h7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>',
 	file: '<path d="M4 1.5h5l3 3v10H4z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9 1.5v3h3" fill="none" stroke="currentColor" stroke-width="1.3"/>',
+	folder: '<path d="M1.5 4h4.5l1.5 1.5h7v7h-13z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>',
 	clip: '<path d="M11 7.5l-4.6 4.6a2.6 2.6 0 01-3.7-3.7L8 3.1a1.7 1.7 0 012.5 2.5L5.4 10.7a.8.8 0 01-1.2-1.2L8.5 5.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>',
 	clipboard: '<path d="M5.5 3.5H3v11h10v-11h-2.5M6 2.5h1a1 1 0 0 1 2 0h1l.5 2h-5zM5.5 8h5m-5 2.5H9" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>',
 	send: '<path d="M2 8l12-5.5L9.5 14 8 9z" fill="currentColor"/>',

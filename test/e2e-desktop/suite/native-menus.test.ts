@@ -2375,8 +2375,8 @@ describe("OMP Pilot — Native menus", () => {
 			const file = path.join(fixture, "picker-reference.txt");
 			fs.writeFileSync(file, ["picker reference", ""].join("\n"));
 			await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: false, selection: new vscode.Range(0, 0, 0, 0) });
-			assert.equal(vscode.window.activeTextEditor?.document.uri.fsPath, file, "Add to omp Chat must target the intended active editor");
-			await activate("Add to omp Chat");
+			assert.equal(vscode.window.activeTextEditor?.document.uri.fsPath, file, "Add to OMP Pilot Chat must target the intended active editor");
+			await activate("Add to OMP Pilot Chat");
 			const relative = path.relative(workspace, file);
 			await workbench.waitForDraft(`@${relative} `);
 			await workbench.waitForMentionPills(relative);
@@ -2424,13 +2424,13 @@ describe("OMP Pilot — Native menus", () => {
 		fs.writeFileSync(other, [editorLine, ""].join("\n"));
 		await vscode.window.showTextDocument(vscode.Uri.file(other), { preview: false });
 		await workbench.useNativeControl(`.tabs-container .tab[data-resource-name=${JSON.stringify(name)}]`, undefined, "right");
-		await workbench.chooseNativeMenu("Add to omp Chat");
+		await workbench.chooseNativeMenu("Add to OMP Pilot Chat");
 		const relative = path.relative(workspace, file);
 		const draft = `@${relative} `;
 		await workbench.waitForDraft(draft);
 		await workbench.waitForMentionPills(relative);
 
-		await explorerFolderMenu("Add to omp Chat");
+		await explorerFolderMenu("Add to OMP Pilot Chat");
 		const folder = `${path.basename(fixture)}/`;
 		await workbench.waitForDraft(`${draft}@${folder} `);
 		await workbench.waitForMentionPills(relative, folder);
@@ -2439,7 +2439,7 @@ describe("OMP Pilot — Native menus", () => {
 		await waitFor("the reference target has an empty caret", () =>
 			vscode.window.activeTextEditor === editor && editor.selection.isEmpty);
 		await workbench.useNativeControl(editorLines, editorLine, "right");
-		await workbench.chooseNativeMenu("Add to omp Chat");
+		await workbench.chooseNativeMenu("Add to OMP Pilot Chat");
 		const otherRelative = path.relative(workspace, other);
 		const allReferences = `${draft}@${folder} @${otherRelative} `;
 		await workbench.waitForDraft(allReferences);
@@ -2447,7 +2447,7 @@ describe("OMP Pilot — Native menus", () => {
 
 		await workbench.placeDraftCaretAtEnd(allReferences);
 		await workbench.useNativeControl(`.tabs-container .tab[data-resource-name=${JSON.stringify(name)}]`, undefined, "right");
-		await workbench.chooseNativeMenu("Add to omp Chat");
+		await workbench.chooseNativeMenu("Add to OMP Pilot Chat");
 		await workbench.waitForDraft(`${allReferences}@${relative} `);
 		await workbench.waitForMentionPills(relative, folder, otherRelative);
 	});

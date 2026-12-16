@@ -25,7 +25,8 @@ sending the draft. Choose **@Active File** for the current editor’s contents o
 **@Editor Selection** for selected text. Pick **@Problems** for diagnostics,
 **@Git Changes** for uncommitted changes, or **@Terminal Output** for a selected
 error or recent command output. Type `@` and start a path to find an inline
-reference, or use **Add to omp Chat** on a file to insert one without attaching it.
+reference, or use **Add to OMP Pilot Chat** on a file to insert one without
+attaching it.
 
 Select a file attachment or inline path pill to choose a replacement without
 sending. An attachment stays an attachment, and an inline path stays inline.

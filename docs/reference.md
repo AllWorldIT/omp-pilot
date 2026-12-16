@@ -60,12 +60,12 @@ ownership and the difference between ordinary and recorded reviews.
 
 |Where|Command label|ID|
 |---|---|---|
-|File in Explorer or editor without a selection|**Add to omp Chat**|`ompPilot.addToChat`|
+|File in Explorer or editor without a selection|**Add to OMP Pilot Chat**|`ompPilot.addToChat`|
 |Editor selection|**Send Selection to omp** / **Explain Selection with omp** / **Ask omp about Selection…**|`ompPilot.sendSelection` / `ompPilot.explainSelection` / `ompPilot.askAboutSelection`|
 |Writable file editor|**Edit with omp…**|`ompPilot.editWithOmp`|
 |Terminal with a selection|**Send Terminal Selection to omp**|`ompPilot.sendTerminalSelection`|
 |Terminal with a captured failure and its original live session|**Fix Failed Command with omp** (direct send; use **Send Terminal Selection to omp** for a draft)|`ompPilot.fixLastFailedCommand`|
-|Editor or workspace diagnostics|**Fix Problems at Cursor with omp** / **Fix File Problems with omp** / **Fix Workspace Errors with omp**|`ompPilot.fixDiagnostics` / `ompPilot.fixFileProblems` / `ompPilot.fixWorkspaceProblems`|
+|Editor or workspace diagnostics|**Fix Problems at Cursor with omp** / **Fix File Problems with OMP Pilot** / **Fix Workspace Errors with omp**|`ompPilot.fixDiagnostics` / `ompPilot.fixFileProblems` / `ompPilot.fixWorkspaceProblems`|
 |Git Source Control actions|**Commit with omp** / **Review Uncommitted Changes with omp** / **Write PR Description with omp** / **Open omp Git UI**|`ompPilot.scm.commit` / `ompPilot.scm.review` / `ompPilot.scm.pr` / `ompPilot.gitUi`|
 
 ## OMP configuration and OMP Pilot maintenance

@@ -357,7 +357,7 @@ describe("OMP Pilot — Live AI", function () {
 				await workbench.waitForDraft("");
 				await vscode.window.showTextDocument(file, { preview: false, selection: new vscode.Range(0, 0, 0, 0) });
 				await workbench.openEditorContextMenu();
-				await workbench.chooseNativeMenu("Add to omp Chat");
+				await workbench.chooseNativeMenu("Add to OMP Pilot Chat");
 				const reference = `@${relative} `;
 				await workbench.waitForDraft(reference);
 				await workbench.waitForMentionPills(relative);

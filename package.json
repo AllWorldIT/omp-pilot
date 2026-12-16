@@ -333,7 +333,7 @@
 			},
 			{
 				"command": "ompPilot.addToChat",
-				"title": "Add to omp Chat",
+				"title": "Add to OMP Pilot Chat",
 				"category": "OMP Pilot",
 				"icon": "$(mention)"
 			},
@@ -534,7 +534,7 @@
 			},
 			{
 				"command": "ompPilot.fixFileProblems",
-				"title": "Fix File Problems with omp",
+				"title": "Fix File Problems with OMP Pilot",
 				"category": "OMP Pilot",
 				"icon": "$(wrench)"
 			},
@@ -552,7 +552,7 @@
 			},
 			{
 				"command": "ompPilot.explainFile",
-				"title": "Explain File with omp",
+				"title": "Explain File with OMP Pilot",
 				"category": "OMP Pilot",
 				"icon": "$(question)"
 			},

@@ -140,8 +140,8 @@ intend to send: unsaved editor text and terminal output can contain secrets.
 
 ![OMP Pilot chat with the context menu open, @File… listed first, and an Editor Selection pill beside the forecast-notes.txt attachment.](screenshots/chat-context.png)
 
-- **Add to omp Chat** inserts file or folder references from Explorer or an
-  editor tab. **Send Selection to omp** inserts the selection, or a file
+- **Add to OMP Pilot Chat** inserts file or folder references from Explorer or
+  an editor tab. **Send Selection to omp** inserts the selection, or a file
   reference if nothing is selected. To add terminal output without sending a
   prompt, select the text in the integrated terminal, right-click there, and
   choose **Send Terminal Selection to omp**. OMP Pilot inserts the text in the

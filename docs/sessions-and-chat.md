@@ -214,6 +214,14 @@ without sending anything; `/help` posts command help in the chat.
 an **On**, **Off**, and **Status** menu. **Status** checks the current setting
 without changing it. Plan denies these menu commands, even when they are visible.
 
+**Send** opens a dropdown without submitting your draft. When OMP is idle,
+choose **Send immediately** to send the message or **Queue new task** to add it
+to the session's [Tasks queue](tasks-and-reviews.md#queue-work-in-vs-code).
+You can also queue a task while OMP is working. This queues just the current
+text, without changing what `Enter` does next. Remove attachments first. If
+auto-run is on, the task can start as soon as it's next in line and the session
+is ready.
+
 The composer shows **Sending…** while it waits for OMP Pilot to confirm your
 submission. On success, the label disappears without a visible success banner
 in the composer. Screen readers announce the delivery once, for example
@@ -275,7 +283,9 @@ for the result; OMP Pilot does not display an armed/off toggle.
 
 ### While OMP is working
 
-The busy delivery chooser sets what **Send** and `Enter` do for ordinary
+While OMP is working, open **Send** and choose the first action to submit the
+message using the selected delivery, or press `Enter` in the composer. The
+radio options below **Queue new task** change that delivery for ordinary
 messages. Selecting a radio option does not send or clear the draft. It stays
 selected for that session across sends, session switches and webview
 restoration. The initial choice follows `ompPilot.sendWhileBusy` (`steer` by

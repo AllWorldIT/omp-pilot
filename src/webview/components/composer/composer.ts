@@ -13,7 +13,7 @@ import type { SessionState } from "../../session-state";
 import { createComposerCompletion } from "./composer-completion";
 import { CONTEXT_DISPLAY, contextPill, filePillLabel } from "./context-pill";
 import { createComposerHelp } from "./composer-help";
-import { createDeliveryChooser } from "./delivery-chooser";
+import { createDeliveryChooser, type DeliveryMode } from "./delivery-chooser";
 
 type ReplacementTarget = { kind: "attachment"; id: string } | { kind: "reference"; draft: string; version: number; mentions: DraftMention[] };
 
@@ -84,11 +84,11 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	const mentionChips = h("div", { class: "mention-chips hidden", role: "group", "aria-label": "Context and file references" });
 	const attachBtn = h("button", { class: "icon-btn attach", title: "Add context", "aria-label": "Add context", "aria-haspopup": "listbox", "aria-controls": "composer-completion" }, icon("clip"));
 
-	const sendBtn = h("button", { class: "send", title: "Send (Enter)", "aria-label": "Send message" }, icon("send"));
 	const stopBtn = h("button", { class: "stop hidden", title: "Stop current turn", "aria-label": "Stop current turn" }, icon("stop"));
 	const deliveryChooser = createDeliveryChooser({
-		input, sendBtn, session, getContext: () => composerContext, isInterrupted: () => !!interruption,
-		deliveryAvailable, busySendAction, sendsCommand: () => isBusyCommand(input.value), selectAction: action => {
+		input, session, getContext: () => composerContext, isInterrupted: () => !!interruption, deliveryMode,
+		draftReady: () => !tray.readingFiles && (tray.count > 0 || !!input.value.trim()),
+		sendDraft: send, queueComposer, busySendAction, sendsCommand: () => isBusyCommand(input.value), selectAction: action => {
 			if (selectedBusySendAction === action) return false;
 			selectedBusySendAction = action;
 			saveDraftState();
@@ -107,7 +107,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	);
 	const inputBox = h("div", { class: "input-box", onkeydown: event => {
 		if (event.target === attachBtn || event.target === deliveryChooser.toggle) consumeButtonActivation(event);
-	} }, h("div", { class: "draft-context-pills" }, tray.el, mentionChips), input, h("div", { class: "input-actions" }, attachBtn, voiceBtn, h("span", { class: "spacer" }), deliveryChooser.hint, stopBtn, sendBtn, deliveryChooser.toggle));
+	} }, h("div", { class: "draft-context-pills" }, tray.el, mentionChips), input, h("div", { class: "input-actions" }, attachBtn, voiceBtn, h("span", { class: "spacer" }), deliveryChooser.hint, stopBtn, deliveryChooser.toggle));
 	const attachmentReadStatus = h("div", { class: "attachment-read-status hidden", role: "status", "aria-live": "polite" }, "Reading attachments… Send or queue again when they are ready.");
 	const promptStatus = h("div", { class: "prompt-status sr-only", role: "status", "aria-live": "polite" });
 
@@ -127,8 +127,10 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	function isBusyCommand(text: string): boolean { return /^\s*[!/$]/.test(text); }
 
 	function isWorking(): boolean { return session.agentBusy || !!session.state?.isStreaming; }
-	function deliveryAvailable(): boolean {
-		return !!composerContext && composerContext.sessionId === draftSessionId && session.connected && session.meta?.status !== "stopped" && session.meta?.permissionState?.status === "ready" && isWorking() && !providerFailed && !interruption && !pendingPrompt;
+	function deliveryMode(): DeliveryMode | undefined {
+		if (!composerContext || composerContext.sessionId !== draftSessionId || !session.connected || session.meta?.status === "stopped" || session.meta?.permissionState?.status !== "ready" || interruption || pendingPrompt) return;
+		if (!isWorking()) return "idle";
+		if (!providerFailed) return "busy";
 	}
 
 	function requestInterruption(): void {
@@ -240,7 +242,6 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		attachmentReadStatus.classList.toggle("hidden", !reading);
 		const stopped = session.meta?.status === "stopped";
 		const policyBlocked = !!session.meta?.permissionState && session.meta.permissionState.status !== "ready";
-		sendBtn.disabled = reading || stopped || policyBlocked || !session.connected || !composerContext || composerContext.sessionId !== draftSessionId || !!pendingPrompt || !!interruption || (!input.value.trim() && tray.count === 0);
 		voiceBtn.disabled = stopped || policyBlocked || !session.connected;
 		attachBtn.disabled = stopped;
 		updateBusySend();
@@ -276,7 +277,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		if (tray.readingFiles || pendingPrompt) return;
 		if ((!text && tray.count === 0) || session.meta?.status === "stopped" || !session.connected || !composerContext || composerContext.sessionId !== draftSessionId || interruption || session.meta?.permissionState?.status !== "ready") { showDeliveryStatus("Message not sent: session, policy or admission state is unavailable. Your draft and attachments are retained."); return; }
 		const delivery = !taskShortcut && isWorking() && !isBusyCommand(text) ? busySendAction() : undefined;
-		if (delivery && (!deliveryAvailable() || delivery === "task" && tray.count)) {
+		if (delivery && (deliveryMode() !== "busy" || delivery === "task" && tray.count)) {
 			showDeliveryStatus(delivery === "task" && tray.count ? "Background tasks are text-only. Your draft and attachments are retained; remove attachments or select another delivery." : "Selected delivery is unavailable. Your draft and attachments are retained; nothing was sent.");
 			return;
 		}
@@ -512,7 +513,6 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			});
 		}
 		attachBtn.addEventListener("click", () => completion.openContext(attachBtn));
-		sendBtn.addEventListener("click", () => send());
 		stopBtn.addEventListener("click", requestInterruption);
 		document.addEventListener("keydown", e => {
 			if (e.isComposing || e.defaultPrevented) return;

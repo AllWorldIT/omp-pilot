@@ -1007,6 +1007,41 @@ describe("OMP Pilot — Webview workflows", () => {
 		`);
 	}));
 
+	it("queues a draft from Send options without starting a paused queue", () => withChat(async id => {
+		const draft = "Review tests :: find gaps; list fixes\nFocus on the parser.";
+		await workbench.activateChatControl("vscode-textarea.input", "Message omp");
+		await workbench.waitForComposerFocus();
+		await workbench.insertText(draft);
+		await workbench.waitForDraft(draft);
+		await workbench.activateChatControl("vscode-button.send", "Send options");
+		await waitForChatView("idle Send options show only Send immediately and Queue new task, with focus on Send immediately", `
+			const trigger = doc.querySelector('vscode-button.send');
+			const chooser = doc.getElementById(trigger?.getAttribute('aria-controls'));
+			const buttons = [...chooser?.querySelectorAll('vscode-button') ?? []].filter(button => button.checkVisibility());
+			return trigger?.getAttribute('aria-expanded') === 'true' && buttons.length === 2
+				&& buttons[0].matches('.send-draft') && buttons[0].textContent === 'Send immediately' && !buttons[0].disabled
+				&& buttons[1].matches('.queue-new-task') && buttons[1].textContent === 'Queue new task' && !buttons[1].disabled
+				&& doc.hasFocus() && doc.activeElement === buttons[0];
+		`);
+		await workbench.waitForDraft(draft);
+		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "opening Send options must not queue the draft");
+		await workbench.activateChatControl("#busy-send-chooser vscode-button.queue-new-task", "Queue new task");
+		await workbench.waitForComposerFocus();
+		await workbench.waitForDraft("");
+		await waitForChatView("chat confirms the queued task without posting a user prompt", `
+			return !doc.querySelector('.transcript .msg.user') && [...doc.querySelectorAll('.transcript .notice.info')]
+				.some(notice => notice.checkVisibility() && notice.textContent.includes('Queued task: Review tests'));
+		`);
+		const queue = await waitFor("queued draft persisted", () => {
+			const snapshot = readQueue(id);
+			return snapshot?.tasks.length ? snapshot : undefined;
+		});
+		assert.equal(queue.autoRun, false);
+		assert.deepEqual(queue.tasks.map(task => [task.title, task.status, task.notes, task.subtasks.map(sub => sub.title)]), [
+			["Review tests", "pending", "Focus on the parser.", ["find gaps", "list fixes"]],
+		]);
+	}));
+
 	it("sends a file selected through the chat attachment picker", () => withChat(async (id, cwd) => {
 		const file = path.join(cwd, "chat-attachment-fixture.txt");
 		fs.writeFileSync(file, "Disposable chat attachment.\n", { flag: "wx" });
@@ -1019,15 +1054,7 @@ describe("OMP Pilot — Webview workflows", () => {
 				return pill?.checkVisibility() && pill.title === ${JSON.stringify(file)}
 					&& pill.querySelector('.draft-context-label')?.textContent === ${JSON.stringify(path.basename(file))};
 			`);
-			await waitForChatView("submit the selected file with a draft", `
-				const field = doc.querySelector('vscode-textarea.input')?.shadowRoot?.querySelector('textarea');
-				const send = doc.querySelector('[aria-label="Send message"]');
-				if (!field || field.disabled || !send?.checkVisibility() || send.disabled) return false;
-				field.value = 'Attachment picker fixture prompt';
-				field.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true, composed: true }));
-				send.click();
-				return true;
-			`);
+			await workbench.sendComposerMessage("Attachment picker fixture prompt");
 			await waitFor("OMP receives the attached path in the user message", () => {
 				const transcript = readMeta(id)?.ompSessionFile;
 				return transcript && fs.readFileSync(transcript, "utf8").trim().split("\n").some(line => {
@@ -1191,14 +1218,15 @@ describe("OMP Pilot — Webview workflows", () => {
 					await workbench.waitForNativeControl(dialogButtons, publish);
 					assert.deepEqual(requests(), expected, `before deciding on ${draft}`);
 					await workbench.confirm("Cancel", title);
+					await clickControl(workbench, "open Send options after cancelling share", 'vscode-button.send[aria-expanded="false"]', true);
 					await waitForChatView("cancelled share leaves the draft ready to submit again", `
 						const input = doc.querySelector('vscode-textarea.input');
-						const send = doc.querySelector('vscode-button[aria-label="Send message"]');
+						const send = doc.querySelector('#busy-send-chooser vscode-button.send-draft');
 						return input?.value === ${JSON.stringify(draft)} && !!send?.checkVisibility() && !send.disabled;
 					`);
 					assert.deepEqual(requests(), expected, `after cancelling ${draft}`);
 
-					await workbench.sendComposerMessage(draft);
+					await workbench.sendComposerMessage();
 					await workbench.waitForNativeControl(dialogButtons, publish);
 					assert.deepEqual(requests(), expected, `before approving ${draft}`);
 					await workbench.confirm(publish, title);

@@ -67,12 +67,7 @@ describe("OMP Pilot — Live AI", function () {
 					await Promise.all([
 						client.next("live OMP agent_end", frame => frame.t === "event" && frame.ev.type === "agent_end", 100_000),
 						(async () => {
-							await workbench.waitForWebview("activate Send for the live composer draft", `
-								const send = doc.querySelector('vscode-button[aria-label="Send message"]');
-								if (!send?.checkVisibility() || send.disabled) return false;
-								send.click();
-								return true;
-							`);
+							await workbench.sendComposerMessage();
 							await workbench.waitForWebview("live composer admits and clears the draft", `
 								const input = doc.querySelector('vscode-textarea.input');
 								if (input?.checkVisibility() && input.value === '') return true;
@@ -373,12 +368,7 @@ describe("OMP Pilot — Live AI", function () {
 					desktop.close();
 				}
 				await workbench.waitForDraft(`${reference}${prompt}`);
-				await workbench.waitForWebview("send the staged draft in its owning chat", `
-					const send = doc.querySelector('[aria-label="Send message"]');
-					if (!send?.checkVisibility() || send.disabled) return false;
-					send.click();
-					return true;
-				`, true);
+				await workbench.sendComposerMessage();
 				await workbench.waitForDraft("");
 				await workbench.waitForMentionPills();
 				await client.next("real OMP settles the file-mention turn", frame => frame.t === "event" && frame.ev.type === "agent_end", 65_000);
@@ -905,12 +895,7 @@ describe("OMP Pilot — Live AI", function () {
 
 				await Promise.all([
 					client.next("real OMP settles the attachment turn", frame => frame.t === "event" && frame.ev.type === "agent_end", 65_000),
-					workbench.waitForWebview("explicitly send the draft and its attachments", `
-						const send = doc.querySelector('[aria-label="Send message"]');
-						if (!send?.checkVisibility() || send.disabled) return false;
-						send.click();
-						return true;
-					`, true),
+					workbench.sendComposerMessage(),
 				]);
 				await workbench.waitForFirstPromptWithoutBanner(prompt);
 				await workbench.waitForDraft("");

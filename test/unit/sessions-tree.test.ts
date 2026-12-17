@@ -102,7 +102,27 @@ function fixture(t: TestContext, provider: SessionsTreeProvider) {
 		return { project, row: rows[1] };
 	};
 	const update = (meta: SessionMeta) => { write(meta); sessions.refresh(); };
-	return { home, a, b, tree, targets, render, update, sessions };
+	const updateQueue = (meta: SessionMeta, queue: TaskQueue) => {
+		writeQueueFile(queueFilePath(meta.id), queue);
+		const stored = { ...meta, queue: queueSummary(queue) };
+		update(stored);
+		return stored;
+	};
+	const queueTask = (id: string, status: QueueTask["status"]): QueueTask => ({ id, title: id, status, createdAt: now, subtasks: [] });
+	return { home, a, b, tree, targets, render, update, updateQueue, queueTask, sessions };
+}
+
+function taskSession(tasks: TasksProvider, id: string) {
+	const row = tasks.getChildren().find(node => node.kind === "session" && node.meta.id === id);
+	assert.ok(row?.kind === "session");
+	return row;
+}
+
+function taskRefreshTargets(t: TestContext, tasks: TasksProvider) {
+	const targets: (TaskNode | undefined)[] = [];
+	const subscription = tasks.onDidChangeTreeData(target => targets.push(...(target === undefined || "kind" in target ? [target] : target)));
+	t.after(() => subscription.dispose());
+	return targets;
 }
 
 // Only the label wording changes; layout, order and project counts stay the same.
@@ -283,15 +303,13 @@ test("Sessions tree provider", async t => {
 	});
 
 	await t.test("only a nonempty, fully completed queue crosses out its session, even with auto-run on", t => {
-		const { a, sessions, update } = fixture(t, provider);
+		const { a, sessions, updateQueue } = fixture(t, provider);
 		const tasks = new provider.TasksProvider(sessions);
 		const queue: TaskQueue = { tasks: [], autoRun: true };
-		const [session] = tasks.getChildren();
 		const render = () => {
 			// A queue summary can change without advancing the session's activity timestamp.
-			writeQueueFile(queueFilePath(a.id), queue);
-			update({ ...a, queue: queueSummary(queue) });
-			return tasks.getTreeItem(session);
+			updateQueue(a, queue);
+			return tasks.getTreeItem(taskSession(tasks, a.id));
 		};
 		assert.equal(render().label, a.title);
 
@@ -301,7 +319,7 @@ test("Sessions tree provider", async t => {
 		assert.equal(complete.label, "A\u0336l\u0336p\u0336h\u0336a\u0336");
 		assert.match(complete.accessibilityInformation?.label ?? "", /^Alpha, 1\/1 done/);
 		assert.equal(complete.contextValue, "tasks.session.auto");
-		const task = tasks.getTreeItem(tasks.getChildren(session)[0]);
+		const task = tasks.getTreeItem(tasks.getChildren(taskSession(tasks, a.id))[0]);
 		assert.equal(task.label, "C\u0336a\u0336f\u0336e\u0301\u0336");
 		assert.equal(task.accessibilityInformation?.label, "Cafe\u0301, done");
 
@@ -315,24 +333,117 @@ test("Sessions tree provider", async t => {
 		assert.equal(render().label, complete.label);
 	});
 
+	await t.test("puts fully completed queues last without changing order within either group", t => {
+		const { a, b, sessions, queueTask, update, updateQueue } = fixture(t, provider);
+		const c = { ...a, id: "c", title: "Charlie", updatedAt: a.updatedAt + 1 };
+		const d = { ...a, id: "d", title: "Delta", updatedAt: b.updatedAt - 2 };
+		const queue = { tasks: [queueTask("alpha-task", "pending")], autoRun: true };
+		updateQueue(a, queue);
+		updateQueue(b, { tasks: [], autoRun: true });
+		update(c);
+		updateQueue(c, { tasks: [queueTask("charlie-task", "done")], autoRun: false });
+		update(d);
+		const tasks = new provider.TasksProvider(sessions);
+		const targets = taskRefreshTargets(t, tasks);
+		const before = tasks.getChildren().map(row => row.kind === "session" ? row.meta.id : row.kind);
+		assert.deepEqual(before, [a.id, b.id, d.id, c.id]);
+
+		updateQueue(a, applyQueueOps(queue, [{ op: "update", id: "alpha-task", status: "done" }]));
+
+		assert.deepEqual(targets, [undefined]);
+		const after = tasks.getChildren().map(row => row.kind === "session" ? row.meta.id : row.kind);
+		assert.deepEqual(after, [b.id, d.id, c.id, a.id]);
+	});
+
+	await t.test("keeps queue tasks and subtasks in stable completion groups with their stored indices", t => {
+		const { a, sessions, queueTask, updateQueue } = fixture(t, provider);
+		const failed = { ...queueTask("failed", "failed"), subtasks: [
+			{ id: "review", title: "Review copy", done: true },
+			{ id: "publish", title: "Publish draft", done: false },
+			{ id: "approve", title: "Approve copy", done: true },
+			{ id: "archive", title: "Archive draft", done: false },
+		] };
+		const queue = { tasks: [
+			queueTask("done-z", "done"), queueTask("skipped", "skipped"), failed,
+			queueTask("done-a", "done"), queueTask("running", "running"), queueTask("pending", "pending"),
+		], autoRun: false };
+		updateQueue(a, queue);
+		const tasks = new provider.TasksProvider(sessions);
+		const targets = taskRefreshTargets(t, tasks);
+		const branch = taskSession(tasks, a.id);
+		const renderOrder = () => {
+			const rows = tasks.getChildren(taskSession(tasks, a.id));
+			const failedRow = rows.find(row => row.kind === "task" && row.task.id === failed.id);
+			assert.ok(failedRow?.kind === "task");
+			return {
+				tasks: rows.map(row => row.kind === "task" ? [row.task.id, row.index] : row.kind),
+				subtasks: tasks.getChildren(failedRow).map(row => row.kind === "subtask" ? [row.sub.id, row.index] : row.kind),
+			};
+		};
+		assert.deepEqual(renderOrder(), {
+			tasks: [["skipped", 1], ["failed", 2], ["running", 4], ["pending", 5], ["done-z", 0], ["done-a", 3]],
+			subtasks: [["publish", 1], ["archive", 3], ["review", 0], ["approve", 2]],
+		});
+
+		updateQueue(a, applyQueueOps(queue, [
+			{ op: "update", id: "pending", status: "done" },
+			{ op: "updateSubtask", id: failed.id, subtaskId: "publish", done: true },
+		]));
+
+		assert.deepEqual(targets, [branch]);
+		assert.deepEqual(renderOrder(), {
+			tasks: [["skipped", 1], ["failed", 2], ["running", 4], ["done-z", 0], ["done-a", 3], ["pending", 5]],
+			subtasks: [["archive", 3], ["review", 0], ["publish", 1], ["approve", 2]],
+		});
+	});
+
+	await t.test("sorts flattened plan items across phases and places the plan by completion", t => {
+		const { a, sessions, queueTask, update, updateQueue } = fixture(t, provider);
+		const plan = [
+			{ name: "First phase", tasks: [{ content: "First complete", status: "completed" }, { content: "Abandoned", status: "abandoned" }] },
+			{ name: "Second phase", tasks: [{ content: "Blocked", status: "blocked" }, { content: "Second complete", status: "completed" }] },
+		];
+		const stored = updateQueue({ ...a, plan }, { tasks: [queueTask("done", "done"), queueTask("pending", "pending")], autoRun: false });
+		const tasks = new provider.TasksProvider(sessions);
+		const targets = taskRefreshTargets(t, tasks);
+		const branch = taskSession(tasks, a.id);
+		const rows = () => tasks.getChildren(taskSession(tasks, a.id));
+		const order = (children: TaskNode[]) => children.map(row => row.kind === "task" ? row.task.id : row.kind);
+		const planOrder = (children: TaskNode[]) => {
+			const planRow = children.find(row => row.kind === "plan");
+			assert.ok(planRow);
+			return tasks.getChildren(planRow).map(row => row.kind === "planItem" ? [row.item.content, row.phaseIndex, row.itemIndex] : row.kind);
+		};
+		const initial = rows();
+		assert.deepEqual(order(initial), ["pending", "plan", "done"]);
+		assert.deepEqual(planOrder(initial), [["Abandoned", 0, 1], ["Blocked", 1, 0], ["First complete", 0, 0], ["Second complete", 1, 1]]);
+
+		const oneLeft = plan.map(phase => ({ ...phase, tasks: phase.tasks.map(item => item.status === "blocked" ? { ...item, status: "completed" } : item) }));
+		update({ ...stored, updatedAt: stored.updatedAt + 1, plan: oneLeft });
+		assert.deepEqual(targets, [branch]);
+		const partial = rows();
+		assert.deepEqual(order(partial), ["pending", "plan", "done"]);
+		assert.deepEqual(planOrder(partial), [["Abandoned", 0, 1], ["First complete", 0, 0], ["Blocked", 1, 0], ["Second complete", 1, 1]]);
+
+		targets.length = 0;
+		const completed = plan.map(phase => ({ ...phase, tasks: phase.tasks.map(item => ({ ...item, status: "completed" })) }));
+		update({ ...stored, updatedAt: stored.updatedAt + 2, plan: completed });
+		assert.deepEqual(targets, [branch]);
+		const final = rows();
+		assert.deepEqual(order(final), ["pending", "done", "plan"]);
+		assert.deepEqual(planOrder(final), [["First complete", 0, 0], ["Abandoned", 0, 1], ["Blocked", 1, 0], ["Second complete", 1, 1]]);
+	});
+
 	await t.test("keeps an expanded failed task's Rename target through unrelated session updates", t => {
 		let now = Date.now();
 		t.mock.method(Date, "now", () => now);
-		const { a, b, sessions, update } = fixture(t, provider);
+		const { a, b, sessions, update, updateQueue } = fixture(t, provider);
 		const failed: QueueTask = { id: "failed-task", title: "Fix the build", status: "failed", createdAt: a.createdAt, finishedAt: now, subtasks: [] };
 		const done: QueueTask = { id: "done-task", title: "Check the build", status: "done", createdAt: now - 60_000, finishedAt: now - 59_999, subtasks: [] };
-		const queue: TaskQueue = { tasks: [failed, done], autoRun: false };
-		const updateQueue = (meta: SessionMeta, next: TaskQueue) => {
-			writeQueueFile(queueFilePath(meta.id), next);
-			const stored = { ...meta, queue: queueSummary(next) };
-			update(stored);
-			return stored;
-		};
+		const queue: TaskQueue = { tasks: [done, failed], autoRun: false };
 		const paused = updateQueue(a, queue);
 		const tasks = new provider.TasksProvider(sessions);
-		const targets: (TaskNode | undefined)[] = [];
-		const subscription = tasks.onDidChangeTreeData(target => targets.push(...(target === undefined || "kind" in target ? [target] : target)));
-		t.after(() => subscription.dispose());
+		const targets = taskRefreshTargets(t, tasks);
 		const roots = tasks.getChildren();
 		assert.deepEqual(roots.map(row => tasks.getTreeItem(row).label), [a.title, b.title]);
 		const [branch] = roots;
@@ -353,7 +464,8 @@ test("Sessions tree provider", async t => {
 		const withCost = { ...paused, cost: 1.25 };
 		update(withCost);
 		assertMenuRetained("late session cost");
-		assert.ok(targets.includes(doneRow), "only the other task's relative age changed");
+		assert.equal(targets.length, 1, "only the other task's relative age changed");
+		assert.strictEqual(targets[0], doneRow);
 		assert.match(String(tasks.getTreeItem(doneRow).description), / · 1m ago$/);
 		const later = { ...withCost, updatedAt: withCost.updatedAt + 1 };
 		update(later);

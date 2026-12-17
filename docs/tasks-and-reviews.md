@@ -34,15 +34,22 @@ and a file marked **Reviewed** has not been restored or merged.
    output. Review the relevant diff before accepting edits or starting work
    that depends on them.
 
-**Tasks** checks off and crosses out completed tasks and subtasks. It crosses
-out the session name when every task in a nonempty queue is done. Adding or
-reopening a task removes the line from the session name. Skipped and failed
-tasks don't count as done. OMP's own plan is separate from the queue.
+**Tasks** shows unfinished work first at each level: sessions, tasks, subtasks
+and items in OMP's separate plan. This doesn't change which task runs next.
+**Move Up** and **Move Down** reorder items within the unfinished or completed
+portion of the list.
 
-From chat, `/queue <task>` or **Alt+Enter** (**Option+Return** on macOS) also
-adds a task to the session's queue. While OMP is busy, **Queue background task**
-is the same text-only destination; **Queue follow-up** instead goes to OMP's
-conversation follow-up queue. Background tasks cannot carry attachments.
+Completed items are checked off and crossed out. When every task in a nonempty
+queue is done, the session name is crossed out too. Adding or reopening a task
+removes the line from the session name. Skipped and failed tasks don't count
+as done.
+
+From chat, open **Send** and choose **Queue new task** to add just this draft.
+Use the first line for the title and optional checklist, and subsequent lines
+for details. `/queue <task>` and **Alt+Enter** (**Option+Return** on macOS) use
+the same text-only queue. While OMP is busy, select **Queue background task**
+to make the first **Send** action and `Enter` use that queue for ordinary
+messages. **Queue follow-up** goes to OMP's conversation follow-up queue instead.
 `/tasks` focuses the **Tasks** view. See [Sessions and chat](sessions-and-chat.md)
 for delivery choices and approval modes.
 

@@ -616,9 +616,11 @@ vscode-textfield, vscode-textarea { --vscode-settings-textInputBackground: var(-
 .input-box.drop { border-style: dashed; border-color: var(--focus); outline: 2px solid var(--focus); }
 .input { display: block; width: 100%; min-height: 24px; max-height: 40vh; --vscode-settings-textInputBorder: transparent; --vscode-settings-textInputBackground: var(--vscode-input-background); }
 .input-actions { display: flex; align-items: center; gap: 6px; padding-top: 2px; }
-.send, .stop { width: 28px; height: 28px; flex: none; }
-.send::part(base), .stop::part(base) { width: 28px; height: 28px; min-width: 28px; min-height: 28px; padding: 0; border-radius: 8px; border: 1px solid var(--vscode-button-border, var(--border-control)); }
-.send::part(base) { background: var(--send-background, var(--vscode-button-background)); color: var(--vscode-button-foreground); }
+.send, .stop { height: 28px; flex: none; }
+.send { width: 48px; }
+.stop { width: 28px; }
+.send::part(base), .stop::part(base) { width: 100%; height: 28px; min-height: 28px; padding: 0; border-radius: 8px; border: 1px solid var(--vscode-button-border, var(--border-control)); }
+.send .send-chevron { transform: rotate(90deg); }
 .stop::part(base) { background: transparent; color: color-mix(in srgb, var(--danger) 75%, var(--muted)); border-color: color-mix(in srgb, var(--danger) 55%, var(--border-control)); }
 .stop:hover::part(base) { background: var(--vscode-toolbar-hoverBackground); }
 .draft-context-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 2px 0 5px; }
@@ -973,14 +975,12 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .menu vscode-button:
 	.mode-option-content { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 
-/* Busy delivery and Help stay conditional; the idle composer keeps its geometry. */
+/* Send options include a one-off task action and, while working, delivery preferences. */
 .input-actions { flex-wrap: wrap; }
 .busy-send-hint { min-width: 0; flex: 1 1 120px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-.busy-send-toggle { width: 24px; height: 28px; flex: none; margin-left: -6px; }
-.busy-send-toggle::part(base) { width: 24px; min-width: 24px; height: 28px; min-height: 28px; padding: 0; border-radius: 0 8px 8px 0; }
-.input-actions:has(> .busy-send-toggle:not(.hidden)) > .send::part(base) { border-radius: 8px 0 0 8px; border-right: 0; }
 .busy-send-chooser { width: 300px; max-height: min(400px, 70dvh); overflow: auto; padding: 10px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--surface-raised); color: var(--widget-text); box-shadow: 0 4px 16px var(--vscode-widget-shadow, transparent); }
 .busy-send-options { min-width: 0; margin: 0; padding: 0; border: 0; }
+.busy-send-preferences { border-top: 1px solid var(--border-soft); padding-top: 8px; }
 .busy-send-options legend { margin: 0 0 4px; padding: 0; font-size: 13px; font-weight: 600; }
 .busy-send-chooser p { margin: 3px 0 8px; font-size: 11px; overflow-wrap: anywhere; }
 .busy-send-option { min-width: 0; margin-block: 8px; }
@@ -989,8 +989,9 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .menu vscode-button:
 .busy-send-option input:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 .busy-send-option:has(input:checked) > label { font-weight: 600; }
 .busy-send-option:has(input:checked) > p { color: inherit; }
-.delivery-settings { display: block; width: 100%; }
-.delivery-settings::part(base) { width: 100%; justify-content: flex-start; text-align: left; white-space: normal; }
+.busy-send-chooser .send-draft { margin-bottom: 6px; }
+.busy-send-chooser vscode-button { display: block; width: 100%; }
+.busy-send-chooser vscode-button::part(base) { width: 100%; justify-content: flex-start; text-align: left; white-space: normal; }
 .busy-send-option:has([data-delivery="interrupt"]) { padding-top: 8px; border-top: 1px solid var(--border-soft); }
 .delivery-status, .prompt-status:not(.sr-only) { min-width: 0; margin-block: 6px; padding-inline-start: 7px; border-inline-start: 2px solid var(--vscode-contrastBorder, var(--warning)); color: var(--editor-text); font-size: 12px; overflow-wrap: anywhere; }
 .composer-shortcuts { flex-shrink: 0; width: min(980px, calc(100% - 32px)); max-height: 40dvh; overflow: auto; margin: 0 auto 8px; padding: 8px 10px; border: 1px solid var(--border-soft); border-radius: 7px; background: var(--surface-raised); font-size: 12px; scroll-margin-block: 12px; }

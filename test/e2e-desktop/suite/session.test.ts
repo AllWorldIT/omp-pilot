@@ -2245,10 +2245,11 @@ describe("OMP Pilot — local desktop extension host", () => {
 			`, true);
 			await workbench.activateChatControl("vscode-textarea.input", "Message omp");
 			await workbench.insertText("a draft while policy is blocked");
-			await workbench.waitForWebview("a nonempty draft cannot be sent while policy is blocked", `
+			await workbench.waitForWebview("a nonempty draft cannot open Send options while policy is blocked", `
 				const input = doc.querySelector('vscode-textarea.input');
-				const send = doc.querySelector('vscode-button[aria-label="Send message"]');
-				return input?.value.includes('a draft while policy is blocked') && send?.disabled === true;
+				const send = doc.querySelector('vscode-button.send[aria-label="Send options"]');
+				return input?.value.includes('a draft while policy is blocked') && send?.checkVisibility()
+					&& send.disabled && send.getAttribute('aria-expanded') === 'false';
 			`, true);
 
 			fs.writeFileSync(path.join(cwd, ".release-rpc-failure"), "", { flag: "wx" });
@@ -2276,7 +2277,9 @@ describe("OMP Pilot — local desktop extension host", () => {
 			assert.deepEqual(resumed.lastFailure, { reason: stopped.exitReason, code: 1 });
 			await workbench.waitForWebview("resumed chat is ready without a stale failure", `
 				const input = doc.querySelector('vscode-textarea.input');
+				const send = doc.querySelector('vscode-button.send[aria-label="Send options"]');
 				return input?.checkVisibility() && input.shadowRoot?.querySelector('textarea')?.disabled === false
+					&& send?.checkVisibility() && !send.disabled
 					&& doc.querySelector('.footer [data-activity="ready"]')?.checkVisibility()
 					&& !doc.querySelector('.banner')?.checkVisibility()
 					&& ![...doc.querySelectorAll('.transcript .notice')].some(notice => /policy unavailable|RPC output delivery failed/i.test(notice.textContent));

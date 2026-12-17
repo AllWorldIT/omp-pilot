@@ -53,6 +53,36 @@ export function isNode(v: unknown): v is TaskNode {
 	return !!v && typeof v === "object" && "kind" in v && typeof v.kind === "string";
 }
 
+function queueDone({ queue }: SessionMeta): boolean {
+	return !!queue && queue.total > 0 && queue.done === queue.total;
+}
+
+function isDone(node: TaskNode): boolean {
+	switch (node.kind) {
+		case "session": return queueDone(node.meta);
+		case "queueError": return false;
+		case "task": return node.task.status === "done";
+		case "subtask": return node.sub.done;
+		case "plan": return node.phases.every(phase => phase.tasks.every(item => item.status === "completed"));
+		case "planItem": return node.item.status === "completed";
+	}
+}
+
+// Stable sort of view rows only. Their indices still address the original queue or plan.
+function unfinishedFirst(a: TaskNode, b: TaskNode): number {
+	return Number(isDone(a)) - Number(isDone(b));
+}
+
+// Adjacent rows in a completion group need not be adjacent in storage.
+function moveIndex<T extends { id: string }>(siblings: T[], id: string, delta: -1 | 1, done: (item: T) => boolean): number | undefined {
+	const from = siblings.findIndex(item => item.id === id);
+	if (from < 0) return;
+	const group = done(siblings[from]);
+	for (let i = from + delta; i >= 0 && i < siblings.length; i += delta) {
+		if (done(siblings[i]) === group) return i;
+	}
+}
+
 function taskAge(task: QueueTask, now: number): number | undefined {
 	const ts = task.status === "running" ? task.startedAt : task.status === "done" || task.status === "failed" ? task.finishedAt : undefined;
 	return ts ? ageBucket(ts, now) : undefined;
@@ -110,9 +140,8 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 
 		// A relative age rolling over only changes that task, not its siblings or parent.
 		const now = Date.now();
-		for (let i = 0; i < rendered.tasks.length; i++) {
-			const task = rendered.tasks[i];
-			if (taskAge(task, rendered.at) !== taskAge(task, now)) changed.push(rendered.children[i]);
+		for (const child of rendered.children) {
+			if (child.kind === "task" && taskAge(child.task, rendered.at) !== taskAge(child.task, now)) changed.push(child);
 		}
 		rendered.at = now;
 	}
@@ -130,7 +159,9 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 
 	/** Sessions in `ompPilot.sessionScope` that are running or have tasks, plus the workspace's own. */
 	private roots(): SessionMeta[] {
-		return this.sessions.all().filter(m => this.sessions.inScope(m) && (m.status !== "stopped" || (m.queue?.total ?? 0) > 0 || this.sessions.inWorkspace(m)));
+		return this.sessions.all()
+			.filter(m => this.sessions.inScope(m) && (m.status !== "stopped" || (m.queue?.total ?? 0) > 0 || this.sessions.inWorkspace(m)))
+			.sort((a, b) => Number(queueDone(a)) - Number(queueDone(b)));
 	}
 
 	getChildren(node?: TaskNode): TaskNode[] {
@@ -140,6 +171,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				const q = this.sessions.queue(node.meta.id);
 				const out: TaskNode[] = q.tasks.map((task, index) => ({ kind: "task", sessionId: node.meta.id, task, index }));
 				if (node.meta.plan?.some(p => p.tasks.length)) out.push({ kind: "plan", sessionId: node.meta.id, phases: node.meta.plan });
+				out.sort(unfinishedFirst);
 				this.renderedTasks.set(node, { tasks: q.tasks, children: out, at: Date.now() });
 				return out;
 			} catch (err) {
@@ -147,11 +179,14 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				return [{ kind: "queueError", sessionId: node.meta.id, message: String(err) }];
 			}
 		}
-		if (node.kind === "task") return node.task.subtasks.map((sub, index) => ({ kind: "subtask", sessionId: node.sessionId, taskId: node.task.id, sub, index }));
+		if (node.kind === "task") {
+			return node.task.subtasks.map<TaskNode>((sub, index) => ({ kind: "subtask", sessionId: node.sessionId, taskId: node.task.id, sub, index }))
+				.sort(unfinishedFirst);
+		}
 		if (node.kind === "plan") {
 			return node.phases.flatMap((phase, phaseIndex) =>
 				phase.tasks.map((item, itemIndex) => ({ kind: "planItem" as const, sessionId: node.sessionId, phaseIndex, itemIndex, item, phaseName: phase.name })),
-			);
+			).sort(unfinishedFirst);
 		}
 		return [];
 	}
@@ -191,7 +226,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				const waiting = q?.waiting ? `\n\nWaiting for a free slot (position ${q.waiting.position}): the global limit of concurrently running queued tasks is reached.` : "";
 				item.tooltip = `${m.title}\n${m.cwd}\n\nTasks run one after another in the background${when}.${waiting}`;
 				item.contextValue = q?.autoRun ? "tasks.session.auto" : "tasks.session.paused";
-				if (q && q.total > 0 && q.done === q.total) showCompleted(item, m.title);
+				if (isDone(node)) showCompleted(item, m.title);
 				return item;
 			}
 			case "task": {
@@ -200,7 +235,8 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				const item = new vscode.TreeItem(t.title, t.subtasks.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
 				item.id = `tasks:task:${node.sessionId}:${t.id}`;
 				item.iconPath = TASK_ICON[t.status];
-				item.checkboxState = t.status === "done" ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
+				const done = isDone(node);
+				item.checkboxState = done ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
 				const results = t.status === "done" || t.status === "failed" ? [t.durationMs ? formatDuration(t.durationMs) : "", t.cost ? `$${t.cost.toFixed(t.cost < 0.01 ? 4 : 2)}` : ""] : [];
 				const retrying = t.status === "pending" && t.attempts ? `↻ retry ${t.attempts}/${t.options?.retries ?? t.attempts}` : "";
 				const age = taskAge(t, Date.now());
@@ -236,15 +272,16 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				}
 				item.tooltip = tip;
 				item.contextValue = `tasks.task.${t.status}`;
-				if (t.status === "done") showCompleted(item, t.title);
+				if (done) showCompleted(item, t.title);
 				return item;
 			}
 			case "subtask": {
 				const item = new vscode.TreeItem(node.sub.title, vscode.TreeItemCollapsibleState.None);
 				item.id = `tasks:sub:${node.sessionId}:${node.taskId}:${node.sub.id}`;
-				item.checkboxState = node.sub.done ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
+				const done = isDone(node);
+				item.checkboxState = done ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
 				item.contextValue = "tasks.subtask";
-				if (node.sub.done) showCompleted(item, node.sub.title);
+				if (done) showCompleted(item, node.sub.title);
 				return item;
 			}
 			case "plan": {
@@ -261,10 +298,11 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 			case "planItem": {
 				const item = new vscode.TreeItem(node.item.content, vscode.TreeItemCollapsibleState.None);
 				item.id = `tasks:planItem:${node.sessionId}:${node.phaseIndex}:${node.itemIndex}`;
-				item.checkboxState = node.item.status === "completed" ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
+				const done = isDone(node);
+				item.checkboxState = done ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
 				item.description = `${PLAN_GLYPH[node.item.status] ?? ""} ${node.phaseName}${node.item.blocker ? ` · blocked: ${node.item.blocker}` : ""}`.trim();
 				item.contextValue = "tasks.planItem";
-				if (node.item.status === "completed") showCompleted(item, node.item.content);
+				if (done) showCompleted(item, node.item.content);
 				return item;
 			}
 		}
@@ -547,10 +585,17 @@ export function registerTasks(api: OmpApi): TasksProvider {
 	reg("ompPilot.tasks.markPending", setStatus("pending"));
 	reg("ompPilot.tasks.skip", setStatus("skipped"));
 
-	const move = (delta: number) => async (arg?: unknown) => {
+	const move = (delta: -1 | 1) => async (arg?: unknown) => {
 		if (!isNode(arg)) return;
-		if (arg.kind === "task") await sessions.editQueue(arg.sessionId, [{ op: "move", id: arg.task.id, index: Math.max(0, arg.index + delta) }]);
-		else if (arg.kind === "subtask") await sessions.editQueue(arg.sessionId, [{ op: "moveSubtask", id: arg.taskId, subtaskId: arg.sub.id, index: Math.max(0, arg.index + delta) }]);
+		if (arg.kind === "task") {
+			const index = moveIndex(sessions.queue(arg.sessionId).tasks, arg.task.id, delta, task => task.status === "done");
+			if (index !== undefined) await sessions.editQueue(arg.sessionId, [{ op: "move", id: arg.task.id, index }]);
+		} else if (arg.kind === "subtask") {
+			const parent = sessions.queue(arg.sessionId).tasks.find(task => task.id === arg.taskId);
+			if (!parent) return;
+			const index = moveIndex(parent.subtasks, arg.sub.id, delta, sub => sub.done);
+			if (index !== undefined) await sessions.editQueue(arg.sessionId, [{ op: "moveSubtask", id: arg.taskId, subtaskId: arg.sub.id, index }]);
+		}
 	};
 	reg("ompPilot.tasks.moveUp", move(-1));
 	reg("ompPilot.tasks.moveDown", move(1));

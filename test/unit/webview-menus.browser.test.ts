@@ -713,11 +713,14 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(draftText() === `${draft}terminal ` && !visible(completion) && !posts.some(post => post.type === "prompt" || post.type === "abort"), "Holding Enter on the last completion sent or corrupted the draft");
 				setField(input, draft);
 				press(input.wrappedElement, "Escape");
-				event({ type: "agent_start" });
-				await updated();
-				const toggle = element<VscodeButton>(".busy-send-toggle");
+				const toggle = element<VscodeButton>(".send");
 				click(toggle);
 				const chooser = element(".busy-send-chooser");
+				check(visible(chooser) && active() === element(".send-draft", chooser), "Idle Send did not focus the immediate action");
+				event({ type: "agent_start" });
+				await updated();
+				check(!visible(chooser) && active() === input && draftText() === draft, "Starting work left the idle Send action active or changed the draft");
+				click(toggle);
 				check(visible(chooser), "Busy delivery choices did not open at the short viewport edge");
 				for (const action of ["steer", "followUp", "task", "interrupt"]) {
 					const radio = element<HTMLInputElement>(`#busy-send-${action}`);
@@ -840,7 +843,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			}
 			case "permission-recovery": {
 				setField(input, "Read the project overview.");
-				const sendButton = element<VscodeButton>('[aria-label="Send message"]');
+				const sendButton = element<VscodeButton>('[aria-label="Send options"]');
 				check(!sendButton.disabled, "The ready composer did not enable Send for a draft");
 				send({ type: "meta", meta: { ...meta, permissionMode: undefined, permissionState: { status: "error", revision: 2, error: "Policy was not acknowledged" } } });
 				await updated();
@@ -1076,7 +1079,9 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				const nextDrop = { name: "dropped.txt", path: "/project/selected/dropped.txt" };
 				send({ type: "attachFiles", operationId: replaceDrop, images: [], files: [nextDrop] });
 				check(visible(element('.att-file[title="/project/selected/dropped.txt"]', tray)) && !tray.querySelector('.att-file[title="dropped.txt"]') && draftText() === after, "A dropped file pill did not switch to the chosen path without changing the draft");
-				click(element('[aria-label="Send message"]'));
+				click(element('[aria-label="Send options"]'));
+				expectPosts();
+				click(element(".send-draft"));
 				const sent = posts.shift();
 				check(sent?.type === "prompt" && sent.text === after && JSON.stringify(sent.files?.map(file => file.path)) === JSON.stringify([keep.path, nextAttachment.path, nextDrop.path]), "Explicit Send did not keep the replacement reference inline and the replacement attachments in the tray payload");
 				break;
@@ -1463,8 +1468,12 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			case "attachment-and-voice": {
 				const attach = element<VscodeButton>('vscode-button[aria-label="Add context"]');
 				const mic = element<VscodeButton>('[aria-label="Start voice mode"]');
-				const sendButton = element<VscodeButton>('[aria-label="Send message"]');
-				check(sendButton.disabled, "An empty composer offered to send");
+				const toggle = element<VscodeButton>('[aria-label="Send options"]');
+				click(toggle);
+				const sendButton = element<VscodeButton>(".send-draft");
+				const queueButton = element<VscodeButton>(".queue-new-task");
+				check(sendButton.disabled && queueButton.disabled, "An empty composer offered to send or queue");
+				click(toggle);
 				click(attach);
 				expectPosts();
 				mouseDown(element('#composer-completion [role="option"]:first-child'));
@@ -1475,7 +1484,10 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				send({ type: "attachFiles", images: [{ name: "sample.png", mimeType: "image/png", data }], files: [{ name: "brief.txt", path: "/project/brief.txt" }] });
 				await updated();
 				const tray = element(".attachments");
-				check(visible(element('.att-file[title="/project/brief.txt"]', tray)) && !sendButton.disabled && document.activeElement === input, "Picked file did not enable sending and return focus to the composer");
+				check(visible(element('.att-file[title="/project/brief.txt"]', tray)) && document.activeElement === input, "Picked file did not appear and return focus to the composer");
+				click(toggle);
+				check(!sendButton.disabled, "Picked file did not enable sending");
+				click(toggle);
 				const image = element<HTMLImageElement>('img[alt="sample.png"]', tray);
 				click(image);
 				const preview = element('.lightbox[title="Click to close"]');
@@ -1484,10 +1496,14 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(!visible(preview) && visible(image), "Closing the attachment preview removed the thumbnail or left the overlay visible");
 				click(element('.att-file [aria-label="Remove /project/brief.txt"]', tray));
 				const retainedImage = element<HTMLImageElement>('img[alt="sample.png"]', tray);
+				click(toggle);
 				check(visible(retainedImage) && retainedImage.src === image.src && !tray.textContent?.includes("brief.txt") && !sendButton.disabled, "Removing one attachment changed another or disabled the remaining message");
+				click(toggle);
 				click(element('.att-image [aria-label="Remove sample.png"]', tray));
 				await updated();
-				check(!tray.querySelector('.att-file, .att-image') && sendButton.disabled, "Removing the last attachment left an empty message sendable");
+				click(toggle);
+				check(!tray.querySelector('.att-file, .att-image') && sendButton.disabled && queueButton.disabled, "Removing the last attachment left an empty message sendable");
+				click(toggle);
 				expectPosts();
 				click(mic); expectPosts({ type: "command", name: "voiceStart" });
 				event({ type: "live_phase", phase: "listening" });

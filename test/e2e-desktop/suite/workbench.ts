@@ -1457,28 +1457,38 @@ export class Workbench {
 		`);
 	}
 
-	async sendComposerMessage(text: string): Promise<void> {
+	/** Send immediately in the idle chat, preserving the existing draft when no text is supplied. */
+	async sendComposerMessage(text?: string): Promise<void> {
 		const chat = await waitFor("active composer", () => this.findChat(`
 			const input = doc.querySelector('vscode-textarea.input');
 			return input?.checkVisibility() && input.shadowRoot?.querySelector('textarea')?.disabled === false
 				&& !!doc.querySelector('.footer [data-activity="ready"]')?.checkVisibility();
 		`));
 		try {
-			const entered = await chat.evaluate(`
-				const input = doc.querySelector('vscode-textarea.input');
-				const textarea = input?.shadowRoot?.querySelector('textarea');
-				if (!textarea || textarea.disabled) return false;
-				textarea.focus();
-				textarea.value = ${JSON.stringify(text)};
-				textarea.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true, composed: true }));
-				return input.value === ${JSON.stringify(text)};
-			`);
-			if (entered !== true) throw new Error("Composer did not accept the live draft");
-			await waitFor("enabled Send button", () => chat.evaluate(`
-				const send = doc.querySelector('vscode-button[aria-label="Send message"]');
-				return !!send?.checkVisibility() && !send.disabled;
+			if (text !== undefined) {
+				const entered = await chat.evaluate(`
+					const input = doc.querySelector('vscode-textarea.input');
+					const textarea = input?.shadowRoot?.querySelector('textarea');
+					if (!textarea || textarea.disabled) return false;
+					textarea.focus();
+					textarea.value = ${JSON.stringify(text)};
+					textarea.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true, composed: true }));
+					return input.value === ${JSON.stringify(text)};
+				`);
+				if (entered !== true) throw new Error("Composer did not accept the live draft");
+			}
+			await waitFor("expanded Send options", () => chat.evaluate(`
+				const trigger = doc.querySelector('vscode-button.send[aria-label="Send options"]');
+				if (!trigger?.checkVisibility() || trigger.disabled) return false;
+				if (trigger.getAttribute('aria-expanded') === 'false') trigger.click();
+				return trigger.getAttribute('aria-expanded') === 'true';
 			`), 5_000);
-			await chat.evaluate(`doc.querySelector('vscode-button[aria-label="Send message"]').click(); return true;`);
+			await waitFor("activate Send immediately", () => chat.evaluate(`
+				const send = doc.querySelector('#busy-send-chooser vscode-button.send-draft');
+				if (!send?.checkVisibility() || send.disabled || send.textContent !== 'Send immediately') return false;
+				send.click();
+				return true;
+			`), 5_000);
 		} finally {
 			await chat.detach?.();
 		}

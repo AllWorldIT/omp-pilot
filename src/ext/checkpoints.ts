@@ -157,7 +157,7 @@ export class Checkpoints {
 			return;
 		}
 		if (meta.status === "working" || this.host.state?.isStreaming) {
-			this.notice("warning", "omp is working: stop it (Esc) before redoing.");
+			this.notice("warning", "omp is working. Wait for the turn to finish or use Stop current turn before redoing.");
 			return;
 		}
 		const sessionFile = meta.ompSessionFile;

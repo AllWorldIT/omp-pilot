@@ -328,8 +328,8 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(active() === input && element<HTMLDetailsElement>(".session-menu").open, "Focus Chat did not focus the busy composer with Session actions still open");
 				check(press(input.wrappedElement, "Escape").defaultPrevented, "Escape did not consume Session actions after Focus Chat");
 				menuClosed(); expectPosts();
-				check(press(input.wrappedElement, "Escape").defaultPrevented, "Escape did not request interruption when no menu remained");
-				expectPosts({ type: "abort", requestId: 1, context });
+				press(input.wrappedElement, "Escape");
+				expectPosts();
 				break;
 			}
 			case "assistant-submenus": {
@@ -1548,7 +1548,7 @@ test("chat webview menus and actions in Chromium", async t => {
 		["header-shortcuts", "dashboard, board, captured history and redo shortcuts follow reported session state"],
 		["review-request", "cancelling one pending question retains Review request focus and Enter returns to the closed Questions toggle"],
 		["execution-settings", "acknowledgements refresh the retained Fast and auto-compaction controls without moving focus"],
-		["menu-switching", "busy menu Escape preserves the backward draft selection and interrupts only with no menu open"],
+		["menu-switching", "busy menu Escape preserves the backward draft selection and a second Escape does not interrupt"],
 		["assistant-submenus", "Advisor and Skillful submenus expose explicit actions only while connected"],
 		["prewalk", "Prewalk offers native arm and disarm actions without submitting or altering the draft"],
 		["tool-cards", "the menu and Alt+T toggle all tool cards and reveal their retained output"],

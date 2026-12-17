@@ -312,11 +312,12 @@ steering message that OMP already picked up can no longer be retracted. If
 removal is not confirmed, check the queue and conversation before resending,
 reconnecting first if needed.
 
+`Escape` dismisses an open menu, completion list, or delivery chooser. It never
+interrupts the agent.
+
 **Stop current turn** requests interruption without closing or stopping the
-session. `Escape` dismisses an open menu, completion list, or delivery chooser
-first. With none open, `Escape` in the busy composer requests interruption.
-Output and unfinished **Todos** remain while OMP Pilot waits for the outcome.
-Acknowledgement is not proof that work stopped.
+session. Output and unfinished **Todos** remain while OMP Pilot waits for the
+outcome. Acknowledgement is not proof that work stopped.
 
 While the main conversation is working, one spinner at the end of the transcript
 shows **Working...** until the provider supplies a nonblank summary line. The

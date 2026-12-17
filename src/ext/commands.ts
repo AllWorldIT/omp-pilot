@@ -567,7 +567,7 @@ function helpText(): string {
 		"| Input | Effect |",
 		"|---|---|",
 		"| `Enter` / `Shift+Enter` | send / newline |",
-		"| `Esc` | interrupt the agent |",
+		"| `Esc` | dismiss an open menu, completion list, or delivery chooser without interrupting the agent |",
 		"| `Shift+Tab` | cycle the permission mode: Ask → Edits → Plan → Auto |",
 		"| `/` | omp + extension commands |",
 		"| `@` or Add context (paperclip) | choose a context type; **@File…** opens searchable file attachments |",

@@ -4737,7 +4737,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			}
 		});
 	}
-	run("composing Escape is left to the IME; ordinary Escape interrupts once", () => {
+	run("composing Escape is left to the IME and ordinary Escape does not interrupt work", () => {
 		busy(); draft("Draft while working");
 		const input = element<VscodeTextarea>(".input");
 		input.focus();
@@ -4745,9 +4745,9 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const composing = new KeyboardEvent("keydown", { ...options, isComposing: true });
 		input.wrappedElement.dispatchEvent(composing);
 		check(!composing.defaultPrevented && !posts.some(post => post.type === "abort"), "Composing Escape was consumed or interrupted active work");
-		const ordinary = new KeyboardEvent("keydown", options);
-		input.wrappedElement.dispatchEvent(ordinary);
-		check(ordinary.defaultPrevented && posts.filter(post => post.type === "abort").length === 1, "Ordinary Escape did not request exactly one interruption");
+		input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", options));
+		check(!posts.some(post => post.type === "abort"), "Ordinary Escape interrupted active work");
+		check(input.value === "Draft while working", "Escape changed the draft");
 	});
 	run("interruption acknowledgement is pending outcome and prevents duplicate interruption", async () => {
 		busy(); draft("Retained while interrupting");

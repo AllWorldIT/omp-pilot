@@ -85,7 +85,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	const attachBtn = h("button", { class: "icon-btn attach", title: "Add context", "aria-label": "Add context", "aria-haspopup": "listbox", "aria-controls": "composer-completion" }, icon("clip"));
 
 	const sendBtn = h("button", { class: "send", title: "Send (Enter)", "aria-label": "Send message" }, icon("send"));
-	const stopBtn = h("button", { class: "stop hidden", title: "Interrupt (Esc)", "aria-label": "Stop current turn" }, icon("stop"));
+	const stopBtn = h("button", { class: "stop hidden", title: "Stop current turn", "aria-label": "Stop current turn" }, icon("stop"));
 	const deliveryChooser = createDeliveryChooser({
 		input, sendBtn, session, getContext: () => composerContext, isInterrupted: () => !!interruption,
 		deliveryAvailable, busySendAction, sendsCommand: () => isBusyCommand(input.value), selectAction: action => {
@@ -463,9 +463,6 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			} else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
 				e.preventDefault();
 				if (!e.repeat) send();
-			} else if (e.key === "Escape" && !e.repeat && (session.agentBusy || session.state?.isStreaming)) {
-				e.preventDefault();
-				requestInterruption();
 			}
 		});
 		input.addEventListener("paste", e => {

@@ -31,7 +31,7 @@ export function createComposerCompletion({ input, getCommands, replaceComposerRa
 	let popupKind: "slash" | "file" | null = null;
 	let popupItems: CompletionItem[] = [];
 	let popupIndex = 0;
-	const positioning = createPopupPosition(popup, () => popup.children[popupIndex], hidePopup, input);
+	const positioning = createPopupPosition(popup, () => popup.children[popupIndex], hidePopup, { widthAnchor: input });
 	let fileReq = 0;
 	let fileTimer: number | undefined;
 	let mentionItems: CompletionItem[] = [];

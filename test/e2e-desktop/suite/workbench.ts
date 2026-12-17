@@ -1477,18 +1477,18 @@ export class Workbench {
 				`);
 				if (entered !== true) throw new Error("Composer did not accept the live draft");
 			}
-			await waitFor("expanded Send options", () => chat.evaluate(`
-				const trigger = doc.querySelector('vscode-button.send[aria-label="Send options"]');
-				if (!trigger?.checkVisibility() || trigger.disabled) return false;
-				if (trigger.getAttribute('aria-expanded') === 'false') trigger.click();
-				return trigger.getAttribute('aria-expanded') === 'true';
+			const trigger = 'vscode-button.send[aria-label="Send options"]';
+			const expanded = await waitFor("available Send options", () => chat.evaluate(`
+				const trigger = doc.querySelector(${JSON.stringify(trigger)});
+				return trigger?.checkVisibility() && !trigger.disabled && trigger.getAttribute('aria-expanded');
 			`), 5_000);
-			await waitFor("activate Send immediately", () => chat.evaluate(`
-				const send = doc.querySelector('#busy-send-chooser vscode-button.send-draft');
-				if (!send?.checkVisibility() || send.disabled || send.textContent !== 'Send immediately') return false;
-				send.click();
-				return true;
+			if (expanded === "false") await this.activateChatControl(`${trigger}[aria-expanded="false"]`, "Send options");
+			const confirm = "#busy-send-chooser:has(input.send-now:checked:enabled) vscode-button.send-draft";
+			await waitFor("Send confirmation for the selected Send immediately radio", () => chat.evaluate(`
+				const send = doc.querySelector(${JSON.stringify(confirm)});
+				return send?.checkVisibility() && !send.disabled && send.textContent === 'Send';
 			`), 5_000);
+			await this.activateChatControl(confirm, "Send");
 		} finally {
 			await chat.detach?.();
 		}

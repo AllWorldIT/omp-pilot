@@ -42,6 +42,14 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 		}
 		function visible(node: HTMLElement | null): boolean { return node?.checkVisibility({ visibilityProperty: true }) ?? false; }
 		function active(): Element | null { return document.activeElement; }
+		function fullyVisible(control: HTMLElement, clip?: HTMLElement): void {
+			const bounds = control.getBoundingClientRect();
+			const limits = clip?.getBoundingClientRect();
+			check(visible(control) && bounds.width > 0 && bounds.height > 0
+				&& bounds.left >= Math.max(0, limits?.left ?? 0) - 1 && bounds.top >= Math.max(0, limits?.top ?? 0) - 1
+				&& bounds.right <= Math.min(innerWidth, limits?.right ?? innerWidth) + 1 && bounds.bottom <= Math.min(innerHeight, limits?.bottom ?? innerHeight) + 1,
+			`${control.getAttribute("aria-label") ?? control.textContent} was clipped at ${innerWidth}×${innerHeight}`);
+		}
 		function browserStep(step: string): Promise<void> {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			document.addEventListener("test-browser-step", () => resolve(), { once: true });
@@ -610,14 +618,6 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 					await updated();
 					check(innerWidth === width && innerHeight === 280 && help.open, "The short sidebar did not narrow with Help still open");
 				}
-				function fullyVisible(control: HTMLElement, clip?: HTMLElement): void {
-					const bounds = control.getBoundingClientRect();
-					const limits = clip?.getBoundingClientRect();
-					check(visible(control) && bounds.width > 0 && bounds.height > 0
-						&& bounds.left >= Math.max(0, limits?.left ?? 0) - 1 && bounds.top >= Math.max(0, limits?.top ?? 0) - 1
-						&& bounds.right <= Math.min(innerWidth, limits?.right ?? innerWidth) + 1 && bounds.bottom <= Math.min(innerHeight, limits?.bottom ?? innerHeight) + 1,
-					`${control.getAttribute("aria-label") ?? control.textContent} was clipped at ${innerWidth}×${innerHeight}`);
-				}
 				function hit(control: HTMLElement): void {
 					const bounds = control.getBoundingClientRect();
 					const target = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
@@ -716,7 +716,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				const toggle = element<VscodeButton>(".send");
 				click(toggle);
 				const chooser = element(".busy-send-chooser");
-				check(visible(chooser) && active() === element(".send-draft", chooser), "Idle Send did not focus the immediate action");
+				check(visible(chooser) && active() === element('input.send-now[type="radio"]:checked', chooser), "Idle Send did not focus the selected immediate action");
 				event({ type: "agent_start" });
 				await updated();
 				check(!visible(chooser) && active() === input && draftText() === draft, "Starting work left the idle Send action active or changed the draft");
@@ -734,6 +734,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 					const selected = element<HTMLInputElement>(`#busy-send-${action}`);
 					check(selected.checked && document.activeElement === selected && getComputedStyle(element(`label[for="busy-send-${action}"]`)).fontWeight === "600", `Selecting ${action} lost native radio focus or its checked marker`);
 					check(draftText() === draft && !posts.some(post => post.type === "prompt"), `Selecting ${action} changed or sent the draft`);
+					fullyVisible(element(".send-draft", chooser), chooser);
 				}
 				press(element<HTMLInputElement>("#busy-send-interrupt"), "Escape");
 				check(!visible(chooser) && draftText() === draft && !posts.some(post => post.type === "prompt"), "Escape from delivery choices submitted or changed the draft");
@@ -1471,8 +1472,9 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				const toggle = element<VscodeButton>('[aria-label="Send options"]');
 				click(toggle);
 				const sendButton = element<VscodeButton>(".send-draft");
-				const queueButton = element<VscodeButton>(".queue-new-task");
-				check(sendButton.disabled && queueButton.disabled, "An empty composer offered to send or queue");
+				const immediate = element<HTMLInputElement>('input.send-now[type="radio"]');
+				const queue = element<HTMLInputElement>('input.queue-new-task[type="radio"]');
+				check(sendButton.disabled && immediate.disabled && queue.disabled, "An empty composer offered to send or queue");
 				click(toggle);
 				click(attach);
 				expectPosts();
@@ -1486,10 +1488,13 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				const tray = element(".attachments");
 				check(visible(element('.att-file[title="/project/brief.txt"]', tray)) && document.activeElement === input, "Picked file did not appear and return focus to the composer");
 				click(toggle);
-				check(!sendButton.disabled, "Picked file did not enable sending");
-				const queueDetail = document.getElementById(queueButton.getAttribute("aria-describedby") ?? "");
-				check(visible(queueButton) && !queueButton.disabled && queueDetail && visible(queueDetail) && queueDetail.textContent?.includes("attachments"),
+				check(!sendButton.disabled && !immediate.disabled && immediate.checked, "Picked file did not enable sending");
+				const queueDetail = document.getElementById(queue.getAttribute("aria-describedby") ?? "");
+				check(visible(queue) && !queue.disabled && queueDetail && visible(queueDetail) && queueDetail.textContent?.includes("attachments"),
 					"Send options did not offer to queue the attachment-only draft with its files and images");
+				click(queue);
+				check(queue.checked && !immediate.checked && sendButton.textContent === "Queue task", "Selecting the queue did not change the draft action");
+				expectPosts();
 				click(toggle);
 				const image = element<HTMLImageElement>('img[alt="sample.png"]', tray);
 				click(image);
@@ -1505,7 +1510,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				click(element('.att-image [aria-label="Remove sample.png"]', tray));
 				await updated();
 				click(toggle);
-				check(!tray.querySelector('.att-file, .att-image') && sendButton.disabled && queueButton.disabled, "Removing the last attachment left an empty message sendable");
+				check(!tray.querySelector('.att-file, .att-image') && sendButton.disabled && immediate.disabled && queue.disabled, "Removing the last attachment left an empty message sendable");
 				click(toggle);
 				expectPosts();
 				click(mic); expectPosts({ type: "command", name: "voiceStart" });

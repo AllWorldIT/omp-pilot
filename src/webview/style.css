@@ -975,24 +975,48 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .menu vscode-button:
 	.mode-option-content { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 
-/* Send options include a one-off task action and, while working, delivery preferences. */
+/* A session's working preference and the one-off draft choice are independent radio groups. */
 .input-actions { flex-wrap: wrap; }
 .busy-send-hint { min-width: 0; flex: 1 1 120px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-.busy-send-chooser { width: 300px; max-height: min(400px, 70dvh); overflow: auto; padding: 10px; border: 1px solid var(--border-control); border-radius: 6px; background: var(--surface-raised); color: var(--widget-text); box-shadow: 0 4px 16px var(--vscode-widget-shadow, transparent); }
-.busy-send-options { min-width: 0; margin: 0; padding: 0; border: 0; }
-.busy-send-preferences { border-top: 1px solid var(--border-soft); padding-top: 8px; }
-.busy-send-options legend { margin: 0 0 4px; padding: 0; font-size: 13px; font-weight: 600; }
-.busy-send-chooser p { margin: 3px 0 8px; font-size: 11px; overflow-wrap: anywhere; }
-.busy-send-option { min-width: 0; margin-block: 8px; }
-.busy-send-option > label { display: flex; align-items: center; gap: 8px; min-height: 28px; cursor: pointer; }
-.busy-send-option input { flex: none; margin: 0; accent-color: var(--widget-text); }
-.busy-send-option input:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
-.busy-send-option:has(input:checked) > label { font-weight: 600; }
-.busy-send-option:has(input:checked) > p { color: inherit; }
-.busy-send-chooser .send-draft { margin-bottom: 6px; }
-.busy-send-chooser vscode-button { display: block; width: 100%; }
-.busy-send-chooser vscode-button::part(base) { width: 100%; justify-content: flex-start; text-align: left; white-space: normal; }
-.busy-send-option:has([data-delivery="interrupt"]) { padding-top: 8px; border-top: 1px solid var(--border-soft); }
+.busy-send-chooser {
+	--radio-accent: color-mix(in srgb, var(--accent) 82%, var(--widget-text));
+	display: flex; flex-direction: column; width: 350px; max-height: 85dvh; overflow: auto; overflow-wrap: anywhere;
+	padding: 8px; border: 1px solid var(--border-soft); border-radius: var(--radius);
+	background: var(--surface-raised); color: var(--widget-text); box-shadow: 0 4px 16px var(--vscode-widget-shadow, transparent);
+}
+.send-choices { min-height: 56px; overflow: auto; overscroll-behavior: contain; }
+.busy-send-chooser fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.busy-send-chooser legend { width: 100%; padding: 2px 8px 5px; font-size: 12px; font-weight: 600; }
+.busy-send-options legend span { float: right; color: var(--muted); font-size: 11px; font-weight: 400; }
+.busy-send-chooser .busy-send-options { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border-soft); }
+.busy-send-chooser fieldset > div { position: relative; padding: 4px 8px; border-radius: var(--radius-sm); }
+.busy-send-chooser label { display: flex; align-items: center; gap: 9px; min-height: 20px; cursor: pointer; }
+/* Include the explanation in the hit target without adding it to the accessible name. */
+.busy-send-chooser label::before { content: ""; position: absolute; inset: 0; }
+.busy-send-chooser fieldset p { margin: 0; padding-inline-start: 25px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+.busy-send-chooser fieldset > div:has(:checked) { background: color-mix(in srgb, var(--accent) 8%, var(--surface-raised)); }
+.busy-send-chooser label:has(:checked) { font-weight: 600; }
+.busy-send-chooser fieldset > div:has(:checked) p { color: inherit; }
+.busy-send-chooser fieldset > div:hover:has(:enabled) { background: var(--vscode-list-hoverBackground, var(--vscode-toolbar-hoverBackground)); }
+.busy-send-chooser fieldset > div:has(:focus-visible) { outline: 1px solid var(--focus); outline-offset: -1px; }
+.busy-send-chooser fieldset > div:has(:disabled) { opacity: 0.65; }
+.busy-send-chooser label:has(:disabled) { cursor: default; }
+.busy-send-chooser input[type="radio"] {
+	appearance: none; position: relative; display: grid; place-content: center; flex: none;
+	width: 16px; height: 16px; margin: 0; padding: 0; border: 1px solid currentColor; border-radius: 50%;
+	background: transparent; color: var(--muted); outline: none; cursor: inherit;
+}
+.busy-send-chooser input[type="radio"]:checked { color: var(--radio-accent); border-width: 2px; }
+.busy-send-chooser input[type="radio"]:checked::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+@media (forced-colors: active) {
+	.busy-send-chooser input[type="radio"]:checked::before { forced-color-adjust: none; background: CanvasText; }
+}
+.send-actions { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 6px; margin: 8px 2px 2px; }
+.send-actions vscode-button { flex: 0 1 auto; }
+.send-actions .delivery-settings { margin-inline-end: auto; --vscode-button-secondaryBackground: transparent; --vscode-button-secondaryForeground: var(--widget-text); --vscode-button-border: transparent; }
+.send-actions .send-draft { min-width: min(80px, 100%); }
+.send-actions .send-draft::part(base) { width: 100%; min-height: 28px; padding-inline: 10px; }
+.send-choices > p { margin: 5px 8px 0; }
 .delivery-status, .prompt-status:not(.sr-only) { min-width: 0; margin-block: 6px; padding-inline-start: 7px; border-inline-start: 2px solid var(--vscode-contrastBorder, var(--warning)); color: var(--editor-text); font-size: 12px; overflow-wrap: anywhere; }
 .composer-shortcuts { flex-shrink: 0; width: min(980px, calc(100% - 32px)); max-height: 40dvh; overflow: auto; margin: 0 auto 8px; padding: 8px 10px; border: 1px solid var(--border-soft); border-radius: 7px; background: var(--surface-raised); font-size: 12px; scroll-margin-block: 12px; }
 .composer-shortcuts > summary { padding: 0; font-weight: 600; cursor: pointer; }

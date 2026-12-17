@@ -1007,6 +1007,19 @@ describe("OMP Pilot — Webview workflows", () => {
 		`);
 	}));
 
+	async function selectQueueNewTask(draft: string): Promise<void> {
+		await workbench.activateChatControl('#busy-send-chooser label[for="queue-new-task"]', "Queue new task");
+		await waitForChatView("Queue new task is selected without sending the draft", `
+			const chooser = doc.getElementById('busy-send-chooser');
+			const queue = chooser?.querySelector('input.queue-new-task:checked');
+			const send = chooser?.querySelector('vscode-button.send-draft');
+			return !!queue && !chooser.querySelector('input.send-now:checked')
+				&& send?.checkVisibility() && !send.disabled && send.textContent === 'Queue task'
+				&& doc.querySelector('vscode-textarea.input')?.value === ${JSON.stringify(draft)}
+				&& !doc.querySelector('.transcript .msg.user');
+		`);
+	}
+
 	it("queues a draft from Send options without starting a paused queue", () => withChat(async id => {
 		const draft = "Review tests :: find gaps; list fixes\nFocus on the parser.";
 		await workbench.activateChatControl("vscode-textarea.input", "Message omp");
@@ -1014,18 +1027,24 @@ describe("OMP Pilot — Webview workflows", () => {
 		await workbench.insertText(draft);
 		await workbench.waitForDraft(draft);
 		await workbench.activateChatControl("vscode-button.send", "Send options");
-		await waitForChatView("idle Send options show only Send immediately and Queue new task, with focus on Send immediately", `
+		await waitForChatView("idle Send options show two radios, with Send immediately selected and focused", `
 			const trigger = doc.querySelector('vscode-button.send');
 			const chooser = doc.getElementById(trigger?.getAttribute('aria-controls'));
-			const buttons = [...chooser?.querySelectorAll('vscode-button') ?? []].filter(button => button.checkVisibility());
-			return trigger?.getAttribute('aria-expanded') === 'true' && buttons.length === 2
-				&& buttons[0].matches('.send-draft') && buttons[0].textContent === 'Send immediately' && !buttons[0].disabled
-				&& buttons[1].matches('.queue-new-task') && buttons[1].textContent === 'Queue new task' && !buttons[1].disabled
-				&& doc.hasFocus() && doc.activeElement === buttons[0];
+			const radios = [...chooser?.querySelectorAll('input[type="radio"]') ?? []].filter(radio => radio.checkVisibility());
+			const immediate = radios.find(radio => radio.id === 'send-now');
+			const queue = radios.find(radio => radio.id === 'queue-new-task');
+			const send = chooser?.querySelector('vscode-button.send-draft');
+			return trigger?.getAttribute('aria-expanded') === 'true' && radios.length === 2
+				&& immediate?.checked && !immediate.disabled && immediate.labels[0]?.textContent.trim() === 'Send immediately'
+				&& queue && !queue.checked && !queue.disabled && queue.labels[0]?.textContent.trim() === 'Queue new task'
+				&& send?.checkVisibility() && !send.disabled && send.textContent === 'Send'
+				&& doc.hasFocus() && doc.activeElement === immediate;
 		`);
 		await workbench.waitForDraft(draft);
 		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "opening Send options must not queue the draft");
-		await workbench.activateChatControl("#busy-send-chooser vscode-button.queue-new-task", "Queue new task");
+		await selectQueueNewTask(draft);
+		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "selecting Queue new task must not queue the draft");
+		await workbench.activateChatControl("#busy-send-chooser vscode-button.send-draft", "Queue task");
 		await workbench.waitForComposerFocus();
 		await workbench.waitForDraft("");
 		await waitForChatView("chat confirms the queued task without posting a user prompt", `
@@ -1095,7 +1114,10 @@ describe("OMP Pilot — Webview workflows", () => {
 		`);
 		await workbench.waitForDraft(draft);
 		await workbench.activateChatControl("vscode-button.send", "Send options");
-		await workbench.activateChatControl("#busy-send-chooser vscode-button.queue-new-task", "Queue new task");
+		await selectQueueNewTask(draft);
+		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "selecting Queue new task must not queue the attachments");
+		assert.deepEqual(prompts(), [], "selecting Queue new task must not send a chat prompt");
+		await workbench.activateChatControl("#busy-send-chooser vscode-button.send-draft", "Queue task");
 
 		const queue = await waitFor("the task is saved in the queue", () => {
 			const snapshot = readQueue(id);

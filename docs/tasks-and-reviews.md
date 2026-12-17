@@ -44,7 +44,8 @@ queue is done, the session name is crossed out too. Adding or reopening a task
 removes the line from the session name. Skipped and failed tasks don't count
 as done.
 
-From chat, open **Send** and choose **Queue new task** to add just this draft.
+From chat, open **Send**, select **Queue new task** under **This draft** and
+confirm with **Queue task** to add just this draft.
 Use the first line for the title and optional checklist, and subsequent lines
 for details. If the first line is too long for a task title or checklist,
 OMP Pilot keeps the full line in the details. You can also queue any
@@ -56,7 +57,7 @@ to another session keep their attachments.
 
 `/queue` and `/task` followed by your task, or **Alt+Enter** (**Option+Return**
 on macOS), use the same queue. While OMP is busy, select **Queue background task**
-to make the first **Send** action and `Enter` use that queue for ordinary
+to make **Use selected delivery** and `Enter` use that queue for ordinary
 messages. **Queue follow-up** goes to OMP's conversation follow-up queue instead.
 `/tasks` focuses the **Tasks** view. See [Sessions and chat](sessions-and-chat.md)
 for delivery choices and approval modes.

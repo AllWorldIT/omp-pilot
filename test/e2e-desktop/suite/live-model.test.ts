@@ -103,13 +103,14 @@ describe("OMP Pilot — Live AI", function () {
 			await workbench.waitForRestoredAssistant(token);
 
 			const tasks = '.customview-tree [role="tree"][aria-label="Tasks"]';
-			const rows = `${tasks} [role="treeitem"]`;
-			const labels = `${rows} .label-name`;
-			async function taskAction(label: string): Promise<void> {
-				await workbench.waitForNativeControl(labels, resumed.title);
+			const sessions = `${tasks} [role="treeitem"][aria-level="1"]`;
+			async function taskAction(label: string, completed = false): Promise<void> {
+				const row = completed ? `${sessions}[aria-label^=${JSON.stringify(`${resumed.title}, 1/1 done`)}]` : sessions;
+				const labels = `${row} .monaco-icon-name-container`;
+				if (!completed) await workbench.waitForNativeControl(labels, resumed.title);
 				await workbench.waitForNativeListSettled(tasks);
-				await workbench.useNativeControl(`${rows}[aria-level="1"]`, undefined, "hover");
-				await workbench.useNativeControl(`${rows}:hover .action-label`, label);
+				await workbench.useNativeControl(labels, completed ? undefined : resumed.title, "hover");
+				await workbench.useNativeControl(`${row}:hover .action-label`, label);
 			}
 			await vscode.commands.executeCommand("ompPilot.tasks.focus");
 			const queuedToken = `PILOT-QUEUE-${randomUUID()}`;
@@ -126,7 +127,7 @@ describe("OMP Pilot — Live AI", function () {
 			}, 100_000);
 			assert.equal(done.summary, queuedToken);
 			await vscode.commands.executeCommand("ompPilot.tasks.focus");
-			await taskAction("Open Chat");
+			await taskAction("Open Chat", true);
 			await workbench.waitForRestoredAssistant(queuedToken);
 
 			await workbench.prepareNotification();

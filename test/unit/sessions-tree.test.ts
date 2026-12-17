@@ -282,6 +282,39 @@ test("Sessions tree provider", async t => {
 		assert.deepEqual(tree.getChildren(row).map(child => child.kind === "file" ? child.file : "unexpected"), [file, secondFile]);
 	});
 
+	await t.test("only a nonempty, fully completed queue crosses out its session, even with auto-run on", t => {
+		const { a, sessions, update } = fixture(t, provider);
+		const tasks = new provider.TasksProvider(sessions);
+		const queue: TaskQueue = { tasks: [], autoRun: true };
+		const [session] = tasks.getChildren();
+		const render = () => {
+			// A queue summary can change without advancing the session's activity timestamp.
+			writeQueueFile(queueFilePath(a.id), queue);
+			update({ ...a, queue: queueSummary(queue) });
+			return tasks.getTreeItem(session);
+		};
+		assert.equal(render().label, a.title);
+
+		const done: QueueTask = { id: "one", title: "Cafe\u0301", status: "done", createdAt: a.createdAt, subtasks: [] };
+		queue.tasks.push(done);
+		const complete = render();
+		assert.equal(complete.label, "A\u0336l\u0336p\u0336h\u0336a\u0336");
+		assert.match(complete.accessibilityInformation?.label ?? "", /^Alpha, 1\/1 done/);
+		assert.equal(complete.contextValue, "tasks.session.auto");
+		const task = tasks.getTreeItem(tasks.getChildren(session)[0]);
+		assert.equal(task.label, "C\u0336a\u0336f\u0336e\u0301\u0336");
+		assert.equal(task.accessibilityInformation?.label, "Cafe\u0301, done");
+
+		const next: QueueTask = { id: "two", title: "Next", status: "pending", createdAt: a.createdAt, subtasks: [] };
+		queue.tasks.push(next);
+		for (const status of ["skipped", "pending", "running", "failed"] as const) {
+			next.status = status;
+			assert.equal(render().label, a.title, status);
+		}
+		next.status = "done";
+		assert.equal(render().label, complete.label);
+	});
+
 	await t.test("keeps an expanded failed task's Rename target through unrelated session updates", t => {
 		let now = Date.now();
 		t.mock.method(Date, "now", () => now);

@@ -39,6 +39,16 @@ const TASK_ICON: Record<QueueTask["status"], vscode.ThemeIcon> = {
 
 const PLAN_GLYPH: Record<string, string> = { completed: "✔", in_progress: "◐", pending: "○", abandoned: "✕", blocked: "⛔" };
 
+// Stable TreeView labels are plain text. Strike whole graphemes, never the stored or spoken title.
+const graphemes = new Intl.Segmenter();
+function showCompleted(item: vscode.TreeItem, title: string): void {
+	let label = "";
+	for (const { segment } of graphemes.segment(title)) label += `${segment}\u0336`;
+	item.label = label;
+	item.accessibilityInformation = { label: `${title}, ${item.description || "done"}` };
+	item.tooltip ??= title;
+}
+
 export function isNode(v: unknown): v is TaskNode {
 	return !!v && typeof v === "object" && "kind" in v && typeof v.kind === "string";
 }
@@ -181,6 +191,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				const waiting = q?.waiting ? `\n\nWaiting for a free slot (position ${q.waiting.position}): the global limit of concurrently running queued tasks is reached.` : "";
 				item.tooltip = `${m.title}\n${m.cwd}\n\nTasks run one after another in the background${when}.${waiting}`;
 				item.contextValue = q?.autoRun ? "tasks.session.auto" : "tasks.session.paused";
+				if (q && q.total > 0 && q.done === q.total) showCompleted(item, m.title);
 				return item;
 			}
 			case "task": {
@@ -225,6 +236,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				}
 				item.tooltip = tip;
 				item.contextValue = `tasks.task.${t.status}`;
+				if (t.status === "done") showCompleted(item, t.title);
 				return item;
 			}
 			case "subtask": {
@@ -232,6 +244,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				item.id = `tasks:sub:${node.sessionId}:${node.taskId}:${node.sub.id}`;
 				item.checkboxState = node.sub.done ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
 				item.contextValue = "tasks.subtask";
+				if (node.sub.done) showCompleted(item, node.sub.title);
 				return item;
 			}
 			case "plan": {
@@ -251,6 +264,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 				item.checkboxState = node.item.status === "completed" ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
 				item.description = `${PLAN_GLYPH[node.item.status] ?? ""} ${node.phaseName}${node.item.blocker ? ` · blocked: ${node.item.blocker}` : ""}`.trim();
 				item.contextValue = "tasks.planItem";
+				if (node.item.status === "completed") showCompleted(item, node.item.content);
 				return item;
 			}
 		}
@@ -389,24 +403,40 @@ export function registerTasks(api: OmpApi): TasksProvider {
 	context.subscriptions.push(view);
 	registerTaskExtras(api, view);
 
-	const updateBadge = () => {
-		const pending = sessions
-			.all()
-			.filter(m => sessions.inScope(m))
-			.reduce((n, m) => n + (m.queue?.pending ?? 0) + (m.queue?.running ?? 0), 0);
+	// Only show a queue's state in the toolbar when its commands target that session without a picker.
+	let toolbarTarget: SessionMeta | undefined;
+	let toolbarAutoRun: boolean | undefined;
+	const updateToolbar = () => {
+		let pending = 0;
+		let running = 0;
+		let target: SessionMeta | undefined;
+		for (const meta of sessions.all()) {
+			if (!sessions.inScope(meta)) continue;
+			pending += (meta.queue?.pending ?? 0) + (meta.queue?.running ?? 0);
+			if (meta.status !== "stopped") {
+				running++;
+				target = meta;
+			}
+		}
 		view.badge = pending ? { value: pending, tooltip: `${pending} queued task(s)` } : undefined;
+		toolbarTarget = running === 1 ? target : undefined;
+		const autoRun = toolbarTarget?.queue?.autoRun ?? false;
+		if (toolbarAutoRun !== autoRun) {
+			toolbarAutoRun = autoRun;
+			void vscode.commands.executeCommand("setContext", "ompPilot.tasks.toolbarAutoRun", autoRun);
+		}
 	};
-	sessions.onDidChange(updateBadge);
-	updateBadge();
+	context.subscriptions.push(sessions.onDidChange(updateToolbar));
+	updateToolbar();
 	context.subscriptions.push(
 		vscode.workspace.onDidChangeConfiguration(e => {
 			if (!e.affectsConfiguration("ompPilot.sessionScope")) return;
 			provider.refresh();
-			updateBadge();
+			updateToolbar();
 		}),
 		vscode.workspace.onDidChangeWorkspaceFolders(() => {
 			provider.refresh();
-			updateBadge();
+			updateToolbar();
 		}),
 	);
 
@@ -417,9 +447,7 @@ export function registerTasks(api: OmpApi): TasksProvider {
 	const sessionFor = async (arg: unknown): Promise<string | undefined> => {
 		if (typeof arg === "string") return arg;
 		if (isNode(arg)) return arg.kind === "session" ? arg.meta.id : arg.sessionId;
-		const running = sessions.all().filter(m => m.status !== "stopped" && sessions.inScope(m));
-		if (running.length === 1) return running[0].id;
-		return pickSession("Add the task to which session?", m => sessions.inScope(m));
+		return toolbarTarget?.id ?? pickSession("Add the task to which session?", m => sessions.inScope(m));
 	};
 
 	const selected = (arg: unknown, args: unknown): TaskNode[] => {
@@ -505,10 +533,12 @@ export function registerTasks(api: OmpApi): TasksProvider {
 		await ensureRunning(id);
 	});
 
-	reg("ompPilot.tasks.pause", async (arg?: unknown) => {
+	const pauseQueue = async (arg?: unknown) => {
 		const id = await sessionFor(arg);
 		if (id) await sessions.editQueue(id, [{ op: "autoRun", value: false }]);
-	});
+	};
+	reg("ompPilot.tasks.pause", pauseQueue);
+	reg("ompPilot.tasks.pauseAuto", pauseQueue);
 
 	const setStatus = (status: QueueTask["status"]) => async (arg?: unknown, args?: unknown) => {
 		for (const n of selected(arg, args)) if (n.kind === "task" && n.task.status !== "running") await sessions.editQueue(n.sessionId, [{ op: "update", id: n.task.id, status }]);

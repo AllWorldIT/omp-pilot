@@ -25,14 +25,19 @@ and a file marked **Reviewed** has not been restored or merged.
    tasks out of dispatch until it confirms removal. If a move is interrupted,
    inspect **both** queues and check for work already started. Do not retry the
    drag or run a held copy until you know which copy to keep.
-4. Choose **Start Queue** on the session row, or **Run Now** on a task to put
-   it first and enable the queue. **Run Now** is not a one-shot run: later tasks
-   can follow. Adding a task to an already enabled queue can make it eligible
-   immediately; pause the queue before preparing work you do not want to start
-   yet.
+4. Click the double-play button (**Start Queue**) on the session row. It turns
+   green while auto-run is on. The queue stays on even when empty: new tasks
+   run in order as soon as the session and scheduler are ready. Click the green
+   button (**Pause Queue**) before adding work you don't want to start yet.
+   **Run Now** moves a task to the front and also enables auto-run.
 5. Use **Open Chat** from the task to inspect the session's response and tool
    output. Review the relevant diff before accepting edits or starting work
    that depends on them.
+
+**Tasks** checks off and crosses out completed tasks and subtasks. It crosses
+out the session name when every task in a nonempty queue is done. Adding or
+reopening a task removes the line from the session name. Skipped and failed
+tasks don't count as done. OMP's own plan is separate from the queue.
 
 From chat, `/queue <task>` or **Alt+Enter** (**Option+Return** on macOS) also
 adds a task to the session's queue. While OMP is busy, **Queue background task**
@@ -52,9 +57,13 @@ anything already done. Use retries only when another attempt is safe.
   session must be ready and idle with its approval policy applied, and the
   scheduler must allow a start. Neither queue admission nor **Run Now**
   bypasses approvals or frees a slot.
-- **Pause Queue** in the Tasks toolbar stops future automatic dispatch in that
-  session and clears its scheduled start. It does not interrupt the current
-  task. Right-click the session row for **Schedule Queue Start…**. Enter
+- With one running session in scope, the **Tasks** toolbar shows that session's
+  green double-play button when auto-run is on. With several running sessions,
+  use the session row or pick a session from the toolbar's separate **Start
+  Queue** and **Pause Queue** actions.
+- **Pause Queue** stops future automatic dispatch in that session and clears its
+  scheduled start. It does not interrupt the current task. Right-click the
+  session row for **Schedule Queue Start…**. Enter
   `+30m` or a date and time to set when work becomes eligible, not a guaranteed
   start time. With an existing schedule:
   - **Change scheduled time…** replaces the time; auto-run stays off until due.

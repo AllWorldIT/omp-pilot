@@ -74,6 +74,7 @@ function metadataChanged(previous: SessionMeta | undefined, next: SessionMeta): 
 		previous.exitCode !== next.exitCode || previous.exitReason !== next.exitReason || previous.hostVersion !== next.hostVersion ||
 		previous.authProblem !== next.authProblem || previous.ompSessionFile !== next.ompSessionFile ||
 		beforeQueue?.autoRun !== afterQueue?.autoRun || beforeQueue?.pending !== afterQueue?.pending ||
+		beforeQueue?.done !== afterQueue?.done || beforeQueue?.total !== afterQueue?.total ||
 		beforeQueue?.running !== afterQueue?.running || beforeQueue?.startAt !== afterQueue?.startAt ||
 		beforeQueue?.interrupted !== afterQueue?.interrupted;
 }

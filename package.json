@@ -461,6 +461,12 @@
 				"icon": "$(debug-pause)"
 			},
 			{
+				"command": "ompPilot.tasks.pauseAuto",
+				"title": "Pause Queue",
+				"category": "OMP Pilot",
+				"icon": "media/auto-run.svg"
+			},
+			{
 				"command": "ompPilot.tasks.markDone",
 				"title": "Mark Done",
 				"category": "OMP Pilot",
@@ -1038,12 +1044,17 @@
 				},
 				{
 					"command": "ompPilot.tasks.start",
-					"when": "view == ompPilot.tasks",
+					"when": "view == ompPilot.tasks && !ompPilot.tasks.toolbarAutoRun",
+					"group": "navigation@2"
+				},
+				{
+					"command": "ompPilot.tasks.pauseAuto",
+					"when": "view == ompPilot.tasks && ompPilot.tasks.toolbarAutoRun",
 					"group": "navigation@2"
 				},
 				{
 					"command": "ompPilot.tasks.pause",
-					"when": "view == ompPilot.tasks",
+					"when": "view == ompPilot.tasks && !ompPilot.tasks.toolbarAutoRun",
 					"group": "navigation@3"
 				},
 				{
@@ -1234,7 +1245,7 @@
 					"group": "inline@2"
 				},
 				{
-					"command": "ompPilot.tasks.pause",
+					"command": "ompPilot.tasks.pauseAuto",
 					"when": "view == ompPilot.tasks && viewItem == tasks.session.auto",
 					"group": "inline@2"
 				},
@@ -1577,6 +1588,10 @@
 				},
 				{
 					"command": "ompPilot.tasks.runNow",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.pauseAuto",
 					"when": "false"
 				},
 				{

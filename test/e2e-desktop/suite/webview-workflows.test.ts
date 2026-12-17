@@ -1026,9 +1026,9 @@ describe("OMP Pilot — Webview workflows", () => {
 		await workbench.waitForComposerFocus();
 		await workbench.insertText(draft);
 		await workbench.waitForDraft(draft);
-		await workbench.activateChatControl("vscode-button.send", "Send options");
+		await workbench.activateChatControl("vscode-button.send-options", "Send options");
 		await waitForChatView("idle Send options show two radios, with Send immediately selected and focused", `
-			const trigger = doc.querySelector('vscode-button.send');
+			const trigger = doc.querySelector('vscode-button.send-options');
 			const chooser = doc.getElementById(trigger?.getAttribute('aria-controls'));
 			const radios = [...chooser?.querySelectorAll('input[type="radio"]') ?? []].filter(radio => radio.checkVisibility());
 			const immediate = radios.find(radio => radio.id === 'send-now');
@@ -1113,7 +1113,7 @@ describe("OMP Pilot — Webview workflows", () => {
 				files.some(file => file.title === title && file.checkVisibility()));
 		`);
 		await workbench.waitForDraft(draft);
-		await workbench.activateChatControl("vscode-button.send", "Send options");
+		await workbench.activateChatControl("vscode-button.send-options", "Send options");
 		await selectQueueNewTask(draft);
 		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "selecting Queue new task must not queue the attachments");
 		assert.deepEqual(prompts(), [], "selecting Queue new task must not send a chat prompt");
@@ -1333,7 +1333,7 @@ describe("OMP Pilot — Webview workflows", () => {
 					await workbench.waitForNativeControl(dialogButtons, publish);
 					assert.deepEqual(requests(), expected, `before deciding on ${draft}`);
 					await workbench.confirm("Cancel", title);
-					await clickControl(workbench, "open Send options after cancelling share", 'vscode-button.send[aria-expanded="false"]', true);
+					await workbench.activateChatControl('vscode-button.send-options[aria-expanded="false"]:not([disabled])', "Send options");
 					await waitForChatView("cancelled share leaves the draft ready to submit again", `
 						const input = doc.querySelector('vscode-textarea.input');
 						const send = doc.querySelector('#busy-send-chooser vscode-button.send-draft');

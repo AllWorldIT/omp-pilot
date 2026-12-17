@@ -1477,21 +1477,10 @@ export class Workbench {
 				`);
 				if (entered !== true) throw new Error("Composer did not accept the live draft");
 			}
-			const trigger = 'vscode-button.send[aria-label="Send options"]';
-			const expanded = await waitFor("available Send options", () => chat.evaluate(`
-				const trigger = doc.querySelector(${JSON.stringify(trigger)});
-				return trigger?.checkVisibility() && !trigger.disabled && trigger.getAttribute('aria-expanded');
-			`), 5_000);
-			if (expanded === "false") await this.activateChatControl(`${trigger}[aria-expanded="false"]`, "Send options");
-			const confirm = "#busy-send-chooser:has(input.send-now:checked:enabled) vscode-button.send-draft";
-			await waitFor("Send confirmation for the selected Send immediately radio", () => chat.evaluate(`
-				const send = doc.querySelector(${JSON.stringify(confirm)});
-				return send?.checkVisibility() && !send.disabled && send.textContent === 'Send';
-			`), 5_000);
-			await this.activateChatControl(confirm, "Send");
 		} finally {
 			await chat.detach?.();
 		}
+		await this.activateChatControl("vscode-button.send:not([disabled])", "Send immediately");
 	}
 
 	async submitWithReadyDivider(text: string): Promise<void> {

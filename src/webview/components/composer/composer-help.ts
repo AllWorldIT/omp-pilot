@@ -14,8 +14,9 @@ export function createComposerHelp(getMode: () => string, getSessionMenu: () => 
 		helpOrigin = origin;
 		const mode = getMode();
 		composerHelp.querySelector(".composer-shortcuts-body")!.replaceChildren(h("p", {}, mode), h("ul", {},
-			h("li", {}, "Send opens a dropdown. Select a draft action, then confirm with the button or press Enter on the draft option. Choosing a radio option alone never sends or clears the draft. Shift+Enter in the composer adds a newline."),
-			h("li", {}, "Send while working sets the delivery for this session’s messages and Enter in the composer. The initial choice follows ompPilot.sendWhileBusy (Steer by default). Commands keep their own parsing."),
+			h("li", {}, "The send arrow and Enter send immediately when idle. While working, they use the session’s delivery (Steer current turn by default). Shift+Enter adds a newline."),
+			h("li", {}, "Click the down arrow next to Send to open Send options. Select a draft action, then confirm with the button or press Enter on the draft option. Selecting a radio alone never sends or clears the draft."),
+			h("li", {}, "Send while working changes delivery for this session. The initial choice follows ompPilot.sendWhileBusy. Commands keep their own parsing."),
 			h("li", {}, "Select Queue new task and confirm with Queue task, or press Alt+Enter / Option+Return or Ctrl/Command+Shift+Enter in the composer to queue once. Tasks accept text, images, and other file attachments, alone or together."),
 			h("li", {}, "Completion: arrows navigate; Tab (including Shift+Tab) or Enter without Shift accepts."),
 			h("li", {}, "Type @ or use the Add context paperclip for suggestions. Choose @File… to search for a file. Click a file pill to replace it, or × to remove it. @Active File includes the current editor’s text when you send."),

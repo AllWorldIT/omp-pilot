@@ -214,12 +214,15 @@ without sending anything; `/help` posts command help in the chat.
 an **On**, **Off**, and **Status** menu. **Status** checks the current setting
 without changing it. Plan denies these menu commands, even when they are visible.
 
-**Send** opens a dropdown without submitting your draft. Under **This draft**,
-select **Send immediately** when idle or **Use selected delivery** while OMP
-is working. To add just this draft to the session's
-[Tasks queue](tasks-and-reviews.md#queue-work-in-vs-code), select **Queue new task**
-instead. Confirm with the button at the bottom or press `Enter` on the draft
-option. `Escape` dismisses the dropdown and discards the one-time choice.
+Click the **Send** arrow to submit the draft directly. Like `Enter`, it sends
+immediately when OMP is idle. While OMP is working, it uses the session's
+selected delivery, **Steer current turn** by default.
+
+Click the **down arrow** next to **Send** to open **Send options** without
+submitting. Under **This draft**, select **Queue new task** to add just this
+draft to the session's [Tasks queue](tasks-and-reviews.md#queue-work-in-vs-code).
+Confirm with **Queue task** or press `Enter` on the draft option. `Escape`
+closes the dropdown and discards the one-time choice.
 
 Queueing one draft doesn't change what `Enter` does in the composer. You can
 queue images and files together without typing a message. If auto-run is on,
@@ -286,13 +289,15 @@ for the result; OMP Pilot does not display an armed/off toggle.
 
 ### While OMP is working
 
-Open **Send** and choose a delivery under **Send while working**. This sets
-how `Enter` in the composer and **Use selected delivery** handle ordinary
-messages. Selecting a radio option does not send or clear the draft. The
-working preference stays selected for that session across sends, session
-switches and webview restoration. The initial choice follows
-`ompPilot.sendWhileBusy` (`steer` by default, or `followUp`). Slash, shell and
-snippet drafts show **Send command** and keep their own parsing.
+Open **Send options** and choose a delivery under **Send while working**.
+The send arrow, `Enter` in the composer and **Use selected delivery** all use
+that choice for ordinary messages. Selecting a radio option does not send or
+clear the draft.
+
+The delivery preference stays with the session across sends, session switches
+and webview restoration. The initial choice follows `ompPilot.sendWhileBusy`
+(`steer` by default, or `followUp`). Slash, shell and snippet drafts show
+**Send command** and keep their own parsing.
 
 |Delivery|What to expect|
 |---|---|

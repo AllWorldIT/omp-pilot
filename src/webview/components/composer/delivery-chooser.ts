@@ -24,11 +24,12 @@ function optionRow(radio: HTMLInputElement, label: string | Text, detail: string
 		h("label", { for: radio.id }, radio, label), h("p", { id: description }, detail));
 }
 
-export function createDeliveryChooser({ input, session, getContext, isInterrupted, deliveryMode, draftReady, sendDraft, queueComposer, busySendAction, sendsCommand, selectAction }: {
+export function createDeliveryChooser({ input, session, getContext, isInterrupted, isWorking, deliveryMode, draftReady, sendDraft, queueComposer, busySendAction, sendsCommand, selectAction }: {
 	input: VscodeTextarea;
 	session: SessionState;
 	getContext: () => ComposerContext | undefined;
 	isInterrupted: () => boolean;
+	isWorking: () => boolean;
 	deliveryMode: () => DeliveryMode | undefined;
 	draftReady: () => boolean;
 	sendDraft: () => void;
@@ -37,10 +38,16 @@ export function createDeliveryChooser({ input, session, getContext, isInterrupte
 	sendsCommand: () => boolean;
 	selectAction: (action: BusySendAction) => boolean;
 }) {
-	const sendToggle = h("button", { class: "send", disabled: true, "aria-label": "Send options", "aria-expanded": "false", "aria-controls": "busy-send-chooser", onclick: () => {
+	const sendPrimary = h("button", { class: "send", disabled: true, "aria-label": "Send immediately", onkeydown: consumeButtonActivation, onclick: () => {
+		if (!deliveryMode() || !draftReady()) return;
+		closeBusyChooser("composer");
+		sendDraft();
+	} }, icon("send"));
+	const sendToggle = h("button", { class: "send-options", disabled: true, "aria-label": "Send options", "aria-expanded": "false", "aria-controls": "busy-send-chooser", onkeydown: consumeButtonActivation, onclick: () => {
 		if (openMode) closeBusyChooser("toggle");
 		else openBusyChooser();
-	} }, icon("send"), icon("chevron", "send-chevron"));
+	} }, icon("chevron", "send-chevron"));
+	const sendSplit = h("div", { class: "send-split" }, sendPrimary, sendToggle);
 	const sendNow = h("input", { type: "radio", name: "draft-send-action", class: "send-now", id: "send-now" });
 	const queueTask = h("input", { type: "radio", name: "draft-send-action", class: "queue-new-task", id: "queue-new-task" });
 	const sendLabel = document.createTextNode("");
@@ -107,7 +114,7 @@ export function createDeliveryChooser({ input, session, getContext, isInterrupte
 	function closeBusyChooser(restoreFocus?: "toggle" | "composer"): void {
 		// Closing the popup or disabling Send can move document.activeElement to the body.
 		const active = document.activeElement;
-		const ownedFocus = busyChooser.contains(active) || sendToggle.contains(active);
+		const ownedFocus = busyChooser.contains(active) || sendSplit.contains(active);
 		const native = ownedFocus && restoreFocus === "composer" ? input.wrappedElement : undefined;
 		const selection = native && [native.selectionStart, native.selectionEnd, native.selectionDirection] as const;
 		openMode = undefined;
@@ -145,8 +152,16 @@ export function createDeliveryChooser({ input, session, getContext, isInterrupte
 	function updateBusySend(): void {
 		const mode = deliveryMode();
 		if ((openMode && openMode !== mode) || (!mode && !sendToggle.disabled)) invalidate();
+		const ready = !!mode && draftReady();
+		sendPrimary.disabled = !ready;
 		sendToggle.disabled = !mode;
-		const destination = mode === "busy" ? sendDestination() : undefined;
+		const workingDestination = mode === "busy" || (!mode && isWorking()) ? sendDestination() : undefined;
+		const destination = mode === "busy" ? workingDestination : undefined;
+		const primaryLabel = workingDestination ?? "Send immediately";
+		if (sendPrimary.title !== primaryLabel) {
+			sendPrimary.title = primaryLabel;
+			sendPrimary.setAttribute("aria-label", primaryLabel);
+		}
 		deliveryHint.classList.toggle("hidden", !destination);
 		if (destination) deliveryHint.textContent = `Enter: ${destination}`;
 		sendToggle.title = destination ? `Send options · ${destination} (Enter)` : isInterrupted() ? "Awaiting reported interruption outcome" : !session.connected ? "Connection unavailable" : "Send options";
@@ -154,7 +169,7 @@ export function createDeliveryChooser({ input, session, getContext, isInterrupte
 		const label = openMode === "idle" ? "Send immediately" : sendsCommand() ? "Send command" : "Use selected delivery";
 		const confirm = queueTask.checked ? "Queue task" : destination ?? "Send";
 		const plan = openMode === "busy" && session.meta?.permissionMode === "plan";
-		sendButton.disabled = sendNow.disabled = queueTask.disabled = !draftReady();
+		sendButton.disabled = sendNow.disabled = queueTask.disabled = !ready;
 		if (openMode === "busy") {
 			const selected = busyOptions.querySelector<HTMLInputElement>(`[data-delivery="${busySendAction()}"]`)!;
 			if (!selected.checked) selected.checked = true;
@@ -169,7 +184,7 @@ export function createDeliveryChooser({ input, session, getContext, isInterrupte
 
 	function bindDeliveryDismissal(): void {
 		document.addEventListener("pointerdown", event => {
-			if (openMode && !busyChooser.contains(event.target as Node) && !sendToggle.contains(event.target as Node)) closeBusyChooser();
+			if (openMode && !busyChooser.contains(event.target as Node) && !sendSplit.contains(event.target as Node)) closeBusyChooser();
 		});
 	}
 
@@ -181,6 +196,6 @@ export function createDeliveryChooser({ input, session, getContext, isInterrupte
 		return true;
 	}
 
-	return { toggle: sendToggle, el: busyChooser, hint: deliveryHint, status: deliveryStatus,
+	return { controls: sendSplit, el: busyChooser, hint: deliveryHint, status: deliveryStatus,
 		close: closeBusyChooser, invalidate, updateBusySend, showDeliveryStatus, bindDeliveryDismissal, dismissOnEscape, sendDestination };
 }

@@ -86,7 +86,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 
 	const stopBtn = h("button", { class: "stop hidden", title: "Stop current turn", "aria-label": "Stop current turn" }, icon("stop"));
 	const deliveryChooser = createDeliveryChooser({
-		input, session, getContext: () => composerContext, isInterrupted: () => !!interruption, deliveryMode,
+		input, session, getContext: () => composerContext, isInterrupted: () => !!interruption, isWorking, deliveryMode,
 		draftReady: () => !tray.readingFiles && !preparingTaskRequest && (tray.count > 0 || !!input.value.trim()),
 		sendDraft: send, queueComposer, busySendAction, sendsCommand: () => isBusyCommand(input.value), selectAction: action => {
 			if (selectedBusySendAction === action) return false;
@@ -106,8 +106,8 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		(id, button) => reselect({ kind: "attachment", id }, button),
 	);
 	const inputBox = h("div", { class: "input-box", onkeydown: event => {
-		if (event.target === attachBtn || event.target === deliveryChooser.toggle) consumeButtonActivation(event);
-	} }, h("div", { class: "draft-context-pills" }, tray.el, mentionChips), input, h("div", { class: "input-actions" }, attachBtn, voiceBtn, h("span", { class: "spacer" }), deliveryChooser.hint, stopBtn, deliveryChooser.toggle));
+		if (event.target === attachBtn) consumeButtonActivation(event);
+	} }, h("div", { class: "draft-context-pills" }, tray.el, mentionChips), input, h("div", { class: "input-actions" }, attachBtn, voiceBtn, h("span", { class: "spacer" }), deliveryChooser.hint, stopBtn, deliveryChooser.controls));
 	const attachmentReadStatus = h("div", { class: "attachment-read-status hidden", role: "status", "aria-live": "polite" }, "Reading attachments… Send or queue again when they are ready.");
 	const promptStatus = h("div", { class: "prompt-status sr-only", role: "status", "aria-live": "polite" });
 

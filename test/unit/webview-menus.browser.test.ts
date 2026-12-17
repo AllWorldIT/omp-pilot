@@ -713,7 +713,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(draftText() === `${draft}terminal ` && !visible(completion) && !posts.some(post => post.type === "prompt" || post.type === "abort"), "Holding Enter on the last completion sent or corrupted the draft");
 				setField(input, draft);
 				press(input.wrappedElement, "Escape");
-				const toggle = element<VscodeButton>(".send");
+				const toggle = element<VscodeButton>(".send-options");
 				click(toggle);
 				const chooser = element(".busy-send-chooser");
 				check(visible(chooser) && active() === element('input.send-now[type="radio"]:checked', chooser), "Idle Send did not focus the selected immediate action");
@@ -737,7 +737,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 					fullyVisible(element(".send-draft", chooser), chooser);
 				}
 				press(element<HTMLInputElement>("#busy-send-interrupt"), "Escape");
-				check(!visible(chooser) && draftText() === draft && !posts.some(post => post.type === "prompt"), "Escape from delivery choices submitted or changed the draft");
+				check(!visible(chooser) && active() === toggle && draftText() === draft && !posts.some(post => post.type === "prompt"), "Escape from delivery choices did not return focus to Send options without sending or changing the draft");
 				await browserStep("popup-shorter");
 				send({ type: "dialogs", requests: [{ type: "extension_ui_request", id: "popup-page-scroll", method: "confirm", title: "Concurrent confirmation", message: "Review this choice. ".repeat(90) }] });
 				await updated();
@@ -844,7 +844,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			}
 			case "permission-recovery": {
 				setField(input, "Read the project overview.");
-				const sendButton = element<VscodeButton>('[aria-label="Send options"]');
+				const sendButton = element<VscodeButton>(".send");
 				check(!sendButton.disabled, "The ready composer did not enable Send for a draft");
 				send({ type: "meta", meta: { ...meta, permissionMode: undefined, permissionState: { status: "error", revision: 2, error: "Policy was not acknowledged" } } });
 				await updated();
@@ -1080,9 +1080,8 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				const nextDrop = { name: "dropped.txt", path: "/project/selected/dropped.txt" };
 				send({ type: "attachFiles", operationId: replaceDrop, images: [], files: [nextDrop] });
 				check(visible(element('.att-file[title="/project/selected/dropped.txt"]', tray)) && !tray.querySelector('.att-file[title="dropped.txt"]') && draftText() === after, "A dropped file pill did not switch to the chosen path without changing the draft");
-				click(element('[aria-label="Send options"]'));
 				expectPosts();
-				click(element(".send-draft"));
+				click(element(".send"));
 				const sent = posts.shift();
 				check(sent?.type === "prompt" && sent.text === after && JSON.stringify(sent.files?.map(file => file.path)) === JSON.stringify([keep.path, nextAttachment.path, nextDrop.path]), "Explicit Send did not keep the replacement reference inline and the replacement attachments in the tray payload");
 				break;
@@ -1474,7 +1473,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				const sendButton = element<VscodeButton>(".send-draft");
 				const immediate = element<HTMLInputElement>('input.send-now[type="radio"]');
 				const queue = element<HTMLInputElement>('input.queue-new-task[type="radio"]');
-				check(sendButton.disabled && immediate.disabled && queue.disabled, "An empty composer offered to send or queue");
+				check(element<VscodeButton>(".send").disabled && sendButton.disabled && immediate.disabled && queue.disabled, "An empty composer offered to send or queue");
 				click(toggle);
 				click(attach);
 				expectPosts();

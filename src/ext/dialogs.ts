@@ -7,11 +7,13 @@ import type { HostSnapshot } from "./host-snapshot";
 import type { HostToClient, UiRequest } from "../shared/protocol";
 import { validUiResponse } from "../host/dialogs";
 import type { ScaleLog } from "./scale-log";
+import type { SessionDraft } from "./session-draft";
 
 export interface SessionConnection {
 	readonly client: HostClient | undefined;
 	readonly mirror: HostSnapshot;
 	readonly dialogs: DialogRouter;
+	readonly draft: SessionDraft;
 	readonly scale?: ScaleLog;
 	onMessage: vscode.Event<HostToClient>;
 	onConnection: vscode.Event<boolean>;

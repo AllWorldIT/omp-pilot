@@ -3,7 +3,7 @@
 
 // Composer attachments: images go to omp as vision input; any other file (PDF, docs, …) is
 // written next to the session on the remote and referenced in the prompt for omp's read tool.
-import type { FileAttachment, ImageAttachment } from "../../../shared/webview";
+import type { DraftAttachments, FileAttachment, ImageAttachment } from "../../../shared/webview";
 import { WEBVIEW_LIMITS } from "../../../shared/webview-message";
 import { h, icon } from "../../dom";
 import { attachmentName } from "../../attachment-name";
@@ -14,10 +14,8 @@ const MAX_IMAGE_EDGE = 2048;
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const VISION_TYPES: Record<string, true> = { "image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true };
 
-export interface Attachments {
-	images: ImageAttachment[];
-	files: FileAttachment[];
-}
+type Attachments = Omit<DraftAttachments, "ids">;
+type Staged<T> = { id: string; item: T };
 
 function inlineBytes(item: FileAttachment | ImageAttachment): number {
 	const { data } = item;
@@ -61,25 +59,19 @@ async function prepareImage(file: Blob): Promise<{ data: string; mimeType: strin
 	return { data: await blobToBase64(file), mimeType: type };
 }
 
-/** Tray records have distinct identities even when their names and bytes match. */
-function removeSubmitted<T>(tray: T[], submitted: T[]): void {
-	for (const item of submitted) {
-		const i = tray.indexOf(item);
-		if (i !== -1) tray.splice(i, 1);
-	}
-}
-
 export class AttachmentTray {
 	readonly el = h("div", { class: "attachments hidden", role: "group", "aria-label": "Attachments" });
-	private items: Attachments = { images: [], files: [] };
+	private items: { images: Staged<ImageAttachment>[]; files: Staged<FileAttachment>[] } = { images: [], files: [] };
 	private fileReads = { pending: 0 };
-	private onChange: () => void;
-	private notify: (msg: string) => void;
 
-	constructor(onChange: () => void, notify: (msg: string) => void, private readonly shortPath: (path: string) => string, private readonly focusComposer: () => void, private readonly reselect: (file: FileAttachment, button: HTMLElement) => void) {
-		this.onChange = onChange;
-		this.notify = notify;
-	}
+	constructor(
+		private readonly onChange: () => void,
+		private readonly onEdit: (previousIds: string[]) => void,
+		private readonly notify: (msg: string) => void,
+		private readonly shortPath: (path: string) => string,
+		private readonly focusComposer: () => void,
+		private readonly reselect: (id: string, button: HTMLElement) => void,
+	) {}
 
 	get count(): number {
 		return this.items.images.length + this.items.files.length;
@@ -89,60 +81,92 @@ export class AttachmentTray {
 		return this.fileReads.pending > 0;
 	}
 
-	peek(): Attachments {
-		return { images: [...this.items.images], files: [...this.items.files] };
+	private get ids(): string[] {
+		const ids: string[] = [];
+		for (const { id } of this.items.images) ids.push(id);
+		for (const { id } of this.items.files) ids.push(id);
+		return ids;
 	}
 
-	acknowledge(submitted: Attachments): void {
+	private get inlineSize(): number {
+		return this.items.images.reduce((sum, { item }) => sum + inlineBytes(item), 0) + this.items.files.reduce((sum, { item }) => sum + inlineBytes(item), 0);
+	}
+
+	peek(): DraftAttachments {
+		return { images: this.items.images.map(({ item }) => item), files: this.items.files.map(({ item }) => item), ids: this.ids };
+	}
+
+	matches(ids: readonly string[]): boolean {
+		const { images, files } = this.items;
+		return ids.length === this.count && images.every(({ id }, index) => ids[index] === id)
+			&& files.every(({ id }, index) => ids[images.length + index] === id);
+	}
+
+	acknowledge(submitted: readonly string[]): void {
+		if (!submitted.length || !this.items.images.some(({ id }) => submitted.includes(id)) && !this.items.files.some(({ id }) => submitted.includes(id))) return;
+		const previousIds = this.ids;
+		this.items.images = this.items.images.filter(({ id }) => !submitted.includes(id));
+		this.items.files = this.items.files.filter(({ id }) => !submitted.includes(id));
+		this.edited(previousIds);
+	}
+
+	/** Hydration and peer updates do not cancel file reads started in this session. */
+	restore(draft: DraftAttachments | undefined, keepLocal = false): void {
+		const local = keepLocal && this.count ? this.items : undefined;
+		this.items = draft ? {
+			images: draft.images.map((item, index) => ({ id: draft.ids[index], item })),
+			files: draft.files.map((item, index) => ({ id: draft.ids[draft.images.length + index], item })),
+		} : { images: [], files: [] };
 		const count = this.count;
-		removeSubmitted(this.items.images, submitted.images);
-		removeSubmitted(this.items.files, submitted.files);
-		if (count !== this.count) this.render();
+		if (local) {
+			for (const { id, item } of local.images) this.stage("images", this.items.images, item, id);
+			for (const { id, item } of local.files) this.stage("files", this.items.files, item, id);
+		}
+		if (this.count !== count) this.edited(draft?.ids ?? []);
+		else this.render();
 	}
 
 	clear(): void {
-		this.items = { images: [], files: [] };
 		this.fileReads = { pending: 0 };
-		this.render();
+		this.restore(undefined);
 	}
 
-	add(att: Partial<Attachments>): void {
-		this.addToTray("images", this.items.images, att.images);
-		this.addToTray("files", this.items.files, att.files);
-		this.render();
+	add(att: Attachments): void {
+		const previousIds = this.ids;
+		for (const item of att.images) this.stage("images", this.items.images, item);
+		for (const item of att.files) this.stage("files", this.items.files, item);
+		if (previousIds.length !== this.count) this.edited(previousIds);
 	}
 
-	private addToTray<T extends FileAttachment | ImageAttachment>(kind: keyof Attachments, tray: T[], items: T[] | undefined): void {
-		if (!items) return;
-		for (const item of items) {
-			if (this.count >= WEBVIEW_LIMITS.attachments) {
-				this.notify(`${attachmentName(item.name || "image")} was not attached: at most ${WEBVIEW_LIMITS.attachments} attachments can be sent at once. Remove an attachment and try again.`);
-				continue;
-			}
-			const prepared = this.prepare(kind, item);
-			if (!prepared) continue;
-			tray.push(prepared);
+	private stage<T extends FileAttachment | ImageAttachment>(kind: keyof Attachments, tray: Staged<T>[], item: T, id?: string): void {
+		if (this.count >= WEBVIEW_LIMITS.attachments) {
+			this.notify(`${attachmentName(item.name || "image")} was not attached: at most ${WEBVIEW_LIMITS.attachments} attachments can be sent at once. Remove an attachment and try again.`);
+			return;
 		}
+		const prepared = this.prepare(kind, item, this.inlineSize);
+		if (prepared) tray.push({ id: id ?? crypto.randomUUID(), item: prepared });
 	}
 
 	/** Replace the original record, not a filename or an index captured before the picker opened. */
-	replace(file: FileAttachment, replacement: Attachments): void {
-		const index = this.items.files.indexOf(file);
+	replace(id: string, replacement: Attachments): void {
+		const index = this.items.files.findIndex(file => file.id === id);
 		if (index < 0 || replacement.files.length + replacement.images.length !== 1) return;
+		const bytes = this.inlineSize - inlineBytes(this.items.files[index].item);
+		const previousIds = this.ids;
 		if (replacement.files[0]?.path) {
-			const prepared = this.prepare("files", replacement.files[0], file);
-			if (!prepared) return;
-			this.items.files[index] = prepared;
+			const item = this.prepare("files", replacement.files[0], bytes);
+			if (!item) return;
+			this.items.files[index] = { id: crypto.randomUUID(), item };
 		} else if (replacement.images[0]) {
-			const prepared = this.prepare("images", replacement.images[0], file);
-			if (!prepared) return;
+			const item = this.prepare("images", replacement.images[0], bytes);
+			if (!item) return;
 			this.items.files.splice(index, 1);
-			this.items.images.push(prepared);
+			this.items.images.push({ id: crypto.randomUUID(), item });
 		} else return;
-		this.render();
+		this.edited(previousIds);
 	}
 
-	private prepare<T extends FileAttachment | ImageAttachment>(kind: keyof Attachments, item: T, replaced?: FileAttachment): T | undefined {
+	private prepare<T extends FileAttachment | ImageAttachment>(kind: keyof Attachments, item: T, stagedBytes: number): T | undefined {
 		const originalName = item.name || "image";
 		const name = attachmentName(originalName);
 		if (kind === "images" && !VISION_TYPES[item.mimeType ?? ""]) {
@@ -158,18 +182,19 @@ export class AttachmentTray {
 			this.notify(`${name} was not attached: inline attachments must be 20 MiB or smaller. Use 📎 to pick it by path from the remote disk instead.`);
 			return;
 		}
-		const total = this.items.images.reduce((sum, image) => sum + inlineBytes(image), bytes) + this.items.files.reduce((sum, file) => sum + (file === replaced ? 0 : inlineBytes(file)), 0);
-		if (total > WEBVIEW_LIMITS.totalAttachmentBytes) {
+		if (stagedBytes + bytes > WEBVIEW_LIMITS.totalAttachmentBytes) {
 			this.notify(`${name} was not attached: inline attachments total at most 40 MiB. Remove an attachment or use 📎 to pick it by path from the remote disk instead.`);
 			return;
 		}
 		if (name !== originalName) this.notify(`Attachment name “${originalName}” will be sent as “${name}” for filesystem compatibility. The original file is unchanged.`);
-		return { ...item, name };
+		return item.name === name ? item : { ...item, name };
 	}
 
 	/** Accepts browser File objects from paste, drop or an <input type=file>. */
 	async addFiles(list: readonly File[]): Promise<void> {
 		const reads = this.fileReads;
+		const batch: Attachments = { images: [], files: [] };
+		let batchBytes = 0;
 		if (++reads.pending === 1) this.onChange();
 		try {
 			for (const file of list) {
@@ -177,7 +202,7 @@ export class AttachmentTray {
 					this.notify(`${file.name || "file"} was not attached: inline attachments must be 20 MiB or smaller. Use 📎 to pick it by path from the remote disk instead.`);
 					continue;
 				}
-				if (this.count >= WEBVIEW_LIMITS.attachments) {
+				if (this.count + batch.images.length + batch.files.length >= WEBVIEW_LIMITS.attachments) {
 					this.notify(`${file.name || "file"} was not attached: at most ${WEBVIEW_LIMITS.attachments} attachments can be sent at once. Remove an attachment and try again.`);
 					continue;
 				}
@@ -185,18 +210,22 @@ export class AttachmentTray {
 					if (VISION_TYPES[file.type]) {
 						const img = await prepareImage(file);
 						if (reads !== this.fileReads) return;
-						this.add({ images: [{ ...img, name: file.name || `pasted-${this.items.images.length + 1}.png` }] });
+						const item = this.prepare("images", { ...img, name: file.name || `pasted-${this.items.images.length + batch.images.length + 1}.png` }, this.inlineSize + batchBytes);
+						if (item) { batch.images.push(item); batchBytes += inlineBytes(item); }
 					} else {
 						const data = await blobToBase64(file);
 						if (reads !== this.fileReads) return;
 						if (file.type.startsWith("image/")) this.notify(`${file.name || "image"} uses an unsupported vision format and will be attached as a file, not an image.`);
-						this.add({ files: [{ name: file.name || "pasted-file", mimeType: file.type || undefined, size: file.size, data }] });
+						const item = this.prepare("files", { name: file.name || "pasted-file", mimeType: file.type || undefined, size: file.size, data }, this.inlineSize + batchBytes);
+						if (item) { batch.files.push(item); batchBytes += inlineBytes(item); }
 					}
 				} catch {
 					if (reads !== this.fileReads) return;
 					this.notify(`${file.name || "file"} could not be read and was not attached. Try again or use 📎 to pick it by path from the remote disk.`);
 				}
 			}
+			// Stage a completed paste/drop together; posting each partial batch repeats the inline bytes.
+			this.add(batch);
 		} finally {
 			if (reads === this.fileReads && --reads.pending === 0) this.onChange();
 		}
@@ -205,36 +234,40 @@ export class AttachmentTray {
 	private render(): void {
 		this.el.classList.toggle("hidden", this.count === 0);
 		const chips: HTMLElement[] = [];
-		this.items.images.forEach((img, i) => {
+		for (const { id, item: img } of this.items.images) {
 			chips.push(
 				h(
 					"div",
 					{ class: "att att-image", title: img.name ?? "image" },
 					zoomImage(`data:${img.mimeType};base64,${img.data}`, img.name ?? "image"),
-					this.removeImageBtn(img.name ?? "image", () => this.items.images.splice(i, 1)),
+					this.removeImageBtn(img.name ?? "image", id),
 				),
 			);
-		});
-		this.items.files.forEach((f, i) => {
+		}
+		for (const { id, item: f } of this.items.files) {
 			const title = f.path ?? f.name;
 			chips.push(contextPill({
 				className: "att-file", label: f.name, location: f.path ? filePillLabel(this.shortPath(f.path)).location : undefined,
-				glyph: "clip", title, removeLabel: `Remove ${title}`, remove: () => this.remove(() => this.items.files.splice(i, 1)),
-				reselect: button => this.reselect(f, button),
+				glyph: "clip", title, removeLabel: `Remove ${title}`, remove: () => this.remove(id),
+				reselect: button => this.reselect(id, button),
 			}));
-		});
+		}
 		this.el.replaceChildren(...chips);
 		this.onChange();
 	}
 
-	private removeImageBtn(label: string, remove: () => void): HTMLElement {
+	private removeImageBtn(label: string, id: string): HTMLElement {
 		const name = `Remove ${label}`;
-		return h("button", { class: "att-x", title: name, "aria-label": name, onclick: () => this.remove(remove) }, icon("x"));
+		return h("button", { class: "att-x", title: name, "aria-label": name, onclick: () => this.remove(id) }, icon("x"));
 	}
 
-	private remove(remove: () => void): void {
-		remove();
-		this.render();
+	private remove(id: string): void {
+		this.acknowledge([id]);
 		this.focusComposer();
+	}
+
+	private edited(previousIds: string[]): void {
+		this.render();
+		this.onEdit(previousIds);
 	}
 }

@@ -106,6 +106,16 @@ test("webview thinking selector accepts every configured level including auto an
 	assert.equal(parseFromWebview({ type: "setThinking", level: "auto", extra: true }), undefined);
 });
 
+test("text-only draft edits cannot carry attachments, oversized text or an uncorrelated send", () => {
+	const draft = { id: "edit", text: "unsent", revision: "native" };
+	const save = { type: "saveDraft", sessionId: "chat", draft };
+	for (const invalid of [{ files: [] }, { id: "" }, { text: "x".repeat(WEBVIEW_LIMITS.text + 1) }, { revision: 1 }]) {
+		assert.equal(parseFromWebview({ ...save, draft: { ...draft, ...invalid } }), undefined);
+	}
+	assert.equal(parseFromWebview({ ...save, previousId: draft.id }), undefined);
+	assert.equal(parseFromWebview({ type: "prompt", text: draft.text, draftId: draft.id }), undefined);
+});
+
 test("busy-send boundary accepts only correlated one-shot actions and bounded conversation contexts", () => {
 	const context = { sessionId: "session", generation: 2 };
 	for (const delivery of ["steer", "followUp", "task", "interrupt"]) {
@@ -138,6 +148,21 @@ test("webview Skillful actions accept only explicit On, Off and Status requests"
 	}
 	for (const action of [undefined, null, true, "", "toggle", "ON", "on\n/exit"]) assert.equal(parseFromWebview({ type: "skillful", action }), undefined);
 	assert.equal(parseFromWebview({ type: "skillful", action: "on", enabled: true }), undefined);
+});
+
+test("draft attachments and prompt acknowledgements require one unique identity per item", () => {
+	const files = [{ name: "file.txt", data: "YQ==" }, { name: "file.txt", data: "YQ==" }];
+	const attachments = { images: [], files, ids: ["first", "second"] };
+	const save = { type: "saveDraftAttachments", sessionId: "chat", attachments, previousIds: [] };
+	const prompt = { type: "prompt", text: "", files, context: { sessionId: "chat", generation: 1 }, requestId: 1, attachmentIds: attachments.ids };
+	assert.ok(parseFromWebview(save));
+	assert.ok(parseFromWebview(prompt));
+	for (const ids of [["first"], ["same", "same"], ["first", ""]]) {
+		assert.equal(parseFromWebview({ ...save, attachments: { ...attachments, ids } }), undefined);
+		assert.equal(parseFromWebview({ ...prompt, attachmentIds: ids }), undefined);
+	}
+	assert.equal(parseFromWebview({ ...prompt, context: undefined }), undefined);
+	assert.equal(parseFromWebview({ ...save, attachments: { ...attachments, files: [files[0], { name: "b", path: "../private" }] } }), undefined);
 });
 
 test("webview attachments require canonical base64, bounded decoded size, safe names and explicit absolute paths", () => {

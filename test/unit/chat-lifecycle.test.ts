@@ -20,7 +20,7 @@ import { claimTerminalHandoff, hostLockPath, launchHost, readRawMeta, releaseTer
 import { lockOwner, processStamp, stampAlive } from "../../src/shared/process-lock";
 import { writeLaunchArgs } from "../../src/shared/session-config";
 import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type SessionMeta } from "../../src/shared/protocol";
-import type { ToWebview } from "../../src/shared/webview";
+import type { DraftAttachments, ToWebview } from "../../src/shared/webview";
 import { readSessionLifecycle, resumeStoppedSession, seededSessionReady, windowHostIdle } from "../e2e-desktop/suite/session-lifecycle";
 
 class Emitter<T> {
@@ -94,6 +94,7 @@ class Memento {
 
 const terminalExitReason = { Process: 2, User: 3 } as const;
 const logLevels = { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 } as const;
+const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf1sAAAAASUVORK5CYII=";
 
 let bundle: string | undefined;
 let moduleId = 0;
@@ -262,7 +263,13 @@ function webviewMessage<K extends ToWebview["type"]>(surface: Surface, type: K):
 	return waitFor(surface.posted.event, message => message.type === type) as Promise<Extract<ToWebview, { type: K }>>;
 }
 
-async function listenHost(t: TestContext, root: string, onControlHello?: (socket: net.Socket) => void) {
+function bootstrapChat(surface: Surface) {
+	const bootstrap = webviewMessage(surface, "bootstrap");
+	surface.received.fire({ type: "ready" });
+	return bootstrap;
+}
+
+async function listenHost(t: TestContext, root: string, onControlHello?: (socket: net.Socket) => void, { deferPrompt = false } = {}) {
 	const address = path.join(root, "host.sock");
 	const accepted = Promise.withResolvers<net.Socket>();
 	const stopped = Promise.withResolvers<void>();
@@ -282,7 +289,7 @@ async function listenHost(t: TestContext, root: string, onControlHello?: (socket
 			frameReceived.fire({ socket, frame });
 			if (frame.t === "hello" && frame.client === "control") onControlHello?.(socket);
 			if (frame.t === "stop") stopped.resolve();
-			if (frame.t === "rpc") {
+			if (frame.t === "rpc" && !(deferPrompt && frame.cmd.type === "prompt")) {
 				const success = frame.cmd.type === "get_state";
 				const res = { type: "response", id: frame.cmd.id, command: frame.cmd.type, success, ...(success ? { data: { isStreaming: false } } : { error: "The provider rejected the prompt." }) };
 				socket.write(`${JSON.stringify({ t: "response", res } satisfies HostToClient)}\n`);
@@ -337,23 +344,337 @@ test("close releases only its originating surface and can reopen without losing 
 	assert.equal(side.description, "Chat a");
 });
 
-test("the composer rejects former export slash commands without sending the draft", { timeout: 2_000 }, async t => {
+test("closing an editor flushes its latest draft before the sidebar opens", { timeout: 2_000 }, async t => {
 	const h = await harness(t);
-	h.record("a");
+	const file = path.join(h.record("a"), "draft.json");
 	await h.refresh();
 	await h.command("openInEditor", "a");
 	const editor = h.panels[0]!;
-	const { promise: reply, resolve } = Promise.withResolvers<{ accepted?: boolean; message?: string }>();
-	const subscription = editor.posted.event(message => {
-		const result = message as { type: string; requestId?: number; accepted?: boolean; message?: string };
-		if (result.type === "promptResult" && result.requestId === 1) resolve(result);
-	});
-	t.after(() => subscription.dispose());
+	assert.equal((await bootstrapChat(editor)).draft, null);
+
+	const first = { id: "first", text: "Unfinished", revision: "native1" };
+	const latest = { id: "latest", text: ["  Unfinished  ", "\tmore text\t", "", ""].join("\n"), revision: "native2" };
+	editor.received.fire({ type: "saveDraft", sessionId: "a", draft: first });
+	editor.received.fire({ type: "saveDraft", sessionId: "a", previousId: first.id, draft: latest });
+	editor.dispose();
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), latest);
+	if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+
+	const side = await h.openSidebar("a");
+	assert.deepEqual((await bootstrapChat(side)).draft, latest);
+});
+
+test("the first bootstrap restores a preexisting draft without replaying it on a host snapshot", { timeout: 2_000 }, async t => {
+	const h = await harness(t);
+	const host = await listenHost(t, h.root);
+	const dir = h.record("a", "idle", host.address);
+	const draft = { id: "recorded", text: "  Keep this draft\t", revision: "recorded1" };
+	fs.writeFileSync(path.join(dir, "draft.json"), JSON.stringify(draft), { mode: 0o600 });
+	await h.refresh();
+	const socket = await host.accepted;
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	const initialized = webviewMessage(editor, "init");
+	assert.deepEqual((await bootstrapChat(editor)).draft, draft);
+	sendSnapshot(socket, dir);
+	assert.equal((await initialized).draft, undefined);
+});
+
+test("the sidebar ignores draft edits for another session and late edits from a replaced binding", { timeout: 2_000 }, async t => {
+	const h = await harness(t);
+	const a = path.join(h.record("a"), "draft.json");
+	const b = path.join(h.record("b"), "draft.json");
+	await h.refresh();
+	const side = await h.openSidebar("a");
+	await bootstrapChat(side);
+	const stale = side.received.capture();
+	side.received.fire({ type: "saveDraft", sessionId: "b", draft: { id: "foreign", text: "Wrong session" } });
+
+	await h.command("openInSidebar", "b");
+	const reopened = await bootstrapChat(side);
+	assert.equal(reopened.meta.id, "b");
+	assert.equal(reopened.draft, null);
+	stale({ type: "saveDraft", sessionId: "a", draft: { id: "late", text: "Old sidebar" } });
+
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	assert.equal((await bootstrapChat(editor)).draft, null);
+	editor.dispose();
+	side.dispose();
+	assert.equal(fs.existsSync(a), false);
+	assert.equal(fs.existsSync(b), false);
+});
+
+for (const closeEditor of [false, true]) test(`accepted commands clear only their matching draft ${closeEditor ? "after closing the editor" : "before acknowledging the editor"}`, { timeout: 10_000 }, async t => {
+	const h = await harness(t);
+	const file = path.join(h.record("a"), "draft.json");
+	await h.refresh();
+	const side = await h.openSidebar("a");
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	const initialized = webviewMessage(editor, "init");
+	await Promise.all([bootstrapChat(side), bootstrapChat(editor), initialized]);
+	const binding = editor.messages.findLast(message => message.type === "composerContext");
+	assert.ok(binding);
+
+	const first = { id: "first", text: "/tasks", revision: "native1" };
+	const latest = { id: "latest", text: "  /tasks  ", revision: "native2" };
+	const mirrored = webviewMessage(side, "draftChanged");
+	editor.received.fire({ type: "saveDraft", sessionId: "a", draft: first });
+	assert.deepEqual((await mirrored).draft, first);
+
+	const staleResult = webviewMessage(editor, "promptResult");
+	const replacement = webviewMessage(editor, "draftChanged");
+	// The sidebar edits the draft while the local command is awaiting completion.
+	editor.received.fire({ type: "prompt", text: first.text, context: binding.context, requestId: 1, draftId: first.id });
+	side.received.fire({ type: "saveDraft", sessionId: "a", previousId: first.id, draft: latest });
+	const updated = await replacement;
+	assert.equal(updated.previousId, first.id);
+	assert.deepEqual(updated.draft, latest);
+	assert.deepEqual(await staleResult, { type: "promptResult", requestId: 1, accepted: true });
+	assert.deepEqual(editor.messages.filter(message => message.type === "draftChanged").map(message => message.draft), [latest]);
+	assert.deepEqual(side.messages.filter(message => message.type === "draftChanged").map(message => message.draft), [first]);
+
+	const cleared = webviewMessage(side, "draftChanged");
+	const result = closeEditor ? undefined : webviewMessage(editor, "promptResult");
+	editor.received.fire({ type: "prompt", text: latest.text, context: binding.context, requestId: 2, draftId: latest.id });
+	if (closeEditor) editor.dispose();
+	const clear = await cleared;
+	assert.equal(clear.sessionId, "a");
+	assert.equal(clear.previousId, latest.id);
+	assert.equal(clear.draft.text, "");
+	assert.equal(clear.draft.revision, latest.revision);
+	assert.ok(clear.draft.id && clear.draft.id !== first.id && clear.draft.id !== latest.id);
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), clear.draft);
+	if (result) {
+		const acknowledged = await result;
+		assert.deepEqual(acknowledged, { type: "promptResult", requestId: 2, accepted: true });
+		const clearIndex = editor.messages.findIndex(message => message.type === "draftChanged" && message.previousId === latest.id);
+		assert.deepEqual(editor.messages[clearIndex], clear);
+		assert.ok(clearIndex < editor.messages.indexOf(acknowledged));
+	} else {
+		await h.command("openInEditor", "a");
+		assert.deepEqual((await bootstrapChat(h.panels[1]!)).draft, clear.draft);
+	}
+});
+
+test("a delayed batch of native edits cannot restore accepted text on the other surface", { timeout: 10_000 }, async t => {
+	const h = await harness(t);
+	const file = path.join(h.record("a"), "draft.json");
+	await h.refresh();
+	const side = await h.openSidebar("a");
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	const initialized = webviewMessage(editor, "init");
+	await Promise.all([bootstrapChat(side), bootstrapChat(editor), initialized]);
+	const binding = editor.messages.findLast(message => message.type === "composerContext");
+	assert.ok(binding);
+
+	const earlier = { id: "native1", text: "Earlier prompt", revision: "native1" };
+	const draft = { id: "native2", text: "/tasks", revision: "native2" };
+	const batch = [
+		{ type: "saveDraft", sessionId: "a", draft: earlier },
+		{ type: "saveDraft", sessionId: "a", previousId: earlier.id, draft },
+	];
+	const mirrored = waitFor(side.posted.event, message => message.type === "draftChanged" && message.draft.id === draft.id);
+	for (const edit of batch) editor.received.fire(edit);
+	await mirrored;
+
+	const cleared = webviewMessage(side, "draftChanged");
+	const accepted = webviewMessage(editor, "promptResult");
+	editor.received.fire({ type: "prompt", text: draft.text, context: binding.context, requestId: 1, draftId: draft.id });
+	const [clear, result] = await Promise.all([cleared, accepted]);
+	assert.deepEqual(result, { type: "promptResult", requestId: 1, accepted: true });
+	assert.equal(clear.draft.text, "");
+	assert.equal(clear.draft.revision, draft.revision);
+
+	const corrected = waitFor(side.posted.event, message => message.type === "draftChanged" && message.previousId === draft.id);
+	for (const edit of batch) side.received.fire(edit);
+	assert.deepEqual(await corrected, { type: "draftChanged", sessionId: "a", previousId: draft.id, draft: clear.draft });
+	side.dispose();
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), clear.draft);
+	assert.deepEqual((await bootstrapChat(editor)).draft, clear.draft);
+});
+
+test("the sidebar restores a draft image, inline file, and previously picked path after editor close", { timeout: 10_000 }, async t => {
+	const h = await harness(t);
+	const file = path.join(h.record("a"), "draft-attachments.json");
+	const pickedPath = path.join(h.root, "picked.txt");
+	fs.writeFileSync(pickedPath, ["Picked file", ""].join("\n"));
+	const picked = { name: "picked.txt", path: pickedPath };
+	const seed: DraftAttachments = { images: [], files: [picked], ids: ["picked"] };
+	fs.writeFileSync(file, JSON.stringify(seed), { mode: 0o600 });
+	await h.refresh();
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	assert.deepEqual((await bootstrapChat(editor)).draftAttachments, seed);
+
+	const inline = Buffer.from(["  Inline file", "\t", ""].join("\n"));
+	const attachments: DraftAttachments = {
+		images: [{ name: "preview.png", mimeType: "image/png", data: tinyPng }],
+		files: [{ name: "inline.txt", mimeType: "text/plain", data: inline.toString("base64"), size: inline.length }, picked],
+		ids: ["image", "inline", "picked"],
+	};
+	editor.received.fire({ type: "saveDraftAttachments", sessionId: "a", previousIds: seed.ids, attachments });
+	editor.dispose();
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), attachments);
+	if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+	const side = await h.openSidebar("a");
+	assert.deepEqual((await bootstrapChat(side)).draftAttachments, attachments);
+});
+
+test("saving attachments cannot persist a path that was never picked", { timeout: 10_000 }, async t => {
+	const h = await harness(t);
+	const file = path.join(h.record("a"), "draft-attachments.json");
+	const unpicked = { name: "unpicked.txt", path: path.join(h.root, "unpicked.txt") };
+	fs.writeFileSync(unpicked.path, ["Not selected", ""].join("\n"));
+	const seed: DraftAttachments = { images: [], files: [{ name: "inline.txt", data: "YQ==" }], ids: ["inline"] };
+	fs.writeFileSync(file, JSON.stringify(seed), { mode: 0o600 });
+	await h.refresh();
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	await bootstrapChat(editor);
+	editor.received.fire({ type: "saveDraftAttachments", sessionId: "a", previousIds: seed.ids, attachments: {
+		images: [], files: [...seed.files, unpicked], ids: [...seed.ids, "unpicked"],
+	} });
+	editor.dispose();
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), seed);
+	const side = await h.openSidebar("a");
+	assert.deepEqual((await bootstrapChat(side)).draftAttachments, seed);
+});
+
+for (const concurrent of [false, true]) test(concurrent ? "prompt admission preserves attachment additions from both panels" : "prompt admission clears only submitted attachment IDs and preserves new attachments and text", { timeout: 10_000 }, async t => {
+	const h = await harness(t);
+	const host = await listenHost(t, h.root, undefined, { deferPrompt: true });
+	const dir = h.record("a", "idle", host.address);
+	const file = path.join(dir, "draft-attachments.json");
+	const textFile = path.join(dir, "draft.json");
+	const draft = { id: "unsent", text: "Unsent text" };
+	const picked = { name: "picked.txt", path: path.join(h.root, "picked.txt") };
+	fs.writeFileSync(picked.path, ["Picked file", ""].join("\n"));
+	const sent: DraftAttachments = concurrent ? { images: [], files: [picked], ids: ["picked"] } : {
+		images: [{ name: "before.png", mimeType: "image/png", data: tinyPng }], files: [picked], ids: ["before", "picked"],
+	};
+	fs.writeFileSync(file, JSON.stringify(sent), { mode: 0o600 });
+	fs.writeFileSync(textFile, JSON.stringify(draft), { mode: 0o600 });
+	await h.refresh();
+	const socket = await host.accepted;
+	const side = await h.openSidebar("a");
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	const initialized = webviewMessage(editor, "init");
+	await Promise.all([bootstrapChat(side), bootstrapChat(editor)]);
+	sendSnapshot(socket, dir);
+	await initialized;
+	const binding = editor.messages.findLast(message => message.type === "composerContext");
+	assert.ok(binding);
+
+	const pending = waitFor(host.onFrame, ({ frame }) => frame.t === "rpc" && frame.cmd.type === "prompt");
+	const accepted = webviewMessage(editor, "promptResult");
+	editor.received.fire({ type: "prompt", text: "", context: binding.context, requestId: 1, images: sent.images, files: sent.files, attachmentIds: sent.ids });
+	const { socket: sender, frame } = await pending;
+	assert.ok(frame.t === "rpc" && frame.cmd.type === "prompt");
+	assert.ok(typeof frame.cmd.message === "string" && frame.cmd.message.includes(picked.path));
+
+	const remaining: DraftAttachments = {
+		images: [{ name: "replacement.png", mimeType: "image/png", data: tinyPng }],
+		files: [{ name: "added.txt", data: "YQ==" }], ids: ["replacement", "added"],
+	};
+	const merged: DraftAttachments = { images: remaining.images, files: [picked, ...remaining.files], ids: ["replacement", "picked", "added"] };
+	const edited: DraftAttachments = concurrent ? { images: remaining.images, files: [picked], ids: ["replacement", "picked"] } : merged;
+	const stale: DraftAttachments | undefined = concurrent ? { images: [], files: [picked, ...remaining.files], ids: ["picked", "added"] } : undefined;
+	const replacement = webviewMessage(editor, "draftAttachmentsChanged");
+	const peer = stale && webviewMessage(side, "draftAttachmentsChanged");
+	const corrected = stale && waitFor(editor.posted.event, message => message.type === "draftAttachmentsChanged" && message.previousIds.includes("added"));
+	side.received.fire({ type: "saveDraftAttachments", sessionId: "a", previousIds: sent.ids, attachments: edited });
+	// Both edits leave their surfaces before either receives a host update.
+	if (stale) editor.received.fire({ type: "saveDraftAttachments", sessionId: "a", previousIds: sent.ids, attachments: stale });
+	assert.deepEqual(await replacement, { type: "draftAttachmentsChanged", sessionId: "a", previousIds: sent.ids, attachments: edited });
+	if (stale) {
+		const [update, correction] = await Promise.all([peer, corrected]);
+		assert.deepEqual(update, { type: "draftAttachmentsChanged", sessionId: "a", previousIds: edited.ids, attachments: merged });
+		assert.deepEqual(correction, { type: "draftAttachmentsChanged", sessionId: "a", previousIds: stale.ids, attachments: merged });
+	}
+
+	const newerDraft = { id: "newer", text: "Text typed while sending" };
+	if (concurrent) {
+		const updatedText = webviewMessage(editor, "draftChanged");
+		side.received.fire({ type: "saveDraft", sessionId: "a", previousId: draft.id, draft: newerDraft });
+		assert.deepEqual((await updatedText).draft, newerDraft);
+	}
+
+	const editorClear = webviewMessage(editor, "draftAttachmentsChanged");
+	const sideClear = webviewMessage(side, "draftAttachmentsChanged");
+	sender.write(`${JSON.stringify({ t: "response", res: { type: "response", id: frame.cmd.id, command: "prompt", success: true } } satisfies HostToClient)}\n`);
+	const [clear, mirrored, result] = await Promise.all([editorClear, sideClear, accepted]);
+	assert.deepEqual(clear, { type: "draftAttachmentsChanged", sessionId: "a", previousIds: merged.ids, attachments: remaining });
+	assert.deepEqual(mirrored, clear);
+	assert.deepEqual(result, { type: "promptResult", requestId: 1, accepted: true });
+	assert.ok(editor.messages.indexOf(clear) < editor.messages.indexOf(result));
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), remaining);
+	assert.deepEqual(JSON.parse(fs.readFileSync(textFile, "utf8")), concurrent ? newerDraft : draft);
+});
+
+test("an attachment edit exceeding the combined limit resyncs its writer without replacing the accepted tray", { timeout: 10_000 }, async t => {
+	const h = await harness(t);
+	const file = path.join(h.record("a"), "draft-attachments.json");
+	const ids = Array.from({ length: 19 }, (_, i) => `seed-${i}`);
+	const seed: DraftAttachments = { images: [], files: ids.map(id => ({ name: `${id}.txt`, data: "YQ==" })), ids };
+	fs.writeFileSync(file, JSON.stringify(seed), { mode: 0o600 });
+	await h.refresh();
+	const side = await h.openSidebar("a");
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	await Promise.all([bootstrapChat(side), bootstrapChat(editor)]);
+
+	const accepted: DraftAttachments = { images: [], files: [...seed.files, { name: "sidebar.txt", data: "Yg==" }], ids: [...ids, "sidebar"] };
+	const stale: DraftAttachments = { images: [], files: [...seed.files, { name: "editor.txt", data: "Yw==" }], ids: [...ids, "editor"] };
+	const mirrored = webviewMessage(editor, "draftAttachmentsChanged");
+	side.received.fire({ type: "saveDraftAttachments", sessionId: "a", previousIds: ids, attachments: accepted });
+	assert.deepEqual((await mirrored).attachments, accepted);
+
+	const corrected = webviewMessage(editor, "draftAttachmentsChanged");
+	editor.received.fire({ type: "saveDraftAttachments", sessionId: "a", previousIds: ids, attachments: stale });
+	assert.deepEqual(await corrected, { type: "draftAttachmentsChanged", sessionId: "a", previousIds: stale.ids, attachments: accepted });
+	assert.ok(h.warnings.some(warning => /attachment limit/i.test(warning)));
+	editor.dispose();
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), accepted);
+	assert.deepEqual((await bootstrapChat(side)).draftAttachments, accepted);
+});
+
+test("an unreadable draft does not block the chat or expose its text in a warning", async t => {
+	const h = await harness(t);
+	const dir = h.record("a");
+	fs.writeFileSync(path.join(dir, "draft.json"), ['{"text":"private incomplete prompt', ""].join("\n"));
+	await h.refresh();
+	const side = await h.openSidebar("a");
+	const ready = webviewMessage(side, "bootstrap");
+	side.received.fire({ type: "ready" });
+	assert.equal((await ready).draft, null);
+	assert.match(h.warnings.join("\n"), /draft/i);
+	assert.doesNotMatch(h.warnings.join("\n"), /private incomplete prompt/);
+});
+
+test("the composer rejects former export slash commands and retains the unsent draft on disk", async t => {
+	const h = await harness(t);
+	const dir = h.record("a");
+	await h.refresh();
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	const ready = webviewMessage(editor, "bootstrap");
 	editor.received.fire({ type: "ready" });
-	editor.received.fire({ type: "prompt", text: "  /export output.html", requestId: 1 });
+	await ready;
+	const binding = editor.messages.findLast(message => message.type === "composerContext");
+	assert.ok(binding);
+	const draft = { id: "unsent", text: "  /export output.html" };
+	editor.received.fire({ type: "saveDraft", sessionId: "a", draft });
+	const reply = webviewMessage(editor, "promptResult");
+	editor.received.fire({ type: "prompt", text: draft.text, draftId: draft.id, context: binding.context, requestId: 1 });
 	const result = await reply;
 	assert.equal(result.accepted, false);
 	assert.equal(result.message, "Conversation export is not available in Pilot.");
+	editor.dispose();
+	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "draft.json"), "utf8")), draft);
 });
 
 test("a reloaded webview cannot inherit an outstanding /compact request ID", { timeout: 2_000 }, async t => {

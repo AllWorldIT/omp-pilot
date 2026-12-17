@@ -105,7 +105,10 @@ export class SessionManager implements vscode.Disposable {
 		this.refresh();
 		this.timer = setInterval(() => this.refresh(), 1000);
 		try {
-			this.watcher = fs.watch(root, { recursive: true }, () => this.scheduleRefresh());
+			this.watcher = fs.watch(root, { recursive: true }, (_event, file) => {
+				// Typing in a chat does not change the session index.
+				if (!file || !/(?:^|[\\/])draft(?:-attachments)?\.json(?:\.\d+\.tmp)?$/.test(file)) this.scheduleRefresh();
+			});
 		} catch {
 			/* polling still covers it */
 		}

@@ -35,6 +35,7 @@ import { registerScheduler } from "./scheduler";
 import { installRuntime } from "./runtime-bundle";
 import { registerServer } from "./server";
 import { registerSessionConfig } from "./session-config";
+import { SessionDraft } from "./session-draft";
 import { registerTasks } from "./tasks";
 import { type Node, SessionTree } from "./tree";
 import { registerToolbox } from "./toolbox";
@@ -62,6 +63,7 @@ class SessionHosts implements vscode.Disposable {
 		let entry = this.entries.get(id);
 		if (entry) return entry;
 		const mirror = new HostSnapshot();
+		const draft = new SessionDraft(id);
 		const messages = new vscode.EventEmitter<HostToClient>();
 		const connections = new vscode.EventEmitter<boolean>();
 		let client: HostClient | undefined;
@@ -74,8 +76,8 @@ class SessionHosts implements vscode.Disposable {
 			}).then(undefined, dialogError);
 		});
 		entry = {
-			get client() { return client; }, mirror, dialogs, scale, onMessage: messages.event, onConnection: connections.event,
-			dispose() { scale.dispose(); dialogs.dispose(); for (const sub of subscriptions) sub.dispose(); client?.dispose(); messages.dispose(); connections.dispose(); },
+			get client() { return client; }, mirror, dialogs, draft, scale, onMessage: messages.event, onConnection: connections.event,
+			dispose() { draft.dispose(); scale.dispose(); dialogs.dispose(); for (const sub of subscriptions) sub.dispose(); client?.dispose(); messages.dispose(); connections.dispose(); },
 		};
 		this.entries.set(id, entry);
 		const attach = () => {

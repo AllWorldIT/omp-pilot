@@ -4,9 +4,9 @@
 import { CONTEXT_MENTIONS, type DraftMention, findDraftMentions, formatPathMention } from "../../../shared/mentions";
 import { PERMISSION_MODES, type PermissionMode } from "../../../shared/permissions";
 import { finishScaleTiming, getScaleWork, startScaleTiming } from "../../../shared/scale-stats";
-import type { BusySendAction, ComposerContext, FileAttachment, SlashCommand, ToWebview } from "../../../shared/webview";
+import type { BusySendAction, ComposerContext, DraftAttachments, SlashCommand, StoredDraft, ToWebview } from "../../../shared/webview";
 import { sameReceived as sameValue } from "../../../shared/tool-result";
-import { AttachmentTray, type Attachments } from "./attachments";
+import { AttachmentTray } from "./attachments";
 import { readComposerDraft, writeComposerDraft } from "../../composer-drafts";
 import { consumeButtonActivation, h, icon, post, vscode } from "../../dom";
 import type { SessionState } from "../../session-state";
@@ -15,7 +15,7 @@ import { CONTEXT_DISPLAY, contextPill, filePillLabel } from "./context-pill";
 import { createComposerHelp } from "./composer-help";
 import { createDeliveryChooser } from "./delivery-chooser";
 
-type ReplacementTarget = { kind: "attachment"; file: FileAttachment } | { kind: "reference"; draft: string; version: number; mentions: DraftMention[] };
+type ReplacementTarget = { kind: "attachment"; id: string } | { kind: "reference"; draft: string; version: number; mentions: DraftMention[] };
 
 /** Local replacements in ascending, nonoverlapping ranges of the draft before the edit. */
 type ComposerEdit = { start: number; end: number; insertedLength: number };
@@ -67,6 +67,8 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	let composerRevision: string | undefined;
 	let initialDraftVersion: number | undefined;
 	let draftSessionId: string | undefined;
+	// Undefined leaves drafts in webview state only; null enables disk saves without a predecessor.
+	let storedDraftId: string | null | undefined;
 
 	const promptHistory: string[] = [];
 
@@ -89,7 +91,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		deliveryAvailable, busySendAction, sendsCommand: () => isBusyCommand(input.value), selectAction: action => {
 			if (selectedBusySendAction === action) return false;
 			selectedBusySendAction = action;
-			saveDraft();
+			saveDraftState();
 			return true;
 		},
 	});
@@ -97,10 +99,11 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 
 	const tray = new AttachmentTray(
 		() => updateSendState(),
+		saveDraftAttachments,
 		msg => appendNotice(msg, "warning"),
 		shortPath,
 		() => input.focus(),
-		(file, button) => reselect({ kind: "attachment", file }, button),
+		(id, button) => reselect({ kind: "attachment", id }, button),
 	);
 	const inputBox = h("div", { class: "input-box", onkeydown: event => {
 		if (event.target === attachBtn || event.target === deliveryChooser.toggle) consumeButtonActivation(event);
@@ -116,7 +119,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	let historyIndex = -1;
 	let lastDraftText = input.value;
 	let pendingReplacement: { operationId: number; target: ReplacementTarget; button: HTMLElement } | undefined;
-	let pendingPrompt: { requestId: number; context: ComposerContext; text: string; version: number; attachments: Attachments; delivery?: BusySendAction; taskShortcut: boolean } | undefined;
+	let pendingPrompt: { requestId: number; context: ComposerContext; text: string; version: number; attachmentIds: string[]; delivery?: BusySendAction; taskShortcut: boolean } | undefined;
 	let interruption: { requestId: number; context: ComposerContext } | undefined;
 	let providerFailed = false;
 
@@ -138,6 +141,12 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 
 	/** Every programmatic edit updates the same draft and composer-derived controls. */
 	function setComposer(text: string, change: "replace" | readonly ComposerEdit[] = "replace"): void {
+		const changed = text !== input.value;
+		replaceComposer(text, change);
+		if (changed) saveDraft();
+	}
+
+	function replaceComposer(text: string, change: "replace" | readonly ComposerEdit[] = "replace"): void {
 		if (pendingStarter && text !== input.value) {
 			pendingStarter = undefined;
 			starterDialog.close();
@@ -149,7 +158,6 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		lastDraftText = text;
 		onDraftChange?.(previous, text, change);
 		autosize();
-		saveDraft();
 	}
 
 	function replaceComposerRange(start: number, end: number, text: string): void {
@@ -273,9 +281,13 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			return;
 		}
 		const requestId = ++requestSequence;
-		const attachments = tray.peek();
-		pendingPrompt = { requestId, context: composerContext, text: input.value, version: draftVersion, attachments, delivery, taskShortcut };
-		post({ type: "prompt", requestId, context: composerContext, text: taskShortcut ? `/queue ${text}` : text, images: attachments.images, files: attachments.files, ...(delivery ? { delivery } : {}) });
+		const { images, files, ids } = tray.peek();
+		pendingPrompt = { requestId, context: composerContext, text: input.value, version: draftVersion, attachmentIds: ids, delivery, taskShortcut };
+		post({
+			type: "prompt", requestId, context: composerContext, text: taskShortcut ? `/queue ${text}` : text, images, files,
+			...(delivery ? { delivery } : {}), ...(storedDraftId ? { draftId: storedDraftId } : {}),
+			...(storedDraftId !== undefined && ids.length ? { attachmentIds: ids } : {}),
+		});
 		onPromptSent();
 		pendingReplacement = undefined;
 		showDeliveryStatus("");
@@ -284,9 +296,23 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		deliveryChooser.close(); completion.hide();
 		if (delivery) input.focus();
 	}
-	function saveDraft(): void {
+	function saveDraftState(): void {
 		if (!draftSessionId) return;
 		vscode.setState(writeComposerDraft(vscode.getState(), draftSessionId, { text: input.value, revision: composerRevision, selectedBusySendAction }));
+	}
+
+	function saveDraft(nativeEditId?: string): void {
+		saveDraftState();
+		if (!draftSessionId || storedDraftId === undefined) return;
+		const previousId = storedDraftId;
+		const draft = { id: nativeEditId ?? crypto.randomUUID(), text: input.value, revision: composerRevision };
+		storedDraftId = draft.id;
+		post({ type: "saveDraft", sessionId: draftSessionId, ...(previousId === null ? {} : { previousId }), draft });
+	}
+
+	function saveDraftAttachments(previousIds: string[]): void {
+		if (!draftSessionId || storedDraftId === undefined) return;
+		post({ type: "saveDraftAttachments", sessionId: draftSessionId, previousIds, attachments: tray.peek() });
 	}
 
 	/** ↑/↓ walk previous prompts when the caret is on the first/last line (like a shell). */
@@ -394,13 +420,15 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 					if (work === getScaleWork()) finishScaleTiming("composerInputToFrame", startedAt);
 				});
 			}
-			draftVersion++;
 			historyIndex = -1;
 			const previous = lastDraftText;
 			const next = input.value;
 			lastDraftText = next;
 			onDraftChange?.(previous, next, "input");
-			saveDraft();
+			if (previous !== next) {
+				draftVersion++;
+				saveDraft();
+			}
 			autosize();
 			completion.update();
 		});
@@ -517,7 +545,6 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	}
 
 	function beginSession(sessionId: string): void {
-		if (draftSessionId && draftSessionId !== sessionId) saveDraft();
 		if (draftSessionId !== sessionId) {
 			// The host sends admission context before init, including on a restored surface.
 			if (composerContext?.sessionId !== sessionId) composerContext = undefined;
@@ -525,36 +552,58 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			pendingPrompt = undefined; interruption = undefined; providerFailed = false; deliveryChooser.invalidate();
 			setPromptStatus("");
 			pendingStarter = undefined; starterDialog.close();
-			tray.clear();
+			if (draftSessionId !== undefined) tray.clear();
 		}
 	}
 
-	function restoreDraft(sessionId: string): void {
-		if (draftSessionId !== sessionId) {
-			draftSessionId = sessionId;
-			const saved = readComposerDraft(vscode.getState(), sessionId);
-			composerRevision = saved?.revision;
-			selectedBusySendAction = saved?.selectedBusySendAction;
-			setComposer(saved?.text ?? "");
-			initialDraftVersion = draftVersion;
-		}
+	function restoreDraft(sessionId: string, storedDraft: StoredDraft | null | undefined, draftAttachments?: DraftAttachments): void {
+		if (draftSessionId === sessionId) return;
+		const firstBind = draftSessionId === undefined;
+		const keepUnboundDraft = firstBind && draftVersion !== 0;
+		draftSessionId = sessionId;
+		storedDraftId = storedDraft ? storedDraft.id : storedDraft;
+		if (storedDraft !== undefined) tray.restore(draftAttachments, firstBind);
+		const saved = readComposerDraft(vscode.getState(), sessionId);
+		const restored = storedDraft ?? saved;
+		selectedBusySendAction = saved?.selectedBusySendAction;
+		if (!keepUnboundDraft || composerRevision === undefined) composerRevision = restored?.revision;
+		if (!keepUnboundDraft) replaceComposer(restored?.text ?? "");
+		initialDraftVersion = keepUnboundDraft ? 0 : draftVersion;
+
+		const changedBeforeBind = keepUnboundDraft && (input.value !== (restored?.text ?? "") || composerRevision !== restored?.revision);
+		const promote = storedDraft === null && (input.value !== "" || composerRevision !== undefined);
+		if (changedBeforeBind || promote) saveDraft();
+		else saveDraftState();
+	}
+
+	function onDraftChanged(msg: Extract<ToWebview, { type: "draftChanged" }>): void {
+		if (msg.sessionId !== draftSessionId || storedDraftId === undefined || msg.previousId !== (storedDraftId ?? undefined)) return;
+		storedDraftId = msg.draft.id;
+		composerRevision = msg.draft.revision;
+		replaceComposer(msg.draft.text);
+		saveDraftState();
+	}
+
+	function onDraftAttachmentsChanged(msg: Extract<ToWebview, { type: "draftAttachmentsChanged" }>): void {
+		if (msg.sessionId === draftSessionId && storedDraftId !== undefined && tray.matches(msg.previousIds)) tray.restore(msg.attachments);
 	}
 
 	function applyEditorText(revision: string, text: string): void {
-		if (revision !== composerRevision) {
-			composerRevision = revision;
-			setComposer(text);
-			// A live host replacement is not a local edit to preserve over a later startup snapshot.
-			if (initialDraftVersion !== undefined) initialDraftVersion = draftVersion;
-		}
+		if (revision === composerRevision) return;
+		composerRevision = revision;
+		replaceComposer(text);
+		saveDraft(revision);
+		// With webview-only drafts, a live replacement doesn't count as a local edit for startup replay.
+		if (initialDraftVersion !== undefined) initialDraftVersion = draftVersion;
 	}
 
 	function restoreSnapshotEditorText(revision: string | undefined, text: string | undefined): void {
 		const keepLocalDraft = initialDraftVersion !== undefined && initialDraftVersion !== draftVersion;
 		initialDraftVersion = undefined;
-		if (!revision || revision === composerRevision) return;
+		// Presentation is historical; a stored draft (including a clear) owns both text and revision.
+		if (storedDraftId || !revision || revision === composerRevision) return;
 		if (keepLocalDraft) {
-			// An initial snapshot supplies historical editor state; consume its revision without replacing newer local edits.
+			// Consume the historical revision without replacing a newer local edit.
 			composerRevision = revision;
 			saveDraft();
 		} else applyEditorText(revision, text ?? "");
@@ -583,8 +632,12 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		pendingPrompt = undefined;
 		if (msg.accepted) {
 			if (sameValue(pending.context, composerContext)) {
-				if (pending.version === draftVersion && input.value === pending.text) setComposer("");
-				tray.acknowledge(pending.attachments);
+				if (pending.version === draftVersion && input.value === pending.text) {
+					// The host may have kept a newer disk draft from another surface. Clear only this editor.
+					replaceComposer("");
+					saveDraftState();
+				}
+				tray.acknowledge(pending.attachmentIds);
 			}
 			promptHistory.push(pending.text.trim()); historyIndex = -1;
 			const acknowledged = pending.taskShortcut || pending.delivery === "task" ? "Background task queued." : pending.delivery === "steer" ? "Steering sent to the current turn." : pending.delivery === "followUp" ? "Follow-up queued." : "Message sent.";
@@ -652,7 +705,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			if (attachBtn.disabled) return;
 			const { target, button } = pending;
 			const focused = document.activeElement;
-			if (target.kind === "attachment") tray.replace(target.file, msg);
+			if (target.kind === "attachment") tray.replace(target.id, msg);
 			else if (msg.images.length === 0 && msg.files.length === 1 && msg.files[0].path) replaceDraftReferences(target, msg.files[0].path);
 			if (focused === button || focused === document.body) input.focus();
 			return;
@@ -663,7 +716,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 
 	return { el, input, help, mount, connectInput, bindDeliveryDismissal, bindInput,
 		fillComposer, setComposer, updateBusySend, updateSendState, beginSession, restoreDraft, applyEditorText,
-		restoreSnapshotEditorText,
+		restoreSnapshotEditorText, onDraftChanged, onDraftAttachmentsChanged,
 		onContext, onPromptResult, onAbortResult, setDefaultDelivery, onTurnStarted, onProviderStopped, reportInterruption,
 		get interruptRequested() { return !!interruption; }, get providerFailed() { return providerFailed; },
 		renderActivity, renderWarnings, insertText, attachFiles, showFileSuggestions: completion.showFileSuggestions,

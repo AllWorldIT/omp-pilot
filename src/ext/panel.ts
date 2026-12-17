@@ -340,10 +340,14 @@ export class ChatPanel implements vscode.Disposable {
 		});
 		surface.webview.html = chatPage(surface.webview, extensionUri, sessions.version);
 		this.subs.push(
+			connection.draft.onDidChange(({ source, message }) => {
+				if (this.composerBound && source !== surface.webview) this.post(message);
+			}),
 			surface.webview.onDidReceiveMessage((raw: unknown) => {
 				try {
 					const message = parseFromWebview(raw);
 					if (message) void this.onWebviewMessage(message).catch(error => this.post({ type: "error", message: `Action failed: ${error instanceof Error ? error.message : String(error)}` }));
+					else if (messageRecord(raw) && (raw.type === "saveDraft" || raw.type === "saveDraftAttachments")) this.post({ type: "notice", level: "warning", text: "The draft or its attachments could not be saved. Keep a copy before closing this chat." });
 					else if (messageRecord(raw) && (raw.type === "prompt" || raw.type === "abort") && integer(raw.requestId)) this.post({ type: raw.type === "prompt" ? "promptResult" : "abortResult", requestId: raw.requestId, accepted: false, message: "Invalid action payload; draft and attachments were not sent." });
 					else if (messageRecord(raw) && raw.type === "uiResponse" && messageRecord(raw.res) && messageId(raw.res.id)) {
 						this.post({ type: "uiRejected", id: raw.res.id, message: "Invalid or oversized dialog answer; review it and try again." });
@@ -521,7 +525,13 @@ export class ChatPanel implements vscode.Disposable {
 			return;
 		}
 		const last = this.outbox.length - 1;
-		if (canReplacePanelMessage(this.outbox[last], msg)) {
+		const before = this.outbox[last];
+		// A native edit can also arrive directly in the event stream. Keep its ID as a merge boundary.
+		if (before?.type === "draftChanged" && msg.type === "draftChanged" && before.draft.id !== before.draft.revision && before.draft.id === msg.previousId) {
+			this.outbox[last] = { ...msg, previousId: before.previousId };
+		} else if (before?.type === "draftAttachmentsChanged" && msg.type === "draftAttachmentsChanged" && before.attachments.ids === msg.previousIds) {
+			this.outbox[last] = { ...msg, previousIds: before.previousIds };
+		} else if (canReplacePanelMessage(before, msg)) {
 			if (msg.type === "event") this.lifecycle.dropEvent("superseded-adjacent", msg.ev);
 			this.outbox[last] = msg;
 		}
@@ -602,6 +612,14 @@ export class ChatPanel implements vscode.Disposable {
 						summary = `${m.type} subagents=${m.transcriptPage?.subagents.length ?? m.subagents.length}`;
 						break;
 				}
+				// Hydrate once, at delivery: later snapshots must never replace unsent edits.
+				if (!this.composerBound && (m.type === "bootstrap" || m.type === "init")) {
+					m.draft = this.connection.draft.read();
+					m.draftAttachments = this.connection.draft.readAttachments();
+				}
+				// Only host-restored records and picker-authorized peer updates grant path access.
+				const tray = m.type === "draftAttachmentsChanged" ? m.attachments : m.type === "bootstrap" || m.type === "init" ? m.draftAttachments : undefined;
+				if (tray) for (const file of tray.files) if (file.path) this.pickedAttachments.add(file.path);
 				post(m, summary);
 				if (m.type === "bootstrap" || m.type === "init") {
 					// These messages bind the session and restore its draft before any explicit action.
@@ -1220,9 +1238,13 @@ export class ChatPanel implements vscode.Disposable {
 		return path.resolve(cwd, expanded);
 	}
 
+	private assertPicked(files: FileAttachment[]): void {
+		if (files.some(file => file.path && !this.pickedAttachments.has(file.path))) throw new Error("Attachment was not selected in this chat.");
+	}
+
 	/** Writes pasted/dropped files next to the session; returns prompt lines describing every attachment. */
 	private storeAttachments(files: FileAttachment[]): string[] {
-		if (files.some(file => file.path && !this.pickedAttachments.has(file.path))) throw new Error("Attachment was not selected in this chat.");
+		this.assertPicked(files);
 		const dir = path.join(sessionDir(this.sessionId), "attachments");
 		fs.mkdirSync(dir, { recursive: true });
 		const fmt = (n?: number) => (n === undefined ? "" : n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
@@ -1429,6 +1451,9 @@ export class ChatPanel implements vscode.Disposable {
 					this.checkpoints.clearRedo();
 				}
 			}
+			// The tab may already be gone. Reconcile inline data before a text clear flushes it to disk.
+			if (m.attachmentIds?.length) this.connection.draft.acknowledgeAttachments(m.attachmentIds);
+			if (m.draftId) this.connection.draft.clearIf(m.draftId);
 			if (m.requestId !== undefined) this.post({ type: "promptResult", requestId: m.requestId, accepted: true });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -1594,6 +1619,19 @@ export class ChatPanel implements vscode.Disposable {
 			case "requestTranscriptPage":
 				this.relayTranscriptPage(m);
 				return;
+			case "saveDraftAttachments": {
+				if (!this.composerBound || m.sessionId !== this.sessionId) return;
+				this.assertPicked(m.attachments.files);
+				const saved = this.connection.draft.saveAttachments(m.attachments, m.previousIds, this.surface.webview);
+				if (saved !== m.attachments) this.post({ type: "draftAttachmentsChanged", sessionId: this.sessionId, previousIds: m.attachments.ids, attachments: saved });
+				return;
+			}
+			case "saveDraft": {
+				if (!this.composerBound || m.sessionId !== this.sessionId) return;
+				const saved = this.connection.draft.save(m.draft, m.previousId, this.surface.webview);
+				if (saved.id !== m.draft.id) this.post({ type: "draftChanged", sessionId: this.sessionId, previousId: m.draft.id, draft: saved });
+				return;
+			}
 			case "prompt":
 				await this.submitPrompt(m);
 				return;
@@ -1917,6 +1955,7 @@ export class ChatPanel implements vscode.Disposable {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.webviewReady = false;
+		this.connection.draft.flush();
 		this.deferredComposerActions = undefined;
 		this.cancelFilePicker();
 		this.stoppedRestore = undefined;

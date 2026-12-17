@@ -199,6 +199,12 @@ bridge does not disable OMP's own tools or MCP servers.
 
 ## Send a message or command
 
+OMP Pilot saves unsent text and attachments for each session on the
+[workspace machine](how-it-works.md#where-data-lives). Reopen the session in an
+editor tab or the side bar, even after restarting VS Code, to continue without
+sending anything. Clearing the composer or removing an attachment clears that
+part of the saved draft. A successful send keeps newer edits and attachments.
+
 `Enter` sends a prompt when ready; `Shift+Enter` adds a newline. At the first or
 last draft line, the up and down arrows recall prompts. Type `/` to browse the
 commands available in that chat. Completion keys take precedence over sending
@@ -332,7 +338,10 @@ Choose [**@File…** from the context menu](#give-omp-editor-context), or paste 
 drop a file. PNG, JPEG, GIF and WebP can be sent as model vision input and show a
 preview in the attachment tray. Other pasted or dropped files are staged beside
 the session on the workspace host and listed in the prompt for OMP to read.
-Wait for pasted or dropped files to finish loading, then choose **Send**.
+Wait for pasted or dropped files to finish loading before closing the chat or
+choosing **Send**. The saved draft includes the contents of inline files and
+images, but only the path for files attached by reference. Keep those files
+at the same location until OMP has read them. Drafts are not encrypted.
 Nothing is sent automatically. Files selected in the picker can be attached by
 their existing host path, even when the path cannot be written as an inline
 `@` reference.

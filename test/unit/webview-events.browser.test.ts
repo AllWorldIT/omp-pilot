@@ -13,7 +13,7 @@ import { copyBrowserWebview, driveBrowser, readBrowserResult, type BrowserStep }
 import type * as Esbuild from "esbuild";
 import type { VscodeButton, VscodeRadio, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
 import type { ChatTranscriptPage, UiRequest } from "../../src/shared/protocol";
-import type { ContextActionsState, ToolEvidenceSettings } from "../../src/shared/webview";
+import type { ContextActionsState, DraftAttachments, StoredDraft, ToolEvidenceSettings } from "../../src/shared/webview";
 import type { createSpinner as createSpinnerType, Spinner } from "../../src/webview/spinner";
 
 function chromium(): string {
@@ -782,6 +782,260 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		includes('[data-request-id="pending-input"] .dtitle', "Project name in the new session");
 		check(element<VscodeTextfield>('[data-request-id="pending-input"] vscode-textfield').wrappedElement.value === "", "A reused request ID carried an answer across sessions");
 	}, false);
+
+	async function freshComposer(body: (chat: {
+		doc: Document;
+		input: VscodeTextarea;
+		chatPosts: typeof posts;
+		sendToChat: typeof send;
+		start: (extra?: Record<string, unknown>) => void;
+		typeText: (text: string) => void;
+	}) => void | Promise<void>, savedState?: unknown): Promise<void> {
+		const { frame, loaded } = createChatFrame();
+		frame.width = "480";
+		frame.height = "340";
+		document.body.append(frame);
+		try {
+			await loaded;
+			const chatWindow = frame.contentWindow!;
+			const doc = chatWindow.document;
+			Reflect.set(chatWindow, "testSavedState", savedState);
+			const chatPosts = Reflect.get(chatWindow, "testPosts") as typeof posts;
+			const pendingFrames = Reflect.get(chatWindow, "testFrames") as typeof frames;
+			const input = element<VscodeTextarea>(".input", doc);
+			await input.updateComplete;
+			function sendToChat(data: Record<string, unknown>): void {
+				chatWindow.dispatchEvent(new MessageEvent("message", { data }));
+				flush(pendingFrames);
+			}
+			function start(extra?: Record<string, unknown>): void {
+				sendToChat({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber } });
+				sendToChat({
+					type: "init", meta: { ...meta, id: currentId, permissionState: { status: "ready" } }, conversationId: currentId, state: baseState,
+					commands: [], messages: [], inflight: null, runningTools: [], pendingUi: [],
+					presentation: { statuses: {}, widgets: {} }, subagents: [], changes: [], diffGeneration: 0,
+					inlineDiffSources: [], connected: true, home: "/home/test", queue: null, ...extra,
+				});
+			}
+			function typeText(text: string): void {
+				input.wrappedElement.value = text;
+				input.wrappedElement.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true }));
+				flush(pendingFrames);
+			}
+			await body({ doc, input, chatPosts, sendToChat, start, typeText });
+			const chatErrors = Reflect.get(chatWindow, "testErrors") as typeof errors;
+			check(chatErrors.length === 0, `Composer startup errors: ${chatErrors.join("; ")}`);
+		} finally {
+			frame.remove();
+		}
+	}
+
+	run("a disk draft restores exact text without webview state and protects it against older native snapshots", () => freshComposer(({ input, chatPosts, sendToChat, start, typeText }) => {
+		const stored = { id: "stored", text: "  first line  \n\n\tlast line \n", revision: "consumed" };
+		const saves = () => chatPosts.filter(message => message.type === "saveDraft");
+		sendToChat({ type: "bootstrap", meta: { ...meta, id: currentId, status: "starting" }, draft: stored, connected: true, commands: [], home: "/home/test" });
+		const presentation = { statuses: {}, widgets: {}, composerRevision: "older", composerText: "Older editor text" };
+		start({ presentation });
+		sendToChat({ type: "event", ev: { type: "extension_ui_request", id: stored.revision, method: "set_editor_text", text: "Previously consumed text" } });
+		check(input.value === stored.text && input.wrappedElement.value === stored.text && saves().length === 0,
+			"Startup altered exact disk text, lost the native revision, or echoed a restore");
+		input.wrappedElement.setSelectionRange(stored.text.length, stored.text.length);
+		sendToChat({ type: "insertText", text: "Selected source", requireFocus: true });
+		const selected = `${stored.text}Selected source`;
+		const insertion = saves()[0];
+		const inserted = insertion?.draft as StoredDraft | undefined;
+		check(input.value === selected && insertion?.sessionId === currentId && insertion.previousId === stored.id && inserted?.text === selected && inserted.revision === stored.revision,
+			"An explicit editor selection did not extend and save the restored draft");
+		typeText(selected);
+		check(saves().length === 1, "An input event without an edit saved the draft again");
+		sendToChat({ type: "event", ev: { type: "extension_ui_request", id: "new-editor", method: "set_editor_text", text: "New live editor text" } });
+		const replacement = saves()[1];
+		const replaced = replacement?.draft as StoredDraft | undefined;
+		check(input.wrappedElement.value === "New live editor text" && replacement?.previousId === inserted.id && replaced?.text === "New live editor text" && replaced.revision === "new-editor",
+			"Startup protection blocked a new native editor request or failed to save its revision");
+		check(!chatPosts.some(message => message.type === "prompt"), "Restoring or editing a draft submitted it");
+	}), false);
+
+	run("sending a native edit clears its other surface but not text retyped during admission", () => freshComposer(editor => freshComposer(async side => {
+		const request = { type: "extension_ui_request", id: "shared-editor", method: "set_editor_text", text: "Review this" };
+		for (const chat of [editor, side]) {
+			chat.start({ draft: null });
+			chat.sendToChat({ type: "event", ev: request });
+			check(chat.input.value === request.text && !chat.chatPosts.some(message => message.type === "prompt"), "The native edit was lost or sent automatically");
+		}
+		const send = element<VscodeButton>(".send", editor.doc);
+		await send.updateComplete;
+		send.click();
+		const prompt = editor.chatPosts.find(message => message.type === "prompt");
+		check(prompt?.text === request.text && typeof prompt.draftId === "string", "Send did not identify the native draft");
+		editor.typeText("");
+		editor.typeText(request.text);
+		const clear = { type: "draftChanged", sessionId: currentId, previousId: prompt.draftId, draft: { id: "accepted", text: "", revision: request.id } };
+		side.sendToChat(clear);
+		editor.sendToChat(clear);
+		editor.sendToChat({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		check(side.input.value === "" && editor.input.value === request.text, "Admission left the submitted native edit in the side bar or cleared the new edit");
+	})), false);
+
+	run("a saved clear beats stale webview state and never transfers to another session", () => freshComposer(({ input, chatPosts, sendToChat, start }) => {
+		const blank = { id: "clear", text: "", revision: "consumed" };
+		const presentation = { statuses: {}, widgets: {}, composerRevision: "earlier", composerText: "Already sent" };
+		start({ draft: blank, presentation });
+		check(input.value === "" && input.wrappedElement.value === "", "An accepted draft reappeared from stale webview or editor state");
+		start({ meta: { ...meta, id: `${currentId}-other` } });
+		sendToChat({ type: "draftChanged", sessionId: currentId, previousId: blank.id, draft: { id: "from-other-session", text: "Wrong session" } });
+		check(input.value === "" && !chatPosts.some(message => message.type === "saveDraft" || message.type === "prompt"), "A restore or stale session update changed the new session or was echoed");
+	}, { sessionId: currentId, draft: "Already sent", composerRevision: "earlier" }), false);
+
+	run("the first bind keeps edits typed while the stored draft was loading", () => freshComposer(({ input, chatPosts, start, typeText }) => {
+		const typed = "  typed before bind\n";
+		typeText(typed);
+		start({ draft: { id: "stored", text: "Older persisted text", revision: "native" } });
+		const saves = chatPosts.filter(message => message.type === "saveDraft");
+		const saved = saves[0]?.draft as StoredDraft | undefined;
+		check(input.value === typed && saves.length === 1 && saves[0].previousId === "stored" && saved?.text === typed && saved.revision === "native",
+			"Binding discarded or failed to persist the edit typed during startup");
+		check(!chatPosts.some(message => message.type === "prompt"), "Binding submitted the edit typed during startup");
+	}), false);
+
+	run("a legacy draft is promoted once without persisting changes to the delivery choice", () => freshComposer(({ doc, input, chatPosts, sendToChat, start }) => {
+		start({ draft: null, state: { ...baseState, isStreaming: true } });
+		const saves = () => chatPosts.filter(message => message.type === "saveDraft");
+		const saved = saves()[0]?.draft as StoredDraft | undefined;
+		check(input.value === "  Legacy draft\n" && saves().length === 1 && saves()[0].previousId === undefined && saved?.text === input.value && saved.revision === "legacy",
+			"A missing draft file did not promote the unsent legacy state");
+		sendToChat({ type: "chatConfig", sendWhileBusy: "steer", toolCardsCollapsed: true, settingDefaults: {} });
+		element<VscodeButton>(".busy-send-toggle", doc).click();
+		element<HTMLInputElement>('[data-delivery="followUp"]', doc).click();
+		check(element<HTMLInputElement>('[data-delivery="followUp"]', doc).checked && saves().length === 1 && !chatPosts.some(message => message.type === "prompt"),
+			"Changing delivery wrote or submitted the stored draft");
+	}, { sessionId: currentId, draft: "  Legacy draft\n", composerRevision: "legacy" }), false);
+
+	run("admission clears only the submitted edit and draft updates from other surfaces are not echoed", () => freshComposer(async ({ doc, input, chatPosts, sendToChat, start, typeText }) => {
+		start({ draft: { id: "submitted", text: "First prompt", revision: "native" } });
+		const sendButton = element<VscodeButton>(".send", doc);
+		const prompts = () => chatPosts.filter(message => message.type === "prompt");
+		const saves = () => chatPosts.filter(message => message.type === "saveDraft");
+		async function clickSend(): Promise<void> {
+			await sendButton.updateComplete;
+			check(!sendButton.disabled, "Draft was not ready for submission");
+			sendButton.click();
+		}
+		await clickSend();
+		const first = prompts()[0];
+		check(first?.draftId === "submitted" && input.value === "First prompt", "Submitting did not identify and keep the draft pending admission");
+		typeText("  New edit\n");
+		const edit = saves()[0]?.draft as StoredDraft | undefined;
+		check(edit?.text === "  New edit\n" && edit.id !== "submitted" && saves()[0].previousId === "submitted", "Typing while admission was pending did not save a new edit");
+		sendToChat({ type: "draftChanged", sessionId: currentId, previousId: "submitted", draft: { id: "stale-clear", text: "" } });
+		sendToChat({ type: "draftChanged", sessionId: `${currentId}-other`, previousId: edit.id, draft: { id: "wrong", text: "Wrong session" } });
+		sendToChat({ type: "promptResult", requestId: first.requestId, accepted: true });
+		check(input.wrappedElement.value === edit.text, "An older acknowledgement or unrelated update lost the newer edit");
+		sendToChat({ type: "draftChanged", sessionId: currentId, previousId: edit.id, draft: { id: "peer", text: "Peer edit", revision: "native" } });
+		check(String(input.wrappedElement.value) === "Peer edit" && saves().length === 1, "The matching peer update did not apply once without echoing");
+		await clickSend();
+		const second = prompts()[1];
+		check(second?.draftId === "peer", "The next prompt did not identify the synchronized edit");
+		sendToChat({ type: "draftChanged", sessionId: currentId, previousId: "peer", draft: { id: "clear", text: "", revision: "native" } });
+		sendToChat({ type: "promptResult", requestId: second.requestId, accepted: true });
+		check(String(input.value) === "" && saves().length === 1 && prompts().length === 2, "Admission did not leave the matching draft cleared without writing or resending");
+
+		typeText("Submitted from this surface");
+		await clickSend();
+		const third = prompts()[2];
+		check(third?.text === "Submitted from this surface", "Could not submit the next local edit");
+		// The host accepted the prompt but kept a divergent disk edit, so there is no draftChanged clear.
+		sendToChat({ type: "promptResult", requestId: third.requestId, accepted: true });
+		check(String(input.value) === "" && saves().length === 2, "Admission did not clear the local editor or tried to clear the newer disk draft");
+	}), false);
+
+	run("stored images and files hydrate quietly; replacement and removal save independent attachment edits", () => freshComposer(async ({ doc, chatPosts, sendToChat, start, typeText }) => {
+		const image = { name: "restored.png", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a+V0AAAAASUVORK5CYII=" };
+		const file = { name: "original.txt", path: "/project/original.txt" };
+		const saved = { images: [image], files: [file], ids: ["image", "file"] };
+		const saves = () => chatPosts.filter(message => message.type === "saveDraftAttachments");
+		start({ draft: null, draftAttachments: saved });
+		const imageElement = element<HTMLImageElement>(".attachments img", doc);
+		check(imageElement.src === `data:image/png;base64,${image.data}` && element(".att-file", doc).textContent?.includes(file.name), "Restored mixed attachments lost their inline bytes or file reference");
+		typeText("A text-only edit");
+		check(saves().length === 0 && !JSON.stringify(Reflect.get(doc.defaultView!, "testSavedState")).includes(image.data), "Restoring attachments or editing text wrote attachment bytes");
+
+		const replace = element<VscodeButton>(".att-file .draft-context-reselect", doc);
+		await replace.updateComplete;
+		replace.click();
+		const pick = chatPosts.find(message => message.type === "pickFiles");
+		check(typeof pick?.operationId === "number", "The staged file could not be reselected");
+		sendToChat({ type: "attachFiles", operationId: pick.operationId, images: [], files: [file] });
+		const changed = saves()[0]?.attachments as DraftAttachments | undefined;
+		check(changed && changed.ids[0] === "image" && changed.ids[1] !== "file" && changed.files[0]?.path === file.path
+			&& JSON.stringify(saves()[0].previousIds) === JSON.stringify(saved.ids), "Reselecting identical bytes did not give only the replaced file a new identity");
+		const remove = element<VscodeButton>(".att-image .att-x", doc);
+		await remove.updateComplete;
+		remove.click();
+		const removed = saves()[1]?.attachments as DraftAttachments | undefined;
+		check(removed?.images.length === 0 && removed.ids[0] === changed.ids[1] && !doc.querySelector(".att-image"), "Removing an image saved the wrong remaining attachment");
+
+		sendToChat({ type: "draftAttachmentsChanged", sessionId: currentId, previousIds: saved.ids, attachments: saved });
+		check(!doc.querySelector(".att-image"), "A stale peer update restored a removed image");
+		start({ meta: { ...meta, id: `${currentId}-other` }, draft: null });
+		sendToChat({ type: "draftAttachmentsChanged", sessionId: currentId, previousIds: [], attachments: saved });
+		check(!doc.querySelector(".attachments .att-file, .attachments .att-image") && saves().length === 2 && !chatPosts.some(message => message.type === "prompt"),
+			"Switching sessions carried over, rewrote, or submitted attachments");
+	}), false);
+
+	run("attachment admission preserves pending file reads and clears only submitted attachment identities", () => freshComposer(async ({ doc, chatPosts, sendToChat, start }) => {
+		const original = { name: "original.txt", path: "/project/original.txt" };
+		const empty = { images: [], files: [], ids: [] };
+		const saves = () => chatPosts.filter(message => message.type === "saveDraftAttachments");
+		const prompts = () => chatPosts.filter(message => message.type === "prompt");
+		start({ draft: null, draftAttachments: { ...empty, files: [original], ids: ["original"] } });
+		const button = element<VscodeButton>(".send", doc);
+		await button.updateComplete;
+		check(!button.disabled, "An attachment-only draft could not be sent");
+		button.click();
+		const first = prompts()[0];
+		check(JSON.stringify(first?.attachmentIds) === '["original"]' && doc.querySelector(".att-file"), "Sending omitted the restored ID or removed the pending attachment");
+
+		const win = doc.defaultView! as Window & typeof globalThis;
+		const transfer = new DataTransfer();
+		for (const content of ["second", "third"]) transfer.items.add(new File([content], `${content}.txt`, { type: "text/plain" }));
+		const nativeRead = win.FileReader.prototype.readAsDataURL;
+		const reads: Array<{ reader: FileReader; blob: Blob }> = [];
+		win.FileReader.prototype.readAsDataURL = function (this: FileReader, blob: Blob) { reads.push({ reader: this, blob }); };
+		try {
+			element(".transcript", doc).dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }));
+			sendToChat({ type: "draftAttachmentsChanged", sessionId: currentId, previousIds: ["original"], attachments: empty });
+			sendToChat({ type: "promptResult", requestId: first.requestId, accepted: true });
+			check(!doc.querySelector(".att-file") && element(".attachment-read-status", doc).checkVisibility() && saves().length === 0,
+				"Applying the accepted clear canceled the pending reads or echoed the disk update");
+			for (let index = 0; index < 2; index++) {
+				const read = reads.shift();
+				check(read, "The attachment update interrupted the multi-file drop");
+				const { promise: loaded, resolve } = Promise.withResolvers<void>();
+				read.reader.addEventListener("loadend", () => resolve(), { once: true });
+				nativeRead.call(read.reader, read.blob);
+				await loaded;
+			}
+		} finally {
+			win.FileReader.prototype.readAsDataURL = nativeRead;
+		}
+		const dropped = saves()[0]?.attachments as DraftAttachments | undefined;
+		check(saves().length === 1 && dropped?.files[0]?.data === btoa("second") && dropped.files[1]?.data === btoa("third") && dropped.ids[0] !== dropped.ids[1]
+			&& prompts().length === 1, "The completed drop did not persist both files together without sending");
+		await button.updateComplete;
+		check(!button.disabled, "Completed attachment reads left Send blocked");
+		button.click();
+		const second = prompts()[1];
+		check(second && JSON.stringify(second.attachmentIds) === JSON.stringify(dropped.ids), "The next prompt did not identify both submitted files");
+		const later = { name: "later.txt", path: "/project/later.txt" };
+		sendToChat({ type: "attachFiles", files: [later], images: [] });
+		sendToChat({ type: "draftAttachmentsChanged", sessionId: currentId, previousIds: dropped.ids, attachments: empty });
+		sendToChat({ type: "promptResult", requestId: second.requestId, accepted: true });
+		const remaining = saves()[2]?.attachments as DraftAttachments | undefined;
+		check(saves().length === 3 && remaining?.files.length === 1 && remaining.files[0].path === later.path
+			&& doc.querySelector(".att-file")?.textContent?.includes(later.name) && doc.querySelectorAll(".att-file").length === 1,
+			"Admission restored old attachments, removed a newer attachment, or failed to persist the selective clear");
+	}), false);
 
 	run("an insert delivered before init preserves the unsent draft through startup editor history", async () => {
 		const starting = { ...meta, id: currentId, status: "starting" };

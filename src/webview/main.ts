@@ -839,7 +839,7 @@ function bindSession(msg: Extract<ToWebview, { type: "bootstrap" | "init" }>): v
 	if (meta.status === "stopped") hasConnected = false;
 	if (meta.status === "starting") transcriptReady = false;
 	commands = msg.commands;
-	composer.restoreDraft(meta.id);
+	composer.restoreDraft(meta.id, msg.draft, msg.draftAttachments);
 	setConnected(msg.connected);
 	home = msg.home;
 }
@@ -1748,6 +1748,12 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			return;
 		case "composerContext":
 			composer.onContext(msg);
+			return;
+		case "draftChanged":
+			composer.onDraftChanged(msg);
+			return;
+		case "draftAttachmentsChanged":
+			composer.onDraftAttachmentsChanged(msg);
 			return;
 		case "promptResult":
 			composer.onPromptResult(msg);

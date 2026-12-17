@@ -1487,6 +1487,9 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(visible(element('.att-file[title="/project/brief.txt"]', tray)) && document.activeElement === input, "Picked file did not appear and return focus to the composer");
 				click(toggle);
 				check(!sendButton.disabled, "Picked file did not enable sending");
+				const queueDetail = document.getElementById(queueButton.getAttribute("aria-describedby") ?? "");
+				check(visible(queueButton) && !queueButton.disabled && queueDetail && visible(queueDetail) && queueDetail.textContent?.includes("attachments"),
+					"Send options did not offer to queue the attachment-only draft with its files and images");
 				click(toggle);
 				const image = element<HTMLImageElement>('img[alt="sample.png"]', tray);
 				click(image);

@@ -7,6 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 import * as vscode from "vscode";
+import { attachedFilesPrompt, attachmentBasename } from "../shared/attached-files";
 import { INLINE_DIFF_TEXT_LIMIT, inlineDiffTexts } from "../shared/diff";
 import { parseModels, resolveModelSelector } from "../shared/models";
 import { archivedTranscriptPath, locateTranscript } from "../shared/omp-paths";
@@ -14,7 +15,8 @@ import { planCommandProblem } from "../shared/native-policy";
 import { isNativeSharePrompt } from "../shared/native-share";
 import { PLAN_PROMPT_PREFIX, permissionModeInArgs, permissionModeOf } from "../shared/permissions";
 import type { ChatTranscriptPage, FileChange, HostToClient, OmpFrame, SessionMeta, TaskQueue } from "../shared/protocol";
-import { DIALOG_METHODS, EMPTY_BLOB, blobPath, isManualCompactionPrompt, sessionDir } from "../shared/protocol";
+import { DIALOG_METHODS, EMPTY_BLOB, blobPath, isManualCompactionPrompt, needsExtendedQueue, sessionDir } from "../shared/protocol";
+import { isQueueAttachmentPath, MAX_SUBTASKS, MAX_TITLE, QUEUE_INPUT_UPGRADE } from "../shared/queue";
 import { loadRecordedSubagents } from "../shared/recorded-subagents";
 import { newSessionLaunch, readFlags } from "../shared/session-config";
 import { parseConfigList, runOmp } from "../shared/session-discovery";
@@ -253,6 +255,7 @@ export class ChatPanel implements vscode.Disposable {
 	private readonly afterReset: ToWebview[] = [];
 	private resetGeneration = 0;
 	private composerGeneration = 0;
+	private webviewInstance = {};
 	private modelOptionsGeneration = 0;
 	private publishedModelOptions:
 		| { request: number; ready: true; model: SlimState["model"]; levels: string[] }
@@ -1242,21 +1245,16 @@ export class ChatPanel implements vscode.Disposable {
 		if (files.some(file => file.path && !this.pickedAttachments.has(file.path))) throw new Error("Attachment was not selected in this chat.");
 	}
 
-	/** Writes pasted/dropped files next to the session; returns prompt lines describing every attachment. */
-	private storeAttachments(files: FileAttachment[]): string[] {
+	/** Writes pasted/dropped chat files next to the session; picked files stay references. */
+	private storeAttachments(files: FileAttachment[]): string {
 		this.assertPicked(files);
 		const dir = path.join(sessionDir(this.sessionId), "attachments");
 		fs.mkdirSync(dir, { recursive: true });
-		const fmt = (n?: number) => (n === undefined ? "" : n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
-		return files.map(f => {
-			let file = f.path;
-			if (!file && f.data !== undefined) {
-				const safe = f.name.replace(/[^\w.@+-]+/g, "_").slice(-120) || "attachment";
-				file = path.join(dir, `${crypto.randomUUID()}-${safe}`);
-				fs.writeFileSync(file, Buffer.from(f.data, "base64"));
-			}
-			const info = [f.name !== path.basename(file ?? "") ? f.name : "", f.mimeType ?? "", fmt(f.size)].filter(Boolean).join(", ");
-			return `${file}${info ? ` (${info})` : ""}`;
+		return attachedFilesPrompt(files, f => {
+			if (f.path) return f.path;
+			const file = path.join(dir, `${crypto.randomUUID()}-${attachmentBasename(f.name)}`);
+			fs.writeFileSync(file, Buffer.from(f.data!, "base64"));
+			return file;
 		});
 	}
 
@@ -1373,6 +1371,7 @@ export class ChatPanel implements vscode.Disposable {
 	}
 
 	private async submitPrompt(m: Extract<FromWebview, { type: "prompt" }>, reportFailure?: (message: string) => void): Promise<void> {
+		const recipient = this.webviewInstance;
 		try {
 			this.assertComposerContext(m.context);
 			const context = m.context ?? { sessionId: this.sessionId, generation: this.composerGeneration };
@@ -1382,19 +1381,34 @@ export class ChatPanel implements vscode.Disposable {
 			const attached = images.length + files.length > 0;
 			if (!m.text.trim() && !attached) throw new Error("Enter a message before sending.");
 			if (m.delivery && /^\s*[/!$]/.test(m.text)) throw new Error("Busy-send choices apply to messages, not commands. Send this draft normally to preserve its command parsing and policy.");
-			const queued = /^\/(queue|task)\s+([\s\S]+)$/.exec(m.text.trim());
-			if (queued || m.delivery === "task") {
-				if (attached) throw new Error("Background tasks are text-only. Remove the attachments or choose message delivery; nothing was discarded.");
+			const imagePrompt = images.length === 1 ? "(see attached image)" : "(see attached images)";
+			const queued = /^\/(?:queue|task)(?:\s+([\s\S]+))?$/.exec(m.text.trim());
+			if (queued && (queued[1] || attached) || m.delivery === "task") {
+				this.assertPicked(files);
 				const delivery = m.delivery && client ? await this.deliveryState(context, client, true) : undefined;
-				const [first, ...rest] = (queued?.[2] ?? m.text).trim().split("\n");
-				const { title, subtasks } = parseTaskInput(first);
-				if (!title.trim()) throw new Error("A background task needs a title.");
+				const text = queued ? queued[1] : m.text.trim();
+				const fallback = !files.length ? imagePrompt : images.length ? "(see attached images and files)" : files.length === 1 ? "(see attached file)" : "(see attached files)";
+				const [first, ...rest] = (text || fallback).split("\n");
+				let { title, subtasks } = parseTaskInput(first);
+				if (!title) throw new Error("A background task needs a title.");
+				// The queue bounds its display fields. Preserve long instructions in the details instead of clipping the submitted draft.
+				if (title.length > MAX_TITLE || subtasks.length > MAX_SUBTASKS || subtasks.some(s => s.length > MAX_TITLE)) {
+					rest.unshift(first);
+					if (title.length > MAX_TITLE) title = `${title.slice(0, MAX_TITLE - 1)}…`;
+					subtasks = [];
+				}
+				const notes = rest.join("\n").trim();
+				const task = {
+					op: "add" as const, title, subtasks, notes: notes || undefined,
+					...(images.length ? { images } : {}), ...(files.length ? { files } : {}),
+				};
 				this.assertComposerContext(context);
 				if (!client?.connected) {
 					if (m.delivery || this.meta?.status !== "stopped") throw new Error("Resume the session before queuing this draft.");
-					await this.sessions.editQueue(this.sessionId, [{ op: "add", title, subtasks, notes: rest.join("\n").trim() || undefined }]);
+					await this.sessions.editQueue(this.sessionId, [task]);
 				} else {
-					const result = await client.editQueue([{ op: "add", title, subtasks, notes: rest.join("\n").trim() || undefined }], delivery && { sessionId: delivery.meta.ompSessionId, sessionFile: delivery.meta.ompSessionFile, busy: true });
+					if (needsExtendedQueue(task) && this.snapshot?.queueAttachments !== true) throw new Error(QUEUE_INPUT_UPGRADE);
+					const result = await client.editQueue([task], delivery && { sessionId: delivery.meta.ompSessionId, sessionFile: delivery.meta.ompSessionFile, busy: true });
 					if (!result.success) throw new Error(String(result.error ?? "Task queue rejected the draft."));
 				}
 				this.commandContext().post({ type: "notice", level: "info", text: `Queued task: ${title}` });
@@ -1436,8 +1450,8 @@ export class ChatPanel implements vscode.Disposable {
 						const problem = planCommandProblem({ type, message });
 						if (problem) throw new Error(problem);
 					}
-					if (files.length) message += `${message ? "\n\n" : ""}Attached files (read them with your read tool):\n${this.storeAttachments(files).map(file => `- ${file}`).join("\n")}`;
-					if (!message.trim() && images.length) message = images.length === 1 ? "(see attached image)" : "(see attached images)";
+					if (files.length) message += `${message ? "\n\n" : ""}${this.storeAttachments(files)}`;
+					if (!message.trim() && images.length) message = imagePrompt;
 					if (type === "prompt" && isNativeSharePrompt(message)) {
 						if (!(await confirmSessionShare("configured"))) throw new Error("Session sharing cancelled.");
 						const current = await this.deliveryState(context, client, m.delivery !== undefined);
@@ -1454,8 +1468,9 @@ export class ChatPanel implements vscode.Disposable {
 			// The tab may already be gone. Reconcile inline data before a text clear flushes it to disk.
 			if (m.attachmentIds?.length) this.connection.draft.acknowledgeAttachments(m.attachmentIds);
 			if (m.draftId) this.connection.draft.clearIf(m.draftId);
-			if (m.requestId !== undefined) this.post({ type: "promptResult", requestId: m.requestId, accepted: true });
+			if (m.requestId !== undefined && recipient === this.webviewInstance) this.post({ type: "promptResult", requestId: m.requestId, accepted: true });
 		} catch (error) {
+			if (recipient !== this.webviewInstance && m.requestId !== undefined) return;
 			const message = error instanceof Error ? error.message : String(error);
 			if (m.requestId !== undefined) this.post({ type: "promptResult", requestId: m.requestId, accepted: false, message });
 			else if (reportFailure) reportFailure(message);
@@ -1508,7 +1523,7 @@ export class ChatPanel implements vscode.Disposable {
 			const picked = await pickSessionFiles(cwd, source.token, operationId !== undefined);
 			if (!current() || !picked?.length || operationId !== undefined && picked.length !== 1) return;
 			const images: ImageAttachment[] = [];
-			const files: (FileAttachment & { path: string })[] = [];
+			const files: FileAttachment[] = [];
 			let rejected: string[] | undefined;
 			for (const uri of picked) {
 				const filePath = uri.fsPath;
@@ -1520,6 +1535,10 @@ export class ChatPanel implements vscode.Disposable {
 					const bytes = await vscode.workspace.fs.readFile(uri);
 					if (!current()) return;
 					images.push({ data: Buffer.from(bytes).toString("base64"), mimeType, name });
+				} else if (target !== "reference" && stat.size <= WEBVIEW_LIMITS.attachmentBytes && isQueueAttachmentPath(filePath)) {
+					const bytes = await vscode.workspace.fs.readFile(uri);
+					if (!current()) return;
+					files.push({ name, data: Buffer.from(bytes).toString("base64"), size: bytes.byteLength });
 				} else {
 					if (!boundedString(filePath, WEBVIEW_LIMITS.path, 1) || /[\r\n]/.test(filePath)) {
 						if (operationId !== undefined) throw new Error("The selected path cannot be used in the composer.");
@@ -1529,7 +1548,7 @@ export class ChatPanel implements vscode.Disposable {
 					files.push({ name, path: filePath, size: stat.size });
 				}
 			}
-			if (target !== "reference") for (const file of files) this.pickedAttachments.add(file.path);
+			if (target !== "reference") for (const file of files) if (file.path) this.pickedAttachments.add(file.path);
 			if (images.length || files.length) result = { images, files };
 			if (rejected) this.post({ type: "notice", level: "warning", text: `Files not attached because their paths are unsupported: ${rejected.join(", ")}.` });
 		} catch (error) {
@@ -1583,6 +1602,7 @@ export class ChatPanel implements vscode.Disposable {
 				this.chatFocused = false;
 				this.composerBound = false;
 				// A reloaded webview cannot acknowledge deliveries to the previous instance.
+				this.webviewInstance = {};
 				// Request IDs restart on reload. Keep the compact reservation, not the old draft's claim on its result.
 				if (this.contextOperations?.compact) delete this.contextOperations.compact.promptId;
 				this.pendingEventBatch = undefined;

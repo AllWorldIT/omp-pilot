@@ -11,6 +11,7 @@ import { QueueRunner, type QueueRunnerHost } from "../../src/host/queue-runner";
 import { Control, hasQueuedWork, hasRunnableWork } from "../../src/shared/control";
 import type { TaskQueue } from "../../src/shared/protocol";
 import { readQueueFile, writeQueueFile } from "../../src/shared/queue";
+import { MAX_RPC_FRAME_BYTES } from "../../src/shared/rpc-frame";
 
 async function until(predicate: () => boolean): Promise<void> {
 	for (let i = 0; i < 200; i++) {
@@ -33,6 +34,7 @@ function setup(t: TestContext) {
 	};
 	writeQueueFile(file, queue);
 	const host: QueueRunnerHost = {
+		inputLimit: MAX_RPC_FRAME_BYTES,
 		log() {},
 		sendOmp(command) { commands.push(command); },
 		async request(command) {
@@ -71,6 +73,61 @@ test("queue admission returns success only for durable additions and failure nev
 	assert.throws(() => runner.apply([{ op: "add", title: " " }], true), /could not admit/);
 	assert.equal(runner.queue.tasks.some(task => task.title === "rejected task"), false);
 });
+
+test("image prompt size includes later edits, without replacing an executable task on rejection", t => {
+	const h = setup(t);
+	h.host.idle = () => false;
+	const runner = new QueueRunner("image-edit", h.file, { ...h.host, inputLimit: 1024 });
+	const image = { mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf1sAAAAASUVORK5CYII=" };
+	runner.apply([{ op: "add", title: "Inspect screenshot", images: [image] }], true);
+	const before = readQueueFile(h.file);
+	const id = before.tasks[1].id;
+	const edit = { op: "update" as const, id, notes: "x".repeat(800) };
+	assert.throws(() => runner.apply([edit], true), /size limit/);
+	assert.throws(() => runner.apply([edit, { op: "duplicate", id }, { op: "remove", id }], true), /size limit/);
+	assert.deepEqual(readQueueFile(h.file), before);
+});
+
+test("a damaged inline file stops the task before opening a fresh conversation", async t => {
+	const h = setup(t);
+	const runner = new QueueRunner("damaged-file", h.file, h.host);
+	const content = ["Review this", ""].join("\n");
+	const files = [{ name: "instructions.txt", data: Buffer.from(content).toString("base64") }];
+	runner.apply([{ op: "remove", id: "task" }, { op: "add", title: "Inspect file", files, options: { freshContext: true } }]);
+	const name = fs.readdirSync(h.home).find(name => name.endsWith("instructions.txt"));
+	assert.ok(name);
+	fs.writeFileSync(path.join(h.home, name), Buffer.alloc(Buffer.byteLength(content)));
+	const failed = Promise.withResolvers<void>();
+	h.host.changed = queue => { if (queue.tasks[0]?.status === "failed") failed.resolve(); };
+	runner.schedule(0);
+	await failed.promise;
+	const queue = readQueueFile(h.file);
+	assert.match(queue.tasks[0].summary ?? "", /file is missing or damaged/);
+	assert.equal(queue.autoRun, false);
+	assert.deepEqual(h.commands, []);
+});
+
+for (const damage of ["missing", "corrupt"]) {
+	test(`a ${damage} queued image fails the task before context changes or prompting`, async t => {
+		const h = setup(t);
+		const runner = new QueueRunner("damaged-image", h.file, h.host);
+		const image = { mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf1sAAAAASUVORK5CYII=" };
+		runner.apply([{ op: "remove", id: "task" }, { op: "add", title: "Inspect screenshot", images: [image], options: { freshContext: true } }]);
+		const ref = readQueueFile(h.file).tasks[0].images?.[0];
+		assert.ok(ref);
+		const file = `${h.file}.image-${ref.sha256}`;
+		if (damage === "missing") fs.unlinkSync(file);
+		else fs.writeFileSync(file, Buffer.alloc(ref.size));
+		const failed = Promise.withResolvers<void>();
+		h.host.changed = queue => { if (queue.tasks[0]?.status === "failed") failed.resolve(); };
+		runner.schedule(0);
+		await failed.promise;
+		const queue = readQueueFile(h.file);
+		assert.match(queue.tasks[0].summary ?? "", /image is missing or damaged/);
+		assert.equal(queue.autoRun, false);
+		assert.deepEqual(h.commands, []);
+	});
+}
 
 test("queue move receipts follow durable holds and releases on an armed queue", t => {
 	const h = setup(t);

@@ -844,6 +844,7 @@ function setSessionFile(file: string | undefined): void {
 // ---------- task queue ----------
 // The runner (queue-runner.ts) owns queue.json, dispatch, per-task options, and concurrency slots.
 const queueRunner = new QueueRunner(args.id, path.join(dir, "queue.json"), {
+	get inputLimit() { return inputLimit; },
 	sendOmp: cmd => {
 		const error = sendOmp(cmd);
 		if (error) throw new Error(error);
@@ -3040,6 +3041,7 @@ function sendCurrentSnapshot(c: Client): void {
 			changes,
 			queue: queueRunner.snapshotQueue,
 			queueMoves: true,
+			queueAttachments: true,
 			queueReplayGuards: true,
 			contextActionGuards: true,
 			review: refreshRecordedReview(),

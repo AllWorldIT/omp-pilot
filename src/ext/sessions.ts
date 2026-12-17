@@ -8,8 +8,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
 import { type LaunchOptions, canConnect, findOmp, hostAlive, launchHost, readHostVersion, readMeta, sendToHost } from "../shared/launch";
 import { type OmpPaths, ompPathsForArgs } from "../shared/omp-paths";
-import { type FileChange, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta, type TaskQueue, sessionDir, sessionsRoot } from "../shared/protocol";
-import { applyQueueOps, readQueueFile, writeQueueFile } from "../shared/queue";
+import { type FileChange, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta, type TaskQueue, needsExtendedEdit, needsExtendedQueue, sessionDir, sessionsRoot } from "../shared/protocol";
+import { expandsTaskPrompt, prepareQueueEdit, QUEUE_INPUT_UPGRADE, readQueueFile, writeQueueFile } from "../shared/queue";
 import { assertSessionRemovalSafe } from "../shared/session-removal";
 import { STOPPED_QUEUE_BUSY, moveStoppedQueue, queueFilePath, withStoppedQueue, writeStoppedQueueSummary } from "../shared/stopped-queue";
 import { HostConnection, type OpenHostConnection } from "../shared/host-conn";
@@ -320,10 +320,12 @@ export class SessionManager implements vscode.Disposable {
 		if (meta.status !== "stopped") {
 			const guarded = ops.some(op => (op.op === "run" && op.expectedInterruption !== undefined)
 				|| (op.op === "schedule" && op.expectedInterruptions !== undefined));
-			if (guarded) {
+			const extended = ops.some(needsExtendedEdit);
+			if (guarded || extended || ops.some(expandsTaskPrompt)) {
 				const { conn, snapshot } = await HostConnection.open(meta.socket, "omp-pilot-tasks");
 				try {
-					if (snapshot.queueReplayGuards !== true) throw new Error("This host cannot check which tasks you approved. The queue was not changed. Use Upgrade Session Host, or stop and resume the session when idle, then retry.");
+					if (extended && snapshot.queueAttachments !== true) throw new Error(QUEUE_INPUT_UPGRADE);
+					if (guarded && snapshot.queueReplayGuards !== true) throw new Error("This host cannot check which tasks you approved. The queue was not changed. Use Upgrade Session Host, or stop and resume the session when idle, then retry.");
 					const result = await conn.editQueue(ops);
 					if (result.success !== true) throw new Error(String(result.error ?? "The session host did not acknowledge the queue edit."));
 				} finally { conn.close(); }
@@ -333,8 +335,9 @@ export class SessionManager implements vscode.Disposable {
 			return;
 		}
 		const edited = withStoppedQueue(id, (stopped, file) => {
-			const next = applyQueueOps(readQueueFile(file), ops);
-			writeQueueFile(file, next);
+			const current = readQueueFile(file);
+			const next = prepareQueueEdit(file, current, ops);
+			writeQueueFile(file, next, current);
 			try { writeStoppedQueueSummary(stopped, next); }
 			catch { /* queue.json is authoritative */ }
 			return true;
@@ -353,6 +356,7 @@ export class SessionManager implements vscode.Disposable {
 			catch (error) { return { kind: "unknown", message: `Could not connect to the queue owner: ${String(error)}` }; }
 			try {
 				if (opened.snapshot.queueMoves !== true) return { kind: "rejected", message: "This running host does not support safe task moves; update and restart it first." };
+				if (move.op === "admitHeld" && move.tasks.some(needsExtendedQueue) && opened.snapshot.queueAttachments !== true) return { kind: "rejected", message: QUEUE_INPUT_UPGRADE };
 				return await opened.conn.moveQueue(move);
 			} finally { opened.conn.close(); }
 		}

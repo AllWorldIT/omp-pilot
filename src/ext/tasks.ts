@@ -8,7 +8,7 @@
 import { isDeepStrictEqual } from "node:util";
 import * as vscode from "vscode";
 import { sendToHost } from "../shared/launch";
-import type { QueueMove, QueueMoveResult, QueueOp, QueueSubtask, QueueTask, SessionMeta } from "../shared/protocol";
+import { type QueueMove, type QueueMoveResult, type QueueOp, type QueueSubtask, type QueueTask, type SessionMeta, needsExtendedQueue } from "../shared/protocol";
 import { describeOptions, formatDuration, formatStartTime } from "../shared/task-text";
 import type { OmpApi } from "./api";
 import { ageBucket, relTime } from "./relative-time";
@@ -90,8 +90,9 @@ function taskAge(task: QueueTask, now: number): number | undefined {
 
 /** "Title :: sub one; sub two" quick syntax for adding a task with subtasks. */
 export function parseTaskInput(text: string): { title: string; subtasks: string[] } {
-	const [title, rest] = text.split(/\s*::\s*/, 2);
-	return { title: title.trim(), subtasks: (rest ?? "").split(/\s*;\s*/).map(s => s.trim()).filter(Boolean) };
+	const separator = text.indexOf("::");
+	if (separator < 0) return { title: text.trim(), subtasks: [] };
+	return { title: text.slice(0, separator).trim(), subtasks: text.slice(separator + 2).split(";").map(s => s.trim()).filter(Boolean) };
 }
 
 export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.TreeDragAndDropController<TaskNode> {
@@ -245,6 +246,8 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 					t.interrupted !== undefined ? "held" : "",
 					retrying,
 					t.subtasks.length ? `${subsDone}/${t.subtasks.length}` : "",
+					t.images?.length ? `${t.images.length} image${t.images.length === 1 ? "" : "s"}` : "",
+					t.files?.length ? `${t.files.length} file${t.files.length === 1 ? "" : "s"}` : "",
 					age === undefined ? "" : relTime(age),
 					...results,
 					...describeOptions(t.options),
@@ -409,7 +412,10 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 			}
 			inspected.set(id, new Map(result.tasks.map(task => [task.id, task])));
 		}
-		const snapshots = tasks.map(({ sessionId, task }) => inspected.get(sessionId)!.get(task.id)!);
+		const snapshots = tasks.map(({ sessionId, task }) => {
+			const snapshot = inspected.get(sessionId)!.get(task.id)!;
+			return needsExtendedQueue(snapshot) ? { ...snapshot, attachmentSource: sessionId } : snapshot;
+		});
 		const admitted = await request(destination, { op: "admitHeld", tasks: snapshots, before });
 		if (admitted.kind === "rejected") {
 			void vscode.window.showWarningMessage(`Destination ${dest} rejected the move from ${sources}: ${admitted.message}`);

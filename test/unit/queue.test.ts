@@ -267,13 +267,13 @@ describe("summary, nextPending, taskPrompt, files", () => {
 				{ id: "2", title: "second", done: false },
 			],
 		});
-		const text = taskPrompt(t, { index: 2, total: 3 });
+		const text = taskPrompt(t, { index: 2, total: 3 }, "queue.json");
 		const lines = text.split("\n");
 		assert.equal(lines[0], "[Task 2/3 from the queue] echo one");
 		assert.ok(lines.includes("be brief"));
 		assert.ok(lines.includes("- [x] first"));
 		assert.ok(lines.includes("- [ ] second"));
-		assert.equal(taskPrompt(task("b"), { index: 1, total: 1 }).split("\n")[0], "[Task 1/1 from the queue] task b");
+		assert.equal(taskPrompt(task("b"), { index: 1, total: 1 }, "queue.json").split("\n")[0], "[Task 1/1 from the queue] task b");
 	});
 
 	test("readQueueFile tolerates missing files but surfaces corrupt storage; writes round-trip atomically", () => {
@@ -342,6 +342,41 @@ describe("summary, nextPending, taskPrompt, files", () => {
 			assert.equal(fs.readFileSync(file, "utf8"), contents);
 		}
 	});
+});
+
+test("image queues and their crash markers cannot be mistaken for legacy text queues", t => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-image-marker-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "queue.json");
+	const images = [{ mimeType: "image/png", size: 12, sha256: "a".repeat(64) }];
+	writeQueueFile(file, queueOf(task("review", "running", { images })));
+	for (const name of [file, `${file}.running`]) {
+		const raw = JSON.parse(fs.readFileSync(name, "utf8"));
+		assert.equal(Array.isArray(raw.tasks), false, "legacy owners would discard image references");
+	}
+	fs.unlinkSync(file);
+	const recovered = readQueueFile(file);
+	assert.equal(settleInterrupted(recovered, NOW), true);
+	assert.deepEqual(recovered.tasks[0].images, images);
+	assert.equal(nextPending(recovered), undefined);
+});
+
+test("invalid stored image references block recovery rather than silently dropping the image", t => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-image-recovery-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "queue.json");
+	const image = { mimeType: "image/png", size: 12, sha256: "a".repeat(64) };
+	for (const images of [[], null, [{ ...image, sha256: "../outside" }], [{ ...image, size: -1 }], [{ ...image, mimeType: "text/plain" }]]) {
+		fs.writeFileSync(file, JSON.stringify({ tasks: [{ ...task("inspect"), images }], autoRun: true }));
+		assert.throws(() => readQueueFile(file), /Invalid queued image/);
+	}
+});
+
+test("corrupt file references cannot cross the boundary between selected paths and stored bytes", () => {
+	const file = { name: "report.txt", size: 2, sha256: "b".repeat(64) };
+	for (const files of [[{ ...file, path: "/outside" }], [{ ...file, name: "../report.txt" }], [{ ...file, sha256: "../outside" }], [{ name: "report.txt", path: "relative" }]]) {
+		assert.throws(() => normalizeQueue({ tasks: [{ ...task("inspect"), files }] }), /Invalid queued file/);
+	}
 });
 
 describe("planQueueMove", () => {

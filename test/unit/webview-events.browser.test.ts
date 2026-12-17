@@ -13,7 +13,7 @@ import { copyBrowserWebview, driveBrowser, readBrowserResult, type BrowserStep }
 import type * as Esbuild from "esbuild";
 import type { VscodeButton, VscodeRadio, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
 import type { ChatTranscriptPage, UiRequest } from "../../src/shared/protocol";
-import type { ContextActionsState, DraftAttachments, StoredDraft, ToolEvidenceSettings } from "../../src/shared/webview";
+import type { ContextActionsState, DraftAttachments, FileAttachment, StoredDraft, ToolEvidenceSettings } from "../../src/shared/webview";
 import type { createSpinner as createSpinnerType, Spinner } from "../../src/webview/spinner";
 
 function chromium(): string {
@@ -144,6 +144,16 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	function rows(): number { return document.querySelectorAll(".transcript > :is(.msg, .note, .notice, .subagent, .sa-entry, .side-q, .command-output, .pilot-voice, .pilot-question, .compaction-summary)").length; }
 	function noSubmission(): void {
 		check(!posts.some(post => post.type === "prompt"), "Draft-only activity submitted a prompt");
+	}
+	function waitForPromptCount(count: number): Promise<void> {
+		if (posts.filter(post => post.type === "prompt").length >= count) return Promise.resolve();
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const status = element(".prompt-status");
+		const observer = new MutationObserver(() => {
+			if (posts.filter(post => post.type === "prompt").length >= count) { observer.disconnect(); resolve(); }
+		});
+		observer.observe(status, { childList: true, characterData: true, subtree: true });
+		return promise;
 	}
 	const readyDivider = ".transcript > .divider-ready";
 	const contextColor = "color-mix(in srgb, var(--vscode-charts-orange) 50%, transparent)";
@@ -4442,22 +4452,144 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			send({ type: "promptResult", requestId: next[1].requestId, accepted: true });
 		});
 	}
-	run("busy background task selection rejects attached Send and Enter without fallback or loss", async () => {
-		busy(); draft("Attached context");
-		send({ type: "attachFiles", images: [], files: [{ name: "context.txt", path: "/project/context.txt", mimeType: "text/plain" }] });
+	const taskScreenshot = { name: "screenshot.png", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a+V0AAAAASUVORK5CYII=" };
+	const taskScreenshotUrl = `data:${taskScreenshot.mimeType};base64,${taskScreenshot.data}`;
+	const taskFile = { name: "context.txt", path: "/project/context.txt", mimeType: "text/plain" };
+	const screenshotSelector = ".attachments .att-image img";
+	const taskFileSelector = ".attachments .att-file";
+	function checkTaskFiles(prompt: Record<string, unknown>, expected: readonly FileAttachment[]): void {
+		const { files } = prompt;
+		check(Array.isArray(files) && files.length === expected.length && expected.every((file, i) => {
+			const actual = files[i];
+			return actual?.name === file.name && actual.mimeType === file.mimeType && actual.path === file.path && actual.data === file.data && actual.size === file.size;
+		}), "Queued prompt lost or changed its file attachments");
+	}
+	function checkTaskScreenshot(prompt: Record<string, unknown>, files: readonly FileAttachment[] = []): void {
+		const { images } = prompt;
+		check(Array.isArray(images) && images.length === 1 && images[0]?.name === taskScreenshot.name && images[0].mimeType === taskScreenshot.mimeType && images[0].data === taskScreenshot.data,
+			"Queued prompt lost or changed the screenshot");
+		checkTaskFiles(prompt, files);
+	}
+	function checkTaskAttachmentIds(prompt: Record<string, unknown>, count: number): void {
+		const attachments = posts.findLast(post => post.type === "saveDraftAttachments")?.attachments as DraftAttachments | undefined;
+		check(attachments?.ids.length === count && JSON.stringify(prompt.attachmentIds) === JSON.stringify(attachments.ids),
+			"Queue submission did not identify all staged attachments in order");
+	}
+	function checkRetainedTaskDraft(message: string, screenshotUrl: string, reason: string): void {
+		check(element<VscodeTextarea>(".input").value === message && element<HTMLImageElement>(screenshotSelector).src === screenshotUrl && text(taskFileSelector).includes(taskFile.name), reason);
+	}
+	async function stageTaskScreenshot(ingress: "paste" | "drop", file?: File): Promise<void> {
+		const transfer = new DataTransfer();
+		const bytes = Uint8Array.from(atob(taskScreenshot.data), byte => byte.charCodeAt(0));
+		transfer.items.add(new File([bytes], taskScreenshot.name, { type: taskScreenshot.mimeType }));
+		if (file) transfer.items.add(file);
+		const { promise: staged, resolve } = Promise.withResolvers<void>();
+		const observer = new MutationObserver(() => { if (document.querySelector(screenshotSelector)) resolve(); });
+		observer.observe(element(".attachments"), { childList: true });
+		try {
+			const options = { bubbles: true, composed: true, cancelable: true };
+			if (ingress === "drop") element(".transcript").dispatchEvent(new DragEvent("drop", { ...options, dataTransfer: transfer }));
+			else element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new ClipboardEvent("paste", { ...options, clipboardData: transfer }));
+			await staged;
+		} finally { observer.disconnect(); }
+	}
+	async function stageLargeTaskScreenshot(): Promise<string> {
+		const canvas = document.createElement("canvas");
+		canvas.width = canvas.height = 800;
+		const pixels = new ImageData(canvas.width, canvas.height);
+		let random = 0x12345678;
+		for (let index = 0; index < pixels.data.length; index += 4) {
+			random ^= random << 13; random ^= random >>> 17; random ^= random << 5;
+			pixels.data[index] = random & 255;
+			pixels.data[index + 1] = (random >>> 8) & 255;
+			pixels.data[index + 2] = (random >>> 16) & 255;
+			pixels.data[index + 3] = 255;
+		}
+		canvas.getContext("2d")!.putImageData(pixels, 0, 0);
+		const { promise: encoded, resolve, reject } = Promise.withResolvers<Blob>();
+		canvas.toBlob(value => value ? resolve(value) : reject(new Error("Canvas could not encode the screenshot")), "image/png");
+		const blob = await encoded;
+		check(blob.size > 700 * 1024, "Generated screenshot did not exceed the task-fit threshold");
+		const transfer = new DataTransfer();
+		transfer.items.add(new File([blob], "large-screenshot.png", { type: "image/png" }));
+		const { promise: staged, resolve: resolveStaged } = Promise.withResolvers<void>();
+		const observer = new MutationObserver(() => { if (element(".attachments").querySelector(".att-image img")) resolveStaged(); });
+		observer.observe(element(".attachments"), { childList: true });
+		try {
+			element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, composed: true, cancelable: true, clipboardData: transfer }));
+			await staged;
+		} finally { observer.disconnect(); }
+		return element<HTMLImageElement>(screenshotSelector).src;
+	}
+	run("Queue new task fits a large pasted PNG alongside a small image and a file without changing the draft", async () => {
+		const message = "Inspect the large screenshot";
+		init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } }, draft: { id: "large-image-draft", text: message } });
+		const source = await stageLargeTaskScreenshot();
+		send({ type: "attachFiles", images: [taskScreenshot], files: [taskFile] });
 		await updated();
+		const originalAttachment = posts.find(post => post.type === "saveDraftAttachments")?.attachments as DraftAttachments | undefined;
+		const originalId = originalAttachment?.ids[0];
+		check(originalId && originalAttachment.images[0]?.mimeType === "image/png", "Large screenshot did not retain its original draft attachment ID and PNG data");
+		const input = element<VscodeTextarea>(".input");
+		const queue = element<VscodeButton>(".queue-new-task");
 		element<VscodeButton>(".send").click();
-		element<HTMLInputElement>('[data-delivery="task"]').click();
+		await queue.updateComplete;
+		const posted = waitForPromptCount(1);
+		queue.click();
+		input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
 		noSubmission();
-		await submitDraft();
-		noSubmission();
-		includes(".delivery-status", "text-only");
-		element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
-		noSubmission();
-		includes(".delivery-status", "text-only");
-		check(element<VscodeTextarea>(".input").value === "Attached context" && text(".attachments").includes("context.txt"), "Blocked task discarded draft or attachments");
-		element<VscodeButton>(".attachments .att-x").click();
-	});
+		await posted;
+		const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+		check(!duplicate && prompt?.text === `/queue ${message}` && prompt.delivery === undefined, "Image fitting allowed a duplicate or bypassed Queue new task");
+		const images = prompt.images;
+		check(Array.isArray(images) && images.length === 2 && images[0].mimeType === "image/webp" && images[0].data.length < originalAttachment.images[0].data.length
+			&& images[1].data === taskScreenshot.data && images[1].mimeType === taskScreenshot.mimeType && JSON.stringify(prompt).length < 1024 * 1024,
+			"Large PNG did not fit alongside the unchanged smaller screenshot in its original order");
+		checkTaskFiles(prompt, [taskFile]);
+		checkTaskAttachmentIds(prompt, 3);
+		check(Array.isArray(prompt.attachmentIds) && prompt.attachmentIds[0] === originalId && prompt.draftId === "large-image-draft",
+			"Fitted prompt did not preserve the original draft and screenshot identity");
+		checkRetainedTaskDraft(message, source, "Fitting or pending admission changed the original draft");
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: false, message: "Queue storage unavailable" });
+		checkRetainedTaskDraft(message, source, "Queue rejection discarded a draft attachment or text");
+	}, false);
+	for (const action of ["Send", "Enter"] as const) {
+		run(`busy background task ${action} queues a dropped image and file without text`, async () => {
+			init([], { draft: null });
+			busy();
+			const contents = ["Background context."].join("\n");
+			const file = new File([contents], "dropped.txt", { type: "text/plain" });
+			await stageTaskScreenshot("drop", file);
+			await updated();
+			element<VscodeButton>(".send").click();
+			element<HTMLInputElement>('[data-delivery="task"]').click();
+			noSubmission();
+			if (action === "Send") await submitDraft();
+			else element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
+			const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+			check(!duplicate && prompt?.text === "" && prompt.delivery === "task", `${action} did not queue the attachment-only draft as a background task`);
+			checkTaskScreenshot(prompt, [{ name: file.name, mimeType: file.type, size: contents.length, data: btoa(contents) }]);
+			checkTaskAttachmentIds(prompt, 2);
+			check(element<HTMLImageElement>(screenshotSelector).src === taskScreenshotUrl && text(taskFileSelector).includes(file.name), "Pending delivery cleared an attachment");
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+			check(!document.querySelector(screenshotSelector) && !document.querySelector(taskFileSelector), "Matching acknowledgement did not clear both attachments");
+		}, false);
+	}
+	run("Alt+Enter queues mixed attachments without using the selected busy delivery", async () => {
+		init([], { draft: null });
+		busy("followUp");
+		send({ type: "attachFiles", images: [taskScreenshot], files: [taskFile] });
+		await updated();
+		const input = element<VscodeTextarea>(".input");
+		input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, composed: true, cancelable: true }));
+		const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+		check(!duplicate && prompt?.text === "/queue " && prompt.delivery === undefined, "Alt+Enter did not queue the mixed draft exactly once");
+		checkTaskScreenshot(prompt, [taskFile]);
+		checkTaskAttachmentIds(prompt, 2);
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		check(!document.querySelector(screenshotSelector) && !document.querySelector(taskFileSelector), "Matching acknowledgement did not clear both attachments");
+		includes(".busy-send-hint", "Queue follow-up");
+	}, false);
 	run("empty draft allows delivery selection and session switches restore independent choices", async () => {
 		busy("followUp"); draft("");
 		const trigger = element<VscodeButton>(".send");
@@ -4654,21 +4786,62 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(prompts.length === 2 && sent?.text === "Continue after this turn" && sent.delivery === "followUp", "Normal busy Send lost the selected follow-up delivery");
 		send({ type: "promptResult", requestId: sent.requestId, accepted: true });
 	});
-	run("Queue new task retains an attached draft without falling back to Send", async () => {
-		init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } } });
-		draft("Review the attached context");
-		const file = { name: "context.txt", path: "/project/context.txt", mimeType: "text/plain" };
-		send({ type: "attachFiles", images: [], files: [file] });
+	run("Queue new task retains mixed attachments and text through rejection and clears them only on matching acknowledgement", async () => {
+		const message = "Review the screenshot and context";
+		const draftId = "mixed-task-draft";
+		init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } }, draft: { id: draftId, text: message } });
+		send({ type: "attachFiles", images: [taskScreenshot], files: [taskFile] });
+		const input = element<VscodeTextarea>(".input");
+		const trigger = element<VscodeButton>(".send");
+		const queue = element<VscodeButton>(".queue-new-task");
+		const mounted = politeRegions();
+		let rejectedRequestId: number | undefined;
+		for (const attempt of [1, 2]) {
+			await updated();
+			trigger.click();
+			await queue.updateComplete;
+			check(queue.checkVisibility() && !queue.disabled, "Queue new task was unavailable for a mixed draft");
+			queue.click();
+			input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, composed: true, cancelable: true }));
+			const prompts = posts.filter(post => post.type === "prompt");
+			const prompt = prompts.at(-1);
+			check(prompts.length === attempt && prompt?.text === `/queue ${message}` && prompt.delivery === undefined && typeof prompt.requestId === "number" && prompt.requestId !== rejectedRequestId,
+				"Queue new task did not send the draft once as a new task request");
+			checkTaskScreenshot(prompt, [taskFile]);
+			checkTaskAttachmentIds(prompt, 2);
+			check(prompt.draftId === draftId, "Queue new task did not identify the submitted draft");
+			if (rejectedRequestId !== undefined) send({ type: "promptResult", requestId: rejectedRequestId, accepted: true });
+			checkRetainedTaskDraft(message, taskScreenshotUrl, "Pending submission or a stale acknowledgement discarded the draft");
+			if (attempt === 1) {
+				const failure = "The background task was not saved.";
+				send({ type: "promptResult", requestId: prompt.requestId, accepted: false, message: failure });
+				check(visibleDeliveryText(failure) && posts.filter(post => post.type === "prompt").length === attempt,
+					"Queue rejection did not report the failure without falling back to Send");
+				checkRetainedTaskDraft(message, taskScreenshotUrl, "Queue rejection discarded a draft attachment or text");
+				rejectedRequestId = prompt.requestId;
+			} else send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		}
+		check(input.value === "" && !document.querySelector(screenshotSelector) && !document.querySelector(taskFileSelector),
+			"Matching acknowledgement did not clear the submitted text and both attachments");
+		assertDeliveryReceipt(mounted, "Background task queued.");
+	}, false);
+	run("Queue new task submits a picked file without text or images", async () => {
+		init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } }, draft: null });
+		send({ type: "attachFiles", images: [], files: [taskFile] });
 		await updated();
 		element<VscodeButton>(".send").click();
 		const queue = element<VscodeButton>(".busy-send-chooser .queue-new-task");
 		await queue.updateComplete;
-		check(queue.checkVisibility() && !queue.disabled, "The attached draft could not choose Queue new task");
+		check(queue.checkVisibility() && !queue.disabled, "A file-only draft could not choose Queue new task");
 		queue.click();
-		noSubmission();
-		check(visibleDeliveryText("Background tasks are text-only."), "Queue new task did not explain why it could not send attachments");
-		check(element<VscodeTextarea>(".input").value === "Review the attached context" && text(".attachments").includes(file.name), "Blocked queue action discarded the draft or attachment");
-		element<VscodeButton>(".attachments .att-x").click();
+		const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+		check(!duplicate && prompt?.text === "/queue " && prompt.delivery === undefined && Array.isArray(prompt.images) && prompt.images.length === 0,
+			"Queue new task did not submit the file-only draft exactly once");
+		checkTaskFiles(prompt, [taskFile]);
+		checkTaskAttachmentIds(prompt, 1);
+		check(text(taskFileSelector).includes(taskFile.name), "Pending admission cleared the picked file");
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		check(!document.querySelector(taskFileSelector), "Matching acknowledgement did not clear the picked file");
 	}, false);
 	run("task shortcut overrides selected busy action without changing session selection", async () => {
 		busy(); draft("Shortcut task");
@@ -4683,6 +4856,34 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		assertDeliveryReceipt(mounted, "Background task queued.");
 		includes(".busy-send-hint", "Interrupt and send");
 	});
+	run("task shortcut queues a pasted image without text or changing busy delivery", async () => {
+		busy("followUp");
+		await stageTaskScreenshot("paste");
+		element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, shiftKey: true, bubbles: true, composed: true, cancelable: true }));
+		const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+		check(!duplicate && prompt?.text === "/queue " && prompt.delivery === undefined, "Task shortcut did not queue the image-only draft exactly once");
+		checkTaskScreenshot(prompt);
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		check(!document.querySelector(screenshotSelector), "Matching acknowledgement did not clear the pasted screenshot");
+		includes(".busy-send-hint", "Queue follow-up");
+	});
+	for (const command of ["/task", "/queue"]) {
+		run(`typed ${command} carries a pasted image and empty file through command parsing`, async () => {
+			init([], { draft: null });
+			busy();
+			const file = new File([], "empty.txt", { type: "text/plain" });
+			await stageTaskScreenshot("paste", file);
+			draft(command);
+			await submitDraft();
+			const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+			check(!duplicate && prompt?.text === command && prompt.delivery === undefined, "Mixed command draft did not remain on the task parser route");
+			checkTaskScreenshot(prompt, [{ name: file.name, mimeType: file.type, size: 0, data: "" }]);
+			checkTaskAttachmentIds(prompt, 2);
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+			check(element<VscodeTextarea>(".input").value === "" && !document.querySelector(screenshotSelector) && !document.querySelector(taskFileSelector),
+				"Matching command acknowledgement did not clear the draft and both attachments");
+		}, false);
+	}
 	run("Help exposes live composer shortcuts without sending or interrupting", async () => {
 		busy("followUp"); draft("Keep help draft");
 		const disclosure = element<HTMLDetailsElement>(".session-menu");
@@ -4694,7 +4895,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		await updated();
 		const surface = element<HTMLDetailsElement>("#composer-shortcuts");
 		check(surface.open && !surface.classList.contains("hidden"), "Help did not open the shortcut surface");
-		for (const shortcut of ["Enter: Queue follow-up", "Shift+Enter", "Escape", "text-only"]) check(surface.textContent?.includes(shortcut), `Help omitted ${shortcut}`);
+		for (const shortcut of ["Enter: Queue follow-up", "Shift+Enter", "Escape", "Tasks accept text, images, and other file attachments, alone or together."]) check(surface.textContent?.includes(shortcut), `Help omitted ${shortcut}`);
 		check(element<VscodeTextarea>(".input").value === "Keep help draft", "Help mutated composer draft");
 		check(!posts.some(post => post.type === "prompt" || post.type === "abort"), "Help sent or interrupted work");
 		const close = [...surface.querySelectorAll<VscodeButton>("vscode-button")].find(button => button.textContent === "Close help");

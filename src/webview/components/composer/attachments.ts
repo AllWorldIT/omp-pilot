@@ -38,6 +38,81 @@ function canvasBlob(canvas: HTMLCanvasElement, type: string, quality?: number): 
 	return promise;
 }
 
+function animatedPng(bytes: Uint8Array): boolean {
+	if (bytes.length < 24 || bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) return false;
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	for (let offset = 8, chunks = 0; offset + 12 <= bytes.length && chunks < 10_000; chunks++) {
+		const size = view.getUint32(offset);
+		const type = String.fromCharCode(bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7]);
+		if (type === "acTL") return true;
+		if (type === "IDAT" || size > bytes.length - offset - 12) return false;
+		offset += size + 12;
+	}
+	return false;
+}
+
+// Only images travel inline in the OMP prompt frame. Leave room for base64 expansion,
+// task text and file references; the host stores inline files separately.
+const TASK_IMAGE_BUDGET = 700 * 1024;
+
+export function taskImagesNeedFitting(images: readonly ImageAttachment[]): boolean {
+	return images.reduce((sum, image) => sum + inlineBytes(image), 0) > TASK_IMAGE_BUDGET;
+}
+
+/** Fit still screenshots under the host's prompt-frame limit without changing the saved draft. */
+export async function prepareTaskImages(images: ImageAttachment[]): Promise<ImageAttachment[]> {
+	const stillImages: Array<{ index: number; image: ImageAttachment; source: Uint8Array<ArrayBuffer>; bytes: number }> = [];
+	let availableBytes = TASK_IMAGE_BUDGET;
+	for (const [index, image] of images.entries()) {
+		const bytes = inlineBytes(image);
+		if (image.mimeType !== "image/png" && image.mimeType !== "image/jpeg") { availableBytes -= bytes; continue; }
+		const decoded = atob(image.data);
+		const source = new Uint8Array(decoded.length);
+		for (let i = 0; i < decoded.length; i++) source[i] = decoded.charCodeAt(i);
+		if (image.mimeType === "image/png" && animatedPng(source)) {
+			availableBytes -= bytes;
+			continue;
+		}
+		stillImages.push({ index, image, source, bytes });
+	}
+	if (!stillImages.length || availableBytes <= 0) return images;
+	// Keep small images intact and spend the remaining space on the larger ones.
+	stillImages.sort((a, b) => a.bytes - b.bytes);
+	const fitted = images.slice();
+	for (const [position, { index, image, source, bytes }] of stillImages.entries()) {
+		const targetBytes = Math.floor(availableBytes / (stillImages.length - position));
+		if (bytes <= targetBytes) { availableBytes -= bytes; continue; }
+		let bitmap: ImageBitmap;
+		try { bitmap = await createImageBitmap(new Blob([source], { type: image.mimeType })); } catch { return images; }
+		const canvas = document.createElement("canvas");
+		let output: Blob | null = null;
+		try {
+			const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(bitmap.width, bitmap.height));
+			canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+			canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+			const context = canvas.getContext("2d");
+			if (!context) return images;
+			context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+			let reduction = 1;
+			for (let attempt = 0; attempt < 4; attempt++) {
+				if (reduction < 1) {
+					canvas.width = Math.max(1, Math.round(bitmap.width * scale * reduction));
+					canvas.height = Math.max(1, Math.round(bitmap.height * scale * reduction));
+					context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+				}
+				output = await canvasBlob(canvas, image.mimeType === "image/png" ? "image/webp" : "image/jpeg", 0.82 - attempt * 0.1);
+				if (output && output.size <= targetBytes) break;
+				reduction *= output ? Math.min(0.8, Math.sqrt(targetBytes / output.size) * 0.9) : 0.7;
+			}
+		} catch { return images; }
+		finally { bitmap.close(); }
+		if (!output || output.size > targetBytes) return images;
+		fitted[index] = { ...image, data: await blobToBase64(output), mimeType: output.type };
+		availableBytes -= output.size;
+	}
+	return fitted;
+}
+
 /** Downscales very large images so they stay within model limits; small ones pass untouched. */
 async function prepareImage(file: Blob): Promise<{ data: string; mimeType: string }> {
 	const type = file.type;

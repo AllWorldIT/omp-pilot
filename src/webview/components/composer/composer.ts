@@ -6,7 +6,7 @@ import { PERMISSION_MODES, type PermissionMode } from "../../../shared/permissio
 import { finishScaleTiming, getScaleWork, startScaleTiming } from "../../../shared/scale-stats";
 import type { BusySendAction, ComposerContext, DraftAttachments, SlashCommand, StoredDraft, ToWebview } from "../../../shared/webview";
 import { sameReceived as sameValue } from "../../../shared/tool-result";
-import { AttachmentTray } from "./attachments";
+import { AttachmentTray, prepareTaskImages, taskImagesNeedFitting } from "./attachments";
 import { readComposerDraft, writeComposerDraft } from "../../composer-drafts";
 import { consumeButtonActivation, h, icon, post, vscode } from "../../dom";
 import type { SessionState } from "../../session-state";
@@ -87,7 +87,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	const stopBtn = h("button", { class: "stop hidden", title: "Stop current turn", "aria-label": "Stop current turn" }, icon("stop"));
 	const deliveryChooser = createDeliveryChooser({
 		input, session, getContext: () => composerContext, isInterrupted: () => !!interruption, deliveryMode,
-		draftReady: () => !tray.readingFiles && (tray.count > 0 || !!input.value.trim()),
+		draftReady: () => !tray.readingFiles && !preparingTaskRequest && (tray.count > 0 || !!input.value.trim()),
 		sendDraft: send, queueComposer, busySendAction, sendsCommand: () => isBusyCommand(input.value), selectAction: action => {
 			if (selectedBusySendAction === action) return false;
 			selectedBusySendAction = action;
@@ -119,7 +119,8 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	let historyIndex = -1;
 	let lastDraftText = input.value;
 	let pendingReplacement: { operationId: number; target: ReplacementTarget; button: HTMLElement } | undefined;
-	let pendingPrompt: { requestId: number; context: ComposerContext; text: string; version: number; attachmentIds: string[]; delivery?: BusySendAction; taskShortcut: boolean } | undefined;
+	let preparingTaskRequest = false;
+	let pendingPrompt: { requestId: number; context: ComposerContext; text: string; version: number; attachmentIds: string[]; delivery?: BusySendAction; taskRequest: boolean } | undefined;
 	let interruption: { requestId: number; context: ComposerContext } | undefined;
 	let providerFailed = false;
 
@@ -247,11 +248,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		updateBusySend();
 	}
 
-	function queueComposer(): void {
-		if (tray.readingFiles || pendingPrompt) return;
-		if (tray.count) { showDeliveryStatus("Background tasks are text-only. Your draft and attachments are retained; remove attachments before queuing."); return; }
-		send(true);
-	}
+	function queueComposer(): void { send(true); }
 
 	function autosize(): void {
 		const native = input.wrappedElement;
@@ -274,28 +271,58 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 
 	function send(taskShortcut = false): void {
 		const text = input.value.trim();
-		if (tray.readingFiles || pendingPrompt) return;
+		if (tray.readingFiles || pendingPrompt || preparingTaskRequest) return;
 		if ((!text && tray.count === 0) || session.meta?.status === "stopped" || !session.connected || !composerContext || composerContext.sessionId !== draftSessionId || interruption || session.meta?.permissionState?.status !== "ready") { showDeliveryStatus("Message not sent: session, policy or admission state is unavailable. Your draft and attachments are retained."); return; }
 		const delivery = !taskShortcut && isWorking() && !isBusyCommand(text) ? busySendAction() : undefined;
-		if (delivery && (deliveryMode() !== "busy" || delivery === "task" && tray.count)) {
-			showDeliveryStatus(delivery === "task" && tray.count ? "Background tasks are text-only. Your draft and attachments are retained; remove attachments or select another delivery." : "Selected delivery is unavailable. Your draft and attachments are retained; nothing was sent.");
+		const taskCommand = /^\s*\/(?:queue|task)(?:\s|$)/.test(text);
+		const taskRequest = taskShortcut || delivery === "task" || taskCommand;
+		if (delivery && deliveryMode() !== "busy") {
+			showDeliveryStatus("Selected delivery is unavailable. Your draft and attachments are retained; nothing was sent.");
 			return;
 		}
-		const requestId = ++requestSequence;
+		const context = composerContext;
+		const requestText = input.value;
+		const version = draftVersion;
 		const { images, files, ids } = tray.peek();
-		pendingPrompt = { requestId, context: composerContext, text: input.value, version: draftVersion, attachmentIds: ids, delivery, taskShortcut };
-		post({
-			type: "prompt", requestId, context: composerContext, text: taskShortcut ? `/queue ${text}` : text, images, files,
-			...(delivery ? { delivery } : {}), ...(storedDraftId ? { draftId: storedDraftId } : {}),
-			...(storedDraftId !== undefined && ids.length ? { attachmentIds: ids } : {}),
-		});
-		onPromptSent();
-		pendingReplacement = undefined;
-		showDeliveryStatus("");
-		setPromptStatus("Sending…");
+		const submit = (submittedImages: typeof images): void => {
+			const requestId = ++requestSequence;
+			pendingPrompt = { requestId, context, text: requestText, version, attachmentIds: ids, delivery, taskRequest };
+			post({
+				type: "prompt", requestId, context, text: taskShortcut ? `/queue ${text}` : text, images: submittedImages, files,
+				...(delivery ? { delivery } : {}), ...(storedDraftId ? { draftId: storedDraftId } : {}),
+				...(storedDraftId !== undefined && ids.length ? { attachmentIds: ids } : {}),
+			});
+			onPromptSent();
+			pendingReplacement = undefined;
+			showDeliveryStatus("");
+			setPromptStatus("Sending…");
+			updateSendState();
+			deliveryChooser.close(); completion.hide();
+			if (delivery) input.focus();
+		};
+		if (!taskRequest || !taskImagesNeedFitting(images)) { submit(images); return; }
+		preparingTaskRequest = true;
 		updateSendState();
-		deliveryChooser.close(); completion.hide();
-		if (delivery) input.focus();
+		void prepareTaskImages(images).then(submittedImages => {
+			preparingTaskRequest = false;
+			if (pendingPrompt) { updateSendState(); return; }
+			if (interruption || tray.readingFiles || !session.connected || session.meta?.status === "stopped" || session.meta?.permissionState?.status !== "ready"
+				|| !sameValue(context, composerContext) || context.sessionId !== draftSessionId || draftVersion !== version || input.value !== requestText || !tray.matches(ids)) {
+				showDeliveryStatus("Session, policy, or draft changed while preparing images. Nothing was queued; submit the updated draft again.");
+				updateSendState();
+				return;
+			}
+			if (delivery === "task" && deliveryMode() !== "busy") {
+				showDeliveryStatus("Background task delivery is no longer available. Your draft and attachments are retained; nothing was sent.");
+				updateSendState();
+				return;
+			}
+			submit(submittedImages);
+		}).catch(error => {
+			preparingTaskRequest = false;
+			showDeliveryStatus(error instanceof Error ? error.message : "Images could not be prepared for the queue. Reduce or split them and try again.");
+			updateSendState();
+		});
 	}
 	function saveDraftState(): void {
 		if (!draftSessionId) return;
@@ -612,8 +639,9 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 				if (pendingPrompt.requestId === msg.retainPromptId && pendingPrompt.context.sessionId === msg.context.sessionId) {
 					pendingPrompt.context = msg.context;
 				} else {
+					const destination = pendingPrompt.taskRequest ? "Tasks" : "the transcript";
 					pendingPrompt = undefined;
-					setPromptStatus("Session context changed before admission was reconciled. Your draft and attachments are retained; inspect the transcript before resending.");
+					setPromptStatus(`Session context changed before admission was reconciled. Your draft and attachments are retained; inspect ${destination} before resending.`);
 				}
 			}
 			pendingReplacement = undefined;
@@ -637,7 +665,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 				tray.acknowledge(pending.attachmentIds);
 			}
 			promptHistory.push(pending.text.trim()); historyIndex = -1;
-			const acknowledged = pending.taskShortcut || pending.delivery === "task" ? "Background task queued." : pending.delivery === "steer" ? "Steering sent to the current turn." : pending.delivery === "followUp" ? "Follow-up queued." : "Message sent.";
+			const acknowledged = pending.taskRequest ? "Background task queued." : pending.delivery === "steer" ? "Steering sent to the current turn." : pending.delivery === "followUp" ? "Follow-up queued." : "Message sent.";
 			setPromptStatus(acknowledged, true); queueScroll();
 		} else setPromptStatus(msg.message || "Message was not admitted. Your draft and attachments are retained; no alternate delivery was attempted.");
 		updateSendState();

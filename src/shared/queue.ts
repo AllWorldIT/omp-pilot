@@ -7,14 +7,19 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { QueueMove, QueueMoveResult, QueueOp, QueueTask, QueueTaskOptions, QueueTaskStatus, SessionMeta, TaskQueue } from "./protocol";
+import { attachedFilesPrompt, attachmentBasename } from "./attached-files";
+import { type QueueFile, type QueueImage, type QueueMove, type QueueMoveResult, type QueueOp, type QueueTask, type QueueTaskOptions, type QueueTaskStatus, type SessionMeta, type TaskQueue, needsExtendedEdit, needsExtendedQueue, sessionDir, sessionsRoot } from "./protocol";
+import { MAX_RPC_FRAME_BYTES } from "./rpc-frame";
+import { isSessionId } from "./vscode-open";
+import { fields, integer, isImageMimeType, validAttachmentPath, validAttachments, validFileMetadata, WEBVIEW_LIMITS } from "./webview-message";
 
 const STATUSES: Record<QueueTaskStatus, true> = { pending: true, running: true, done: true, failed: true, skipped: true };
 /** Longer task titles are cut: long prompts belong in the notes. */
 export const MAX_TITLE = 500;
-export const MAX_NOTES = 20_000;
+export const MAX_NOTES = WEBVIEW_LIMITS.text;
 const MAX_TASKS = 500;
-const MAX_SUBTASKS = 200;
+export const QUEUE_INPUT_UPGRADE = "This host cannot queue attachments or long prompts. Use Upgrade Session Host, or stop and resume the session when idle, then retry. The queue was not changed.";
+export const MAX_SUBTASKS = 200;
 export const MAX_RETRIES = 10;
 /** A day; longer runs are almost certainly a typo. */
 export const MAX_TIMEOUT_MINUTES = 24 * 60;
@@ -96,6 +101,41 @@ function subtaskInput(v: unknown): { title: string; done: boolean } | undefined 
 	return title ? { title, done: r?.done === true } : undefined;
 }
 
+type StoredAttachment = QueueImage | Extract<QueueFile, { sha256: string }>;
+
+function isDigest(value: unknown): value is string {
+	return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+/** Never drop an unreadable input or interpret a supplied path as queue-owned storage. */
+function restoreAttachments(task: QueueTask, source: { images?: unknown; files?: unknown }): void {
+	const { images, files } = source;
+	let total = 0;
+	if (images !== undefined) {
+		if (!Array.isArray(images) || !images.length || images.length > WEBVIEW_LIMITS.attachments) throw new Error("Invalid queued image list");
+		task.images = images.map(item => {
+			const image = rec(item);
+			if (!image || !fields(image, ["sha256", "mimeType", "size"]) || !isDigest(image.sha256)
+				|| !isImageMimeType(image.mimeType) || !integer(image.size, 1, WEBVIEW_LIMITS.attachmentBytes)) throw new Error("Invalid queued image reference");
+			total += image.size;
+			return { sha256: image.sha256, mimeType: image.mimeType, size: image.size };
+		});
+	}
+	if (files !== undefined) {
+		if (!Array.isArray(files) || !files.length || files.length + (task.images?.length ?? 0) > WEBVIEW_LIMITS.attachments) throw new Error("Invalid queued file list");
+		task.files = files.map(item => {
+			const file = rec(item);
+			if (!file || !fields(file, ["name", "mimeType", "size", "path", "sha256"]) || !validFileMetadata(file)) throw new Error("Invalid queued file metadata");
+			const { name, mimeType, size, path, sha256 } = file;
+			if (validAttachmentPath(path) && sha256 === undefined) return { name, mimeType, size, path };
+			if (path !== undefined || !isDigest(sha256) || !integer(size, 0, WEBVIEW_LIMITS.attachmentBytes)) throw new Error("Invalid queued file reference");
+			total += size;
+			return { name, mimeType, size, sha256 };
+		});
+	}
+	if (total > WEBVIEW_LIMITS.totalAttachmentBytes) throw new Error("Queued attachments exceed the size limit");
+}
+
 /** Validates/normalizes anything read from disk or the wire into a well-formed queue. */
 export function normalizeQueue(raw: unknown): TaskQueue {
 	const r = rec(raw);
@@ -133,6 +173,7 @@ export function normalizeQueue(raw: unknown): TaskQueue {
 			summary: typeof tr.summary === "string" ? tr.summary.slice(0, 4000) : undefined,
 		};
 		// Newer fields only when present, so files from older versions round-trip unchanged.
+		restoreAttachments(task, tr);
 		const options = normalizeOptions(tr.options);
 		if (options) task.options = options;
 		const attempts = finite(tr.attempts);
@@ -223,6 +264,7 @@ export function planQueueMove(queue: TaskQueue, move: QueueMove): QueueMovePlan 
 			const ids: string[] = [];
 			for (let offset = 0; offset < move.tasks.length; offset++) {
 				const task = next.tasks[index + offset];
+				restoreAttachments(task, move.tasks[offset]);
 				if (used.has(task.id)) return reject("Could not assign distinct destination task IDs.");
 				used.add(task.id);
 				ids.push(task.id);
@@ -261,8 +303,42 @@ export function planQueueMove(queue: TaskQueue, move: QueueMove): QueueMovePlan 
 	}
 }
 
-/** Applies edits; invalid ops are ignored, but a stale replay guard rejects the edit. */
-export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()): TaskQueue {
+/** These edits can push an existing attachment prompt over the transport limit. */
+export function expandsTaskPrompt(op: QueueOp): op is Extract<QueueOp, { op: "addSubtask" | "updateSubtask" | "update" }> {
+	return op?.op === "addSubtask" || (op?.op === "updateSubtask" && op.title !== undefined)
+		|| (op?.op === "update" && (op.title !== undefined || op.notes !== undefined));
+}
+
+/** Apply owner edits, durably publishing inline bytes before their references can be saved. */
+export function prepareQueueEdit(file: string, queue: TaskQueue, ops: QueueOp[], inputLimit = MAX_RPC_FRAME_BYTES): TaskQueue {
+	const pending = ops.some(needsExtendedEdit) ? new Map<StoredAttachment, Buffer>() : undefined;
+	const next = applyQueueOps(queue, ops, Date.now(), pending);
+	if (!pending && !ops.some(expandsTaskPrompt)) return next;
+	// Validate final inputs, including copies made before removing the edited original.
+	const unchanged = new Set<string>();
+	for (const task of queue.tasks) if (needsExtendedQueue(task)) unchanged.add(task.id);
+	for (const op of ops) if (expandsTaskPrompt(op)) unchanged.delete(op.id);
+	const writes = pending && new Map<string, Buffer>();
+	for (const task of next.tasks) {
+		if (!needsExtendedQueue(task) || unchanged.has(task.id)) continue;
+		checkedTaskPrompt(file, task, inputLimit);
+		if (pending && writes) for (const ref of storedAttachments(task)) {
+			const bytes = pending.get(ref);
+			if (bytes) writes.set(attachmentFile(file, ref), bytes);
+		}
+	}
+	if (!writes) return next;
+	try {
+		for (const [location, bytes] of writes) writeDurableFile(location, bytes);
+	} catch (error) {
+		removeUnusedAttachments(file, new Set(writes.keys()), queue);
+		throw error;
+	}
+	return next;
+}
+
+/** Applies edits; a stale replay guard or invalid attachment rejects the whole edit. */
+export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now(), pendingAttachments?: Map<StoredAttachment, Buffer>): TaskQueue {
 	const q: TaskQueue = { ...queue, tasks: queue.tasks.map(t => ({ ...t, subtasks: t.subtasks.map(s => ({ ...s })) })) };
 	const find = (id: unknown) => q.tasks.findIndex(t => t.id === id);
 	for (const op of Array.isArray(ops) ? ops : []) {
@@ -270,8 +346,12 @@ export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()
 		if (!o) continue;
 		switch (o.op) {
 			case "add": {
+				const attached = o.images !== undefined || o.files !== undefined;
 				const title = cleanTitle(o.title);
-				if (!title || q.tasks.length >= MAX_TASKS) break;
+				if (!title || q.tasks.length >= MAX_TASKS) {
+					if (pendingAttachments || attached) throw new Error("Task queue could not admit every task. Check its capacity and task titles; nothing was added.");
+					break;
+				}
 				const subtasks = (Array.isArray(o.subtasks) ? o.subtasks : [])
 					.map(subtaskInput)
 					.filter((s): s is { title: string; done: boolean } => !!s)
@@ -279,6 +359,21 @@ export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()
 					.map(s => ({ id: newId(), ...s }));
 				const notes = typeof o.notes === "string" && o.notes.trim() ? o.notes.slice(0, MAX_NOTES) : undefined;
 				const task: QueueTask = { id: newId(), title, notes, subtasks, status: "pending", createdAt: now };
+				if (attached) {
+					if (!pendingAttachments || !validAttachments(o) || o.images?.length === 0 || o.files?.length === 0) {
+						throw new Error("Invalid task attachments. Check the images, files and attachment limits. Nothing was queued.");
+					}
+					if (o.images && o.images.reduce((n, image) => n + image.data.length, 0) > MAX_RPC_FRAME_BYTES) throw new Error(PROMPT_SIZE_ERROR);
+					const stage = <T extends { mimeType: string } | { name: string; mimeType?: string }>(data: string, metadata: T) => {
+						const bytes = Buffer.from(data, "base64");
+						const ref = { ...metadata, sha256: crypto.hash("sha256", bytes), size: bytes.length };
+						pendingAttachments.set(ref, bytes);
+						return ref;
+					};
+					if (o.images) task.images = o.images.map(({ mimeType, data }) => stage(data, { mimeType }));
+					if (o.files) task.files = o.files.map(({ name, mimeType, size, path, data }) => data === undefined
+						? { name, mimeType, size, path: path! } : stage(data, { name, mimeType }));
+				}
 				const options = normalizeOptions(o.options);
 				if (options) task.options = options;
 				if (o.done === true) Object.assign(task, { status: "done", finishedAt: now });
@@ -383,6 +478,8 @@ export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()
 				const src = q.tasks[i];
 				const copy: QueueTask = { id: newId(), title: src.title, notes: src.notes, subtasks: src.subtasks.map(s => ({ id: newId(), title: s.title, done: false })), status: "pending", createdAt: now };
 				if (src.options) copy.options = { ...src.options };
+				if (src.images) copy.images = src.images;
+				if (src.files) copy.files = src.files;
 				q.tasks.splice(i + 1, 0, copy);
 				break;
 			}
@@ -437,21 +534,122 @@ export function nextPending(q: TaskQueue): QueueTask | undefined {
 }
 
 /** The prompt omp receives for a queued task. */
-export function taskPrompt(task: QueueTask, position: { index: number; total: number }): string {
+export function taskPrompt(task: QueueTask, position: { index: number; total: number }, file: string): string {
 	const lines = [`[Task ${position.index}/${position.total} from the queue] ${task.title}`];
 	if (task.notes) lines.push("", task.notes);
 	if (task.subtasks.length) {
 		lines.push("", "Subtasks:");
 		for (const s of task.subtasks) lines.push(`- [${s.done ? "x" : " "}] ${s.title}`);
 	}
+	if (task.files) lines.push("", attachedFilesPrompt(task.files, ref => "path" in ref ? ref.path : attachmentFile(file, ref)));
 	lines.push("", "Work through this task completely (track the subtasks with your todo tool), verify the result, and finish with a short summary of what you did.");
 	return lines.join("\n");
+}
+
+const PROMPT_SIZE_ERROR = "The task exceeds OMP’s prompt size limit. Split the task, attach long text as a file, or use smaller images.";
+
+/** OMP accepts one JSONL command. Count file paths, not file contents, and account for base64 without encoding images. */
+function checkedTaskPrompt(file: string, task: QueueTask, limit: number, position = { index: MAX_TASKS, total: MAX_TASKS }): string {
+	const message = taskPrompt(task, position, file);
+	if (!needsExtendedQueue(task)) return message;
+	const images = task.images?.map(({ mimeType }) => ({ type: "image", mimeType, data: "" }));
+	const envelope = JSON.stringify({ type: "prompt", id: `q:${task.id}:${Date.now().toString(36)}`, message, images });
+	const dataBytes = task.images?.reduce((n, image) => n + Math.ceil(image.size / 3) * 4, 0) ?? 0;
+	if (Buffer.byteLength(envelope) + dataBytes + 1 > limit) throw new Error(PROMPT_SIZE_ERROR);
+	return message;
+}
+
+/** Only inline attachments can be copied or removed by the queue. */
+function* storedAttachments(task: QueueTask): IterableIterator<StoredAttachment> {
+	if (task.images) yield* task.images;
+	if (task.files) for (const ref of task.files) if ("sha256" in ref) yield ref;
+}
+
+function attachmentFile(file: string, ref: StoredAttachment): string {
+	return "name" in ref ? `${file}.file-${ref.sha256}-${attachmentBasename(ref.name).toLowerCase()}` : `${file}.image-${ref.sha256}`;
+}
+
+/** Picking a queue-owned file must not create a reference that expires when its task is removed. */
+export function isQueueAttachmentPath(location: string): boolean {
+	return /^queue\.json\.(?:file-[0-9a-f]{64}-.+|image-[0-9a-f]{64})$/i.test(path.basename(location))
+		&& isSessionId(path.relative(sessionsRoot(), path.dirname(location)));
+}
+
+/** Called only before publication on rejection, or after a confirmed durable edit. */
+function removeUnusedAttachments(file: string, candidates: Set<string>, kept: TaskQueue): void {
+	for (const task of kept.tasks) for (const ref of storedAttachments(task)) candidates.delete(attachmentFile(file, ref));
+	for (const location of candidates) {
+		try { fs.rmSync(location, { force: true }); }
+		catch { /* The session owns any leftover attachment until removal. */ }
+	}
+}
+
+function readAttachment(file: string, ref: StoredAttachment): Buffer {
+	const source = attachmentFile(file, ref);
+	const stat = fs.lstatSync(source, { throwIfNoEntry: false });
+	if (stat?.isFile() && stat.size === ref.size) {
+		const bytes = fs.readFileSync(source);
+		if (crypto.hash("sha256", bytes) === ref.sha256) return bytes;
+	}
+	const kind = "name" in ref ? "file" : "image";
+	throw new Error(`A queued ${kind} is missing or damaged. Restore it or queue the task again with the original ${kind}.`);
+}
+
+/** Check staged bytes before changing the conversation, model or thinking level. */
+export function taskInput(file: string, task: QueueTask, inputLimit: number, position: { index: number; total: number }) {
+	const message = checkedTaskPrompt(file, task, inputLimit, position);
+	if (task.files) for (const ref of task.files) if ("sha256" in ref) readAttachment(file, ref);
+	const images = task.images?.map(image => ({ type: "image", mimeType: image.mimeType, data: readAttachment(file, image).toString("base64") }));
+	return images ? { message, images } : { message };
+}
+
+/** Copy at the destination owner, before the held receipt permits removing source tasks. */
+export function prepareQueueMove(file: string, queue: TaskQueue, move: QueueMove, inputLimit = MAX_RPC_FRAME_BYTES): QueueMovePlan {
+	const plan = planQueueMove(queue, move);
+	if (move.op !== "admitHeld" || plan.result.kind !== "admitted" || !plan.next || !move.tasks.some(needsExtendedQueue)) return plan;
+	const first = plan.result.ids[0];
+	const index = plan.next.tasks.findIndex(task => task.id === first);
+	const copied = new Set<string>();
+	try {
+		for (const [offset, source] of move.tasks.entries()) {
+			const task = plan.next.tasks[index + offset];
+			if (!needsExtendedQueue(task)) continue;
+			if (typeof source.attachmentSource !== "string" || !isSessionId(source.attachmentSource)) throw new Error("Missing or invalid attachment source session.");
+			checkedTaskPrompt(file, task, inputLimit);
+			const from = path.join(sessionDir(source.attachmentSource), "queue.json");
+			for (const ref of storedAttachments(task)) {
+				const destination = attachmentFile(file, ref);
+				if (copied.has(destination)) continue;
+				const bytes = readAttachment(from, ref);
+				copied.add(destination);
+				writeDurableFile(destination, bytes);
+			}
+		}
+	} catch (error) {
+		removeUnusedAttachments(file, copied, queue);
+		return { result: { kind: "rejected", message: `Could not copy task attachments: ${String(error)}` } };
+	}
+	return plan;
+}
+
+// Legacy hosts ignore unknown task fields. A different outer shape makes them stop
+// instead of executing an incomplete copy or overwriting the attachment references.
+function serializeQueue(queue: TaskQueue): string {
+	return JSON.stringify(queue.tasks.some(needsExtendedQueue) ? { version: 3, queue } : queue, null, 1);
+}
+
+function readQueueDocument(file: string): unknown {
+	const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+	const document = rec(raw);
+	if (document?.version === undefined) return raw;
+	if (document.version !== 2 && document.version !== 3) throw new Error("Unsupported queue version; update OMP Pilot");
+	return document.queue;
 }
 
 export function readQueueFile(file: string): TaskQueue {
 	let q: TaskQueue;
 	try {
-		const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+		const raw = readQueueDocument(file);
 		const record = rec(raw);
 		if (!record || !Array.isArray(record.tasks) || typeof record.autoRun !== "boolean") throw new Error("Invalid queue document");
 		const ids = new Set<string>();
@@ -469,7 +667,7 @@ export function readQueueFile(file: string): TaskQueue {
 	// An outcome replacement may have reached rename but failed its directory flush. The
 	// independently durable running snapshot wins until the outcome is known durable.
 	try {
-		const raw: unknown = JSON.parse(fs.readFileSync(`${file}.running`, "utf8"));
+		const raw = readQueueDocument(`${file}.running`);
 		const running = normalizeQueue(raw);
 		const record = rec(raw);
 		if (!record || !Array.isArray(record.tasks) || record.tasks.length !== running.tasks.length || running.tasks.length === 0 || record.tasks.some(task => {
@@ -488,13 +686,13 @@ export function readQueueFile(file: string): TaskQueue {
 }
 
 /** Flush the replacement before rename, then the directory entry on platforms that support it. */
-function writeDurableQueue(file: string, q: TaskQueue): void {
+function writeDurableFile(file: string, content: string | Buffer): void {
 	const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
 	let fd: number | undefined;
 	let directory: number | undefined;
 	try {
 		fd = fs.openSync(tmp, "wx", 0o600);
-		fs.writeFileSync(fd, JSON.stringify(q, null, 1));
+		fs.writeFileSync(fd, content);
 		fs.fsyncSync(fd);
 		fs.closeSync(fd);
 		fd = undefined;
@@ -518,15 +716,21 @@ function writeDurableQueue(file: string, q: TaskQueue): void {
 	}
 }
 /** Persist queue outcomes only after preserving a durable snapshot of any in-flight task. */
-export function writeQueueFile(file: string, q: TaskQueue): void {
+export function writeQueueFile(file: string, q: TaskQueue, previous?: TaskQueue): void {
 	const marker = `${file}.running`;
 	if (q.tasks.some(t => t.status === "running")) {
-		writeDurableQueue(marker, { tasks: q.tasks.filter(t => t.status === "running"), autoRun: false });
+		writeDurableFile(marker, serializeQueue({ tasks: q.tasks.filter(t => t.status === "running"), autoRun: false }));
 	}
-	writeDurableQueue(file, q);
+	writeDurableFile(file, serializeQueue(q));
 	if (!q.tasks.some(t => t.status === "running")) {
 		// The outcome is already durable. Do not require a durable unlink: resurrecting this
 		// marker after a crash merely asks for manual review instead of replaying work.
 		fs.rmSync(marker, { force: true });
+	}
+	// Duplicated and completed tasks still need their images for the next run.
+	if (previous && previous !== q && previous.tasks.some(needsExtendedQueue)) {
+		const unused = new Set<string>();
+		for (const task of previous.tasks) for (const ref of storedAttachments(task)) unused.add(attachmentFile(file, ref));
+		removeUnusedAttachments(file, unused, q);
 	}
 }

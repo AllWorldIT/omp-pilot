@@ -677,6 +677,40 @@ test("the composer rejects former export slash commands and retains the unsent d
 	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "draft.json"), "utf8")), draft);
 });
 
+test("a late queue receipt cannot acknowledge a different file draft after webview reload", { timeout: 10_000 }, async t => {
+	const h = await harness(t);
+	const host = await listenHost(t, h.root);
+	const snapshot = hostSnapshot(h.record("a", "idle", host.address));
+	snapshot.queueAttachments = true;
+	await h.refresh();
+	const socket = await host.accepted;
+	await h.command("openInEditor", "a");
+	const editor = h.panels[0]!;
+	const initialized = webviewMessage(editor, "init");
+	await bootstrapChat(editor);
+	socket.write(`${JSON.stringify(snapshot)}\n`);
+	const init = await initialized;
+	assert.ok(init.commands.some(command => command.name === "task"), "bare /task must be a completion distinct from /tasks");
+	const submit = async (name: string) => {
+		const binding = editor.messages.findLast(message => message.type === "composerContext");
+		assert.ok(binding);
+		const pending = waitFor(host.onFrame, ({ frame }) => frame.t === "queue");
+		editor.received.fire({ type: "prompt", text: "/task", context: binding.context, requestId: 1, files: [{ name, data: "YQ==" }] });
+		const { frame } = await pending;
+		assert.ok(frame.t === "queue" && frame.requestId);
+		return frame.requestId;
+	};
+	const old = await submit("before.txt");
+	await bootstrapChat(editor);
+	const current = await submit("after.txt");
+	const refusal = waitFor(editor.posted.event, message => message.type === "promptResult" && !message.accepted);
+	for (const [id, success] of [[old, true], [current, false]] as const) {
+		socket.write(`${JSON.stringify({ t: "response", res: { type: "response", id, command: "queue", success } } satisfies HostToClient)}\n`);
+	}
+	await refusal;
+	assert.deepEqual(editor.messages.filter(message => message.type === "promptResult").map(message => message.accepted), [false]);
+});
+
 test("a reloaded webview cannot inherit an outstanding /compact request ID", { timeout: 2_000 }, async t => {
 	const h = await harness(t);
 	const host = await listenHost(t, h.root);

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import * as assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
@@ -1040,6 +1040,99 @@ describe("OMP Pilot — Webview workflows", () => {
 		assert.deepEqual(queue.tasks.map(task => [task.title, task.status, task.notes, task.subtasks.map(sub => sub.title)]), [
 			["Review tests", "pending", "Focus on the parser.", ["find gaps", "list fixes"]],
 		]);
+	}));
+
+	it("queues mixed attachments while paused and delivers them when started", () => withChat(async (id, cwd) => {
+		const draft = `echo queued-mixed-${randomUUID()}`;
+		const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==";
+		const mimeType = "image/png";
+		const bytes = Buffer.from(png, "base64");
+		const pastedName = "clipboard.txt";
+		const pastedBytes = Buffer.from(["Pasted task attachment.", "\tKeep this whitespace.\x20", ""].join("\n"));
+		const pickedName = "picked-task.txt";
+		const pickedFile = path.join(cwd, pickedName);
+		const pickedContents = ["Picked task attachment.", ""].join("\n");
+		fs.writeFileSync(pickedFile, pickedContents, { flag: "wx" });
+		const pid = readMeta(id)?.ompPid;
+		assert.ok(pid);
+		const log = env("FAKE_OMP_LOG");
+		const start = fs.statSync(log).size;
+		const prompts = () => fs.readFileSync(log).subarray(start).toString("utf8").split("\n").filter(Boolean).flatMap(line => {
+			const entry = JSON.parse(line) as { pid: number; cmd?: { type: string; message?: string; images?: unknown } };
+			const { cmd } = entry;
+			return entry.pid === pid && (cmd?.type === "prompt" || cmd?.type === "abort_and_prompt") && cmd.message !== `/${POLICY_SYNC_COMMAND}`
+				? [cmd] : [];
+		});
+
+		await workbench.activateChatControl("vscode-textarea.input", "Message omp");
+		await workbench.waitForComposerFocus();
+		await workbench.insertText(draft);
+		await workbench.waitForDraft(draft);
+		await waitForChatView("paste the PNG and text file into the focused composer", `
+			const input = doc.querySelector('vscode-textarea.input');
+			const field = input?.shadowRoot?.querySelector('textarea');
+			if (!field || !doc.hasFocus() || input.shadowRoot.activeElement !== field) return false;
+			const win = doc.defaultView;
+			const bytes = win.Uint8Array.from(win.atob(${JSON.stringify(png)}), ch => ch.charCodeAt(0));
+			const pastedBytes = new win.Uint8Array(${JSON.stringify([...pastedBytes])});
+			const clipboardData = new win.DataTransfer();
+			clipboardData.items.add(new win.File([bytes], 'clipboard.png', { type: ${JSON.stringify(mimeType)} }));
+			clipboardData.items.add(new win.File([pastedBytes], ${JSON.stringify(pastedName)}, { type: 'text/plain' }));
+			field.dispatchEvent(new win.ClipboardEvent('paste', { bubbles: true, composed: true, cancelable: true, clipboardData }));
+			return true;
+		`);
+		await waitForChatView("the pasted PNG is visible in the attachment tray", `
+			const preview = doc.querySelector('.attachments .att-image[title="clipboard.png"] img');
+			return !!preview?.checkVisibility() && preview.naturalWidth === 1 && preview.naturalHeight === 1;
+		`);
+		await clickControl(workbench, "Add context", '[aria-label="Add context"]', true);
+		await chooseComposerContext("@File…");
+		await workbench.pickByPlaceholder("Search files to attach", pickedName);
+		await waitForChatView("the pasted and picker-selected files are both in the attachment tray", `
+			const files = [...doc.querySelectorAll('.attachments .att-file')];
+			return files.length === 2 && ${JSON.stringify([pastedName, pickedFile])}.every(title =>
+				files.some(file => file.title === title && file.checkVisibility()));
+		`);
+		await workbench.waitForDraft(draft);
+		await workbench.activateChatControl("vscode-button.send", "Send options");
+		await workbench.activateChatControl("#busy-send-chooser vscode-button.queue-new-task", "Queue new task");
+
+		const queue = await waitFor("the task is saved in the queue", () => {
+			const snapshot = readQueue(id);
+			return snapshot?.tasks.length ? snapshot : undefined;
+		});
+		assert.equal(queue.autoRun, false);
+		assert.deepEqual(queue.tasks.map(task => ({ title: task.title, status: task.status, images: task.images })), [{
+			title: draft,
+			status: "pending",
+			images: [{ sha256: createHash("sha256").update(bytes).digest("hex"), mimeType, size: bytes.length }],
+		}]);
+		await workbench.waitForDraft("");
+		await waitForChatView("all accepted attachments are cleared from the tray", `return !doc.querySelector('.attachments :is(.att-image, .att-file)');`);
+		assert.deepEqual(prompts(), [], "queuing the attachments must not send a chat prompt or start the paused queue");
+
+		await vscode.commands.executeCommand("ompPilot.tasks.start", id);
+		await waitFor("the queued task with mixed attachments completes", () => readQueue(id)?.tasks[0]?.status === "done");
+		const dispatched = prompts();
+		assert.deepEqual(dispatched.map(cmd => ({ type: cmd.type, firstLine: cmd.message?.split("\n", 1)[0], images: cmd.images })), [{
+			type: "prompt",
+			firstLine: `[Task 1/1 from the queue] ${draft}`,
+			images: [{ type: "image", mimeType, data: png }],
+		}]);
+		const lines = dispatched[0].message?.split("\n") ?? [];
+		const attachmentHeading = lines.indexOf("Attached files (read them with your read tool):");
+		assert.ok(attachmentHeading > 0, "the queued prompt must include the chat attachment section");
+		const paths = lines.slice(attachmentHeading + 1).filter(line => line.startsWith("- ")).map(line => {
+			const entry = /^- (.+) \([^()]+\)$/.exec(line);
+			assert.ok(entry, `expected an attachment path with metadata: ${line}`);
+			return entry[1];
+		});
+		assert.equal(paths.length, 2);
+		assert.ok(paths.includes(pickedFile), "the prompt must reference the original picker-selected path");
+		assert.equal(fs.readFileSync(pickedFile, "utf8"), pickedContents);
+		const pastedFile = paths.find(file => file !== pickedFile);
+		assert.ok(pastedFile && path.isAbsolute(pastedFile), "the prompt must reference a readable path for the pasted bytes");
+		assert.deepEqual(fs.readFileSync(pastedFile), pastedBytes);
 	}));
 
 	it("sends a file selected through the chat attachment picker", () => withChat(async (id, cwd) => {

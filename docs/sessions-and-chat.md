@@ -217,10 +217,10 @@ without changing it. Plan denies these menu commands, even when they are visible
 **Send** opens a dropdown without submitting your draft. When OMP is idle,
 choose **Send immediately** to send the message or **Queue new task** to add it
 to the session's [Tasks queue](tasks-and-reviews.md#queue-work-in-vs-code).
-You can also queue a task while OMP is working. This queues just the current
-text, without changing what `Enter` does next. Remove attachments first. If
-auto-run is on, the task can start as soon as it's next in line and the session
-is ready.
+You can also queue a task while OMP is working. This queues the current draft,
+including images and files, without changing what `Enter` does next. You can
+queue attachments together without typing a message. If auto-run is on, the
+task can start as soon as it's next in line and the session is ready.
 
 The composer shows **Sending…** while it waits for OMP Pilot to confirm your
 submission. On success, the label disappears without a visible success banner
@@ -295,7 +295,7 @@ default, or `followUp`). Slash, shell and snippet drafts keep their own parsing.
 |---|---|
 |**Steer current turn**|OMP consumes it live where supported or at a turn or tool-batch boundary; it may not act immediately.|
 |**Queue follow-up**|Delivered when the agent would otherwise stop, not when every background job finishes.|
-|**Queue background task**|Adds a separate text-only task. `Alt+Enter` or `Ctrl/Cmd+Shift+Enter` also queues the draft as a task. See [Tasks and reviews](tasks-and-reviews.md).|
+|**Queue background task**|Adds a separate task with the draft’s text and attachments. `Alt+Enter` or `Ctrl/Cmd+Shift+Enter` also queues the draft as a task. See [Tasks and reviews](tasks-and-reviews.md).|
 |**Interrupt and send**|Makes the new prompt's admission depend on aborting the current turn. It is not a hard kill or proof that the earlier work completed.|
 
 An explicit rejection leaves a visible error and keeps the draft and attachments;
@@ -361,8 +361,14 @@ replacing an inline path with that image leaves only a path in the draft.
 An Explorer drag can add an inline `@` path without attaching the file. A
 message accepts up to 20 attachments; inline data is capped at 20 MiB per
 attachment and 40 MiB total.
-Attachments cannot go through the background task queue. Review what you attach:
-inline images and anything OMP reads may reach your provider.
+
+Background tasks accept the same attachments and combinations as chat. The
+prompt, file paths and encoded images must fit in one OMP request (up to
+1 MiB). File contents read by OMP don't count toward that request. OMP Pilot
+can resize large still screenshots to fit. If the request is still too large,
+the original draft stays in the composer. Try fewer or smaller images, or
+split the task. Review what you attach: inline images and anything OMP reads
+may reach your provider.
 
 To inspect an image in a draft or conversation, focus its preview and press
 `Enter`. Press `Escape` to close it. A remote image does not load until you

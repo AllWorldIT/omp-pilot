@@ -13,7 +13,7 @@ export type DeliveryMode = "idle" | "busy";
 const BUSY_SEND_ACTIONS: ReadonlyArray<{ action: BusySendAction; label: string; detail: string }> = [
 	{ action: "steer", label: "Steer current turn", detail: "Consumed live where supported, or at a turn/tool-batch boundary; not necessarily immediate." },
 	{ action: "followUp", label: "Queue follow-up", detail: "Delivered when the agent would otherwise stop, not when all background jobs finish." },
-	{ action: "task", label: "Queue background task", detail: "Use Send and Enter to add text-only messages to Tasks while OMP is working." },
+	{ action: "task", label: "Queue background task", detail: "Use Send and Enter to add this draft, including attachments, to Tasks while OMP is working." },
 	{ action: "interrupt", label: "Interrupt and send", detail: "Waits for abort before admission; not a hard kill or proof of completed work." },
 ];
 
@@ -40,7 +40,7 @@ export function createDeliveryChooser({ input, session, getContext, isInterrupte
 	const busyChooser = h("div", { class: "busy-send-chooser hidden", id: "busy-send-chooser", tabindex: "-1", role: "group", "aria-label": "Send actions", onfocusin: () => {
 		const item = focusedItem();
 		if (item) revealPopupItem(busyChooser, item);
-	} }, sendButton, queueButton, h("p", { class: "dim small", id: "queue-new-task-detail" }, "Add this draft to Tasks once without changing Send or Enter. Text only."), busyOptions);
+	} }, sendButton, queueButton, h("p", { class: "dim small", id: "queue-new-task-detail" }, "Add this draft and its attachments to Tasks once without changing Send or Enter."), busyOptions);
 	function focusedItem(): Element | null {
 		const active = document.activeElement;
 		if (!active || !busyChooser.contains(active)) return null;

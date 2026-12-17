@@ -712,18 +712,46 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				press(input.wrappedElement, "Enter", { repeat: true });
 				check(draftText() === `${draft}terminal ` && !visible(completion) && !posts.some(post => post.type === "prompt" || post.type === "abort"), "Holding Enter on the last completion sent or corrupted the draft");
 				setField(input, draft);
-				press(input.wrappedElement, "Escape");
+				const field = input.wrappedElement;
+				press(field, "Escape");
+				field.setSelectionRange(5, 15, "backward");
 				const toggle = element<VscodeButton>(".send-options");
 				click(toggle);
 				const chooser = element(".busy-send-chooser");
-				check(visible(chooser) && active() === element('input.send-now[type="radio"]:checked', chooser), "Idle Send did not focus the selected immediate action");
+				const idle = element<HTMLFieldSetElement>(".draft-send-options", chooser);
+				const immediate = element<HTMLInputElement>('#send-now[type="radio"]', idle);
+				const queue = element<HTMLInputElement>('#queue-new-task[type="radio"]', idle);
+				check(visible(chooser) && chooser.querySelectorAll("fieldset").length === 1 && chooser.querySelectorAll('input[type="radio"]').length === 2
+					&& element("legend", idle).textContent === "This draft" && !visible(chooser.querySelector(".delivery-settings")), "Idle Send did not offer just the This draft group");
+				check(immediate.checked && !queue.checked && active() === immediate && !immediate.disabled && !queue.disabled
+					&& immediate.labels?.[0]?.textContent?.trim() === "Send immediately" && queue.labels?.[0]?.textContent?.trim() === "Queue new task",
+					"Idle Send did not focus Send immediately and offer Queue new task");
+				queue.focus();
+				click(queue);
+				check(queue.checked && active() === queue && element(".send-draft", chooser).textContent === "Queue task", "Selecting Queue new task did not leave the idle action ready for confirmation");
+				expectPosts();
 				event({ type: "agent_start" });
 				await updated();
-				check(!visible(chooser) && active() === input && draftText() === draft, "Starting work left the idle Send action active or changed the draft");
+				check(!visible(chooser) && toggle.getAttribute("aria-expanded") === "false" && active() === input && input.shadowRoot?.activeElement === field,
+					"Starting work did not dismiss idle Send options and restore native composer focus");
+				check(draftText() === draft && field.selectionStart === 5 && field.selectionEnd === 15 && field.selectionDirection === "backward",
+					"Starting work changed the draft or its selection");
 				click(toggle);
-				check(visible(chooser), "Busy delivery choices did not open at the short viewport edge");
-				for (const action of ["steer", "followUp", "task", "interrupt"]) {
-					const radio = element<HTMLInputElement>(`#busy-send-${action}`);
+				const working = element<HTMLFieldSetElement>(".busy-send-options", chooser);
+				const actions = [
+					["steer", "Steer current turn"],
+					["followUp", "Queue follow-up"],
+					["task", "Queue background task"],
+					["interrupt", "Interrupt and send"],
+				] as const;
+				check(visible(chooser) && chooser.querySelectorAll("fieldset").length === 1 && chooser.querySelectorAll('input[type="radio"]').length === actions.length
+					&& element("legend", working).textContent?.startsWith("Send while working") && visible(chooser.querySelector(".delivery-settings")),
+					"Working Send did not replace This draft with just the session delivery group and its settings");
+				check(active() === element("#busy-send-steer:checked", working), "Working Send did not focus the selected Steer current turn action after dismissing the idle queue choice");
+				const sendButton = element<VscodeButton>(".send-draft", chooser);
+				for (const [action, label] of actions) {
+					const radio = element<HTMLInputElement>(`#busy-send-${action}[type="radio"]`, working);
+					check(!radio.disabled && radio.labels?.[0]?.textContent?.trim() === label, `Working Send did not offer ${label}`);
 					radio.focus();
 					radio.scrollIntoView({ block: "nearest" });
 					const rect = radio.getBoundingClientRect();
@@ -732,9 +760,11 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 					radio.click();
 					await updated();
 					const selected = element<HTMLInputElement>(`#busy-send-${action}`);
-					check(selected.checked && document.activeElement === selected && getComputedStyle(element(`label[for="busy-send-${action}"]`)).fontWeight === "600", `Selecting ${action} lost native radio focus or its checked marker`);
-					check(draftText() === draft && !posts.some(post => post.type === "prompt"), `Selecting ${action} changed or sent the draft`);
-					fullyVisible(element(".send-draft", chooser), chooser);
+					check(working.querySelectorAll('input[type="radio"]:checked').length === 1 && selected.checked && active() === selected
+						&& getComputedStyle(element(`label[for="busy-send-${action}"]`)).fontWeight === "600", `Selecting ${action} did not leave it as the sole checked and focused delivery radio`);
+					check(draftText() === draft && !posts.some(post => post.type === "prompt" || post.type === "abort"), `Selecting ${action} changed or sent the draft`);
+					check(sendButton.textContent === label, `Working Send did not offer to confirm ${label}`);
+					fullyVisible(sendButton, chooser);
 				}
 				press(element<HTMLInputElement>("#busy-send-interrupt"), "Escape");
 				check(!visible(chooser) && active() === toggle && draftText() === draft && !posts.some(post => post.type === "prompt"), "Escape from delivery choices did not return focus to Send options without sending or changing the draft");
@@ -743,7 +773,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				await updated();
 				toggle.scrollIntoView({ block: "center" });
 				click(toggle);
-				check(visible(chooser), "The delivery chooser did not open at the visible trigger");
+				check(visible(chooser) && active() === element("#busy-send-interrupt:checked", chooser), "Reopening Send options did not focus the retained working delivery preference");
 				document.body.scrollTop = 0;
 				window.scrollTo(0, 0);
 				const frame = Reflect.get(window, "testAnimationFrame") as typeof requestAnimationFrame;
@@ -1579,7 +1609,7 @@ test("chat webview menus and actions in Chromium", async t => {
 		["keyboard-menu-focus", "keyboard menus focus the first Session action or selected Thinking level and refresh preserves focus"],
 		["model-list-results", "Model distinguishes pending, empty and failed replies and offers choices after recovery"],
 		["picker-layout", "Model and Thinking remain operable at short and narrow viewport edges with Help open"],
-		["popup-layout", "completion and all delivery radios stay reachable in a short split and offscreen triggers dismiss without sending"],
+		["popup-layout", "completion and exclusive idle and working Send choices stay reachable in a short split without losing draft focus"],
 		["permission-and-completion", "permission shortcuts and slash commands honor live completion selection without accepting stale suggestions"],
 		["permission-recovery", "the permission error chip can request recovery without unlocking the draft before acknowledgement"],
 		["file-completion", "inline paths preserve Unicode and quoted filenames or explain refusal, while Active File stages before a separate Send"],

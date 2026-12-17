@@ -44,8 +44,8 @@ queue is done, the session name is crossed out too. Adding or reopening a task
 removes the line from the session name. Skipped and failed tasks don't count
 as done.
 
-In chat, click the down arrow next to **Send**, select **Queue new task**
-under **This draft** and confirm with **Queue task** to add just this draft.
+When OMP is idle, click the down arrow next to **Send** and select
+**Queue new task**. Press `Enter` or click **Queue task** to add just this draft.
 Use the first line for the title and optional checklist, and subsequent lines
 for details. If the first line is too long for a task title or checklist,
 OMP Pilot keeps the full line in the details. You can also queue any
@@ -55,10 +55,11 @@ the task on the workspace machine. Files attached by path stay references:
 keep them available until OMP reads them. Retries, duplicates and tasks moved
 to another session keep their attachments.
 
-`/queue` and `/task` followed by your task, or **Alt+Enter** (**Option+Return**
-on macOS), use the same queue. While OMP is busy, select **Queue background task**
-to make the send arrow and `Enter` use that queue for ordinary
-messages. **Queue follow-up** goes to OMP's conversation follow-up queue instead.
+To queue once whether OMP is idle or working, press **Alt+Enter**
+(**Option+Return** on macOS) or use `/queue` or `/task` followed by your task.
+While OMP is working, select **Queue background task** to make the send arrow
+and `Enter` use that queue for ordinary messages. **Queue follow-up** goes to
+OMP's conversation follow-up queue instead.
 `/tasks` focuses the **Tasks** view. See [Sessions and chat](sessions-and-chat.md)
 for delivery choices and approval modes.
 

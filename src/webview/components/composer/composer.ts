@@ -87,8 +87,8 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	const stopBtn = h("button", { class: "stop hidden", title: "Stop current turn", "aria-label": "Stop current turn" }, icon("stop"));
 	const deliveryChooser = createDeliveryChooser({
 		input, session, getContext: () => composerContext, isInterrupted: () => !!interruption, isWorking, deliveryMode,
-		draftReady: () => !tray.readingFiles && !preparingTaskRequest && (tray.count > 0 || !!input.value.trim()),
-		sendDraft: send, queueComposer, busySendAction, sendsCommand: () => isBusyCommand(input.value), selectAction: action => {
+		hasDraft: () => tray.count > 0 || !!input.value.trim(), isPreparing: () => tray.readingFiles || preparingTaskRequest,
+		sendDraft: send, busySendAction, sendsCommand: () => isBusyCommand(input.value), selectAction: action => {
 			if (selectedBusySendAction === action) return false;
 			selectedBusySendAction = action;
 			saveDraftState();
@@ -248,8 +248,6 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		updateBusySend();
 	}
 
-	function queueComposer(): void { send(true); }
-
 	function autosize(): void {
 		const native = input.wrappedElement;
 		if (native) {
@@ -273,9 +271,10 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 		const text = input.value.trim();
 		if (tray.readingFiles || pendingPrompt || preparingTaskRequest) return;
 		if ((!text && tray.count === 0) || session.meta?.status === "stopped" || !session.connected || !composerContext || composerContext.sessionId !== draftSessionId || interruption || session.meta?.permissionState?.status !== "ready") { showDeliveryStatus("Message not sent: session, policy or admission state is unavailable. Your draft and attachments are retained."); return; }
-		const delivery = !taskShortcut && isWorking() && !isBusyCommand(text) ? busySendAction() : undefined;
+		const queueOnce = taskShortcut || deliveryChooser.queueIdleDraft;
+		const delivery = !queueOnce && isWorking() && !isBusyCommand(text) ? busySendAction() : undefined;
 		const taskCommand = /^\s*\/(?:queue|task)(?:\s|$)/.test(text);
-		const taskRequest = taskShortcut || delivery === "task" || taskCommand;
+		const taskRequest = queueOnce || delivery === "task" || taskCommand;
 		if (delivery && deliveryMode() !== "busy") {
 			showDeliveryStatus("Selected delivery is unavailable. Your draft and attachments are retained; nothing was sent.");
 			return;
@@ -288,7 +287,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			const requestId = ++requestSequence;
 			pendingPrompt = { requestId, context, text: requestText, version, attachmentIds: ids, delivery, taskRequest };
 			post({
-				type: "prompt", requestId, context, text: taskShortcut ? `/queue ${text}` : text, images: submittedImages, files,
+				type: "prompt", requestId, context, text: queueOnce ? `/queue ${text}` : text, images: submittedImages, files,
 				...(delivery ? { delivery } : {}), ...(storedDraftId ? { draftId: storedDraftId } : {}),
 				...(storedDraftId !== undefined && ids.length ? { attachmentIds: ids } : {}),
 			});
@@ -487,7 +486,7 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 			if (e.key === "Enter" && (e.altKey || ((e.metaKey || e.ctrlKey) && e.shiftKey)) && !e.isComposing) {
 				// Alt+Enter / Cmd+Shift+Enter: queue instead of sending now.
 				e.preventDefault();
-				if (!e.repeat) queueComposer();
+				if (!e.repeat) send(true);
 			} else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
 				e.preventDefault();
 				if (!e.repeat) send();
@@ -565,7 +564,11 @@ export function createComposer({ session, getCommands, voiceBtn, renderFooter, g
 	}
 
 	function helpMode(): string {
-		return !session.connected ? "Connection lost: current remote activity and interruption outcome are unknown." : interruption ? "Interruption requested — awaiting reported outcome." : providerFailed ? "Session connected; provider request failed. Retained partial output is not streaming. Sending a new message is not retrying the failed request." : isWorking() ? `Working. Enter: ${deliveryChooser.sendDestination()}.` : session.meta?.status === "stopped" ? "Session stopped; transcript is read-only." : "Enter sends a new message when ready.";
+		if (!session.connected) return "Connection lost: current remote activity and interruption outcome are unknown.";
+		if (interruption) return "Interruption requested — awaiting reported outcome.";
+		if (providerFailed) return "Session connected; provider request failed. Retained partial output is not streaming. Sending a new message is not retrying the failed request.";
+		if (session.meta?.status === "stopped") return "Session stopped; transcript is read-only.";
+		return `${isWorking() ? "Working. " : ""}Enter: ${deliveryChooser.sendDestination()}.`;
 	}
 
 	function beginSession(sessionId: string): void {

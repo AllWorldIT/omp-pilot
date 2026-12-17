@@ -1020,7 +1020,7 @@ describe("OMP Pilot — Webview workflows", () => {
 		`);
 	}
 
-	it("queues a draft from Send options without starting a paused queue", () => withChat(async id => {
+	it("queues a draft with the Send arrow after selecting Queue new task without starting a paused queue", () => withChat(async id => {
 		const draft = "Review tests :: find gaps; list fixes\nFocus on the parser.";
 		await workbench.activateChatControl("vscode-textarea.input", "Message omp");
 		await workbench.waitForComposerFocus();
@@ -1044,7 +1044,18 @@ describe("OMP Pilot — Webview workflows", () => {
 		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "opening Send options must not queue the draft");
 		await selectQueueNewTask(draft);
 		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "selecting Queue new task must not queue the draft");
-		await workbench.activateChatControl("#busy-send-chooser vscode-button.send-draft", "Queue task");
+		await workbench.activateChatControl('vscode-button.send-options[aria-expanded="true"]', "Send options");
+		await waitForChatView("dismissing Send options leaves Queue new task selected for this draft", `
+			const hint = doc.querySelector('.busy-send-hint');
+			return doc.querySelector('vscode-button.send-options')?.getAttribute('aria-expanded') === 'false'
+				&& hint?.checkVisibility() && hint.textContent === 'Enter: Queue new task'
+				&& doc.querySelector('vscode-textarea.input')?.value === ${JSON.stringify(draft)}
+				&& !doc.querySelector('.transcript .msg.user');
+		`);
+		await workbench.activateChatControl("vscode-textarea.input", "Message omp");
+		await workbench.waitForComposerFocus();
+		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "dismissing Send options must not queue the draft");
+		await workbench.activateChatControl('vscode-button.send[aria-label="Queue new task"]', "Queue new task");
 		await workbench.waitForComposerFocus();
 		await workbench.waitForDraft("");
 		await waitForChatView("chat confirms the queued task without posting a user prompt", `

@@ -985,7 +985,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .menu vscode-button:
 }
 
 .busy-send-hint { min-width: 0; flex: 1 1 120px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-/* A session's working preference and the one-off draft choice are independent radio groups. */
+/* Send options show the delivery choices for the current activity. */
 .busy-send-chooser {
 	--radio-accent: #ffba85; /* Pilot logo orange (media/pilot-color.svg). */
 	display: flex; flex-direction: column; width: 350px; max-height: 85dvh; overflow: auto; overflow-wrap: anywhere;
@@ -998,7 +998,6 @@ body:is(.vscode-light, .vscode-high-contrast-light) .busy-send-chooser { --radio
 .busy-send-chooser fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .busy-send-chooser legend { width: 100%; padding: 2px 8px 5px; font-size: 12px; font-weight: 600; }
 .busy-send-options legend span { float: right; color: var(--muted); font-size: 11px; font-weight: 400; }
-.busy-send-chooser .busy-send-options { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border-soft); }
 .busy-send-chooser fieldset > div { position: relative; padding: 4px 8px; border-radius: var(--radius-sm); }
 .busy-send-chooser label { display: flex; align-items: center; gap: 9px; min-height: 20px; cursor: pointer; }
 /* Include the explanation in the hit target without adding it to the accessible name. */

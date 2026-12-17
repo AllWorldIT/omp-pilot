@@ -214,19 +214,21 @@ without sending anything; `/help` posts command help in the chat.
 an **On**, **Off**, and **Status** menu. **Status** checks the current setting
 without changing it. Plan denies these menu commands, even when they are visible.
 
-Click the **Send** arrow to submit the draft directly. Like `Enter`, it sends
-immediately when OMP is idle. While OMP is working, it uses the session's
-selected delivery, **Steer current turn** by default.
+Click the **down arrow** next to **Send** to choose a delivery without sending.
+The send arrow, `Enter` and the button at the bottom of the menu all use the
+selected option.
 
-Click the **down arrow** next to **Send** to open **Send options** without
-submitting. Under **This draft**, select **Queue new task** to add just this
-draft to the session's [Tasks queue](tasks-and-reviews.md#queue-work-in-vs-code).
-Confirm with **Queue task** or press `Enter` on the draft option. `Escape`
-closes the dropdown and discards the one-time choice.
+- **When idle**, choose **Send immediately** (default) or **Queue new task**
+  to add just this draft to the [Tasks queue](tasks-and-reviews.md#queue-work-in-vs-code).
+  Press `Escape` while the menu is open to cancel the one-time choice.
+- **While OMP is working**, the menu shows only the four
+  [working delivery options](#while-omp-is-working). The default is
+  **Steer current turn**.
 
-Queueing one draft doesn't change what `Enter` does in the composer. You can
-queue images and files together without typing a message. If auto-run is on,
-the task can start as soon as it's next in line and the session is ready.
+In either mode, `Alt+Enter` (`Option+Return` on macOS) queues one draft without
+changing the session's working delivery. You can queue images and files together
+without typing a message. If auto-run is on, the task can start as soon as it's
+next in line and the session is ready.
 
 The composer shows **Sending…** while it waits for OMP Pilot to confirm your
 submission. On success, the label disappears without a visible success banner
@@ -290,9 +292,8 @@ for the result; OMP Pilot does not display an armed/off toggle.
 ### While OMP is working
 
 Open **Send options** and choose a delivery under **Send while working**.
-The send arrow, `Enter` in the composer and **Use selected delivery** all use
-that choice for ordinary messages. Selecting a radio option does not send or
-clear the draft.
+The send arrow and `Enter` use that choice for ordinary messages. Selecting
+a radio option does not send or clear the draft.
 
 The delivery preference stays with the session across sends, session switches
 and webview restoration. The initial choice follows `ompPilot.sendWhileBusy`

@@ -77,7 +77,8 @@ export class Client {
 
 	private constructor(private readonly sock: net.Socket) {
 		readline.createInterface({ input: sock, crlfDelay: Infinity }).on("line", line => {
-			if (!line.trim()) return;
+			// readline flushes an unterminated tail on EOF. A slow-client disconnect can cut a frame mid-write.
+			if (sock.readableEnded || !line.trim()) return;
 			this.msgs.push(JSON.parse(line));
 			for (const w of this.wake) w();
 		});
@@ -98,6 +99,9 @@ export class Client {
 	send(msg: ClientToHost): void {
 		this.sock.write(`${JSON.stringify(msg)}\n`);
 	}
+	pause(): void { this.sock.pause(); }
+	resume(): void { this.sock.resume(); }
+	get isClosed(): boolean { return this.closed; }
 
 	/** Index to pass as `from` so later waits only see messages received after this point. */
 	mark(): number {
@@ -106,12 +110,15 @@ export class Client {
 
 	waitFor<T extends HostToClient["t"]>(t: T, pred: (m: Msg<T>) => boolean = () => true, from = 0, timeout = 8000): Promise<Msg<T>> {
 		const isT = (m: HostToClient): m is Msg<T> => m.t === t;
-		const find = () => this.msgs.slice(from).find((m): m is Msg<T> => isT(m) && pred(m));
 		const { promise, resolve, reject } = Promise.withResolvers<Msg<T>>();
+		// The log is append-only. A wait spanning a burst should inspect each frame just once.
+		let next = from;
 		const check = () => {
-			const hit = find();
-			if (hit) done(() => resolve(hit));
-			else if (this.closed) done(() => reject(new Error(`socket closed while waiting for ${t}`)));
+			while (next < this.msgs.length) {
+				const message = this.msgs[next++];
+				if (isT(message) && pred(message)) return done(() => resolve(message));
+			}
+			if (this.closed) done(() => reject(new Error(`socket closed while waiting for ${t}`)));
 		};
 		const timer = setTimeout(() => done(() => reject(new Error(`timed out waiting for ${t}; got ${this.msgs.slice(from).map(m => (m.t === "event" ? `event:${m.ev.type}` : m.t)).join(",")}`))), timeout);
 		const done = (settle: () => void) => {

@@ -46,6 +46,8 @@ export interface SessionMeta {
 	model?: string;
 	exitCode?: number | null;
 	exitReason?: string;
+	/** Most recent abnormal termination; never the current run's status. */
+	lastFailure?: { reason: string; code: number | null };
 	/** Number of distinct files the agent changed in this session. */
 	changedFiles: number;
 	/** Last assistant text (truncated), for tree tooltips. */
@@ -279,7 +281,9 @@ export type HostToClient =
 	| { t: "reset"; messages: unknown[]; state: unknown; inflight: TranscriptInflight; runningTools: RunningTool[]; pendingUi?: UiRequest[]; presentation: SessionPresentation; subagents: OmpFrame[]; runtimeEvents?: OmpFrame[]; conversationId?: string; transcriptPage?: ChatTranscriptPage }
 	| { t: "state"; state: unknown }
 	| { t: "queue"; queue: TaskQueue | null }
-	| { t: "protocol_error"; expected: number; received?: number; message: string };
+	| { t: "protocol_error"; expected: number; received?: number; message: string }
+	/** Trace loss belongs to one capture period. Transport recovery spans periods. */
+	| { t: "delivery_gap"; generation: number; message: string; traceOwner?: string };
 
 /** Session-local runtime UI state, retained by the detached host across editor disconnects. */
 export interface SessionPresentation {
@@ -317,7 +321,7 @@ export type ClientToHost =
 	| { t: "transcript_page"; generation: number; requestId: string; before: string | null; direction?: TranscriptPageDirection; anchor?: string }
 	| { t: "scale_sample"; id: number }
 	/** `enabled` controls raw trace independently of the optional Debug subscription update. */
-	| { t: "trace"; enabled: boolean; debug?: boolean }
+	| { t: "trace"; enabled: boolean; debug?: boolean; owner?: string }
 	| { t: "rpc"; cmd: { id?: string; type: string; [k: string]: unknown }; guard?: DispatchGuard }
 	| { t: "ui_response"; res: { id: string; [k: string]: unknown } }
 	| { t: "rename"; title: string }

@@ -97,6 +97,19 @@ function dialogPage(title: string, nonce: string, styles: string, body: string, 
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>body{color:var(--vscode-foreground);background:var(--vscode-editor-background);font-family:var(--vscode-font-family)}${styles}</style></head><body>${body}<script nonce="${nonce}">${script}</script></body></html>`;
 }
 
+// Request focus at startup: some editors rely on the control to activate the frame.
+// Others activate it later, or clear activeElement while the workbench has focus.
+function focusOnActivation(id: "content" | "message"): string {
+	return [
+		`let focusTarget=document.getElementById('${id}');`,
+		"window.addEventListener('focusin',()=>{focusTarget=document.activeElement;});",
+		"window.addEventListener('focus',()=>queueMicrotask(()=>{",
+		"if(document.hasFocus()&&document.activeElement===document.body)focusTarget.focus();",
+		"}));",
+		"focusTarget.focus();",
+	].join("");
+}
+
 /** Isolated editor: content never becomes a workspace document or enters VS Code backups. */
 function editor(request: UiRequest, signal: AbortSignal): Promise<string | undefined> {
 	const title = text(request.title) || "OMP editor";
@@ -109,7 +122,8 @@ function editor(request: UiRequest, signal: AbortSignal): Promise<string | undef
 			"const cancel=()=>{field.value='';api.postMessage({type:'cancel'});};",
 			"document.getElementById('submit').onclick=submit;document.getElementById('cancel').onclick=cancel;",
 			`field.onkeydown=event=>{if(event.key==='Enter'&&!event.isComposing&&(event.ctrlKey||event.metaKey||(${request.promptStyle === true}&&!event.shiftKey))){event.preventDefault();submit();}};`,
-			"document.onkeydown=event=>{if(event.key==='Escape'&&!event.isComposing){event.preventDefault();cancel();}};field.focus();",
+			"document.onkeydown=event=>{if(event.key==='Escape'&&!event.isComposing){event.preventDefault();cancel();}};",
+			focusOnActivation("content"),
 		].join("");
 		return dialogPage("OMP editor", nonce,
 			"textarea{display:block;width:95%;height:70vh;color:inherit;background:var(--vscode-input-background)}button{margin:12px 8px 0 0}",
@@ -125,7 +139,8 @@ function confirm(request: UiRequest, signal: AbortSignal): Promise<boolean | und
 			"get('yes').onclick=()=>api.postMessage({type:'confirm',confirmed:true});",
 			"get('no').onclick=()=>api.postMessage({type:'confirm',confirmed:false});",
 			"const dismiss=()=>api.postMessage({type:'cancel'});get('dismiss').onclick=dismiss;",
-			"document.onkeydown=event=>{if(event.key==='Escape'&&!event.isComposing){event.preventDefault();dismiss();}};get('message').focus();",
+			"document.onkeydown=event=>{if(event.key==='Escape'&&!event.isComposing){event.preventDefault();dismiss();}};",
+			focusOnActivation("message"),
 		].join("");
 		const styles = [
 			"body{margin:0;padding:0}main{box-sizing:border-box;height:100vh;padding:12px;display:flex;flex-direction:column;gap:12px}",

@@ -1273,9 +1273,20 @@ describe("OMP Pilot — Webview workflows", () => {
 			}
 			if (edit) {
 				await workbench.chooseChatSessionAction("Stop session");
-				await waitFor("the original host is stopped and has exited", () => readMeta(id)?.status === "stopped" && hostPids(id).length === 0);
+				const tab = await waitFor("the original host has exited and its stopped chat editor is active", () => {
+					const meta = readMeta(id);
+					const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+					return meta?.status === "stopped" && hostPids(id).length === 0 && active?.input instanceof vscode.TabInputWebview
+						&& active.input.viewType.endsWith("ompPilot.chat") && active.label === meta.title ? active : undefined;
+				});
+				// The transition to the stopped view dismisses any open session menu.
+				await waitForChatView("the stopped chat offers Resume", `
+					return [...doc.querySelectorAll('.banner vscode-button')].some(button => button.checkVisibility() && button.textContent === 'Resume');
+				`);
+				await workbench.chooseChatSessionAction("Close session", async () => {
+					await waitFor("the original stopped chat tab closed", () => vscode.window.tabGroups.all.every(group => !group.tabs.includes(tab)));
+				});
 				// Reopen while stopped so the webview reads the saved journal before seeing live history.
-				await workbench.chooseChatSessionAction("Close session");
 				await vscode.commands.executeCommand("ompPilot.openInEditor", id);
 				await waitForVisiblePrompts("read-only journal shows all three prompts", originalPrompts, true);
 				await workbench.activateChatControl(".banner vscode-button", "Resume");

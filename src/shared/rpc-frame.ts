@@ -12,6 +12,7 @@ interface PendingChunks {
 	byteLength: number;
 	next: number;
 	received: number;
+	encodedBytes: number;
 	parts: Buffer[];
 }
 
@@ -24,6 +25,7 @@ function record(value: unknown): Record<string, unknown> {
 export class RpcFrameDecoder {
 	private pending?: PendingChunks;
 	private chunksEnabled = false;
+	private lastEncodedBytes = 0;
 
 	enableChunks(): void {
 		this.chunksEnabled = true;
@@ -43,7 +45,7 @@ export class RpcFrameDecoder {
 	}
 
 	/** Consumes raw stdout so an unterminated or oversized physical line cannot bypass the limit. */
-	write(data: Buffer, onFrame: (frame: Record<string, unknown>) => void): void {
+	write(data: Buffer, onFrame: (frame: Record<string, unknown>, encodedBytes: number) => void): void {
 		let offset = 0;
 		while (offset < data.length) {
 			const newline = data.indexOf(10, offset);
@@ -53,22 +55,24 @@ export class RpcFrameDecoder {
 			if (this.lineBytes + 1 > this.maxFrameBytes) throw new Error("RPC physical frame exceeds the transport limit");
 			if (part.length) this.lineParts.push(part);
 			if (newline < 0) return;
+			const encodedBytes = this.lineBytes + 1;
 			const bytes = this.lineParts.length === 1 ? this.lineParts[0] : Buffer.concat(this.lineParts, this.lineBytes);
 			this.lineParts = [];
 			this.lineBytes = 0;
 			const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 			if (text.trim()) {
-				const frame = this.push(JSON.parse(text));
-				if (frame) onFrame(frame);
+				const frame = this.push(JSON.parse(text), encodedBytes);
+				if (frame) onFrame(frame, this.lastEncodedBytes);
 			} else if (this.pending) throw new Error("RPC chunk sequence interrupted");
 			offset = newline + 1;
 		}
 	}
 
-	push(value: unknown): Record<string, unknown> | undefined {
+	push(value: unknown, encodedBytes = 0): Record<string, unknown> | undefined {
 		const frame = record(value);
 		if (frame.type !== "rpc_chunk") {
 			if (this.pending) throw new Error("RPC chunk sequence interrupted");
+			this.lastEncodedBytes = encodedBytes;
 			return frame;
 		}
 		if (!this.chunksEnabled) throw new Error("RPC chunks received before protocol v2 negotiation");
@@ -87,7 +91,7 @@ export class RpcFrameDecoder {
 		if (bytes.length > CHUNK_PAYLOAD_BYTES) throw new Error("RPC chunk payload exceeds the transport limit");
 		if (!this.pending) {
 			if (index !== 0) throw new Error("RPC chunk sequence must start at index 0");
-			this.pending = { id: chunkId, count, byteLength, next: 0, received: 0, parts: [] };
+			this.pending = { id: chunkId, count, byteLength, next: 0, received: 0, encodedBytes: 0, parts: [] };
 		}
 		const pending = this.pending;
 		if (pending.id !== chunkId || pending.count !== count || pending.byteLength !== byteLength || pending.next !== index) {
@@ -95,6 +99,7 @@ export class RpcFrameDecoder {
 		}
 		pending.parts.push(bytes);
 		pending.received += bytes.length;
+		pending.encodedBytes += encodedBytes;
 		pending.next++;
 		if (pending.received > byteLength) throw new Error("RPC chunk sequence exceeds declared length");
 		if (pending.next < count) return undefined;
@@ -102,6 +107,7 @@ export class RpcFrameDecoder {
 		this.pending = undefined;
 		const decoded = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(pending.parts, byteLength))));
 		if (decoded.type === "rpc_chunk") throw new Error("Nested RPC chunks are not allowed");
+		this.lastEncodedBytes = pending.encodedBytes;
 		return decoded;
 	}
 

@@ -89,12 +89,40 @@ test("multiple clients can submit only one valid answer; invalid and stale answe
 	assert.equal(fs.existsSync(path.join(h.cwd, "a.txt")), false);
 });
 
+
 test("missing, stale and unsupported policy acknowledgement block startup dispatch", async t => {
 	for (const flag of ["FAKE_OMP_POLICY_MISSING", "FAKE_OMP_POLICY_STALE", "FAKE_OMP_POLICY_ERROR"]) {
 		const h = await launch(t, { env: { [flag]: "1", OMP_PILOT_RPC_TIMEOUT_MS: "300", OMP_PILOT_STARTUP_TIMEOUT_MS: "3000" } });
 		await until(() => h.meta().status === "stopped", "unsupported policy startup");
 		assert.match(h.meta().exitReason ?? "", /policy|acknowledg/i);
 		assert.equal(h.meta().permissionMode, undefined);
+		assert.deepEqual(h.fakeCommands("prompt"), []);
+	}
+});
+
+test("invalid and stale live acknowledgements fail closed for prompts and queue work", async t => {
+	for (const mutation of [
+		(ack: Record<string, unknown>) => { ack.nonce = "stale"; },
+		(ack: Record<string, unknown>) => { ack.extensionNonce = 7; },
+		undefined,
+	]) {
+		const h = await launch(t);
+		const { client } = await h.connect();
+		const ackFile = path.join(h.dir, "policy-ack.json");
+		if (mutation) {
+			const ack = JSON.parse(fs.readFileSync(ackFile, "utf8")) as Record<string, unknown>;
+			mutation(ack);
+			fs.writeFileSync(ackFile, JSON.stringify(ack));
+		} else fs.rmSync(ackFile);
+		const from = client.mark();
+		client.send({ t: "rpc", cmd: { id: "blocked-prompt", type: "prompt", message: "echo must not run" } });
+		const response = await client.waitFor("response", message => message.res.id === "blocked-prompt", from);
+		assert.equal(response.res.success, false);
+		const failed = await client.waitFor("meta", message => message.meta.permissionState?.status === "error", from);
+		assert.match(failed.meta.permissionState?.error ?? "", /acknowledgement/i);
+		assert.ok(!failed.meta.permissionState?.error?.includes("ENOENT"));
+		client.send({ t: "queue", ops: [{ op: "add", title: "echo queued must not run" }, { op: "run" }] });
+		await client.waitFor("queue", message => message.queue?.tasks[0]?.status === "pending", from);
 		assert.deepEqual(h.fakeCommands("prompt"), []);
 	}
 });

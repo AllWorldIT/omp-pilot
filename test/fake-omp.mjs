@@ -16,6 +16,9 @@
 //   slow <ms>                       bash-like tool running <ms> with partial updates; abortable
 //   /<word> ...                     slash command: command_output only, agentInvoked:false
 //   fail [message]                  model request error: stopReason "error", prompt_result status "error"
+//   rpc-delivery-failure            drop the policy ack, wait for .release-rpc-failure, then exit 1
+//   rpc-delivery-failure-after-exit exit 1 while a helper holds RPC output open for teardown tests
+//   rpc-burst                       emit .release-rpc-burst frames with an optional reader checkpoint, then settle
 //   anything else                   echoed back
 //   presentation [suffix]           native retained status/widget/title/composer/subagent updates
 //   presentation-clear              remove native status/widget state
@@ -33,6 +36,8 @@
 //   FAKE_OMP_TOOL_DELAY  ms between tool_execution_start and the tool touching files (default 30;
 //                      0 = same tick, like a fast real tool)
 //   FAKE_OMP_READY_DELAY  ms to wait before emitting `ready` (default 0), to simulate slow startup
+//   FAKE_OMP_SILENT_FAILURE=1  skip the stderr diagnostic for rpc-delivery-failure
+//   FAKE_OMP_DROP_ACK_ON_STOP=1  remove the policy acknowledgement on stdin close, like native shutdown
 //   FAKE_OMP_NO_MODELS=1  `get_available_models` returns none (like a fresh install with no login)
 //   .fake-omp-live-failure in --cwd: one-shot `alsa-with-end` or `alsa-without-end` start failure, then retry normally
 //   FAKE_OMP_REPLIES      JSON file of scripted replies per prompt (see runReply), for demos
@@ -64,6 +69,16 @@ function flag(name) {
 	return i >= 0 ? argv[i + 1] : undefined;
 }
 const cwd = path.resolve(flag("--cwd") ?? process.cwd());
+if (argv[0] === "--rpc-exit-follower") {
+	// The host closes this inherited input pipe when it observes the original fake's exit.
+	const exited = once(process.stdin, "end");
+	process.stdin.resume();
+	await exited;
+	process.stdout.write(`${JSON.stringify({ type: "notice", level: "info", message: "Fake OMP exited; output is still open" })}\n`);
+	await waitForWorkspaceGate(".release-rpc-failure", AbortSignal.timeout(8000));
+	await writeDeliveryFailure();
+	process.exit(0);
+}
 const resumeFile = flag("--resume");
 let approvalMode = flag("--approval-mode") ?? "yolo";
 const sessionsDir = process.env.FAKE_OMP_SESSIONS || path.join(os.tmpdir(), "fake-omp-pilot");
@@ -258,6 +273,11 @@ function synchronizePolicy() {
 }
 synchronizePolicy();
 
+function removePolicyAck() {
+	const files = policyPaths();
+	if (files) fs.rmSync(files.ack, { force: true });
+}
+
 // ---------- output ----------
 let protocolV2 = false;
 let chunkSeq = 0;
@@ -380,6 +400,43 @@ async function waitForComposerGate(file, emitted, signal) {
 		await sleep(10, signal);
 	}
 	throw new Aborted();
+}
+
+function waitForWorkspaceGate(name, signal) {
+	const file = path.join(cwd, name);
+	return new Promise((resolve, reject) => {
+		if (signal.aborted) return reject(new Aborted());
+		const close = () => {
+			watcher.close();
+			signal.removeEventListener("abort", onAbort);
+		};
+		const check = () => {
+			if (!fs.existsSync(file)) return;
+			close();
+			resolve(file);
+		};
+		const onAbort = () => {
+			close();
+			reject(new Aborted());
+		};
+		const watcher = fs.watch(cwd, (_event, entry) => {
+			if (!entry || entry === name) check();
+		});
+		watcher.once("error", error => {
+			close();
+			reject(error);
+		});
+		signal.addEventListener("abort", onAbort, { once: true });
+		check(); // Arm the watcher first so an already-present or concurrently created gate is not lost.
+	});
+}
+
+function writeDeliveryFailure() {
+	// Exercise final stderr without a newline, including credential and terminal-style sanitization.
+	const diagnostic = "\u001b[31mFatal: RPC output delivery failed: RPC output spool limit exceeded\u001b[0m: invalid key\tsk-tab-fixture-secret; api_key=fixture-rpc-credential" +
+		"; reset\t\u001b(Bsk-reset-fixture-secret; color\t\u009b31msk-color-fixture-secret; repeat\t\u001b[1bsk-repeat-fixture-secret" +
+		"; utf8\t\u001b%Gsk-utf8-fixture-secret; labelsk-adjacent-fixture-secret";
+	return new Promise(resolve => process.stderr.write(diagnostic, resolve));
 }
 
 /** message_start → message_end for a complete (non-streamed) message. */
@@ -646,6 +703,29 @@ async function runScript(text, signal) {
 	const [word, ...rest] = text.trim().split(/\s+/);
 	const arg = text.trim().slice(word.length).trim();
 	switch (word) {
+		case "rpc-delivery-failure":
+			removePolicyAck();
+			await waitForWorkspaceGate(".release-rpc-failure", signal);
+			if (process.env.FAKE_OMP_SILENT_FAILURE !== "1") await writeDeliveryFailure();
+			debug({ kind: "exit" });
+			process.exit(1);
+		case "rpc-delivery-failure-after-exit":
+			spawn(process.execPath, [process.argv[1], "--rpc-exit-follower", "--cwd", cwd], { stdio: "inherit" });
+			await new Promise(resolve => process.stdout.write("", resolve));
+			debug({ kind: "exit" });
+			process.exit(1);
+		case "rpc-burst": {
+			const gate = await waitForWorkspaceGate(".release-rpc-burst", signal);
+			const { frames, pauseAfter } = JSON.parse(fs.readFileSync(gate, "utf8"));
+			if (!Array.isArray(frames)) throw new ModelError("RPC burst gate must contain an array of frames");
+			for (let index = 0; index < frames.length; index++) {
+				if (index === pauseAfter) await waitForWorkspaceGate(".continue-rpc-burst", signal);
+				if (signal.aborted) throw new Aborted();
+				out(frames[index]);
+				if (process.stdout.writableNeedDrain) await once(process.stdout, "drain", { signal });
+			}
+			return;
+		}
 		case "presentation": {
 			const suffix = arg || "retained";
 			if (process.env.FAKE_OMP_PRESENTATION_DELAY) await sleep(Number(process.env.FAKE_OMP_PRESENTATION_DELAY), signal);
@@ -1064,8 +1144,13 @@ function handle(cmd) {
 		case "test_emit":
 			if (cmd.state) stateOverrides = { ...stateOverrides, ...cmd.state };
 			if (Array.isArray(cmd.subagents)) subagentSnapshots = cmd.subagents;
+			if (typeof cmd.stderr === "string") process.stderr.write(`${cmd.stderr}\n`);
 			for (const frame of cmd.frames ?? []) out(frame);
-			if (cmd.largeContent) out({ type: "message_end", messageId: "large", message: { role: "assistant", content: "完整 output ".repeat(cmd.largeContent) } });
+			if (cmd.largeContent) {
+				const message = { role: "assistant", content: "完整 output ".repeat(cmd.largeContent) };
+				out({ type: "message_end", messageId: "large", message });
+				if (cmd.persistLargeContent === true) persistMessage(message);
+			}
 			return respond(cmd, { emitted: (cmd.frames ?? []).length });
 		case "negotiate_protocol":
 			if (cmd.protocolVersion !== 2) return fail(cmd, `Unsupported protocol version: ${cmd.protocolVersion}`);
@@ -1357,6 +1442,7 @@ rl.on("line", line => {
 });
 rl.on("close", () => {
 	if (closedInputForTest) return;
+	if (process.env.FAKE_OMP_DROP_ACK_ON_STOP === "1") removePolicyAck();
 	debug({ kind: "exit" });
 	if (process.env.FAKE_OMP_FINAL_NOTICE === "1") out({ type: "notice", level: "info", message: "Final output drained" });
 	process.stdout.write("", () => process.exit(0));

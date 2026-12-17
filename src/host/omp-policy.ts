@@ -128,7 +128,9 @@ export default function policyExtension(omp: PolicyApi): void {
 			if (safePlanTool(tool, event.input, context.cwd)) return;
 			return { block: true, reason: "Pilot Plan mode denies this tool or unsafe argument variant" };
 		} catch (error) {
-			return { block: true, reason: String(error) };
+			const reason = error instanceof Error && !(error instanceof SyntaxError) && !("code" in error)
+				? error.message : "Pilot policy acknowledgement is unavailable; tools are denied until the policy is synchronized";
+			return { block: true, reason };
 		}
 	});
 	for (const event of ["user_bash", "user_python"]) {

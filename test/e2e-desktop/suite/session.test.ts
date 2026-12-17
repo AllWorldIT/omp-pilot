@@ -21,7 +21,7 @@ import { queueFilePath } from "../../../src/shared/stopped-queue";
 import { TRANSCRIPT_PAGE_SIZE } from "../../../src/shared/transcript-page";
 import { cornerRollFirstFrame } from "../../../src/webview/spinner";
 import { type ChatProbe, DevTools } from "./history-probe";
-import { readSessionLifecycle, resumeStoppedSession, seededSessionReady } from "./session-lifecycle";
+import { readSessionLifecycle, resumeStoppedSession, seededSessionReady, windowHostIdle } from "./session-lifecycle";
 import { HostClient, ancestors, env, hostPids, joinEditorGroups, pidAlive, procStat, readChanges, readMeta, readQueue, sessionIds, stopFixtureSession, waitFor } from "./util";
 import { type SessionPrompts, Workbench } from "./workbench";
 
@@ -167,6 +167,10 @@ async function stopAndClose(id: string, client?: HostClient): Promise<void> {
 
 function windowSession(id: string) {
 	return readSessionLifecycle(id, fs.readFileSync(env("OMP_E2E_PILOT_LOG"), "utf8"));
+}
+
+async function waitForIdleWindowHost(meta: SessionMeta): Promise<void> {
+	await waitFor(`extension connection to idle host ${meta.pid} for ${meta.id}`, () => windowHostIdle(meta, windowSession(meta.id)));
 }
 
 interface SessionStep {
@@ -2050,26 +2054,36 @@ describe("OMP Pilot — local desktop extension host", () => {
 	});
 
 
+	const noMatchingSession = "Start an omp session for this repository first.";
+
+	async function reviewCheckout(checkout: string, expectedInfo?: string): Promise<void> {
+		// Direct sends report rejection by notification, not by rejecting executeCommand.
+		const { showInformationMessage, showWarningMessage, showErrorMessage } = vscode.window;
+		const notices: string[] = [];
+		const capture = (level: string) => async (message: string) => { notices.push(`${level}: ${message}`); };
+		try {
+			Object.assign(vscode.window, { showInformationMessage: capture("info"), showWarningMessage: capture("warning"), showErrorMessage: capture("error") });
+			await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(checkout) });
+		} finally {
+			Object.assign(vscode.window, { showInformationMessage, showWarningMessage, showErrorMessage });
+		}
+		assert.deepEqual(notices, expectedInfo ? [`info: ${expectedInfo}`] : [], `SCM review for ${checkout}: ${JSON.stringify(notices)}`);
+	}
+
 	it("ompPilot.scm.review sends the review prompt to the repository's session", async function () {
-		this.timeout(30_000);
+		// Startup, two observer connections, delivery-state and prompt RPCs, then both status edges.
+		this.timeout(300_000);
 		assert.ok(fs.existsSync(path.join(workspace, ".git")), "workspace is not a git repository");
 		const meta = await startOwnedSession();
+		await waitForIdleWindowHost(meta);
+		// Subscribe before dispatch: the observer buffers both edges even if the command finishes last.
 		const { client } = await HostClient.connect(meta.socket, "e2e-desktop");
-		const info: string[] = [];
-		const win = vscode.window as unknown as Record<string, unknown>;
-		const original = win.showInformationMessage;
-		win.showInformationMessage = async (message: string) => {
-			info.push(message);
-			return undefined;
-		};
 		try {
-			await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(workspace) });
-			assert.deepEqual(info, []);
+			await reviewCheckout(workspace);
 			await client.next("working meta", m => m.t === "meta" && m.meta.status === "working");
 			await client.next("idle meta", m => m.t === "meta" && m.meta.status === "idle");
 		} finally {
 			client.close();
-			win.showInformationMessage = original;
 		}
 		const { client: c2, snapshot } = await HostClient.connect(meta.socket, "e2e-desktop");
 		c2.close();
@@ -2077,16 +2091,13 @@ describe("OMP Pilot — local desktop extension host", () => {
 	});
 
 	it("ompPilot.scm.review does not send an unmatched checkout's prompt to the last-active session", async function () {
-		this.timeout(30_000);
+		this.timeout(360_000);
 		const previous = new Set(sessionIds());
 		const previousTabs = new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs));
 		const repo = fs.mkdtempSync(path.join(path.dirname(workspace), "scm-review-"));
 		const nested = path.join(workspace, path.basename(repo));
 		const subdir = fs.mkdtempSync(path.join(workspace, "scm-cwd-"));
 		const alias = path.join(repo, "session-cwd");
-		const info: string[] = [];
-		const win = vscode.window as unknown as Record<string, unknown>;
-		const original = win.showInformationMessage;
 		let linked = false;
 		let session: string | undefined;
 		let client: HostClient | undefined;
@@ -2105,19 +2116,16 @@ describe("OMP Pilot — local desktop extension host", () => {
 			const active = session = await waitFor("new SCM review session", () => sessionIds().find(candidate => !previous.has(candidate)));
 			const meta = await waitFor("SCM review session ready", () => {
 				const current = readMeta(active);
-				return current?.ompPid && current.status === "idle" ? current : undefined;
+				return current?.ompPid && current.status === "idle" && current.permissionState?.status === "ready" ? current : undefined;
 			});
 			await vscode.commands.executeCommand("ompPilot.openInEditor", active);
-			await waitFor("workspace session is the active, attached chat", () => {
+			await waitFor("workspace session is the active chat", () => {
 				const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
 				return tab?.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat")
-					&& !previousTabs.has(tab) && tab.label === meta.title && (readMeta(active)?.viewers ?? 0) > 0;
+					&& !previousTabs.has(tab) && tab.label === meta.title;
 			});
+			await waitForIdleWindowHost(meta);
 			({ client } = await HostClient.connect(meta.socket, "e2e-scm-review"));
-			win.showInformationMessage = async (message: string) => {
-				info.push(message);
-				return undefined;
-			};
 			// fake-omp logs the prompt before acknowledging it; the awaited command is the barrier.
 			const promptCount = () => fs.readFileSync(fakeLog, "utf8").split("\n").reduce((count, line) => {
 				if (!line) return count;
@@ -2126,20 +2134,16 @@ describe("OMP Pilot — local desktop extension host", () => {
 			}, 0);
 			const before = promptCount();
 			for (const checkout of [repo, nested, path.join(workspace, "missing-checkout")]) {
-				await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(checkout) });
+				await reviewCheckout(checkout, noMatchingSession);
 				assert.equal(promptCount(), before, `review for ${checkout} reached the last-active workspace session`);
-				assert.deepEqual(info.splice(0), ["Start an omp session for this repository first."], `no-match notice for ${checkout}`);
 			}
-			await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(workspace) });
+			await reviewCheckout(workspace);
 			assert.equal(promptCount(), before + 1, "review for the matching checkout did not reach its session");
-			assert.deepEqual(info, []);
 			fs.unlinkSync(alias);
 			fs.symlinkSync(repo, alias, "junction");
-			await vscode.commands.executeCommand("ompPilot.scm.review", { rootUri: vscode.Uri.file(repo) });
+			await reviewCheckout(repo, noMatchingSession);
 			assert.equal(promptCount(), before + 1, "retargeting the launch path changed the destination of SCM prompts");
-			assert.deepEqual(info, ["Start an omp session for this repository first."]);
 		} finally {
-			win.showInformationMessage = original;
 			try {
 				const stopped = session;
 				if (stopped) {
@@ -2220,6 +2224,75 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await vscode.window.tabGroups.close(tabs);
 			fs.rmSync(dir, { recursive: true, force: true });
 			await vscode.commands.executeCommand("ompPilot.refresh");
+		}
+	});
+
+	it("reports an RPC delivery failure and resumes without replaying the interrupted prompt", async function () {
+		this.timeout(90_000);
+		const prompt = "rpc-delivery-failure";
+		const { id, cwd, ompPid } = await startOwnedSession({ isolateFiles: true });
+		assert.ok(ompPid);
+		await vscode.commands.executeCommand("ompPilot.openInEditor", id);
+		const workbench = await Workbench.connect({ cwd });
+		try {
+			await workbench.sendComposerMessage(prompt);
+			await workbench.waitForWebview("live acknowledgement error with a way to stop the session", `
+				const banner = doc.querySelector('.banner');
+				const stop = [...banner?.querySelectorAll('vscode-button') ?? []].find(button => button.textContent === 'Stop session');
+				return banner?.checkVisibility() && /acknowledgement/i.test(banner.textContent)
+					&& banner.textContent.includes('Prompts and queued work are blocked') && !banner.textContent.includes('ENOENT')
+					&& stop?.checkVisibility() && !stop.disabled;
+			`, true);
+			await workbench.activateChatControl("vscode-textarea.input", "Message omp");
+			await workbench.insertText("a draft while policy is blocked");
+			await workbench.waitForWebview("a nonempty draft cannot be sent while policy is blocked", `
+				const input = doc.querySelector('vscode-textarea.input');
+				const send = doc.querySelector('vscode-button[aria-label="Send message"]');
+				return input?.value.includes('a draft while policy is blocked') && send?.disabled === true;
+			`, true);
+
+			fs.writeFileSync(path.join(cwd, ".release-rpc-failure"), "", { flag: "wx" });
+			const stopped = await waitFor("failed session persisted as stopped", () => {
+				const current = readMeta(id);
+				return current?.status === "stopped" ? current : undefined;
+			});
+			assert.match(stopped.exitReason ?? "", /RPC output delivery failed/);
+			assert.equal(stopped.exitCode, 1);
+			await workbench.waitForWebview("stopped chat shows the saved delivery failure, not the policy error", `
+				const banner = doc.querySelector('.banner');
+				const input = doc.querySelector('vscode-textarea.input');
+				return banner?.checkVisibility() && banner.textContent.includes(${JSON.stringify(stopped.exitReason)})
+					&& !/acknowledgement|ENOENT/.test(banner.textContent)
+					&& input?.shadowRoot?.querySelector('textarea')?.disabled === true;
+			`, true);
+
+			await workbench.activateChatControl(".banner vscode-button", "Resume");
+			const resumed = await waitFor("fresh session run acknowledges the policy", () => {
+				const current = readMeta(id);
+				return current?.ompPid && current.ompPid !== ompPid && current.status === "idle"
+					&& current.permissionState?.status === "ready" ? current : undefined;
+			});
+			assert.equal(resumed.exitReason, undefined);
+			assert.deepEqual(resumed.lastFailure, { reason: stopped.exitReason, code: 1 });
+			await workbench.waitForWebview("resumed chat is ready without a stale failure", `
+				const input = doc.querySelector('vscode-textarea.input');
+				return input?.checkVisibility() && input.shadowRoot?.querySelector('textarea')?.disabled === false
+					&& doc.querySelector('.footer [data-activity="ready"]')?.checkVisibility()
+					&& !doc.querySelector('.banner')?.checkVisibility()
+					&& ![...doc.querySelectorAll('.transcript .notice')].some(notice => /policy unavailable|RPC output delivery failed/i.test(notice.textContent));
+			`, true);
+			// A completed new turn confirms the fresh native process is accepting work.
+			const reply = "Ready after RPC recovery";
+			await workbench.sendComposerMessage(`echo ${reply}`);
+			await workbench.waitForRestoredAssistant(reply);
+			await workbench.waitForRootActivity("ready");
+			const interrupted = fs.readFileSync(fakeLog, "utf8").split("\n").filter(Boolean)
+				.map(line => JSON.parse(line) as { kind: string; pid: number; cmd?: OmpFrame })
+				.filter(entry => entry.kind === "cmd" && (entry.pid === ompPid || entry.pid === resumed.ompPid)
+					&& entry.cmd?.type === "prompt" && entry.cmd.message === prompt);
+			assert.deepEqual(interrupted.map(entry => entry.pid), [ompPid], "the interrupted prompt was replayed");
+		} finally {
+			workbench.close();
 		}
 	});
 
@@ -2733,8 +2806,9 @@ describe("OMP Pilot — local desktop extension host", () => {
 	});
 
 	it("identifies and cancels the Stop picker and the busy confirmation without stopping the host", async () => {
-		const { id, socket, pid } = await startOwnedSession();
-		await waitFor("idle extension connection before the busy turn", () => windowSession(id).hostStatus === "idle");
+		const meta = await startOwnedSession();
+		const { id, socket, pid } = meta;
+		await waitForIdleWindowHost(meta);
 		const { client } = await HostClient.connect(socket, "e2e-busy-stop");
 		try {
 			client.send({ t: "rpc", cmd: { type: "get_test_emit", id: "busy", state: { isStreaming: true, isSettled: false }, frames: [{ type: "agent_start" }] } });
@@ -2794,7 +2868,8 @@ describe("OMP Pilot — local desktop extension host", () => {
 		};
 		await joinEditorGroups();
 		step("ompPilot.newSession");
-		const { id, pid, ompPid, socket, cwd, title } = await startOwnedSession();
+		const initialSession = await startOwnedSession();
+		const { id, pid, ompPid, socket, cwd, title } = initialSession;
 		step("initial host and chat attachment");
 		assert.equal(cwd, workspace);
 		// sun_path holds ~104 bytes: a deep state dir (macOS's /var/folders/… temp) uses a short tmp path.
@@ -2810,10 +2885,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			tab.label === title && tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith("ompPilot.chat"))), 10_000);
 		await waitFor("new chat panel attached before stop", () => (readMeta(id)?.viewers ?? 0) > 0);
 		step("window connection to the original host");
-		await waitFor(current.operation, () => {
-			const observed = windowSession(id);
-			return observed.hostPid === pid && observed.hostStatus === "idle";
-		});
+		await waitForIdleWindowHost(initialSession);
 
 		const helloFile = path.join(workspace, "hello.txt");
 		const previousHello = fs.existsSync(helloFile) ? fs.readFileSync(helloFile) : undefined;

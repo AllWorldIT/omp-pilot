@@ -13,14 +13,15 @@ import { createInterface } from "node:readline";
 import { setImmediate as yieldToLoop, setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import type * as Esbuild from "esbuild";
-import type { TerminalExitStatus } from "vscode";
+import type { LogLevel, TerminalExitStatus } from "vscode";
 import type * as Extension from "../../src/ext/extension";
+import { gitOk } from "../../src/ext/worktree-git";
 import { claimTerminalHandoff, hostLockPath, launchHost, readRawMeta, releaseTerminalHandoff, terminalHandoffActive, terminalLockPath, writeMetaFile } from "../../src/shared/launch";
 import { lockOwner, processStamp, stampAlive } from "../../src/shared/process-lock";
 import { writeLaunchArgs } from "../../src/shared/session-config";
 import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type SessionMeta } from "../../src/shared/protocol";
 import type { ToWebview } from "../../src/shared/webview";
-import { readSessionLifecycle, resumeStoppedSession, seededSessionReady } from "../e2e-desktop/suite/session-lifecycle";
+import { readSessionLifecycle, resumeStoppedSession, seededSessionReady, windowHostIdle } from "../e2e-desktop/suite/session-lifecycle";
 
 class Emitter<T> {
 	private listeners = new Set<(value: T) => unknown>();
@@ -92,6 +93,7 @@ class Memento {
 }
 
 const terminalExitReason = { Process: 2, User: 3 } as const;
+const logLevels = { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 } as const;
 
 let bundle: string | undefined;
 let moduleId = 0;
@@ -118,7 +120,7 @@ async function extension(api: unknown): Promise<typeof Extension> {
 	return import(`data:text/javascript;base64,${Buffer.from(bundle).toString("base64")}#${++moduleId}`) as Promise<typeof Extension>;
 }
 
-async function harness(t: TestContext, selection?: string, chatLocation = "editor", filename = "selection.ts") {
+async function harness(t: TestContext, selection?: string, chatLocation = "editor", { filename = "selection.ts", initialLogLevel = logLevels.Info }: { filename?: string; initialLogLevel?: LogLevel } = {}) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilot-chat-lifecycle-"));
 	const previousHome = process.env.OMP_PILOT_HOME;
 	process.env.OMP_PILOT_HOME = path.join(root, "state");
@@ -133,6 +135,8 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 	const errors: string[] = [];
 	const warnings: string[] = [];
 	const logs = new Emitter<string>();
+	const logLevelChanged = new Emitter<LogLevel>();
+	let logLevel = initialLogLevel;
 	let warning: (message: string) => Promise<string | undefined> = async () => "Remove";
 	let provider: { resolveWebviewView(view: Surface): void } | undefined;
 	const errorShown = new Emitter<string>();
@@ -159,7 +163,7 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 		CodeActionKind: { QuickFix: "quickfix", Empty: "" }, OverviewRulerLane: { Left: 1 },
 		TabInputTextDiff: class { constructor(readonly original: Uri, readonly modified: Uri) {} },
 		EndOfLine: { LF: 1, CRLF: 2 },
-		LogLevel: { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 },
+		LogLevel: logLevels,
 		Disposable: class { constructor(private readonly release: () => void) {} dispose(): void { this.release(); } },
 		FileType: { File: 1, Directory: 2 }, TreeItemCheckboxState: { Unchecked: 0, Checked: 1 }, version: "1.100.0",
 		extensions: { getExtension: (id: string) => assert.fail(`Unexpected extension lookup: ${id}`) },
@@ -184,7 +188,7 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 			tabGroups: { all: [], onDidChangeTabs: event(), onDidChangeTabGroups: event() },
 			createTreeView: () => ({ visible: false, selection: [], dispose() {}, onDidChangeVisibility: event(), onDidChangeSelection: event(), onDidExpandElement: event(), onDidCollapseElement: event(), onDidChangeCheckboxState: event() }),
 			createStatusBarItem: status,
-			createOutputChannel: (name: string) => ({ name, logLevel: 3, onDidChangeLogLevel: event(), dispose() {}, append() {}, appendLine() {}, replace() {}, clear() {}, show() {}, hide() {}, trace() {}, debug() {}, info: (message: string) => logs.fire(message), warn() {}, error() {} }),
+			createOutputChannel: (name: string) => ({ name, get logLevel() { return logLevel; }, onDidChangeLogLevel: logLevelChanged.event, dispose() {}, append() {}, appendLine() {}, replace() {}, clear() {}, show() {}, hide() {}, trace() {}, debug() {}, info: (message: string) => logs.fire(message), warn() {}, error() {} }),
 			registerWebviewViewProvider(_name: string, value: typeof provider) { provider = value; return disposable(); },
 			registerWebviewPanelSerializer: disposable, registerUriHandler: disposable, registerFileDecorationProvider: disposable, createTextEditorDecorationType: disposable,
 			createWebviewPanel() { const panel = new Surface(); panels.push(panel); return panel; },
@@ -244,7 +248,8 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 		return view;
 	};
 	const waitForConnection = (id: string) => waitFor(logs.event, message => message.startsWith(`[lifecycle] [${id}] host connected `));
-	return { root, panels, errors, warnings, errorShown, terminal, settings, workspaceState, record, recordHandoff, refresh, resolve, openSidebar, close, command, executeCommand: api.commands.executeCommand, onLog: logs.event, waitForConnection, sidebarRequested: sidebarRequested.promise, confirm: (fn: typeof warning) => { warning = fn; } };
+	const setLogLevel = (level: LogLevel) => { logLevel = level; logLevelChanged.fire(level); };
+	return { root, panels, errors, warnings, errorShown, terminal, settings, workspaceState, record, recordHandoff, refresh, resolve, openSidebar, close, command, executeCommand: api.commands.executeCommand, onLog: logs.event, waitForConnection, setLogLevel, sidebarRequested: sidebarRequested.promise, confirm: (fn: typeof warning) => { warning = fn; } };
 }
 
 function waitFor<T>(event: (listener: (value: T) => void) => { dispose(): void }, match: (value: T) => boolean): Promise<T> {
@@ -262,6 +267,7 @@ async function listenHost(t: TestContext, root: string, onControlHello?: (socket
 	const accepted = Promise.withResolvers<net.Socket>();
 	const stopped = Promise.withResolvers<void>();
 	const frames: ClientToHost[] = [];
+	const frameReceived = new Emitter<{ socket: net.Socket; frame: ClientToHost }>();
 	const sockets = new Set<net.Socket>();
 	const connections = new Emitter<net.Socket>();
 	const server = net.createServer(socket => {
@@ -273,6 +279,7 @@ async function listenHost(t: TestContext, root: string, onControlHello?: (socket
 		lines.on("line", line => {
 			const frame = JSON.parse(line) as ClientToHost;
 			frames.push(frame);
+			frameReceived.fire({ socket, frame });
 			if (frame.t === "hello" && frame.client === "control") onControlHello?.(socket);
 			if (frame.t === "stop") stopped.resolve();
 			if (frame.t === "rpc") {
@@ -293,7 +300,7 @@ async function listenHost(t: TestContext, root: string, onControlHello?: (socket
 		server.close(() => closed.resolve());
 		await closed.promise;
 	});
-	return { address, accepted: accepted.promise, stopped: stopped.promise, frames, nextConnection: () => waitFor(connections.event, () => true) };
+	return { address, accepted: accepted.promise, stopped: stopped.promise, frames, onFrame: frameReceived.event, nextConnection: () => waitFor(connections.event, () => true) };
 }
 
 function hostSnapshot(dir: string, pid?: number): Extract<HostToClient, { t: "snapshot" }> {
@@ -426,6 +433,43 @@ test("Explain reports direct send failures before webview readiness without retr
 	assert.deepEqual(host.frames.flatMap(frame => frame.t === "rpc" ? [frame.cmd.type] : []), ["get_state", "prompt"]);
 });
 
+test("SCM review needs the window's own host snapshot and never replays an early send", { timeout: 20_000 }, async t => {
+	const h = await harness(t);
+	await gitOk(h.root, ["init", "--quiet"]);
+	const host = await listenHost(t, h.root);
+	const id = "review";
+	const snapshot = hostSnapshot(h.record(id, "idle", host.address));
+	const { meta } = snapshot;
+	meta.viewers = 1;
+	writeMetaFile(id, meta);
+	fs.writeFileSync(hostLockPath(id), JSON.stringify({ ...processStamp(), id, cwd: h.root }));
+	const log: string[] = [];
+	const subscription = h.onLog(message => log.push(message));
+	t.after(() => subscription.dispose());
+	const observe = () => readSessionLifecycle(id, log.join("\n"));
+	const review = () => h.command("scm.review", { rootUri: Uri.file(h.root) });
+	await h.refresh();
+	const socket = await host.accepted;
+	// The record already says idle with ready permissions and a viewer, but the window has no snapshot.
+	assert.equal(windowHostIdle(meta, observe()), false);
+	await review();
+	assert.deepEqual(h.errors, ["Session is not connected. Wait for the chat to connect before trying again."]);
+
+	const idle = waitFor(h.onLog, message => message.startsWith(`[lifecycle] [${id}] host status=idle `));
+	socket.write(`${JSON.stringify(snapshot)}\n`);
+	await idle;
+	assert.equal(windowHostIdle({ ...meta, pid: meta.pid + 1 }, observe()), false);
+	assert.equal(windowHostIdle(meta, observe()), true);
+	await review();
+	assert.deepEqual(h.errors.slice(1), ["The provider rejected the prompt."]);
+	assert.deepEqual(host.frames.flatMap(frame => frame.t === "rpc" ? [frame.cmd.type] : []), ["get_state", "prompt"]);
+
+	const disconnected = waitFor(h.onLog, message => message === `[lifecycle] [${id}] host disconnected`);
+	socket.end();
+	await disconnected;
+	assert.equal(windowHostIdle(meta, observe()), false);
+});
+
 test("only the newest cold sidebar open binds when the provider resolves", { timeout: 2_000 }, async t => {
 	const h = await harness(t);
 	h.record("a"); h.record("b");
@@ -459,7 +503,7 @@ for (const command of ["askAboutSelection", "sendSelection"]) test(`${command} w
 
 for (const command of ["addToChat", "sendSelection"]) test(`${command} leaves the draft unchanged when a file path cannot be inserted exactly`, async t => {
 	const filename = `release's "draft" notes.md`;
-	const h = await harness(t, "", "editor", filename);
+	const h = await harness(t, "", "editor", { filename });
 	h.record("a", "idle");
 	await h.refresh();
 	await h.command("openInEditor", "a");
@@ -688,6 +732,59 @@ for (const removeCommand of ["deleteSession", "organize.deleteSelected"]) for (c
 		assert.match(h.resolve().webview.html, /Choose a session/);
 	});
 }
+
+test("delivery gaps warn for the current Trace period and transport loss without dropping the editor connection", { timeout: 20_000 }, async t => {
+	const h = await harness(t, "const selected = 1;", "editor", { initialLogLevel: logLevels.Trace });
+	const host = await listenHost(t, h.root);
+	const dir = h.record("a", "idle", host.address);
+	const helloReceived = waitFor(host.onFrame, ({ frame }) => frame.t === "hello");
+	await h.refresh();
+	const { socket, frame: hello } = await helloReceived;
+	assert.ok(hello.t === "hello" && hello.trace && hello.debug);
+	assert.match(hello.client, /^vscode:[^/]+\/1$/);
+
+	const disabled = waitFor(host.onFrame, ({ frame }) => frame.t === "trace");
+	h.setLogLevel(logLevels.Off);
+	const off = await disabled;
+	assert.equal(off.socket, socket);
+	assert.deepEqual(off.frame, { t: "trace", enabled: false, debug: false });
+
+	const enabled = waitFor(host.onFrame, ({ frame }) => frame.t === "trace");
+	h.setLogLevel(logLevels.Trace);
+	const on = await enabled;
+	assert.equal(on.socket, socket);
+	const currentOwner = `${hello.client.slice(0, -2)}/2`;
+	assert.deepEqual(on.frame, { t: "trace", enabled: true, debug: true, owner: currentOwner });
+
+	const initialized = h.waitForConnection("a");
+	sendSnapshot(socket, dir);
+	await initialized;
+	await h.command("explainSelection");
+
+	const currentWarning = "Current Trace delivery was truncated";
+	const transportWarning = "Session delivery was interrupted";
+	const transportWarned = Promise.withResolvers<void>();
+	h.confirm(async message => {
+		if (message === transportWarning) transportWarned.resolve();
+		return undefined;
+	});
+	const gaps = [
+		{ t: "delivery_gap", generation: 1, message: "Previous Trace delivery was truncated", traceOwner: hello.client },
+		{ t: "delivery_gap", generation: 1, message: currentWarning, traceOwner: currentOwner },
+		{ t: "delivery_gap", generation: 1, message: transportWarning },
+	] satisfies HostToClient[];
+	// The transport warning arrives last on the same socket, after both Trace gaps were processed.
+	socket.write(gaps.map(gap => `${JSON.stringify(gap)}\n`).join(""));
+	await transportWarned.promise;
+	assert.deepEqual(h.warnings, [currentWarning, transportWarning]);
+
+	const nextPrompt = waitFor(host.onFrame, ({ frame }) => frame.t === "rpc" && frame.cmd.type === "prompt");
+	await h.command("explainSelection");
+	assert.equal((await nextPrompt).socket, socket);
+	assert.equal(host.frames.filter(frame => frame.t === "hello").length, 1);
+	assert.deepEqual(host.frames.flatMap(frame => frame.t === "rpc" ? [frame.cmd.type] : []), ["get_state", "prompt", "get_state", "prompt"]);
+	assert.deepEqual(h.errors, ["The provider rejected the prompt.", "The provider rejected the prompt."]);
+});
 
 test("a live successor on the same socket accepts editor actions even when the index missed the stop", { timeout: 2_000 }, async t => {
 	const h = await harness(t, "const resumed = true;");

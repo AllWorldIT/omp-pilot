@@ -57,10 +57,10 @@ async function presenter() {
 	return { show: loaded.presentNativeDialog, pickers, inputs, inputValues, panels };
 }
 const request = (method: string, fields: Record<string, unknown> = {}): UiRequest => ({ type: "extension_ui_request", id: "question", method, ...fields });
-function runPanel(panel: { html: string; messages: Events<unknown> }, document: object): void {
+function runPanel(panel: { html: string; messages: Events<unknown> }, document: object, window = new EventTarget()): void {
 	const script = panel.html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)?.[1];
 	assert.ok(script);
-	runInNewContext(script, { document, acquireVsCodeApi: () => ({ postMessage: (message: unknown) => panel.messages.fire(message) }) });
+	runInNewContext(script, { document, window, queueMicrotask, acquireVsCodeApi: () => ({ postMessage: (message: unknown) => panel.messages.fire(message) }) });
 }
 
 const settle = () => setImmediate();
@@ -87,6 +87,47 @@ test("native input forwards placeholder and secret result without retaining a pr
 	assert.equal(fixture.inputs[0].placeHolder, "API key");
 	assert.equal(Object.hasOwn(fixture.inputs[0], "value"), false);
 });
+
+for (const activation of ["control", "workbench"]) {
+	test(`native dialogs focus the prompt or editor on ${activation} activation and retain the user's control on return`, async () => {
+		const fixture = await presenter();
+		for (const [method, initial, choice] of [["confirm", "message", "no"], ["editor", "content", "cancel"]] as const) {
+			const controller = new AbortController();
+			const pending = fixture.show(request(method), controller.signal);
+			const window = new EventTarget();
+			const body = { id: "body" };
+			let active = body;
+			let focused = false;
+			const document = {
+				body,
+				hasFocus: () => focused,
+				get activeElement() { return active; },
+				getElementById: (id: string) => ({ id, focus() {
+					if (!focused && activation === "workbench") return;
+					focused = true;
+					active = this;
+					window.dispatchEvent(new Event("focusin"));
+				} }),
+			};
+			async function activate() {
+				focused = true;
+				window.dispatchEvent(new Event("focus"));
+				await settle();
+			}
+			runPanel(fixture.panels.at(-1)!, document, window);
+			if (activation === "workbench") await activate();
+			assert.equal(active.id, initial);
+			document.getElementById(choice).focus();
+			focused = false;
+			active = body;
+			window.dispatchEvent(new Event("blur"));
+			await activate();
+			assert.equal(active.id, choice);
+			controller.abort();
+			assert.equal(await pending, undefined);
+		}
+	});
+}
 
 test("native confirm exposes the prompt and distinguishes denial, dismissal, closure and host withdrawal", async () => {
 	const fixture = await presenter();

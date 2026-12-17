@@ -1365,7 +1365,11 @@ export class Workbench {
 		`);
 	}
 
-	async chooseChatSessionAction(label: string): Promise<void> {
+	async chooseChatSessionAction(label: string, observeClose?: () => Promise<void>): Promise<void> {
+		// An action that disposes the editor must run once, after detaching from its webview.
+		const activate = observeClose
+			? "item.focus(); return doc.hasFocus() && doc.activeElement === item;"
+			: "item.click(); return true;";
 		await this.waitForChat(`Session action “${label}”`, `
 			const summary = doc.querySelector('.session-menu > summary');
 			if (!summary?.checkVisibility()) return false;
@@ -1376,9 +1380,9 @@ export class Workbench {
 			const item = [...doc.querySelectorAll('.session-menu [role="menuitem"]')].find(item =>
 				item.querySelector(':scope > span')?.textContent === ${JSON.stringify(label)});
 			if (!item?.checkVisibility()) return false;
-			item.click();
-			return true;
+			${activate}
 		`);
+		if (observeClose) await this.pressActivationKey("Enter", observeClose);
 	}
 
 	waitForWorkingTranscriptTail(expectedLabel: string): Promise<void> {
@@ -2421,7 +2425,7 @@ export class Workbench {
 			try {
 				const observed = await chat?.evaluate(`return { title: doc.title, header: doc.querySelector('.header')?.innerText,
 					banner: doc.querySelector('.banner')?.innerText, composerDisabled: doc.querySelector('.input')?.disabled, focused: doc.hasFocus(),
-					viewport: [doc.documentElement.clientWidth, doc.documentElement.clientHeight] };`);
+					active: (${describeElement})(doc.activeElement), viewport: [doc.documentElement.clientWidth, doc.documentElement.clientHeight] };`);
 				throw new Error(`${String(error)}; visible webview: ${JSON.stringify(observed)}`, { cause: error });
 			} finally { await chat?.detach?.(); }
 		}
@@ -2448,17 +2452,18 @@ export class Workbench {
 		text: string | undefined = undefined,
 		observeClose?: () => Promise<void>,
 	): Promise<void> {
+		const closed = observeClose?.();
 		const down = this.request("Input.dispatchKeyEvent", text === undefined
 			? { ...event, type: "rawKeyDown" }
 			: { ...event, type: "keyDown", text, unmodifiedText: text });
 		const release = () => this.request("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
-		if (observeClose) {
-			// Closing the webview can lose either key ACK. Only the matching answer
-			// and closed tab prove success; explicit dispatch errors must still fail.
+		if (closed) {
+			// Closing the webview can lose either key ACK. Require the caller's independent
+			// close evidence; explicit dispatch errors must still fail.
 			const allowMissingAck = (error: unknown) => {
 				if (!(error instanceof RequestTimeoutError)) throw error;
 			};
-			await Promise.all([down.catch(allowMissingAck), release().catch(allowMissingAck), observeClose()]);
+			await Promise.all([down.catch(allowMissingAck), release().catch(allowMissingAck), closed]);
 			return;
 		}
 		await down;

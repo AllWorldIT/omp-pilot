@@ -2579,7 +2579,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 				send({ type: "connection", connected: true });
 				init([], { meta: { ...meta, id: currentId, permissionState: { status: "error", revision: 2, error: "Policy not acknowledged" } } });
 				checkStatus('.footer [data-activity="blocked"]', "Policy blocked");
-				const policy = checkStatus(".banner [role=status]", "Permission policy unavailable");
+				const policy = checkStatus(".banner [role=status]", "Policy not acknowledged");
 				check(parseFloat(getComputedStyle(element(".banner")).borderInlineStartWidth) >= 2 && policy.textContent?.includes("blocked"), `${theme.name}: policy banner has no leading accent or blocked-work explanation`);
 				busy();
 				event({ type: "agent_start" });

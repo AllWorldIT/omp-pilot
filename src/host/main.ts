@@ -13,6 +13,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
+import { stripVTControlCharacters } from "node:util";
 import { TranscriptUsage, sessionTranscripts, totalCost } from "../shared/cost";
 import { diagnosticEvent } from "../shared/event-diagnostics";
 import { TranscriptResponses } from "../shared/response-transcripts";
@@ -64,7 +65,7 @@ import { TRANSCRIPT_PAGE_SIZE, TranscriptPageIndex } from "../shared/transcript-
 import { loadRecordedSubagents } from "../shared/recorded-subagents";
 import { SUBAGENT_STEERING_TYPE, TranscriptOutput } from "../shared/transcript-output";
 import { parseTranscriptLine } from "../shared/transcript-files";
-import { finishScaleTiming, getScaleWork, resetScaleWork, setScaleWorkEnabled, startScaleTiming } from "../shared/scale-stats";
+import { finishScaleTiming, getScaleWork, recordScaleTiming, resetScaleWork, setScaleWorkEnabled, startScaleTiming } from "../shared/scale-stats";
 import { modelDefaultThinkingLevel } from "../shared/thinking";
 import { isVSCodeToolRegistration, toolCommandChanges, toolCommandLabel, toolCommandSummary } from "../shared/tool-command-notice";
 import { sameReceived } from "../shared/tool-result";
@@ -170,6 +171,70 @@ const clients: Client[] = [];
 
 // A small recent diagnostic history survives attaching after startup, never on disk.
 const diagnostics: Extract<HostToClient, { t: "log" }>[] = [];
+
+function clientBacklog(c: Client): number {
+	return c.sock.writableLength + (c.largeWrite?.queuedBytes ?? 0);
+}
+
+/** A snapshot is one JSONL record, not a backlog. Stream large records without interleaving later writes. */
+function writeClient(c: Client, line: string, encodedBytes?: number): boolean {
+	if (c.sock.destroyed || c.deliveryGap) return false;
+	const bytes = encodedBytes ?? Buffer.byteLength(line);
+	const active = c.largeWrite;
+	// Leave room for handshake diagnostics even when the snapshot itself nearly fills the budget.
+	if (!active && bytes > MAX_INLINE_BYTES) {
+		c.largeWrite = { data: Buffer.from(line), offset: 0, following: [], queuedBytes: 0 };
+		if (!c.drainPending) drainLargeWrite(c);
+		return !c.drainPending;
+	}
+	if (clientBacklog(c) + bytes > MAX_CLIENT_PENDING_BYTES) {
+		c.deliveryGap = true;
+		deliveryGaps++;
+		c.sock.destroy();
+		return false;
+	}
+	if (active) {
+		active.following.push(line);
+		active.queuedBytes += bytes;
+		return false;
+	}
+	// net.Socket counts string code units in writableLength, not their encoded size.
+	return writeSocket(c, line.length === bytes ? line : Buffer.from(line));
+}
+
+function drainLargeWrite(c: Client): void {
+	const active = c.largeWrite!;
+	while (active.offset < active.data.length) {
+		const chunk = active.data.subarray(active.offset, active.offset + 256 * 1024);
+		active.offset += chunk.length;
+		if (!writeSocket(c, chunk)) return;
+	}
+	c.largeWrite = undefined;
+	for (const line of active.following) writeClient(c, line);
+}
+
+/** A false return means the socket accepted the bytes. Resume at the next byte on drain. */
+function writeSocket(c: Client, data: string | Buffer): boolean {
+	const accepted = c.sock.write(data);
+	socketPendingHighWaterBytes = Math.max(socketPendingHighWaterBytes, c.sock.writableLength);
+	if (accepted || c.drainPending) return accepted;
+	c.drainPending = true;
+	const work = getScaleWork();
+	const started = work ? performance.now() : 0;
+	c.sock.once("drain", () => {
+		c.drainPending = false;
+		if (work) {
+			work.socketDrains++;
+			recordScaleTiming(work, "hostSocketDrain", performance.now() - started);
+		}
+		if (c.sock.destroyed) return;
+		if (c.largeWrite) drainLargeWrite(c);
+		if (c.traceGap === "pending") reportTraceGap(c);
+		drainTrace(c);
+	});
+	return false;
+}
+
 function log(...parts: unknown[]): void {
 	const message = `[${new Date().toISOString()}] ${parts.map(p => (typeof p === "string" ? p : JSON.stringify(p))).join(" ")}`;
 	const entry = { t: "log", sessionId: args.id, message } satisfies HostToClient;
@@ -177,7 +242,7 @@ function log(...parts: unknown[]): void {
 	if (diagnostics.length > 200) diagnostics.shift();
 	let line: string | undefined;
 	for (const c of clients) {
-		if (c.snapshotSent && !c.sock.destroyed) c.sock.write(line ??= `${JSON.stringify(entry)}\n`);
+		if (c.snapshotSent && !c.sock.destroyed) writeClient(c, line ??= `${JSON.stringify(entry)}\n`);
 	}
 }
 
@@ -187,7 +252,7 @@ function debugEvent(reason: string, event?: OmpFrame): void {
 	for (const c of clients) {
 		if (!c.helloed || !c.debug || c.sock.destroyed) continue;
 		line ??= `${JSON.stringify({ t: "log", level: "debug", sessionId: args.id, message: `[event-drop] host ${reason}${event ? ` ${diagnosticEvent(args.id, event)}` : ""}` } satisfies HostToClient)}\n`;
-		c.sock.write(line);
+		writeClient(c, line);
 	}
 }
 
@@ -242,6 +307,7 @@ const meta: SessionMeta = {
 	hostPath: path.resolve(process.argv[1]),
 	launchedBy: args.launchedBy,
 	userActiveAt: previous?.userActiveAt,
+	lastFailure: previous?.lastFailure,
 	changedFiles: 0,
 };
 
@@ -293,6 +359,9 @@ async function flushMeta(): Promise<void> {
 
 function writeMeta(): void {
 	metaTimer = undefined;
+	if (meta.status === "stopped" && meta.exitReason && meta.exitReason !== "stopped" && meta.exitReason !== "exited") {
+		meta.lastFailure = { reason: meta.exitReason, code: meta.exitCode ?? null };
+	}
 	const tmp = `${metaPath}.${process.pid}.tmp`;
 	// A failed write (session folder deleted, disk full) must not throw out of shutdown and wedge the host.
 	try {
@@ -485,10 +554,10 @@ function publishHistoryReset(reason: "history" | "binding" | "stopped" = "histor
 			if (!c.helloed || c.sock.destroyed) continue;
 			if (c.pagedTranscript) {
 				paged ??= `${JSON.stringify({ ...control, messages: [], subagents: [], pendingUi, transcriptPage: buildTranscriptPage(null, undefined, undefined, !stopped) } satisfies HostToClient)}\n`;
-				c.sock.write(paged);
+				writeClient(c, paged);
 			} else if (reason !== "binding") {
 				legacy ??= `${JSON.stringify({ ...control, messages, subagents: stopped ? [] : subagents.capture(), runtimeEvents: stopped ? undefined : runtimeEvents.capture() } satisfies HostToClient)}\n`;
-				c.sock.write(legacy);
+				writeClient(c, legacy);
 			}
 		}
 	} finally {
@@ -782,7 +851,7 @@ const queueRunner = new QueueRunner(args.id, path.join(dir, "queue.json"), {
 	log,
 	request,
 	sessionCost,
-	idle: () => initialized && meta.permissionState?.status === "ready" && !policyChanging && sessionSettled && promptAdmissions.size === 0 && !stopping && !finished && !agentActive && pendingUi.length === 0 && !recordedReview.applying,
+	idle: () => initialized && sessionSettled && promptAdmissions.size === 0 && !agentActive && pendingUi.length === 0 && !recordedReview.applying && dispatchProblem() === undefined,
 	setBusy: busy => {
 		agentActive = busy;
 		recomputeStatus();
@@ -1047,35 +1116,43 @@ const reviewVersion = spawnSync(versionTarget.file, versionTarget.args, { cwd: a
 const reviewMajor = reviewVersion.status === 0 && /^omp(?:\/| v?)(\d+)\.\d+\.\d+(?:\s|$)/m.exec(reviewVersion.stdout);
 reviewSupported = !!reviewMajor && Number(reviewMajor[1]) >= 19;
 
-/** Preserve an actionable stderr error even when OMP follows it with a generic help hint. */
-let lastStderr = "";
-let stderrError = "";
+/** Bound unterminated lines too. Never log the unsanitized continuation of a cut credential. */
 const stderrDecoder = new StringDecoder("utf8");
 let stderrTail = "";
+let stderrTruncated = false;
+let lastStderr = "";
+let stderrError = "";
+let fatalDiagnostic = "";
+function safeDiagnostic(line: string): string {
+	// Strip CSI and ISO 2022 escapes with intermediate bytes before Node's partial terminal filter.
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: terminal escapes start with ESC or C1 CSI
+	const plain = stripVTControlCharacters(line.replace(/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]|\u001b[ -/]+[0-~]/g, ""));
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: preserve word boundaries around tab-separated credentials
+	return plain.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+		// A residual terminal byte or an adjacent label must not hide a recognizable credential.
+		.replace(/sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}/g, "[REDACTED]")
+		.replace(/((?:api[_-]?key|(?:access[_-]?)?token|authorization|password|secret)\s*[=:]\s*)(?:Bearer\s+)?[^\s,;]+/gi, "$1[REDACTED]")
+		.replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [REDACTED]").trim().slice(0, 320);
+}
 function stderrText(text: string, final = false): void {
-	stderrTail += text;
-	const emit = (line: string) => {
-		// Strip ANSI styling and likely credentials before persisting or publishing diagnostics.
-		// biome-ignore lint/suspicious/noControlCharactersInRegex: stripping terminal color codes
-		const safe = line.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
-			.replace(/\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})\b/g, "[REDACTED]")
-			.replace(/((?:api[_-]?key|access[_-]?token|authorization|password|secret)\s*[=:]\s*)(?:Bearer\s+)?[^\s,;]+/gi, "$1[REDACTED]")
-			.replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [REDACTED]");
-		log("omp stderr", safe);
-		const diagnostic = safe.trim();
-		if (diagnostic) {
-			lastStderr = diagnostic;
-			if (/^(?:error|fatal|[A-Za-z]*Error)\b|\b(?:failed|exception):/i.test(diagnostic)) stderrError = lastStderr;
-		}
-	};
-	let newline: number;
-	while ((newline = stderrTail.indexOf("\n")) >= 0) {
-		emit(stderrTail.slice(0, newline));
-		stderrTail = stderrTail.slice(newline + 1);
-	}
-	if (final && stderrTail) {
-		emit(stderrTail);
+	let start = 0;
+	while (start < text.length || final && stderrTail) {
+		const newline = text.indexOf("\n", start);
+		const end = newline < 0 ? text.length : newline;
+		const limit = start + 4096 - stderrTail.length;
+		stderrTail += text.slice(start, Math.min(end, limit));
+		stderrTruncated ||= end > limit;
+		if (newline < 0 && !final) break;
+		const diagnostic = stderrTruncated ? "OMP stderr line exceeded the diagnostic size limit" : safeDiagnostic(stderrTail);
 		stderrTail = "";
+		stderrTruncated = false;
+		if (diagnostic) {
+			log("omp stderr", diagnostic);
+			lastStderr = diagnostic;
+			if (/\bRPC output (?:delivery failed|spool limit)\b/i.test(diagnostic)) fatalDiagnostic = diagnostic;
+			else if (/^(?:error|fatal|[A-Za-z]*Error)\b|\b(?:failed|exception):/i.test(diagnostic)) stderrError = diagnostic;
+		}
+		start = end + 1;
 	}
 }
 child.stderr.on("data", (data: Buffer) => stderrText(stderrDecoder.write(data)));
@@ -1085,6 +1162,13 @@ child.stderr.on("error", err => log("stderr error", String(err)));
 child.on("error", err => {
 	log("child error", String(err));
 	meta.exitReason ??= `failed to start omp: ${err.message}`;
+});
+// Stop dispatch immediately, but do not finish or close either output stream here.
+let childExited = false;
+child.once("exit", () => {
+	childExited = true;
+	startupDeadline.cancel();
+	clearTimeout(stateTimer);
 });
 // `close`, unlike `exit`, follows EOF on both output streams. Never discard a final response/notice.
 child.on("close", (code, signal) => {
@@ -1100,9 +1184,13 @@ child.on("close", (code, signal) => {
 		finish(code, reason);
 		return;
 	}
-	const diagnostic = stderrError || lastStderr;
-	const reason = signal ? `signal ${signal}` : code === 0 ? "exited" : diagnostic ? `exit code ${code}: ${diagnostic}` : `exit code ${code}`;
-	finish(code, readySeen ? reason : `${reason} (OMP exited before ready${resume ? "; could not resume requested conversation" : ""})`);
+	const diagnostic = fatalDiagnostic || stderrError || (!readySeen ? lastStderr : "");
+	const outcome = signal ? `signal ${signal}` : code === 0 ? "exited" : `exit code ${code}`;
+	const reason = diagnostic && (code !== 0 || fatalDiagnostic) ? `${outcome}: ${diagnostic}` : outcome;
+	const stoppedReason = readySeen ? reason : `${reason} (OMP exited before ready${resume ? "; could not resume requested conversation" : ""})`;
+	// Only a terminal RPC failure supersedes an intentional stop, not an earlier recoverable error.
+	if (meta.exitReason === "stopped" && fatalDiagnostic) meta.exitReason = stoppedReason;
+	finish(code, stoppedReason);
 });
 child.stdin.on("error", err => failStdin(String(err)));
 
@@ -1112,6 +1200,7 @@ let stdinFailure: string | undefined;
 let readySeen = false;
 let negotiated = false;
 let inputLimit = MAX_RPC_FRAME_BYTES;
+setScaleWorkEnabled(process.env.OMP_PILOT_SCALE_MEASURE === "1");
 function timeoutMs(name: string, fallback: number): number {
 	const value = Number(process.env[name]);
 	return Number.isSafeInteger(value) && value > 0 && value <= 300000 ? value : fallback;
@@ -1175,9 +1264,9 @@ function failStdin(detail: string): void {
 type TransportSource = "local" | "stdout";
 function failTransport(detail: string, source: TransportSource = "local"): void {
 	// An RPC rejected during stdin teardown is not a new cause. Corrupt output still is.
-	if (transportFailed || finished || (stdinFailure && source !== "stdout")) return;
+	if (transportFailed || finished || ((stdinFailure || childExited || stopping) && source !== "stdout")) return;
 	transportFailed = true;
-	meta.exitReason ??= `OMP transport failed: ${detail}`;
+	meta.exitReason ??= `OMP transport failed: ${safeDiagnostic(detail)}`;
 	log(meta.exitReason);
 	addNotice("error", meta.exitReason);
 	void stop("transport failure");
@@ -1228,21 +1317,31 @@ function finishContextOperation(id: string, operation: ContextOperation, enabled
 	publishContextPending();
 }
 
+/** The watchdog provides visibility only. Admission always revalidates the live acknowledgement. */
+function dispatchProblem(): string | undefined {
+	if (childExited || stopping || finished) return "OMP is stopping";
+	if (meta.permissionState?.status !== "ready" || policyChanging) return meta.permissionState?.error ?? "OMP policy is not acknowledged; dispatch is blocked";
+	try { nativePolicy.ack(child.pid!, meta.ompSessionId ?? ""); }
+	catch (error) {
+		policyFailure(error);
+		return "OMP policy acknowledgement is missing or stale; dispatch is blocked";
+	}
+}
+
 function sendOmp(cmd: Record<string, unknown>, delivered?: (error?: Error | null) => void): string | undefined {
 	const policySync = cmd.type === "prompt" && cmd.message === `/${POLICY_SYNC_COMMAND}`;
 	const unsupportedReply = (cmd.type === "host_tool_result" || cmd.type === "host_uri_result") && cmd.isError === true;
 	const control = unsupportedReply || (typeof cmd.type === "string" && (cmd.type.startsWith("get_") || ["abort", "abort_bash", "abort_python", "live_stop", "set_ask_dialog", "negotiate_protocol", "set_subagent_subscription", "extension_ui_response"].includes(cmd.type)));
 	if (!control && recordedReview.applying) return "A recorded editor restore is in progress";
 	if (!policySync && !control) {
-		if (meta.permissionState?.status !== "ready" || policyChanging) return meta.permissionState?.error ?? "OMP policy is not acknowledged; dispatch is blocked";
-		try { nativePolicy.ack(child.pid!, meta.ompSessionId ?? ""); }
-		catch (error) { policyFailure(error); return "OMP policy acknowledgement is missing or stale; dispatch is blocked"; }
+		const blocked = dispatchProblem();
+		if (blocked) return blocked;
 		if (meta.permissionMode === "plan") {
 			const problem = planCommandProblem(cmd);
 			if (problem) return problem;
 		}
 	}
-	if (!child.stdin.writable || child.stdin.destroyed || finished) {
+	if (childExited || !child.stdin.writable || child.stdin.destroyed || finished) {
 		const error = "OMP is not accepting commands";
 		failStdin(error);
 		return error;
@@ -1336,9 +1435,25 @@ function request(cmd: Record<string, unknown>, apply?: (res: OmpFrame) => void):
 
 child.stdout.on("data", (data: Buffer) => {
 	if (transportFailed) return; // Continue draining even after a fatal framing failure.
+	const work = getScaleWork();
+	if (work) work.ompInputBytes += data.length;
 	const startedAt = startScaleTiming();
 	try {
-		frameDecoder.write(data, frame => {
+		frameDecoder.write(data, (frame, encodedBytes) => {
+			largestOmpFrameBytes = Math.max(largestOmpFrameBytes, encodedBytes);
+			if (work) {
+				work.ompInputFrames++;
+				const type = frame.type;
+				const category = typeof type === "string" && type.startsWith("message_") ? "Message"
+					: typeof type === "string" && type.startsWith("tool_") ? "Tool"
+					: typeof type === "string" && type.startsWith("subagent_") ? "Subagent"
+					: type === "response" ? "Response"
+					: ["ready", "agent_start", "agent_end", "agent_pause", "turn_start", "turn_end", "prompt_result", "session_settled"].includes(String(type)) ? "Lifecycle" : "Other";
+				const countKey = `omp${category}Frames` as keyof typeof work;
+				const bytesKey = `omp${category}Bytes` as keyof typeof work;
+				work[countKey] = (Number(work[countKey]) || 0) + 1;
+				work[bytesKey] = (Number(work[bytesKey]) || 0) + encodedBytes;
+			}
 			if (frame.type === "rpc_chunk" || typeof frame.type !== "string") throw new Error("invalid RPC frame type");
 			traceFrame(frame as OmpFrame);
 			if (!readySeen && frame.type !== "ready") throw new Error("OMP emitted an RPC frame before ready");
@@ -1801,11 +1916,7 @@ async function onReady(): Promise<void> {
 	recomputeStatus({ publish: false });
 	saveMeta();
 	scheduleCost();
-	setInterval(() => {
-		if (meta.permissionState?.status !== "ready" || stopping || finished || policyChanging) return;
-		try { nativePolicy.ack(child.pid!, meta.ompSessionId ?? ""); }
-		catch (error) { policyFailure(error); }
-	}, 250).unref();
+	setInterval(dispatchProblem, 250).unref();
 	if (crashedMidTurn) {
 		addNotice("warning", queueRunner.hasInterrupted
 			? "The session host stopped mid-turn. The queued task is interrupted and the queue is paused; run it explicitly to restart it. Previous side effects may already have occurred."
@@ -2650,58 +2761,105 @@ interface Client {
 	num: number;
 	sock: net.Socket;
 	helloed: boolean;
-	trace: boolean;
+	traceOwner?: string;
 	debug: boolean;
 	snapshotSent: boolean;
+	deliveryGap?: boolean;
+	traceGap?: "pending" | "reported";
 	pagedTranscript?: boolean;
 	transcriptAnchor?: string;
-	traceQueue?: string[];
-	traceQueueOffset?: number;
+	traceQueue?: { lines: string[]; offset: number; startupFrames: number; liveBytes: number };
+	largeWrite?: { data: Buffer; offset: number; following: string[]; queuedBytes: number };
+	drainPending?: boolean;
 	name: string;
 }
+const MAX_CLIENT_PENDING_BYTES = 16 * 1024 * 1024;
+const MAX_INLINE_BYTES = MAX_CLIENT_PENDING_BYTES / 2;
+let deliveryGaps = 0;
+let largestOmpFrameBytes = 0;
+let socketPendingHighWaterBytes = 0;
+const deliveryGapClients = new Set<string>();
 let clientSeq = 0;
 
 // The launching window alone can claim startup frames. Once claimed, they share
 // its live queue until the first snapshot is sent and the socket drains.
 let startupTrace: string[] | undefined = args.traceClient ? [] : undefined;
-const startupTraceWindow = args.traceClient?.match(/^(vscode:[^/]+)\/\d+$/)?.[1];
+let startupTraceBytes = 0;
+const MAX_STARTUP_TRACE_BYTES = MAX_CLIENT_PENDING_BYTES;
+const MAX_LIVE_TRACE_BYTES = 1024 * 1024;
+let startupTraceGap = false;
+
+/** A reconnect can change Trace periods without changing the window that lost output. */
+function clientWindow(name: string): string {
+	return name.replace(/^(vscode:[^/]+)\/\d+$/, "$1");
+}
+const startupTraceWindow = args.traceClient && clientWindow(args.traceClient);
+
+function traceReplay(lines: string[] = []) {
+	return { lines, offset: 0, startupFrames: lines.length, liveBytes: 0 };
+}
 
 /** Honor socket backpressure; new traffic joins the same queue until it drains. */
-function drainTrace(c: Client, queue: string[], offset = 0): void {
-	if (c.traceQueue !== queue || c.sock.destroyed) return;
-	while (offset < queue.length) {
-		const line = queue[offset];
-		queue[offset++] = "";
-		if (!c.sock.write(line)) {
-			c.traceQueueOffset = offset;
-			c.sock.once("drain", () => drainTrace(c, queue, offset));
-			return;
-		}
+function drainTrace(c: Client): void {
+	const queue = c.traceQueue;
+	if (!queue || !c.snapshotSent || c.drainPending || c.sock.destroyed) return;
+	while (queue.offset < queue.lines.length) {
+		const line = queue.lines[queue.offset];
+		const bytes = Buffer.byteLength(line);
+		if (queue.offset >= queue.startupFrames) queue.liveBytes -= bytes;
+		queue.lines[queue.offset++] = "";
+		if (!writeTrace(c, line, bytes)) return;
 	}
 	c.traceQueue = undefined;
-	c.traceQueueOffset = undefined;
+}
+
+function reportTraceGap(c: Client): void {
+	// The warning itself must not evict an application record. Flush it on snapshot or drain.
+	if (!c.snapshotSent || clientBacklog(c) > MAX_INLINE_BYTES) {
+		c.traceGap = "pending";
+		return;
+	}
+	c.traceGap = "reported";
+	send(c, { t: "delivery_gap", traceOwner: c.traceOwner, generation: bindingGeneration, message: "Trace delivery was truncated at its per-client bound. The session snapshot is authoritative; commands were not replayed." });
+}
+
+/** Trace runs before routing the same frame. Reserve the large-record slot and half the backlog for application traffic. */
+function writeTrace(c: Client, line: string, bytes: number): boolean {
+	if (c.traceGap === "pending") return false;
+	if (clientBacklog(c) + bytes > MAX_INLINE_BYTES) {
+		if (!c.traceGap) reportTraceGap(c);
+		return !c.drainPending;
+	}
+	c.traceGap = undefined;
+	return writeClient(c, line, bytes);
 }
 
 function send(c: Client, msg: HostToClient): void {
-	if (!c.sock.destroyed) c.sock.write(`${JSON.stringify(msg)}\n`);
+	writeClient(c, `${JSON.stringify(msg)}\n`);
 }
 
 function setClientDebug(c: Client, enabled: boolean): void {
 	if (c.debug === enabled) return;
 	c.debug = enabled;
-	setScaleWorkEnabled(!stopping && !finished && clients.some(other => other.debug && !other.sock.destroyed));
+	setScaleWorkEnabled(!stopping && !finished && (process.env.OMP_PILOT_SCALE_MEASURE === "1" || clients.some(other => other.debug && !other.sock.destroyed)));
 }
 
 function sendScaleSample(c: Client, id: number): void {
 	if (!c.debug || c.sock.destroyed || stopping || finished || !Number.isSafeInteger(id)) return;
 	const { childRows, childInvocations, jobEntries, previewEntries, priorOutputs, priorDiagnostics } = transcriptPages.scaleCounts;
 	let clientSocketPendingBytes = 0;
+	let queuedSocketBytes = 0;
+	let slowClients = 0;
 	let clientTraceQueuedFrames = 0;
 	for (const client of clients) {
 		if (client.sock.destroyed) continue;
 		clientSocketPendingBytes += client.sock.writableLength;
+		const active = client.largeWrite;
+		const backlog = clientBacklog(client);
+		queuedSocketBytes += backlog + (active ? active.data.length - active.offset : 0);
+		if (backlog >= MAX_INLINE_BYTES) slowClients++;
 		// Drained slots are retained as empty strings until the queue catches up.
-		if (client.traceQueue) clientTraceQueuedFrames += client.traceQueue.length - (client.traceQueueOffset ?? 0);
+		if (client.traceQueue) clientTraceQueuedFrames += client.traceQueue.lines.length - client.traceQueue.offset;
 	}
 	const taskQueue = queueRunner.snapshotQueue;
 	send(c, { t: "scale_sample", id, generation: bindingGeneration, stats: {
@@ -2713,6 +2871,7 @@ function sendScaleSample(c: Client, id: number): void {
 		pageEntries: transcriptPages.rowCount, transcriptEntries: usage.cacheSize + responses.cacheSize,
 		socketPendingBytes: c.sock.writableLength,
 		clientSocketPendingBytes, clientTraceQueuedFrames, startupTraceFrames: startupTrace?.length ?? 0,
+		queuedSocketBytes, slowClients, deliveryGaps, ompLargestFrameBytes: largestOmpFrameBytes, socketPendingHighWaterBytes,
 		ompStdinPendingBytes: child.stdin.writableLength, ompStdoutBufferedBytes: child.stdout.readableLength,
 		pendingTransitionFrames: transitionFrames?.length ?? 0, pendingOmpRequests: hostPending.size,
 		pendingPromptAdmissions: promptAdmissions.size, pendingDialogs: pendingUi.length,
@@ -2735,7 +2894,9 @@ function broadcast(msg: HostToClient): void {
 	try {
 		if (msg.t === "event") transcriptWatermark++;
 		let line: string | undefined;
+		let lineBytes: number | undefined;
 		let paged: string | undefined;
+		let pagedBytes: number | undefined;
 		for (const c of clients) {
 			if (!c.helloed || c.sock.destroyed) continue;
 			if (c.pagedTranscript && msg.t === "event") {
@@ -2743,11 +2904,13 @@ function broadcast(msg: HostToClient): void {
 					const ev = pageLiveEvent(msg.ev);
 					const transcriptReceipt = { watermark: transcriptWatermark, generation: transcriptPages.generation, rootCount: messages.length };
 					paged = `${JSON.stringify({ t: "event", ev, transcriptReceipt } satisfies HostToClient)}\n`;
+					pagedBytes = Buffer.byteLength(paged);
 				}
-				c.sock.write(paged);
+				writeClient(c, paged, pagedBytes);
 			} else {
 				line ??= `${JSON.stringify(msg)}\n`;
-				c.sock.write(line);
+				lineBytes ??= Buffer.byteLength(line);
+				writeClient(c, line, lineBytes);
 			}
 		}
 	} finally {
@@ -2776,13 +2939,34 @@ function pageLiveEvent(frame: OmpFrame): OmpFrame {
 /** A serialized command has already been dispatched; a decoded frame has not been handled yet. */
 function traceFrame(frame: OmpFrame | string): void {
 	let line: string | undefined;
+	let lineBytes: number | undefined;
 	for (const c of clients) {
-		if (!c.helloed || !c.trace || c.sock.destroyed) continue;
+		if (!c.helloed || c.traceOwner === undefined || c.sock.destroyed) continue;
 		line ??= traceLine(frame);
-		if (c.traceQueue) c.traceQueue.push(line);
-		else c.sock.write(line);
+		lineBytes ??= Buffer.byteLength(line);
+		const queue = c.traceQueue;
+		if (queue) {
+			if (queue.liveBytes + lineBytes <= MAX_LIVE_TRACE_BYTES) {
+				queue.lines.push(line);
+				queue.liveBytes += lineBytes;
+			} else {
+				c.traceQueue = undefined;
+				reportTraceGap(c);
+			}
+		} else if (c.snapshotSent) writeTrace(c, line, lineBytes);
 	}
-	if (startupTrace) startupTrace.push(line ?? traceLine(frame));
+	if (startupTrace) {
+		const startupLine = line ?? traceLine(frame);
+		const bytes = line === undefined ? Buffer.byteLength(startupLine) : lineBytes!;
+		if (startupTraceBytes + bytes <= MAX_STARTUP_TRACE_BYTES) {
+			startupTrace.push(startupLine);
+			startupTraceBytes += bytes;
+		} else {
+			startupTrace = undefined;
+			startupTraceBytes = 0;
+			startupTraceGap = true;
+		}
+	}
 }
 
 function traceLine(frame: OmpFrame | string): string {
@@ -2813,11 +2997,13 @@ async function sendSnapshot(c: Client): Promise<void> {
 	}
 	if (c.sock.destroyed) return;
 	sendCurrentSnapshot(c);
-	if (c.snapshotSent) return;
+	if (c.snapshotSent || c.sock.destroyed) return;
 	c.snapshotSent = true;
+	if (deliveryGapClients.delete(clientWindow(c.name))) send(c, { t: "delivery_gap", generation: bindingGeneration, message: "Client output backlog exceeded its bounded transport budget. This connection received an authoritative snapshot; interrupted commands were not replayed." });
+	if (c.traceGap) reportTraceGap(c);
 	for (const entry of diagnostics) send(c, entry);
 	log("client hello", c.num, c.name);
-	if (c.traceQueue) drainTrace(c, c.traceQueue);
+	drainTrace(c);
 }
 
 function buildTranscriptPage(before: null, anchor?: string, direction?: "newer", includeActive?: boolean): ChatTranscriptPage;
@@ -2896,7 +3082,8 @@ function onClientMessage(c: Client, msg: ClientToHost): void {
 			: guard.busy && !agentActive ? "The agent is no longer working; nothing was admitted."
 			: msg.t === "rpc" && msg.cmd.type === "set_auto_compaction" && guard.expectedAutoCompactionEnabled !== undefined &&
 				guard.expectedAutoCompactionEnabled !== state?.autoCompactionEnabled ? "OMP's auto-compaction setting changed; try again."
-			: stopping || finished || policyChanging || meta.permissionState?.status !== "ready" ? "Session permission policy is not ready; nothing was admitted." : undefined;
+			: stopping || finished || childExited || policyChanging || meta.permissionState?.status !== "ready" ? "Session permission policy is not ready; nothing was admitted."
+			: msg.t === "queue" ? dispatchProblem() : undefined;
 		if (problem) {
 			send(c, { t: "response", res: { type: "response", id: msg.t === "rpc" ? msg.cmd.id : msg.requestId, command: msg.t === "rpc" ? msg.cmd.type : "queue", success: false, error: problem } });
 			return;
@@ -2907,13 +3094,20 @@ function onClientMessage(c: Client, msg: ClientToHost): void {
 			if (!c.helloed) {
 				c.helloed = true;
 				c.name = msg.client;
-				c.trace = msg.trace === true;
+				if (msg.trace === true) c.traceOwner = c.name;
 				setClientDebug(c, msg.debug === true);
 				c.pagedTranscript = msg.pagedTranscript === true;
-				if (c.trace) c.traceQueue = c.name === args.traceClient ? startupTrace ?? [] : [];
-				// A later Trace period (or inactive hello) from the same window must
-				// not inherit frames retained during an earlier period.
-				if (c.name === args.traceClient || startupTraceWindow && (c.name === startupTraceWindow || c.name.startsWith(`${startupTraceWindow}/`))) startupTrace = undefined;
+				const owner = c.name === args.traceClient;
+				if (c.traceOwner !== undefined) {
+					c.traceQueue = traceReplay(owner ? startupTrace : undefined);
+					if (owner && startupTraceGap) c.traceGap = "pending";
+				}
+				// An inactive or later Trace period also retires the startup capture and its gap.
+				if (clientWindow(c.name) === startupTraceWindow) {
+					startupTrace = undefined;
+					startupTraceBytes = 0;
+					startupTraceGap = false;
+				}
 			}
 			if (c.pagedTranscript) c.transcriptAnchor = msg.transcriptAnchor;
 			void sendSnapshot(c);
@@ -2930,17 +3124,16 @@ function onClientMessage(c: Client, msg: ClientToHost): void {
 				...(page && includeSnapshot ? { inflight, runningTools: [...running.values()] } : {}) });
 			return;
 		}
-		case "trace":
-			c.trace = msg.enabled === true;
+		case "trace": {
+			const owner = msg.enabled === true ? msg.owner ?? c.name : undefined;
 			if (msg.debug !== undefined) setClientDebug(c, msg.debug === true);
-			if (c.trace) {
-				if (!c.snapshotSent) c.traceQueue ??= [];
-			} else if (c.traceQueue) {
-				c.traceQueue.length = 0;
-				c.traceQueue = undefined;
-				c.traceQueueOffset = undefined;
+			if (c.traceOwner !== owner) {
+				c.traceOwner = owner;
+				c.traceQueue = owner !== undefined && !c.snapshotSent ? traceReplay() : undefined;
+				c.traceGap = undefined;
 			}
 			return;
+		}
 		case "rpc": {
 			// These operations may settle after a newer command from the same client.
 			const correlated = msg.cmd.type === "steer_subagent" || isVoiceStart(msg.cmd.type) || msg.cmd.type === "live_stop" || contextOperationKind(msg.cmd) !== undefined;
@@ -3089,7 +3282,7 @@ function onClientMessage(c: Client, msg: ClientToHost): void {
 			persistUserTitle(msg.title);
 			{
 				const error = sendOmp({ type: "set_session_name", name: msg.title });
-				if (error) failTransport(error);
+				if (error && meta.permissionState?.status === "ready") failTransport(error);
 			}
 			publishMeta();
 			return;
@@ -3102,11 +3295,13 @@ function onClientMessage(c: Client, msg: ClientToHost): void {
 
 /** A failed transition never leaves an active-mode claim or dispatch permission behind. */
 function policyFailure(error: unknown): void {
-	const message = `OMP policy unavailable: ${String(error)}`;
+	if (childExited || stopping || finished || meta.permissionState?.status === "error") return;
+	const message = error instanceof Error && !(error instanceof SyntaxError) && !("code" in error)
+		? safeDiagnostic(error.message) : "Could not read or update the permission policy";
 	meta.permissionMode = undefined;
-	try { nativePolicy.block(); } catch (cause) { log("policy block failed", String(cause)); }
+	try { nativePolicy.block(); } catch { log("Could not publish the blocked policy; host dispatch remains disabled"); }
+	// This is live state, not a permanent transcript incident. A root shutdown also removes the ack.
 	meta.permissionState = { status: "error", requested: nativePolicy.state.mode, revision: nativePolicy.state.revision, error: message };
-	addNotice("error", message);
 	publishMeta();
 }
 
@@ -3120,6 +3315,7 @@ async function synchronizePolicy(invoke: boolean): Promise<void> {
 			if (!response.success) throw new Error(`Policy synchronization command failed: ${String(response.error)}`);
 		}
 		const mode = await nativePolicy.wait(child.pid!, meta.ompSessionId ?? "", requestTimeout);
+		if (childExited || stopping || finished) throw new Error("OMP stopped during policy synchronization");
 		meta.permissionMode = mode;
 		meta.permissionState = { status: "ready", requested: mode, revision: nativePolicy.state.revision };
 		publishMeta();
@@ -3180,7 +3376,7 @@ if (!IS_WINDOWS) {
 	}
 }
 const server = net.createServer(sock => {
-	const c: Client = { num: ++clientSeq, sock, helloed: false, trace: false, debug: false, snapshotSent: false, name: "" };
+	const c: Client = { num: ++clientSeq, sock, helloed: false, debug: false, snapshotSent: false, name: "" };
 	clients.push(c);
 	const rl = readline.createInterface({ input: sock, crlfDelay: Infinity });
 	rl.on("error", () => {});
@@ -3195,6 +3391,13 @@ const server = net.createServer(sock => {
 	const drop = () => {
 		const idx = clients.indexOf(c);
 		if (idx < 0) return;
+		sock.removeAllListeners("drain");
+		c.largeWrite = undefined;
+		c.traceQueue = undefined;
+		if (c.deliveryGap && c.name) {
+			if (deliveryGapClients.size >= 256) deliveryGapClients.delete(deliveryGapClients.values().next().value!);
+			deliveryGapClients.add(clientWindow(c.name));
+		}
 		clients.splice(idx, 1);
 		setClientDebug(c, false);
 		recordedReview.disconnect(c.num);

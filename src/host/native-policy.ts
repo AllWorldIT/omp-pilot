@@ -43,11 +43,15 @@ export class NativePolicy {
 		this.publish();
 	}
 	ack(ompPid: number, ompSessionId: string): PolicyAck {
-		const state = readPolicyState(this.stateFile);
+		let state: PolicyState;
+		try { state = readPolicyState(this.stateFile); }
+		catch { throw new Error("Pilot policy state is missing, unreadable or invalid"); }
 		if (JSON.stringify(state) !== JSON.stringify(this.state) || state.blocked) throw new Error("Pilot policy state was changed or blocked");
-		const ack: unknown = JSON.parse(fs.readFileSync(this.ackFile, "utf8"));
+		let ack: unknown;
+		try { ack = JSON.parse(fs.readFileSync(this.ackFile, "utf8")); }
+		catch { throw new Error("OMP policy acknowledgement is missing, unreadable or invalid"); }
 		if (!matchesPolicyAck(ack, state, ompPid, ompSessionId)) throw new Error("Missing or stale OMP policy acknowledgement");
-		if (ack.error) throw new Error(ack.error);
+		if (ack.error) throw new Error("OMP could not confirm the requested permission mode; check native policy support");
 		if (typeof ack.extensionNonce !== "string" || (this.extensionNonce !== undefined && this.extensionNonce !== ack.extensionNonce)) throw new Error("OMP policy extension reloaded; fresh acknowledgement required");
 		this.extensionNonce = ack.extensionNonce;
 		acknowledgedMode(ack);
@@ -58,7 +62,7 @@ export class NativePolicy {
 		let error = "OMP policy extension did not acknowledge initialization";
 		while (performance.now() < end) {
 			try { return acknowledgedMode(this.ack(ompPid, ompSessionId)); }
-			catch (cause) { error = String(cause); }
+			catch (cause) { if (cause instanceof Error) error = cause.message; }
 			await delay(25);
 		}
 		throw new Error(`Unsupported OMP policy capability: ${error}`);

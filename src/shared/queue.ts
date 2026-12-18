@@ -37,6 +37,11 @@ function cleanTitle(v: unknown): string {
 	return typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, MAX_TITLE) : "";
 }
 
+/** Can a task or checklist title store this input without changing it? */
+export function fitsTaskTitle(text: string): boolean {
+	return text.length <= MAX_TITLE && cleanTitle(text) === text;
+}
+
 function clampIndex(index: unknown, length: number): number {
 	const n = typeof index === "number" && Number.isFinite(index) ? Math.trunc(index) : length;
 	return Math.max(0, Math.min(length, n));

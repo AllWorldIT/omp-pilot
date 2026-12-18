@@ -1,7 +1,7 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
-import type { BusySendAction } from "../shared/webview";
+import { BUSY_SEND_ACTIONS, type BusySendAction } from "../shared/webview";
 
 export interface ComposerDraft {
 	text: string;
@@ -18,9 +18,10 @@ export function readComposerDraft(state: unknown, sessionId: string): ComposerDr
 	const saved = record(state);
 	const drafts = record(saved.composerDrafts);
 	const entry = Object.hasOwn(drafts, sessionId) ? record(drafts[sessionId]) : {};
-	const action = entry.selectedBusySendAction;
-	const selectedBusySendAction = action === "steer" || action === "followUp" || action === "task" || action === "interrupt" ? action : undefined;
-	if (typeof entry.text === "string") return { text: entry.text, revision: typeof entry.revision === "string" ? entry.revision : undefined, ...(selectedBusySendAction ? { selectedBusySendAction } : {}) };
+	if (typeof entry.text === "string") {
+		const selectedBusySendAction = BUSY_SEND_ACTIONS.find(action => action === entry.selectedBusySendAction);
+		return { text: entry.text, revision: typeof entry.revision === "string" ? entry.revision : undefined, ...(selectedBusySendAction ? { selectedBusySendAction } : {}) };
+	}
 	if (saved.sessionId === sessionId && typeof saved.draft === "string") return { text: saved.draft, revision: typeof saved.composerRevision === "string" ? saved.composerRevision : undefined };
 	return undefined;
 }

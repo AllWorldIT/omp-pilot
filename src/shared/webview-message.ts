@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { THINKING_LEVELS } from "./thinking";
-import { type DraftAttachments, EVENT_DROP_REASONS, type FileAttachment, type FromWebview, type StoredDraft } from "./webview";
+import { BUSY_SEND_ACTIONS, type DraftAttachments, EVENT_DROP_REASONS, type FileAttachment, type FromWebview, type StoredDraft } from "./webview";
 import { validScaleStats } from "./scale-stats";
 
 /** Limits apply before decoding or dispatching any webview-controlled payload. */
@@ -22,6 +22,16 @@ const oneOf = (v: unknown, values: readonly string[]): boolean => typeof v === "
 const filename = (v: unknown): boolean => boundedString(v, 255, 1) && !/[\\/:*?"<>|\x00-\x1f\x7f]/.test(v) && v !== "." && v !== ".." && !/[. ]$/.test(v);
 const mime = (v: unknown): boolean => boundedString(v, 127, 1) && /^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/.test(v);
 const composerContext = (v: unknown): boolean => messageRecord(v) && fields(v, ["sessionId", "generation"]) && messageId(v.sessionId) && integer(v.generation);
+
+function promptText(value: unknown): boolean {
+	if (typeof value !== "string") return false;
+	if (value.length <= WEBVIEW_LIMITS.text) return text(value);
+	// Only the fixed task envelope is exempt; any extra whitespace counts as draft text.
+	const queue = "/queue ";
+	const task = "/task ";
+	return ((value.length <= WEBVIEW_LIMITS.text + queue.length && value.startsWith(queue)) ||
+		(value.length <= WEBVIEW_LIMITS.text + task.length && value.startsWith(task))) && !value.includes("\0");
+}
 
 export function isStoredDraft(v: unknown): v is StoredDraft {
 	return messageRecord(v) && fields(v, ["id", "text", "revision"]) && messageId(v.id) && text(v.text) && optional(v.revision, messageId);
@@ -135,8 +145,9 @@ export function parseFromWebview(raw: unknown): FromWebview | undefined {
 		case "deliverySettings": valid = shape(["context"]) && composerContext(v.context); break;
 		case "saveDraft": valid = shape(["sessionId", "previousId", "draft"]) && messageId(v.sessionId) && optional(v.previousId, messageId) && isStoredDraft(v.draft) && v.previousId !== v.draft.id; break;
 		case "saveDraftAttachments": valid = shape(["sessionId", "previousIds", "attachments"]) && messageId(v.sessionId) && attachmentIds(v.previousIds) && isDraftAttachments(v.attachments); break;
-		case "prompt": valid = shape(["text", "images", "files", "requestId", "context", "delivery", "draftId", "attachmentIds"]) && text(v.text) && validAttachments(v) && optional(v.requestId, integer) && optional(v.context, composerContext) &&
-			optional(v.draftId, messageId) && optional(v.delivery, d => oneOf(d, ["steer", "followUp", "task", "interrupt"])) &&
+		case "prompt": valid = shape(["text", "images", "files", "requestId", "context", "delivery", "draftId", "attachmentIds"]) &&
+			(v.delivery === undefined ? promptText(v.text) : text(v.text)) && validAttachments(v) && optional(v.requestId, integer) && optional(v.context, composerContext) &&
+			optional(v.draftId, messageId) && optional(v.delivery, d => oneOf(d, BUSY_SEND_ACTIONS)) &&
 			(v.attachmentIds === undefined || attachmentIds(v.attachmentIds) && v.attachmentIds.length === (Array.isArray(v.images) ? v.images.length : 0) + (Array.isArray(v.files) ? v.files.length : 0)) &&
 			((v.delivery === undefined && v.draftId === undefined && v.attachmentIds === undefined) || (integer(v.requestId) && composerContext(v.context))); break;
 		case "uiResponse": valid = shape(["res"]) && response(v.res); break;

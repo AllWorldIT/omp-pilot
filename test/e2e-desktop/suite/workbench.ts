@@ -151,7 +151,8 @@ const workbenchWebviewHit = `(iframe, pointer) => {
 	const viewportMatches = !!pointer && Math.abs(box.width - pointer.viewport[0]) <= 1 &&
 		Math.abs(box.height - pointer.viewport[1]) <= 1;
 	return { point, visible, box, viewportMatches, workbenchHasFocus: document.hasFocus(), active: describe(document.activeElement),
-		hit: describe(hit), hitIntendedIframe: hit === iframe, matches: visible && viewportMatches && hit === iframe };
+		hit: describe(hit), hitIntendedIframe: hit === iframe, blockedByToast: hit !== iframe && !!hit?.closest('.notification-toast-container'),
+		matches: visible && viewportMatches && hit === iframe };
 }`;
 
 const startClickProbe = `
@@ -330,6 +331,8 @@ export class Workbench {
 	async beginNativeCase(): Promise<void> {
 		const overlay = await this.evaluateNative(nativeOverlay);
 		if (overlay) throw new Error(`Previous case left native UI open: ${JSON.stringify(overlay)}`);
+		// Hover can keep a previous case's toast over the composer indefinitely. Keep its notification in the center.
+		await vscode.commands.executeCommand("notifications.hideToasts");
 		this.caseStarted = true;
 	}
 
@@ -2519,8 +2522,8 @@ export class Workbench {
 			let ready = false;
 			try {
 				const outer = await mapPoint(chat, initial.pointer);
-				if (!outer?.matches) return;
 				evidence.outer = outer;
+				if (!outer?.matches) return;
 				evidence.originalDispatchPoint = outer.point;
 				await chat.evaluate(`doc.defaultView.__pilotClickProbe.dispatchPoint = ${JSON.stringify(outer.point)};`);
 				await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...outer.point });

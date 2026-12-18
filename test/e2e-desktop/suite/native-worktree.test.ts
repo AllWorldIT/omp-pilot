@@ -15,7 +15,10 @@ import { Workbench } from "./workbench";
 
 const workspace = env("OMP_E2E_WORKSPACE");
 const sessionTree = '.customview-tree [role="tree"][aria-label="Sessions"]';
-const sessionLabels = `${sessionTree} [role="treeitem"] .monaco-icon-name-container`;
+const sessionRows = `${sessionTree} [role="treeitem"]`;
+const sessionLabels = `${sessionRows} .monaco-icon-name-container`;
+const rowIcons = { project: "repo", idle: "pass-filled", stopped: "circle-outline" };
+type WorktreeState = "idle" | "stopped";
 const title = "Native worktree menu fixture";
 const projectSession = "Native worktree main checkout fixture";
 const projectBase = "native-worktree-base";
@@ -73,18 +76,31 @@ describe("OMP Pilot — Native worktree menus", () => {
 		return id;
 	}
 
-	async function rowMenu(row: string, action: string): Promise<void> {
+	async function hoverSessionRow(state: "project" | WorktreeState): Promise<string> {
 		await vscode.commands.executeCommand("ompPilot.sessions.focus");
+		const project = path.basename(repo);
+		const row = state === "project" ? project : title;
 		// Successive fixtures reuse the session title, but not the project row.
-		if (row === title) await workbench.waitForNativeChild(sessionLabels, path.basename(repo), row);
-		else await workbench.waitForNativeControl(sessionLabels, row);
+		if (state === "project") await workbench.waitForNativeControl(sessionLabels, project);
+		else await workbench.waitForNativeChild(sessionLabels, project, title);
 		await workbench.movePointerOffTree();
 		await workbench.waitForNativeListSettled(sessionTree);
-		// Hover exposes inline actions over the text. The row icon stays a context-menu target.
-		const hovered = `${sessionTree} [role="treeitem"]:hover`;
-		await workbench.useNativeControl(sessionLabels, row, "hover");
-		await workbench.waitForNativeControl(`${hovered} .monaco-icon-name-container`, row);
-		await workbench.useNativeControl(`${hovered} .custom-view-tree-node-item-icon`, undefined, "right");
+		// After cancelling force removal the host has stopped, but the tree may still show its idle row.
+		// Require the intended state both when hovering the label and when using the row's actions.
+		const rows = `${sessionRows}:has(.custom-view-tree-node-item-icon.codicon-${rowIcons[state]})`;
+		await workbench.useNativeControl(`${rows} .monaco-icon-name-container`, row, "hover");
+		const hoveredRow = `${rows}:hover`;
+		await workbench.waitForNativeControl(`${hoveredRow} .monaco-icon-name-container`, row);
+		return hoveredRow;
+	}
+
+	async function rowMenu(state: "project" | WorktreeState, action: string): Promise<void> {
+		const hoveredRow = await hoverSessionRow(state);
+		if (state === "idle") {
+			// The idle icon can precede the prompt result. Only the refreshed row shows the reply in its tooltip.
+			await workbench.waitForNativeControl(".monaco-hover [data-code]", title);
+		}
+		await workbench.useNativeControl(`${hoveredRow} .custom-view-tree-node-item-icon`, undefined, "right");
 		await workbench.chooseNativeMenu(action);
 	}
 
@@ -94,7 +110,7 @@ describe("OMP Pilot — Native worktree menus", () => {
 
 	async function projectMenu(action: string): Promise<string> {
 		const mainSession = await addStoppedSession(projectSession, repo);
-		await rowMenu(path.basename(repo), action);
+		await rowMenu("project", action);
 		return mainSession;
 	}
 
@@ -125,7 +141,9 @@ describe("OMP Pilot — Native worktree menus", () => {
 
 	async function createFromProjectMenu(base: string) {
 		const mainSession = await projectMenu(newWorktreeAction);
-		return { meta: await finishNewWorktree(base), mainSession };
+		const meta = await finishNewWorktree(base);
+		await vscode.commands.executeCommand("ompPilot.refresh");
+		return { meta, mainSession };
 	}
 
 	async function commitInSourceControl(checkout: string, baseCommit: string): Promise<void> {
@@ -378,14 +396,18 @@ describe("OMP Pilot — Native worktree menus", () => {
 		});
 	}
 
-	for (const placement of ["Sessions toolbar", "project row", "Command Palette", "Command Center"] as const) {
-		const fromProject = placement === "project row";
+	for (const placement of ["Sessions toolbar", "project row", "inline project row action", "Command Palette", "Command Center"] as const) {
+		const fromProject = placement === "project row" || placement === "inline project row action";
 		it(`runs the same task in two distinct checkouts through Best-of-N from the ${placement}`, async () => {
 			const root = fromProject ? repo : workspace;
 			const base = fromProject ? projectBase : await gitOk(root, ["branch", "--show-current"]);
 			const baseCommit = await gitOk(root, ["rev-parse", "HEAD"]);
 			const mainCommit = fromProject ? await advanceProjectMain() : baseCommit;
-			if (fromProject) await projectMenu(bestOfNAction);
+			if (placement === "inline project row action") {
+				await addStoppedSession(projectSession, repo);
+				const projectRow = await hoverSessionRow("project");
+				await workbench.useNativeControl(`${projectRow} .action-label`, bestOfNAction);
+			} else if (placement === "project row") await projectMenu(bestOfNAction);
 			else if (placement === "Sessions toolbar") await workbench.chooseViewAction("Sessions", bestOfNAction, "pointer");
 			else await chooseLaunchPlacement(placement, bestOfNAction);
 			const step = (n: number) => `Best-of-N in git worktrees (${n}/4)`;
@@ -412,11 +434,11 @@ describe("OMP Pilot — Native worktree menus", () => {
 		});
 	}
 
-	type WorktreeAction = (label: string, picker: string) => Promise<void>;
+	type WorktreeAction = (state: WorktreeState, label: string, picker: string) => Promise<void>;
 
 	async function checkDiff(activate: WorktreeAction, commitFromSourceControl: boolean): Promise<void> {
 		const { checkout } = await addChangedWorktree(commitFromSourceControl ? "source control" : "git");
-		await activate("Compare Worktree Branch with Base", "Compare which worktree session with its base?");
+		await activate("stopped", "Compare Worktree Branch with Base", "Compare which worktree session with its base?");
 		await workbench.pickByPlaceholder("Open which diff?", trackedFile);
 
 		const tab = await waitFor("active text diff for the selected worktree file", () => {
@@ -437,7 +459,7 @@ describe("OMP Pilot — Native worktree menus", () => {
 		try {
 			const initial = await devTools.request<{ targetInfos: { targetId: string }[] }>("Target.getTargets");
 			const existing = new Set(initial.targetInfos.map(target => target.targetId));
-			await activate("Open Worktree in New Window", "Open which session's worktree?");
+			await activate("stopped", "Open Worktree in New Window", "Open which session's worktree?");
 			await waitFor("second VS Code window for the selected worktree", async () => {
 				const { targetInfos } = await devTools.request<{ targetInfos: { targetId: string; type: string; url: string; title: string }[] }>("Target.getTargets");
 				opened = targetInfos.filter(target => !existing.has(target.targetId) && target.type === "page" &&
@@ -462,7 +484,7 @@ describe("OMP Pilot — Native worktree menus", () => {
 
 	async function checkMerge(activate: WorktreeAction): Promise<void> {
 		const { checkout, baseCommit, branchCommit } = await addChangedWorktree();
-		await activate("Merge Worktree Branch into Main Checkout…", "Merge which worktree session's branch?");
+		await activate("stopped", "Merge Worktree Branch into Main Checkout…", "Merge which worktree session's branch?");
 		await workbench.confirm("Merge", mergeTitle);
 
 		const parents = await waitFor("main checkout advances to a merge commit", async () =>
@@ -480,7 +502,7 @@ describe("OMP Pilot — Native worktree menus", () => {
 		assert.ok(meta.ompSessionFile && fs.existsSync(meta.ompSessionFile));
 		assert.ok(pidAlive(meta.pid) && pidAlive(meta.ompPid), "the host and fake OMP must be running before removal");
 
-		await activate("Remove Worktree and Session…", "Remove which worktree session?");
+		await activate("idle", "Remove Worktree and Session…", "Remove which worktree session?");
 		await workbench.confirm("Remove", removeTitle);
 
 		await assertRemoved(meta);
@@ -491,8 +513,8 @@ describe("OMP Pilot — Native worktree menus", () => {
 	}
 
 	for (const placement of ["Sessions row menu", "Command Palette", "Command Center"] as const) {
-		async function activate(label: string, picker: string): Promise<void> {
-			if (placement === "Sessions row menu") await rowMenu(title, label);
+		async function activate(state: WorktreeState, label: string, picker: string): Promise<void> {
+			if (placement === "Sessions row menu") await rowMenu(state, label);
 			else {
 				await chooseLaunchPlacement(placement, label);
 				await workbench.pickByPlaceholder(picker, title);
@@ -606,7 +628,7 @@ describe("OMP Pilot — Native worktree menus", () => {
 		await gitOk(repo, ["merge", "--ff-only", linkedBranch]);
 
 		await workbench.prepareNotification();
-		await rowMenu(title, "Remove Worktree and Session…");
+		await rowMenu("stopped", "Remove Worktree and Session…");
 		await workbench.confirm("Remove and Delete Branch", removeTitle);
 		await workbench.confirm("Delete Branch", `Also delete branch ${linkedBranch}?`);
 		await workbench.waitForNotification(transcript, "contains");
@@ -623,20 +645,20 @@ describe("OMP Pilot — Native worktree menus", () => {
 		const file = path.join(meta.cwd, trackedFile);
 		const mainCommit = await gitOk(repo, ["rev-parse", "HEAD"]);
 		const forceWarning = "Force removal deletes its uncommitted and untracked changes.";
-		const requestRemoval = async () => {
-			await rowMenu(title, "Remove Worktree and Session…");
+		const requestRemoval = async (state: WorktreeState) => {
+			await rowMenu(state, "Remove Worktree and Session…");
 			await workbench.confirm("Remove", removeTitle);
 		};
 		fs.writeFileSync(file, changedText);
 
-		await requestRemoval();
+		await requestRemoval("idle");
 		await workbench.confirm("Cancel", forceWarning);
 		await workbench.waitForNativeControl(".monaco-dialog-box .monaco-button", "Force Remove", false);
 		assert.equal(fs.readFileSync(file, "utf8"), changedText);
 		assert.equal(await registeredWorktree(pilotBranch), true);
 		assert.equal(readMeta(meta.id)?.status, "stopped");
 
-		await requestRemoval();
+		await requestRemoval("stopped");
 		await workbench.confirm("Force Remove", forceWarning);
 
 		await assertRemoved(meta);
@@ -648,7 +670,7 @@ describe("OMP Pilot — Native worktree menus", () => {
 		const deletionTitle = `Also delete branch ${pilotBranch}?`;
 		const mainCommit = await gitOk(repo, ["rev-parse", "HEAD"]);
 		const requestRemoval = async () => {
-			await rowMenu(title, "Remove Worktree and Session…");
+			await rowMenu("idle", "Remove Worktree and Session…");
 			await workbench.confirm("Remove and Delete Branch", removeTitle);
 		};
 

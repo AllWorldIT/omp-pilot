@@ -545,7 +545,8 @@ function waitUi(id, signal) {
 
 // FAKE_OMP_REPLIES=<file.json>: { "<prompt>": [step…] } with steps {text}, {write: [rel, content]},
 // {edit: [rel, old, new]}, {bash: [command, output]}, {ask: [question, [option…]]},
-// {askForms: [{question, options: [{label, value?}], html}, …]}, {uiRequest: {method, …}}, {sleep: ms}.
+// {askForms: [{question, options: [{label, value?}], html}, …]}, {uiRequest: {method, …}}, {sleep: ms},
+// {gate: name} waits for .release-<name> in the fixture workspace or cancellation.
 const REPLIES = process.env.FAKE_OMP_REPLIES ? JSON.parse(fs.readFileSync(process.env.FAKE_OMP_REPLIES, "utf8")) : {};
 
 async function runReply(steps, signal) {
@@ -563,6 +564,9 @@ async function runReply(steps, signal) {
 			const id = `fixture-ui-${newId()}`;
 			out({ ...step.uiRequest, id, type: "extension_ui_request" });
 			await waitUi(id, signal);
+		} else if (typeof step.gate === "string") {
+			if (!/^[a-z0-9-]+$/.test(step.gate)) throw new Error("Invalid fixture gate name");
+			await waitForWorkspaceGate(`.release-${step.gate}`, signal);
 		} else if (typeof step.sleep === "number") await sleep(step.sleep, signal);
 	}
 }

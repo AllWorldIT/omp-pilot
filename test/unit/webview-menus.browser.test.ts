@@ -737,18 +737,27 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(draftText() === draft && field.selectionStart === 5 && field.selectionEnd === 15 && field.selectionDirection === "backward",
 					"Starting work changed the draft or its selection");
 				click(toggle);
-				const working = element<HTMLFieldSetElement>(".busy-send-options", chooser);
+				const [thisDraft, working, extra] = chooser.querySelectorAll<HTMLFieldSetElement>("fieldset");
 				const actions = [
 					["steer", "Steer current turn"],
 					["followUp", "Queue follow-up"],
-					["task", "Queue background task"],
 					["interrupt", "Interrupt and send"],
 				] as const;
-				check(visible(chooser) && chooser.querySelectorAll("fieldset").length === 1 && chooser.querySelectorAll('input[type="radio"]').length === actions.length
-					&& element("legend", working).textContent?.startsWith("Send while working") && visible(chooser.querySelector(".delivery-settings")),
-					"Working Send did not replace This draft with just the session delivery group and its settings");
-				check(active() === element("#busy-send-steer:checked", working), "Working Send did not focus the selected Steer current turn action after dismissing the idle queue choice");
+				check(visible(chooser) && thisDraft && working && !extra && element("legend", thisDraft).textContent?.trim() === "This draft"
+					&& element("legend", working).firstChild?.textContent === "Send while working" && element("legend span", working).textContent === "Session default"
+					&& visible(chooser.querySelector(".delivery-settings")), "Working Send did not offer This draft before the session defaults and settings");
+				const checkedRadios = () => chooser.querySelectorAll('input[type="radio"]:checked');
+				check(checkedRadios().length === 1 && active() === element("#busy-send-steer:checked", working), "Working Send did not focus the selected Steer current turn action after dismissing the idle queue choice");
 				const sendButton = element<VscodeButton>(".send-draft", chooser);
+				const once = element<HTMLInputElement>('#queue-new-task[type="radio"]', thisDraft);
+				check(thisDraft.querySelectorAll('input[type="radio"]').length === 1 && working.querySelectorAll('input[type="radio"]').length === actions.length
+					&& !visible(chooser.querySelector("#send-now")) && visible(once) && !once.disabled && !once.checked
+					&& once.labels?.[0]?.textContent?.trim() === "Queue new task", "Working Send did not offer just one one-shot choice and three session choices");
+				once.focus();
+				fullyVisible(once, chooser);
+				click(once);
+				check(once.checked && checkedRadios().length === 1 && active() === once && sendButton.textContent?.trim() === "Queue task", "Working Send could not select just this draft");
+				expectPosts();
 				for (const [action, label] of actions) {
 					const radio = element<HTMLInputElement>(`#busy-send-${action}[type="radio"]`, working);
 					check(!radio.disabled && radio.labels?.[0]?.textContent?.trim() === label, `Working Send did not offer ${label}`);
@@ -760,7 +769,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 					radio.click();
 					await updated();
 					const selected = element<HTMLInputElement>(`#busy-send-${action}`);
-					check(working.querySelectorAll('input[type="radio"]:checked').length === 1 && selected.checked && active() === selected
+					check(checkedRadios().length === 1 && selected.checked && active() === selected
 						&& getComputedStyle(element(`label[for="busy-send-${action}"]`)).fontWeight === "600", `Selecting ${action} did not leave it as the sole checked and focused delivery radio`);
 					check(draftText() === draft && !posts.some(post => post.type === "prompt" || post.type === "abort"), `Selecting ${action} changed or sent the draft`);
 					check(sendButton.textContent === label, `Working Send did not offer to confirm ${label}`);

@@ -60,6 +60,9 @@ async function inspectVsix(vsixPath, sourceManifest, { expectedVersion = sourceM
 		["extension/media/icon.png", "media/icon.png"],
 		["extension/media/pilot.svg", "media/pilot.svg"],
 		["extension/media/pilot-color.svg", "media/pilot-color.svg"],
+		["extension/media/auto-run.svg", "media/auto-run.svg"],
+		["extension/media/best-of-n-light.svg", "media/best-of-n-light.svg"],
+		["extension/media/best-of-n-dark.svg", "media/best-of-n-dark.svg"],
 		["extension/readme.md", "README.md"],
 		["extension/changelog.md", changelogPath],
 		["extension/LICENSE.txt", "LICENSE"],
@@ -71,7 +74,8 @@ async function inspectVsix(vsixPath, sourceManifest, { expectedVersion = sourceM
 		"docs/images/pilot-banner.png", "docs/images/pilot-banner.svg",
 		"docs/screenshots/session-chat.png", "docs/screenshots/sessions-board.png", "docs/screenshots/review-diff.png",
 		"docs/screenshots/empty-chat.png", "docs/screenshots/chat-context.png", "docs/screenshots/chat-questions.png", "docs/screenshots/prewalk.png",
-		"docs/screenshots/prompt-navigation.png", "docs/screenshots/context-usage.png",
+		"docs/screenshots/prompt-navigation.png", "docs/screenshots/context-usage.png", "docs/screenshots/draft-context.png",
+		"docs/screenshots/send-options-idle.png", "docs/screenshots/send-options-working.png", "docs/screenshots/project-actions.png",
 	]) required.set(`extension/${source}`, source);
 	for (const name of await fs.readdir(path.join(root, "media", "walkthrough"))) {
 		if (name.endsWith(".md")) required.set(`extension/media/walkthrough/${name}`, `media/walkthrough/${name}`);

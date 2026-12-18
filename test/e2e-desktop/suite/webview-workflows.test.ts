@@ -1007,16 +1007,16 @@ describe("OMP Pilot — Webview workflows", () => {
 		`);
 	}));
 
-	async function selectQueueNewTask(draft: string): Promise<void> {
+	async function selectQueueNewTask(draft: string, authoredMessages = 0): Promise<void> {
 		await workbench.activateChatControl('#busy-send-chooser label[for="queue-new-task"]', "Queue new task");
-		await waitForChatView("Queue new task is selected without sending the draft", `
+		await waitForChatView("Queue new task is the only selected option and the draft is unchanged", `
 			const chooser = doc.getElementById('busy-send-chooser');
 			const queue = chooser?.querySelector('input.queue-new-task:checked');
 			const send = chooser?.querySelector('vscode-button.send-draft');
-			return !!queue && !chooser.querySelector('input.send-now:checked')
+			return !!queue && chooser.querySelectorAll('input[type="radio"]:checked').length === 1
 				&& send?.checkVisibility() && !send.disabled && send.textContent === 'Queue task'
 				&& doc.querySelector('vscode-textarea.input')?.value === ${JSON.stringify(draft)}
-				&& !doc.querySelector('.transcript .msg.user');
+				&& doc.querySelectorAll('.transcript .msg.user').length === ${authoredMessages};
 		`);
 	}
 
@@ -1072,8 +1072,78 @@ describe("OMP Pilot — Webview workflows", () => {
 		]);
 	}));
 
-	it("queues mixed attachments while paused and delivers them when started", () => withChat(async (id, cwd) => {
-		const draft = `echo queued-mixed-${randomUUID()}`;
+	it("queues one new task from Send options during a turn and restores follow-up delivery", () => withChat(async (id, cwd) => {
+		const meta = readMeta(id);
+		assert.ok(meta?.ompPid);
+		const { client } = await HostClient.connect(meta.socket, "e2e-queue-new-task-working");
+		try {
+			const promptId = randomUUID();
+			const gate = path.join(cwd, "queue-new-task-turn-gate");
+			client.send({ t: "rpc", cmd: { type: "prompt", id: promptId, message: `benchmark-composer 1 24 ${gate}` } });
+			await client.next("current turn reaches the first gated chunk", frame => frame.t === "event" && frame.ev.type === "subagent_event");
+			await workbench.waitForRootActivity("working");
+
+			const log = env("FAKE_OMP_LOG");
+			const start = fs.statSync(log).size;
+			const deliveries = () => fs.readFileSync(log).subarray(start).toString("utf8").split("\n").filter(Boolean).flatMap(line => {
+				const { pid, cmd } = JSON.parse(line) as { pid: number; cmd?: { type: string; message?: string; streamingBehavior?: string } };
+				if (pid !== meta.ompPid || !cmd || cmd.message === `/${POLICY_SYNC_COMMAND}`) return [];
+				const { type, message, streamingBehavior } = cmd;
+				return type === "prompt" || type === "abort_and_prompt" || type === "abort" ? [{ type, message, streamingBehavior }] : [];
+			});
+			const draft = "Review busy queue :: inspect delivery; check persistence\nKeep the current turn intact.";
+			await workbench.activateChatControl("vscode-textarea.input", "Message omp");
+			await workbench.waitForComposerFocus();
+			await workbench.insertText(draft);
+			await workbench.waitForDraft(draft);
+			await workbench.activateChatControl("vscode-button.send-options", "Send options");
+			await workbench.activateChatControl('.busy-send-options label[for="busy-send-followUp"]', "Queue follow-up");
+			await selectQueueNewTask(draft, 1);
+			assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "selecting Queue new task must not queue the draft");
+			assert.deepEqual(deliveries(), [], "selecting a delivery must not send or interrupt the turn");
+			await workbench.activateChatControl("#busy-send-chooser vscode-button.send-draft", "Queue task");
+
+			await workbench.waitForComposerFocus();
+			await workbench.waitForDraft("");
+			await waitForChatView("the one-time queue receipt is announced and follow-up delivery returns", `
+				return doc.querySelector('.prompt-status')?.textContent === 'Task queued.'
+					&& doc.querySelector('.busy-send-hint')?.textContent === 'Enter: Queue follow-up'
+					&& doc.querySelectorAll('.transcript .msg.user').length === 1;
+			`);
+			const queue = readQueue(id);
+			assert.ok(queue, "the acknowledged task must be persisted");
+			assert.equal(queue.autoRun, false);
+			assert.deepEqual(queue.tasks.map(task => [task.title, task.status, task.notes, task.subtasks.map(sub => sub.title)]), [
+				["Review busy queue", "pending", "Keep the current turn intact.", ["inspect delivery", "check persistence"]],
+			]);
+			assert.deepEqual(deliveries(), [], "queuing the task must not send a model prompt or interrupt the turn");
+			await workbench.waitForRootActivity("working");
+
+			const followUp = "Now continue with the ordinary follow-up.";
+			await workbench.insertText(followUp);
+			await workbench.waitForDraft(followUp);
+			await workbench.pressActivationKey("Enter");
+			await workbench.waitForDraft("");
+			assert.deepEqual(deliveries(), [{ type: "prompt", message: followUp, streamingBehavior: "followUp" }]);
+
+			fs.writeFileSync(gate, ["24", ""].join("\n"));
+			await client.next("the original turn completes normally after release", frame => frame.t === "event" && frame.ev.type === "prompt_result"
+				&& typeof frame.ev.id === "string" && (frame.ev.id === promptId || frame.ev.id.endsWith(`:${promptId}`))
+				&& frame.ev.status === "completed");
+			await client.next("the session settles after the ordinary follow-up", frame => frame.t === "event" && frame.ev.type === "session_settled");
+			assert.deepEqual(readQueue(id)?.tasks.map(task => [task.id, task.status]), [[queue.tasks[0].id, "pending"]]);
+		} finally {
+			client.close();
+		}
+	}));
+
+	async function queueMixedAttachments(id: string, cwd: string, activeTurn?: {
+		problem: string;
+		releaseTurn: () => Promise<void>;
+	}): Promise<void> {
+		const title = `echo queued-mixed-${randomUUID()}`;
+		const details = "Inspect @problems before replying.";
+		const draft = activeTurn ? `${title}\n${details}` : title;
 		const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==";
 		const mimeType = "image/png";
 		const bytes = Buffer.from(png, "base64");
@@ -1087,11 +1157,11 @@ describe("OMP Pilot — Webview workflows", () => {
 		assert.ok(pid);
 		const log = env("FAKE_OMP_LOG");
 		const start = fs.statSync(log).size;
-		const prompts = () => fs.readFileSync(log).subarray(start).toString("utf8").split("\n").filter(Boolean).flatMap(line => {
+		const deliveries = () => fs.readFileSync(log).subarray(start).toString("utf8").split("\n").filter(Boolean).flatMap(line => {
 			const entry = JSON.parse(line) as { pid: number; cmd?: { type: string; message?: string; images?: unknown } };
 			const { cmd } = entry;
-			return entry.pid === pid && (cmd?.type === "prompt" || cmd?.type === "abort_and_prompt") && cmd.message !== `/${POLICY_SYNC_COMMAND}`
-				? [cmd] : [];
+			return entry.pid === pid && (cmd?.type === "prompt" || cmd?.type === "abort_and_prompt" || cmd?.type === "abort")
+				&& cmd.message !== `/${POLICY_SYNC_COMMAND}` ? [cmd] : [];
 		});
 
 		await workbench.activateChatControl("vscode-textarea.input", "Message omp");
@@ -1125,9 +1195,9 @@ describe("OMP Pilot — Webview workflows", () => {
 		`);
 		await workbench.waitForDraft(draft);
 		await workbench.activateChatControl("vscode-button.send-options", "Send options");
-		await selectQueueNewTask(draft);
-		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "selecting Queue new task must not queue the attachments");
-		assert.deepEqual(prompts(), [], "selecting Queue new task must not send a chat prompt");
+		await selectQueueNewTask(draft, activeTurn ? 1 : 0);
+		assert.equal(readQueue(id)?.tasks.length ?? 0, 0, "selecting a delivery must not queue the draft");
+		assert.deepEqual(deliveries(), [], "selecting a delivery must not send or interrupt a turn");
 		await workbench.activateChatControl("#busy-send-chooser vscode-button.send-draft", "Queue task");
 
 		const queue = await waitFor("the task is saved in the queue", () => {
@@ -1136,25 +1206,54 @@ describe("OMP Pilot — Webview workflows", () => {
 		});
 		assert.equal(queue.autoRun, false);
 		assert.deepEqual(queue.tasks.map(task => ({ title: task.title, status: task.status, images: task.images })), [{
-			title: draft,
+			title,
 			status: "pending",
 			images: [{ sha256: createHash("sha256").update(bytes).digest("hex"), mimeType, size: bytes.length }],
 		}]);
+		const [task] = queue.tasks;
 		await workbench.waitForDraft("");
 		await waitForChatView("all accepted attachments are cleared from the tray", `return !doc.querySelector('.attachments :is(.att-image, .att-file)');`);
-		assert.deepEqual(prompts(), [], "queuing the attachments must not send a chat prompt or start the paused queue");
+		if (activeTurn) {
+			await waitForChatView("the one-time queue receipt is announced and steer delivery returns without posting a user prompt", `
+				const hint = doc.querySelector('.busy-send-hint');
+				return doc.querySelector('.prompt-status')?.textContent === 'Task queued.'
+					&& hint?.checkVisibility() && hint.textContent === 'Enter: Steer current turn'
+					&& doc.querySelectorAll('.transcript .msg.user').length === 1;
+			`);
+			await workbench.activateChatControl('vscode-button.send-options[aria-expanded="false"]', "Send options");
+			await waitForChatView("reopening Send options shows Steer current turn as the only selected option", `
+				const chooser = doc.getElementById('busy-send-chooser');
+				const radios = [...chooser?.querySelectorAll('input[type="radio"]') ?? []].filter(radio => radio.checkVisibility());
+				const selected = radios.filter(radio => radio.checked);
+				return radios.length === 4 && selected.length === 1 && selected[0].id === 'busy-send-steer';
+			`);
+			await workbench.activateChatControl('vscode-button.send-options[aria-expanded="true"]', "Send options");
+			await workbench.waitForRootActivity("working");
+			assert.deepEqual(task.subtasks, []);
+			assert.ok(task.notes?.startsWith(`${details}\n\n---\n**Context from VS Code**`), "captured VS Code context follows the draft details in the task notes");
+			assert.ok(task.notes?.includes(activeTurn.problem), "the task must persist the actual diagnostic, not just the mention");
+			assert.equal(task.files?.length, 2);
+			assert.ok(task.files?.some(file => "path" in file && file.path === pickedFile), "the picker file must remain a reference");
+			const pastedHash = createHash("sha256").update(pastedBytes).digest("hex");
+			assert.ok(task.files?.some(file => "sha256" in file && file.name === pastedName && file.sha256 === pastedHash), "the pasted file must be saved with the task");
+		}
+		assert.deepEqual(deliveries(), [], "queuing the attachments must not send a chat prompt, interrupt a turn, or start the paused queue");
 
+		await activeTurn?.releaseTurn();
 		await vscode.commands.executeCommand("ompPilot.tasks.start", id);
-		await waitFor("the queued task with mixed attachments completes", () => readQueue(id)?.tasks[0]?.status === "done");
-		const dispatched = prompts();
+		await waitFor("the queued task with mixed attachments completes", () => readQueue(id)?.tasks.some(entry => entry.id === task.id && entry.status === "done"));
+		const dispatched = deliveries();
 		assert.deepEqual(dispatched.map(cmd => ({ type: cmd.type, firstLine: cmd.message?.split("\n", 1)[0], images: cmd.images })), [{
 			type: "prompt",
-			firstLine: `[Task 1/1 from the queue] ${draft}`,
+			firstLine: `[Task 1/1 from the queue] ${title}`,
 			images: [{ type: "image", mimeType, data: png }],
 		}]);
 		const lines = dispatched[0].message?.split("\n") ?? [];
 		const attachmentHeading = lines.indexOf("Attached files (read them with your read tool):");
 		assert.ok(attachmentHeading > 0, "the queued prompt must include the chat attachment section");
+		if (activeTurn) {
+			assert.equal(lines.slice(2, attachmentHeading - 1).join("\n"), task.notes, "dispatch must use the context captured at enqueue, not the current Problems view");
+		}
 		const paths = lines.slice(attachmentHeading + 1).filter(line => line.startsWith("- ")).map(line => {
 			const entry = /^- (.+) \([^()]+\)$/.exec(line);
 			assert.ok(entry, `expected an attachment path with metadata: ${line}`);
@@ -1166,6 +1265,46 @@ describe("OMP Pilot — Webview workflows", () => {
 		const pastedFile = paths.find(file => file !== pickedFile);
 		assert.ok(pastedFile && path.isAbsolute(pastedFile), "the prompt must reference a readable path for the pasted bytes");
 		assert.deepEqual(fs.readFileSync(pastedFile), pastedBytes);
+	}
+
+	it("queues mixed attachments while paused and delivers them when started", () => withChat(queueMixedAttachments));
+
+	it("queues a new task with mixed attachments and @ context during an active turn", () => withChat(async (id, cwd) => {
+		const meta = readMeta(id);
+		assert.ok(meta?.ompPid);
+		const { client } = await HostClient.connect(meta.socket, "e2e-queue-mixed-task");
+		const diagnostics = vscode.languages.createDiagnosticCollection("queue-mixed-task");
+		try {
+			const problem = "Diagnostic visible when the new task was queued.";
+			const problemFile = vscode.Uri.file(path.join(cwd, "queue-problem.txt"));
+			fs.writeFileSync(problemFile.fsPath, ["Problem fixture.", ""].join("\n"), { flag: "wx" });
+			const range = new vscode.Range(0, 0, 0, 1);
+			diagnostics.set(problemFile, [new vscode.Diagnostic(range, problem, vscode.DiagnosticSeverity.Warning)]);
+			await waitFor("the problem is visible to VS Code", () => vscode.languages.getDiagnostics(problemFile).some(item => item.message === problem));
+
+			const promptId = randomUUID();
+			const gate = path.join(cwd, "queue-mixed-task-turn-gate");
+			client.send({ t: "rpc", cmd: { type: "prompt", id: promptId, message: `benchmark-composer 1 24 ${gate}` } });
+			await client.next("current turn reaches the first gated chunk", frame => frame.t === "event" && frame.ev.type === "subagent_event");
+			await workbench.waitForRootActivity("working");
+
+			await queueMixedAttachments(id, cwd, {
+				problem,
+				async releaseTurn() {
+					const updated = "Diagnostic changed after the new task was queued.";
+					diagnostics.set(problemFile, [new vscode.Diagnostic(range, updated, vscode.DiagnosticSeverity.Warning)]);
+					await waitFor("VS Code now shows the updated diagnostic", () => vscode.languages.getDiagnostics(problemFile).some(item => item.message === updated));
+					fs.writeFileSync(gate, ["24", ""].join("\n"));
+					await client.next("the original turn completes normally after release", frame => frame.t === "event" && frame.ev.type === "prompt_result"
+						&& typeof frame.ev.id === "string" && (frame.ev.id === promptId || frame.ev.id.endsWith(`:${promptId}`))
+						&& frame.ev.status === "completed");
+					await client.next("the session settles before the queue is started", frame => frame.t === "event" && frame.ev.type === "session_settled");
+				},
+			});
+		} finally {
+			diagnostics.dispose();
+			client.close();
+		}
 	}));
 
 	it("sends a file selected through the chat attachment picker", () => withChat(async (id, cwd) => {

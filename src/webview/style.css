@@ -996,6 +996,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .menu vscode-button:
 body:is(.vscode-light, .vscode-high-contrast-light) .busy-send-chooser { --radio-accent: #bf5400; }
 .send-choices { min-height: 56px; overflow: auto; overscroll-behavior: contain; }
 .busy-send-chooser fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.busy-send-chooser fieldset + fieldset { margin-top: 8px; }
 .busy-send-chooser legend { width: 100%; padding: 2px 8px 5px; font-size: 12px; font-weight: 600; }
 .busy-send-options legend span { float: right; color: var(--muted); font-size: 11px; font-weight: 400; }
 .busy-send-chooser fieldset > div { position: relative; padding: 4px 8px; border-radius: var(--radius-sm); }

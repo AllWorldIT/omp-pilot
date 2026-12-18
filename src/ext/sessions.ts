@@ -10,7 +10,7 @@ import { type LaunchOptions, canConnect, findOmp, hostAlive, launchHost, readHos
 import { type OmpPaths, ompPathsForArgs } from "../shared/omp-paths";
 import { type FileChange, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta, type TaskQueue, needsExtendedEdit, needsExtendedQueue, sessionDir, sessionsRoot } from "../shared/protocol";
 import { expandsTaskPrompt, prepareQueueEdit, QUEUE_INPUT_UPGRADE, readQueueFile, writeQueueFile } from "../shared/queue";
-import { assertSessionRemovalSafe } from "../shared/session-removal";
+import { type SessionLaunchCheck, assertSessionRemovalSafe } from "../shared/session-removal";
 import { STOPPED_QUEUE_BUSY, moveStoppedQueue, queueFilePath, withStoppedQueue, writeStoppedQueueSummary } from "../shared/stopped-queue";
 import { HostConnection, type OpenHostConnection } from "../shared/host-conn";
 import { isRecord, listTranscripts, parseHead, parseTranscriptLine, readTranscriptStart } from "../shared/transcript-files";
@@ -363,13 +363,16 @@ export class SessionManager implements vscode.Disposable {
 		return moveStoppedQueue(id, move);
 	}
 
-	assertRemovalSafe(id: string, checkout?: string): Promise<void> {
-		return assertSessionRemovalSafe(id, vscode.workspace.getConfiguration("ompPilot").get<string[]>("extraArgs") ?? [], checkout);
+	assertRemovalSafe(id: string, checkout?: string, originalLaunch?: SessionLaunchCheck): Promise<void> {
+		return assertSessionRemovalSafe(id, vscode.workspace.getConfiguration("ompPilot").get<string[]>("extraArgs") ?? [], checkout, originalLaunch);
 	}
 
-	async remove(id: string): Promise<void> {
-		await this.assertRemovalSafe(id);
+	async remove(id: string, stillEligible?: (id: string) => boolean, originalLaunch?: SessionLaunchCheck): Promise<void> {
+		await this.assertRemovalSafe(id, undefined, originalLaunch);
+		// The history scan yields. Recheck bulk-removal exclusions before committing the delete.
+		if (stillEligible && !stillEligible(id)) return;
 		if (readMeta(id)?.status !== "stopped") throw new Error("The session is no longer stopped. Its Pilot record was not removed.");
+		originalLaunch?.();
 		fs.rmSync(sessionDir(id), { recursive: true, force: true });
 		this.removeEmitter.fire(id);
 		this.refresh();

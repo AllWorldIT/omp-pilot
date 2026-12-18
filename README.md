@@ -32,7 +32,7 @@ Select a file attachment or inline path pill to choose a replacement without
 sending. An attachment stays an attachment, and an inline path stays inline.
 Cancel to keep the original, or use the separate **×** to remove it.
 
-[![OMP Pilot chat with the context menu open, @File… listed first, and an Editor Selection pill beside the forecast-notes.txt attachment.](docs/screenshots/chat-context.png)](docs/screenshots/chat-context.png)
+[![The draft shows forecast-notes.txt, Editor Selection, an examples folder reference and other context pills above the message.](docs/screenshots/draft-context.png)](docs/screenshots/draft-context.png)
 
 Check the chat footer for the active permission mode. With **Ask** selected,
 the primary session requests approval for edits and commands by default, subject
@@ -44,7 +44,7 @@ If you spot a clue mid-turn, choose **Steer current turn** rather than starting 
 Here, the quick start skips dependency installation. The **edit** card shows
 the line OMP replaced; **Diff** opens the change from that tool call.
 
-[![OMP Pilot chat with Jump to start, Jump to latest and Follow output controls above a README edit and its inline diff.](docs/screenshots/session-chat.png)](docs/screenshots/session-chat.png)
+[![OMP Pilot shows the completed README edit, its inline diff and the Send arrow beside Send options.](docs/screenshots/session-chat.png)](docs/screenshots/session-chat.png)
 
 Select **Context** below the composer to see remaining tokens, **Compact now**,
 or change **Auto-compaction**. [Check and manage context usage](docs/sessions-and-chat.md#check-context-usage).
@@ -79,7 +79,7 @@ here, **Forecast validation** has the one running slot, **Release checklist**
 is queued, and **Temperature units** is waiting for an answer. Open that
 session’s chat to reply while the forecast check keeps running.
 
-[![The Sessions Board shows Needs input, Working, Queued and Idle columns beside the per-session task lists.](docs/screenshots/sessions-board.png)](docs/screenshots/sessions-board.png)
+[![The Sessions Board shows Needs input, Working, Queued and Idle beside Tasks, where unfinished work comes before crossed-out completed items.](docs/screenshots/sessions-board.png)](docs/screenshots/sessions-board.png)
 
 [Build a task queue](docs/tasks-and-reviews.md#queue-work-in-vs-code) · [Schedule work and set the concurrency limit](docs/tasks-and-reviews.md#control-dispatch-and-inspect-the-board)
 

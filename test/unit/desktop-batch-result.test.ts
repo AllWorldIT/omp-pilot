@@ -62,6 +62,11 @@ test("a failed editor shutdown preserves the suite receipt, even if diagnostics 
 			"process.exitCode = 7;",
 			"",
 		].join("\n"), { mode: 0o700 });
+		// Verify the fixture's diagnostics here instead of reporting a spurious desktop failure in the test log.
+		const messages: string[] = [];
+		const errors: string[] = [];
+		t.mock.method(console, "log", (line: string) => { messages.push(line); });
+		t.mock.method(console, "error", (line: string) => { errors.push(line); });
 		const receipt = await runDesktopBatch({
 			root, repo: process.cwd(), installed: root, executable, product: "vscode", mode: "default", batch: "chat",
 			display: { env: {}, headless: true, wayland: false }, env: {}, timeoutMs: 5000, signal: new AbortController().signal,
@@ -77,7 +82,10 @@ test("a failed editor shutdown preserves the suite receipt, even if diagnostics 
 		fs.writeFileSync(dest, "");
 		finishBatchFiles(root, dest, receipt);
 		assert.match(receipt.error, /Editor exited with 7\nCould not copy diagnostics/);
-		const retained = JSON.parse(fs.readFileSync(path.join(root, "vscode", "chat", "e2e-result.json"), "utf8"));
+		assert.equal(errors.join("\n"), `vscode/chat failed: ${receipt.error}`);
+		const batchDir = path.join(root, "vscode", "chat");
+		assert.ok(messages.some(line => line.includes(`state kept in ${batchDir}`)), messages.join("\n"));
+		const retained = JSON.parse(fs.readFileSync(path.join(batchDir, "e2e-result.json"), "utf8"));
 		assert.equal(retained.editor.executable, executable);
 		assert.equal(retained.selected, 3);
 	} finally {

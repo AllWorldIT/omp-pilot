@@ -116,9 +116,9 @@ test("text-only draft edits cannot carry attachments, oversized text or an uncor
 	assert.equal(parseFromWebview({ type: "prompt", text: draft.text, draftId: draft.id }), undefined);
 });
 
-test("busy-send boundary accepts only correlated one-shot actions and bounded conversation contexts", () => {
+test("busy-send boundary accepts only supported working deliveries with a correlated conversation context", () => {
 	const context = { sessionId: "session", generation: 2 };
-	for (const delivery of ["steer", "followUp", "task", "interrupt"]) {
+	for (const delivery of ["steer", "followUp", "interrupt"]) {
 		const message = { type: "prompt", text: "draft", requestId: 5, context, delivery };
 		assert.deepEqual(parseFromWebview(message), message);
 		assert.equal(parseFromWebview({ ...message, requestId: undefined }), undefined);
@@ -127,6 +127,7 @@ test("busy-send boundary accepts only correlated one-shot actions and bounded co
 	assert.deepEqual(parseFromWebview({ type: "deliverySettings", context }), { type: "deliverySettings", context });
 	assert.deepEqual(parseFromWebview({ type: "abort", requestId: 6, context }), { type: "abort", requestId: 6, context });
 	for (const message of [
+		{ type: "prompt", text: "draft", requestId: 1, context, delivery: "task" },
 		{ type: "prompt", text: "draft", requestId: 1, context, delivery: "abort_then_prompt" },
 		{ type: "prompt", text: "draft", requestId: -1, context },
 		{ type: "deliverySettings", context: { ...context, generation: Infinity } },
@@ -136,6 +137,34 @@ test("busy-send boundary accepts only correlated one-shot actions and bounded co
 	]) assert.equal(parseFromWebview(message), undefined);
 });
 
+test("one-shot task prompts can queue drafts up to the ordinary text limit", () => {
+	const prompt = { type: "prompt", requestId: 5, context: { sessionId: "session", generation: 2 } };
+	for (let length = WEBVIEW_LIMITS.text - 6; length <= WEBVIEW_LIMITS.text; length++) {
+		const message = { ...prompt, text: `/queue ${"x".repeat(length)}` };
+		assert.deepEqual(parseFromWebview(message), message, `queue draft of length ${length}`);
+	}
+	const alias = { ...prompt, text: `/task ${"x".repeat(WEBVIEW_LIMITS.text)}` };
+	assert.deepEqual(parseFromWebview(alias), alias);
+});
+
+test("task prompts reject oversized or NUL-containing bodies and do not exempt extra whitespace", () => {
+	const body = "x".repeat(WEBVIEW_LIMITS.text);
+	for (const envelope of ["/queue ", "/task "]) {
+		assert.equal(parseFromWebview({ type: "prompt", text: `${envelope}${body}x` }), undefined);
+		assert.equal(parseFromWebview({ type: "prompt", text: `${envelope}${body.slice(1)}\0` }), undefined);
+	}
+	assert.equal(parseFromWebview({ type: "prompt", text: `/queue  ${body}` }), undefined);
+});
+
+test("only canonical task envelopes get extra wire space on prompts without a delivery", () => {
+	const body = "x".repeat(WEBVIEW_LIMITS.text);
+	const ordinary = { type: "prompt", text: body };
+	assert.deepEqual(parseFromWebview(ordinary), ordinary);
+	assert.equal(parseFromWebview({ ...ordinary, text: `${body}x` }), undefined);
+	assert.equal(parseFromWebview({ ...ordinary, text: `/queue\t${body}` }), undefined);
+	assert.equal(parseFromWebview({ type: "copy", text: `/queue ${body}` }), undefined);
+	assert.equal(parseFromWebview({ ...ordinary, text: `/queue ${body}`, requestId: 5, context: { sessionId: "session", generation: 2 }, delivery: "steer" }), undefined);
+});
 
 test("webview boundary rejects malformed discriminators, enums, nonfinite positions and oversized input", () => {
 	for (const message of [null, [], "ready", {}, { type: "execute" }, { type: "ready", command: "run" }, { type: "command", name: "workbench.action.files.saveAll" }, { type: "setMode", mode: "yolo" }, { type: "setThinking", level: "invented" }, { type: "openFile", path: "/a", line: NaN }, { type: "openFile", path: "/a", column: Infinity }, { type: "openFile", path: "/a", line: 1.5 }, { type: "openFile", path: "/a", line: 0 }, { type: "prompt", text: "x".repeat(WEBVIEW_LIMITS.text + 1) }, { type: "resolvePaths", reqId: -1, candidates: [] }, { type: "resolvePaths", reqId: 1, candidates: Array(257).fill("/a") }, { type: "uiResponse", res: { id: "x", confirmed: true, cancelled: true } }]) assert.equal(parseFromWebview(message), undefined);

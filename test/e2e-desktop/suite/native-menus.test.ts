@@ -1724,6 +1724,95 @@ describe("OMP Pilot — Native menus", () => {
 	it("launches the workspace with options and an active goal selected through the Command Center", () =>
 		checkConfiguredLaunch(workspace, () => chooseCenterCommand("New Session with Options…"), { goal: "Check the launch goal fixture" }));
 
+	it("Remove All Stopped Sessions removes only the stopped rows listed under the clicked project", async () => {
+		await gitOk(fixture, ["init", "--quiet", "--initial-branch=main"]);
+		const nested = path.join(fixture, "nested");
+		fs.mkdirSync(nested);
+		await vscode.workspace.getConfiguration("ompPilot").update("groupBy", "project", global);
+		const first = await addSession(subject, fixture);
+		const second = await addSession("Amber nested session", nested);
+		const pinned = await addSession("Amber pinned", fixture);
+		const archived = await addSession("Amber archived", fixture);
+		const filtered = await addSession(comparison, fixture);
+		const unrelated = await addSession("Amber in another project");
+		await vscode.commands.executeCommand("ompPilot.organize.pin", pinned);
+		await vscode.commands.executeCommand("ompPilot.organize.archive", archived);
+
+		await showSessions();
+		await workbench.waitForNativeControl(sessionLabels, comparison);
+		await workbench.useNativeControl(viewActions, "Filter Sessions…");
+		await workbench.quickInput("Filter Sessions", { text: "amber" });
+		await workbench.waitForNativeControl(sessionLabels, comparison, false);
+		const project = path.basename(fixture);
+		await sessionMenu("Remove All Stopped Sessions", project);
+		await workbench.confirm("Remove", project, "2 stopped sessions");
+		await waitFor("both project records removed", () => !readMeta(first) && !readMeta(second));
+		for (const id of [pinned, archived, filtered, unrelated]) assert.equal(readMeta(id)?.id, id);
+	});
+
+	it("Remove All Stopped Sessions keeps a session pinned in another window during confirmation", async () => {
+		await vscode.workspace.getConfiguration("ompPilot").update("groupBy", "project", global);
+		const other = await addSession(comparison, workspace, Date.now() - 3_000);
+		const pinned = await addSession(subject);
+		const snapshot = addRemovalSnapshot(pinned);
+		await showSessions();
+		await sessionMenu("Remove All Stopped Sessions", path.basename(workspace));
+		await workbench.waitForNativeControl(".monaco-dialog-box .monaco-button", "Remove");
+		new OrganizeStore().setPinned([pinned], true);
+		await workbench.confirm("Remove", "2 stopped sessions", "Pinned sessions are kept.");
+		await waitFor("unpinned session removed", () => !readMeta(other));
+		await workbench.waitForNativeChild(sessionLabels, "Pinned", subject);
+		assert.equal(readMeta(pinned)?.id, pinned);
+		assert.equal(fs.readFileSync(snapshot, "utf8"), ["Pilot snapshot fixture", ""].join("\n"));
+	});
+
+	it("Remove All Stopped Sessions cancellation leaves the clicked project unchanged", async () => {
+		await vscode.workspace.getConfiguration("ompPilot").update("groupBy", "project", global);
+		const id = await addSession(subject);
+		await showSessions();
+		await sessionMenu("Remove All Stopped Sessions", path.basename(workspace));
+		await workbench.confirm("Cancel", "1 stopped session");
+		await workbench.waitForNativeControl(".monaco-dialog-box .monaco-button", "Remove", false);
+		assert.equal(readMeta(id)?.id, id);
+	});
+
+	it("Remove All Stopped Sessions keeps every project record when native history blocks one", async () => {
+		await vscode.workspace.getConfiguration("ompPilot").update("groupBy", "project", global);
+		const safe = await addSession(subject);
+		const blocked = await addSession(comparison, workspace, Date.now() - 3_000);
+		const nestedTranscript = path.join(sessionDir(blocked), "bulk-nested.jsonl");
+		writeTranscript(nestedTranscript, "Unrecorded transcript blocks project removal", workspace);
+		const saved = fs.readFileSync(nestedTranscript);
+
+		await showSessions();
+		await workbench.prepareNotification();
+		await sessionMenu("Remove All Stopped Sessions", path.basename(workspace));
+		await workbench.confirm("Remove", "2 stopped sessions");
+		await workbench.waitForNotification(nestedTranscript, "contains");
+		assert.equal(readMeta(safe)?.id, safe);
+		assert.equal(readMeta(blocked)?.id, blocked);
+		assert.deepEqual(fs.readFileSync(nestedTranscript), saved);
+	});
+
+	it("Remove All Stopped Sessions skips a live session and reports when none are stopped", async () => {
+		await vscode.workspace.getConfiguration("ompPilot").update("groupBy", "project", global);
+		const { id } = await addTranscript("Keep this host running");
+		await vscode.commands.executeCommand("ompPilot.resumeSession", id);
+		await waitFor("resumed host ready", () => readMeta(id)?.status === "idle");
+		const stopped = await addSession(comparison);
+		await showSessions();
+		await sessionMenu("Remove All Stopped Sessions", path.basename(workspace));
+		await workbench.confirm("Remove", "1 stopped session", "1 running session");
+		await waitFor("stopped session removed", () => !readMeta(stopped));
+		await workbench.waitForNativeControl(sessionLabels, comparison, false);
+
+		await workbench.prepareNotification();
+		await sessionMenu("Remove All Stopped Sessions", path.basename(workspace));
+		await workbench.waitForNotification("No stopped sessions to remove", "contains");
+		await workbench.waitForNativeControl(".monaco-dialog-box .monaco-button", "Remove", false);
+		assert.equal(readMeta(id)?.status, "idle");
+	});
+
 	it("launches from a project row with and without custom session options", async () => {
 		await gitOk(fixture, ["init", "--quiet", "--initial-branch=main"]);
 		const nested = path.join(fixture, "nested");
@@ -2321,7 +2410,7 @@ describe("OMP Pilot — Native menus", () => {
 		const { transcript } = await addLiveDraftSession();
 		const originalTranscript = fs.readFileSync(transcript, "utf8");
 		const name = "selection.txt";
-		const lines = ["first selected line", "last selected line", "not selected"];
+		const lines = ["first selected line", "last selected line", "second-selection-target"];
 		const file = path.join(fixture, name);
 		fs.writeFileSync(file, [...lines, ""].join("\n"));
 		const editor = await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: false });
@@ -2345,9 +2434,11 @@ describe("OMP Pilot — Native menus", () => {
 				return doc.hasFocus() && !!doc.querySelector('.session-menu[open] [role="menu"]')?.checkVisibility();
 			`, true);
 			await reader.dismissNativeOverlay();
-			await vscode.window.showTextDocument(editor.document);
+			await workbench.focusSourceEditor(editor.document.uri, lines[2]);
 			await workbench.pressPilotShortcut("o");
-			await reader.waitForWebview("Focus Chat can still return to the stopped reader", "return doc.hasFocus();", true);
+			await reader.waitForWebview("Focus Chat returns keyboard focus to the stopped conversation", `
+				return doc.hasFocus() && doc.activeElement === doc.querySelector('.transcript');
+			`, true);
 			const selection = new vscode.Range(2, 0, 2, lines[2].length);
 			await vscode.window.showTextDocument(editor.document, { selection });
 			assert.equal(vscode.window.activeTextEditor?.document.uri.fsPath, file, "selection command must target the intended editor");

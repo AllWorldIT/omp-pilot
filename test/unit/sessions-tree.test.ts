@@ -131,6 +131,16 @@ const B_RENAMED = "Bravo revised";
 test("Sessions tree provider", async t => {
 	const provider = await loadProvider(t);
 
+	await t.test("a session pinned during the removal scan keeps its record", async t => {
+		const { a, sessions, tree, update } = fixture(t, provider);
+		update({ ...a, status: "stopped", pid: 0 });
+		const removing = sessions.remove(a.id, id => !tree.organize.session(id).pinned);
+		tree.organize.setPinned([a.id], true);
+		await removing;
+		assert.ok(fs.existsSync(path.join(sessionDir(a.id), "meta.json")));
+		assert.equal(sessions.get(a.id)?.title, a.title);
+	});
+
 	await t.test("refreshes the rendered Bravo command row without invalidating its project", t => {
 		const { b, tree, targets, render, update } = fixture(t, provider);
 		const { project, row } = render();
@@ -264,6 +274,13 @@ test("Sessions tree provider", async t => {
 		assert.equal(tree.getTreeItem(project).description, "1 needs input · 2 sessions");
 	});
 
+	await t.test("an empty recorded review leaves the open Sessions row menu alone", t => {
+		const { b, sessions, targets, render } = fixture(t, provider);
+		render();
+		sessions.refreshSession(b.id);
+		assert.deepEqual(targets, [], "no file children or session details changed");
+	});
+
 	await t.test("reloads recorded-file children on a forced refresh without invalidating their project", t => {
 		const { home, b, tree, targets, render, sessions } = fixture(t, provider);
 		const { row } = render();
@@ -282,6 +299,10 @@ test("Sessions tree provider", async t => {
 		fs.writeFileSync(changes, [JSON.stringify({ type: "change", agent: "Main", tool: "edit", at: 200, path: file, before: before.key, after: after.key }), ""].join("\n"));
 		const imported = new ReviewJournal(sessionDir(b.id), b.cwd).update(transcript);
 		assert.equal(imported.entries.length, 1);
+		sessions.refreshSession(b.id);
+		assert.deepEqual(targets, [row], "the first recorded file must make the session expandable");
+		assert.equal(tree.getTreeItem(row).collapsibleState, 1);
+		targets.length = 0;
 		sessions.refresh(true);
 
 		assert.ok(targets.includes(row));

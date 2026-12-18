@@ -1791,7 +1791,9 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			composer.attachFiles(msg);
 			return;
 		case "focusComposer":
-			if (!msg.requireFocus || document.hasFocus()) input.focus();
+			if (msg.requireFocus && !document.hasFocus()) return;
+			if (input.disabled) viewport.el.focus({ preventScroll: true });
+			else input.focus();
 			return;
 		case "followOutput": {
 			const storage = rec(vscode.getState()) ?? {};

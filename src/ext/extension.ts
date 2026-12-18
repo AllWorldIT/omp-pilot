@@ -620,6 +620,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		}
 	});
 
+
 	reg("ompPilot.renameSession", async (arg?: unknown) => {
 		const id = idFrom(arg) ?? (await pickSession("Rename which session?"));
 		const meta = id ? sessions.get(id) : undefined;

@@ -16,7 +16,7 @@ import { isNativeSharePrompt } from "../shared/native-share";
 import { PLAN_PROMPT_PREFIX, permissionModeInArgs, permissionModeOf } from "../shared/permissions";
 import type { ChatTranscriptPage, FileChange, HostToClient, OmpFrame, SessionMeta, TaskQueue } from "../shared/protocol";
 import { DIALOG_METHODS, EMPTY_BLOB, blobPath, isManualCompactionPrompt, needsExtendedQueue, sessionDir } from "../shared/protocol";
-import { isQueueAttachmentPath, MAX_SUBTASKS, MAX_TITLE, QUEUE_INPUT_UPGRADE } from "../shared/queue";
+import { fitsTaskTitle, isQueueAttachmentPath, MAX_NOTES, MAX_SUBTASKS, MAX_TITLE, QUEUE_INPUT_UPGRADE } from "../shared/queue";
 import { loadRecordedSubagents } from "../shared/recorded-subagents";
 import { newSessionLaunch, readFlags } from "../shared/session-config";
 import { parseConfigList, runOmp } from "../shared/session-discovery";
@@ -205,6 +205,28 @@ function mergeCommands(server: SlashCommand[], snippets: PromptSnippet[]): Slash
 	const available = server.filter(c => c.name.toLowerCase() !== "export");
 	const names = new Set(available.map(c => c.name));
 	return [...available, ...LOCAL_COMMANDS.filter(c => !names.has(c.name)), ...snippetCommands(snippets)];
+}
+
+const COMMAND_PREFIX = /^\s*[/!$]/;
+
+function taskFields(message: string) {
+	const newline = message.indexOf("\n");
+	const first = newline < 0 ? message : message.slice(0, newline).trimEnd();
+	// Command arguments can contain literal :: (for example an IPv6 address).
+	const literal = COMMAND_PREFIX.test(first) || first.startsWith("::");
+	const { title, subtasks } = literal ? { title: first, subtasks: [] } : parseTaskInput(first);
+	// Display fields collapse whitespace, and dispatch separates the title from the details with a blank line.
+	const keepFirst = literal ? !fitsTaskTitle(message)
+		: !fitsTaskTitle(title) || subtasks.length > MAX_SUBTASKS || !subtasks.every(fitsTaskTitle);
+	let notes = "";
+	if (keepFirst) notes = message.trimEnd();
+	else if (newline >= 0) notes = message.slice(newline + 1).replace(/^\r?\n/, "").trimEnd();
+	if (notes.length > MAX_NOTES) throw new Error("Task details are too long after expanding context. Split the draft or attach long text as a file.");
+	return {
+		title: title.length > MAX_TITLE ? `${title.slice(0, MAX_TITLE - 1)}…` : title,
+		subtasks: keepFirst ? [] : subtasks,
+		notes: notes || undefined,
+	};
 }
 
 export class ChatPanel implements vscode.Disposable {
@@ -1370,6 +1392,16 @@ export class ChatPanel implements vscode.Disposable {
 		return { state, meta };
 	}
 
+	/** Capture the editor context now, even when the task runs after the editor has closed. */
+	private async withPromptContext(text: string): Promise<string> {
+		const cwd = this.meta?.cwd;
+		// Resolve editor mentions alongside snippet expansion, before dirty-buffer I/O can yield focus.
+		const [expansion, dirtyContext] = await Promise.all([expandContextMentions(text, cwd), prepareDirtyContext(cwd)]);
+		for (const u of expansion.unavailable) this.post({ type: "notice", level: "warning", text: `@${u.kind}: ${u.reason}` });
+		if (!dirtyContext) return expansion.text;
+		return expansion.text ? `${expansion.text}\n\n${dirtyContext}` : dirtyContext;
+	}
+
 	private async submitPrompt(m: Extract<FromWebview, { type: "prompt" }>, reportFailure?: (message: string) => void): Promise<void> {
 		const recipient = this.webviewInstance;
 		try {
@@ -1379,46 +1411,41 @@ export class ChatPanel implements vscode.Disposable {
 			const images = m.images ?? [];
 			const files = m.files ?? [];
 			const attached = images.length + files.length > 0;
-			if (!m.text.trim() && !attached) throw new Error("Enter a message before sending.");
-			if (m.delivery && /^\s*[/!$]/.test(m.text)) throw new Error("Busy-send choices apply to messages, not commands. Send this draft normally to preserve its command parsing and policy.");
-			const imagePrompt = images.length === 1 ? "(see attached image)" : "(see attached images)";
+			const command = COMMAND_PREFIX.test(m.text);
+			if (m.delivery && command) throw new Error("Send this command normally to preserve its command parsing and policy.");
 			const queued = /^\/(?:queue|task)(?:\s+([\s\S]+))?$/.exec(m.text.trim());
-			if (queued && (queued[1] || attached) || m.delivery === "task") {
+			const draft = queued ? queued[1] ?? "" : m.text;
+			if (!draft.trim() && !attached) throw new Error("Enter a message before sending.");
+			const snippet = matchSnippetCommand(draft, this.snippets);
+			const text = snippet ? [this.fillSnippet(snippet.snippet.prompt), snippet.rest].filter(Boolean).join("\n\n") : draft;
+			const imagePrompt = images.length === 1 ? "(see attached image)" : "(see attached images)";
+			if (queued) {
 				this.assertPicked(files);
-				const delivery = m.delivery && client ? await this.deliveryState(context, client, true) : undefined;
-				const text = queued ? queued[1] : m.text.trim();
+				const instructions = text.trim();
+				if (!instructions && !attached) throw new Error("A queued task needs a title.");
 				const fallback = !files.length ? imagePrompt : images.length ? "(see attached images and files)" : files.length === 1 ? "(see attached file)" : "(see attached files)";
-				const [first, ...rest] = (text || fallback).split("\n");
-				let { title, subtasks } = parseTaskInput(first);
-				if (!title) throw new Error("A background task needs a title.");
-				// The queue bounds its display fields. Preserve long instructions in the details instead of clipping the submitted draft.
-				if (title.length > MAX_TITLE || subtasks.length > MAX_SUBTASKS || subtasks.some(s => s.length > MAX_TITLE)) {
-					rest.unshift(first);
-					if (title.length > MAX_TITLE) title = `${title.slice(0, MAX_TITLE - 1)}…`;
-					subtasks = [];
-				}
-				const notes = rest.join("\n").trim();
+				const message = await this.withPromptContext(instructions || fallback);
 				const task = {
-					op: "add" as const, title, subtasks, notes: notes || undefined,
+					op: "add" as const, ...taskFields(message),
 					...(images.length ? { images } : {}), ...(files.length ? { files } : {}),
 				};
 				this.assertComposerContext(context);
 				if (!client?.connected) {
-					if (m.delivery || this.meta?.status !== "stopped") throw new Error("Resume the session before queuing this draft.");
+					if (this.meta?.status !== "stopped") throw new Error("Resume the session before queuing this draft.");
 					await this.sessions.editQueue(this.sessionId, [task]);
 				} else {
 					if (needsExtendedQueue(task) && this.snapshot?.queueAttachments !== true) throw new Error(QUEUE_INPUT_UPGRADE);
-					const result = await client.editQueue([task], delivery && { sessionId: delivery.meta.ompSessionId, sessionFile: delivery.meta.ompSessionFile, busy: true });
+					// The host checks the conversation and policy, but a turn ending does not invalidate a task.
+					const meta = this.snapshot?.meta;
+					if (meta?.permissionState?.status !== "ready") throw new Error("Session permission policy is not ready; nothing was queued.");
+					const result = await client.editQueue([task], { sessionId: meta.ompSessionId, sessionFile: meta.ompSessionFile });
 					if (!result.success) throw new Error(String(result.error ?? "Task queue rejected the draft."));
 				}
-				this.commandContext().post({ type: "notice", level: "info", text: `Queued task: ${title}` });
+				this.commandContext().post({ type: "notice", level: "info", text: `Queued task: ${task.title}` });
 			} else {
-				if (/^\s*[/!$]/.test(m.text) && attached && !matchSnippetCommand(m.text, this.snippets)) throw new Error("Command drafts cannot carry attachments. Remove them or send a message; nothing was discarded.");
-				let text = m.text;
-				const snippet = matchSnippetCommand(text, this.snippets);
-				if (snippet) text = [this.fillSnippet(snippet.snippet.prompt), snippet.rest].filter(Boolean).join("\n\n");
+				if (command && attached && !snippet) throw new Error("Command drafts cannot carry attachments. Remove them or send a message; nothing was discarded.");
 				if (/^\s*\/export(?:\s|$)/i.test(text)) throw new Error("Conversation export is not available in Pilot.");
-				if (attached && /^\s*[/!$]/.test(text)) throw new Error("Expanded command drafts cannot carry attachments; nothing was discarded.");
+				if (attached && COMMAND_PREFIX.test(text)) throw new Error("Expanded command drafts cannot carry attachments; nothing was discarded.");
 				let commandError: string | undefined;
 				let abandoned = false;
 				const baseContext = this.commandContext(m.requestId);
@@ -1437,12 +1464,7 @@ export class ChatPanel implements vscode.Disposable {
 				} else {
 					if (this.stoppedMeta || this.meta?.status === "stopped") throw new Error("Session is stopped. Resume it first.");
 					if (!client?.connected) throw new Error("Session is not connected. Wait for the chat to connect before trying again.");
-					const cwd = this.meta?.cwd;
-					const dirtyContext = cwd ? await prepareDirtyContext(cwd) : "";
-					const expansion = await expandContextMentions(text, cwd);
-					for (const u of expansion.unavailable) this.post({ type: "notice", level: "warning", text: `@${u.kind}: ${u.reason}` });
-					let message = expansion.text;
-					if (dirtyContext) message += `${message ? "\n\n" : ""}${dirtyContext}`;
+					let message = await this.withPromptContext(text);
 					if (isManualCompactionPrompt(message) && this.connection.mirror.contextActionGuards !== true) throw new Error(CONTEXT_HOST_UPGRADE);
 					let { state, meta } = await this.deliveryState(context, client, m.delivery !== undefined);
 					const type = m.delivery === "interrupt" ? "abort_and_prompt" : "prompt";

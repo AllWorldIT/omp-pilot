@@ -15,6 +15,7 @@ import { test, type TestContext } from "node:test";
 import type * as Esbuild from "esbuild";
 import type { LogLevel, TerminalExitStatus } from "vscode";
 import type * as Extension from "../../src/ext/extension";
+import type { Node, SessionTree } from "../../src/ext/tree";
 import { gitOk } from "../../src/ext/worktree-git";
 import { claimTerminalHandoff, hostLockPath, launchHost, readRawMeta, releaseTerminalHandoff, terminalHandoffActive, terminalLockPath, writeMetaFile } from "../../src/shared/launch";
 import { lockOwner, processStamp, stampAlive } from "../../src/shared/process-lock";
@@ -139,7 +140,9 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 	const logLevelChanged = new Emitter<LogLevel>();
 	let logLevel = initialLogLevel;
 	let warning: (message: string) => Promise<string | undefined> = async () => "Remove";
+	let pick: ((items: readonly { id: string }[]) => { id: string } | undefined) | undefined;
 	let provider: { resolveWebviewView(view: Surface): void } | undefined;
+	let sessionsTree: Pick<SessionTree, "getChildren"> | undefined;
 	const errorShown = new Emitter<string>();
 	const terminals: { processId: Promise<number | undefined>; exitStatus: TerminalExitStatus | undefined; show(): void }[] = [];
 	const terminal = { writer: undefined as { pid?: number } | undefined, opened: terminals, closed: new Emitter<(typeof terminals)[number]>() };
@@ -187,7 +190,10 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 		window: {
 			state: { focused: true }, activeTextEditor, visibleTextEditors: [], terminals,
 			tabGroups: { all: [], onDidChangeTabs: event(), onDidChangeTabGroups: event() },
-			createTreeView: () => ({ visible: false, selection: [], dispose() {}, onDidChangeVisibility: event(), onDidChangeSelection: event(), onDidExpandElement: event(), onDidCollapseElement: event(), onDidChangeCheckboxState: event() }),
+			createTreeView(name: string, options: { treeDataProvider: Pick<SessionTree, "getChildren"> }) {
+				if (name === "ompPilot.sessions") sessionsTree = options.treeDataProvider;
+				return { visible: false, selection: [], dispose() {}, onDidChangeVisibility: event(), onDidChangeSelection: event(), onDidExpandElement: event(), onDidCollapseElement: event(), onDidChangeCheckboxState: event() };
+			},
 			createStatusBarItem: status,
 			createOutputChannel: (name: string) => ({ name, get logLevel() { return logLevel; }, onDidChangeLogLevel: logLevelChanged.event, dispose() {}, append() {}, appendLine() {}, replace() {}, clear() {}, show() {}, hide() {}, trace() {}, debug() {}, info: (message: string) => logs.fire(message), warn() {}, error() {} }),
 			registerWebviewViewProvider(_name: string, value: typeof provider) { provider = value; return disposable(); },
@@ -202,6 +208,7 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 			withProgress<T>(_options: unknown, run: () => Promise<T>): Promise<T> { return run(); },
 			onDidChangeWindowState: event(), onDidChangeActiveTextEditor: event(), onDidStartTerminalShellExecution: event(), onDidEndTerminalShellExecution: event(), onDidCloseTerminal: terminal.closed.event, onDidChangeTextEditorSelection: event(), onDidChangeVisibleTextEditors: event(),
 			async showWarningMessage(message: string) { warnings.push(message); return warning(message); },
+			async showQuickPick(items: readonly { id: string }[]) { assert.ok(pick, "unexpected session picker"); return pick(items); },
 			async showErrorMessage(message: string) { errors.push(message); errorShown.fire(message); return undefined; },
 			async showInformationMessage() { return undefined; },
 			async showOpenDialog() { return undefined; },
@@ -250,7 +257,8 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 	};
 	const waitForConnection = (id: string) => waitFor(logs.event, message => message.startsWith(`[lifecycle] [${id}] host connected `));
 	const setLogLevel = (level: LogLevel) => { logLevel = level; logLevelChanged.fire(level); };
-	return { root, panels, errors, warnings, errorShown, terminal, settings, workspaceState, record, recordHandoff, refresh, resolve, openSidebar, close, command, executeCommand: api.commands.executeCommand, onLog: logs.event, waitForConnection, setLogLevel, sidebarRequested: sidebarRequested.promise, confirm: (fn: typeof warning) => { warning = fn; } };
+	const sessionRows = (parent?: Node) => { assert.ok(sessionsTree); return sessionsTree.getChildren(parent); };
+	return { root, panels, errors, warnings, errorShown, terminal, settings, workspaceState, record, recordHandoff, refresh, sessionRows, resolve, openSidebar, close, command, executeCommand: api.commands.executeCommand, onLog: logs.event, waitForConnection, setLogLevel, sidebarRequested: sidebarRequested.promise, confirm: (fn: typeof warning) => { warning = fn; }, pickSession: (fn: typeof pick) => { pick = fn; } };
 }
 
 function waitFor<T>(event: (listener: (value: T) => void) => { dispose(): void }, match: (value: T) => boolean): Promise<T> {
@@ -1260,6 +1268,33 @@ for (const removeCommand of ["deleteSession", "organize.deleteSelected"]) test(`
 	assert.match(h.errors.at(-1)!, /record is read-only/);
 });
 
+test("Remove Selected Stopped Sessions keeps pinned records and their open chats", async t => {
+	const h = await harness(t);
+	const pinned = h.record("a");
+	const other = h.record("b");
+	await h.refresh();
+	await h.command("organize.pin", "a");
+	const side = await h.openSidebar("a");
+	const rows = ["a", "b"].map(id => ({ kind: "session", meta: readRawMeta(id) }));
+	await h.command("organize.deleteSelected", rows[0], rows);
+	assert.equal(fs.existsSync(other), false);
+	assert.equal(fs.existsSync(pinned), true);
+	assert.equal(side.description, "Chat a");
+});
+
+test("bulk removal keeps the record when pin state becomes unreadable during confirmation", async t => {
+	const h = await harness(t);
+	const dir = h.record("a");
+	await h.refresh();
+	h.confirm(async () => {
+		fs.mkdirSync(path.join(h.root, "state", "organize.json"));
+		return "Remove";
+	});
+	await h.command("organize.deleteSelected", "a");
+	assert.equal(fs.existsSync(dir), true);
+	assert.match(h.errors.at(-1)!, /pinned sessions/);
+});
+
 for (const removeCommand of ["deleteSession", "organize.deleteSelected"]) test(`${removeCommand} rechecks a session resumed during its confirmation modal`, async t => {
 	const h = await harness(t);
 	const dir = h.record("a");
@@ -1272,6 +1307,64 @@ for (const removeCommand of ["deleteSession", "organize.deleteSelected"]) test(`
 	assert.equal(h.panels[0]!.disposed, false);
 	assert.equal(side.description, "Chat a");
 	assert.match(h.warnings.at(-1)!, /Stop the session/);
+});
+
+for (const removeCommand of ["organize.deleteSelected", "removeAllStoppedSessions"]) for (const startup of ["during confirmation", "between scans", "during the session picker"]) {
+	if (startup === "during the session picker" && removeCommand === "removeAllStoppedSessions") continue;
+	test(`${removeCommand} keeps queued work when startup begins ${startup} with stopped metadata`, async t => {
+		const h = await harness(t);
+		const a = h.record("a", "stopped", undefined, 2);
+		const b = h.record("b", "stopped", undefined, 1);
+		const launch = path.join(a, "launch.json");
+		const launchRecord = [JSON.stringify({ ompArgs: [] }), ""].join("\n");
+		fs.writeFileSync(launch, launchRecord);
+		// Distinguish an in-place, same-content rewrite even on a coarse filesystem clock.
+		fs.utimesSync(launch, 1, 1);
+		const queue = path.join(a, "queue.json");
+		const queued = [JSON.stringify({ autoRun: false, tasks: [{ id: "queued", title: "Keep this task", status: "pending", createdAt: 1, subtasks: [] }] }), ""].join("\n");
+		fs.writeFileSync(queue, queued);
+		await h.refresh();
+		const [project] = h.sessionRows();
+		assert.ok(project?.kind === "project");
+		const rows = h.sessionRows(project);
+		let started = false;
+		const start = () => {
+			// The launcher rewrites this file before a host can publish new metadata.
+			fs.writeFileSync(launch, launchRecord);
+			started = true;
+		};
+		const opendir = fs.promises.opendir;
+		const bTree = fs.realpathSync.native(b);
+		const scan = startup === "between scans" ? t.mock.method(fs.promises, "opendir", (dir: fs.PathLike, options?: fs.OpenDirOptions) => {
+			// B's preflight starts after A's preflight and before any deletion scan.
+			if (dir === bTree && !started) start();
+			return opendir(dir, options);
+		}) : undefined;
+		if (startup === "during confirmation") h.confirm(async () => { start(); return "Remove"; });
+		if (startup === "during the session picker") h.pickSession(items => {
+			start();
+			return items.find(item => item.id === "a");
+		});
+		try {
+			if (startup === "during the session picker") await h.command(removeCommand);
+			else if (removeCommand === "organize.deleteSelected") await h.command(removeCommand, rows[0], rows);
+			else await h.command(removeCommand, project);
+		} finally { scan?.mock.restore(); }
+		assert.equal(readRawMeta("a")?.status, "stopped");
+		assert.equal(fs.readFileSync(queue, "utf8"), queued);
+		assert.equal(fs.existsSync(b), startup !== "between scans");
+		assert.match(h.errors.at(-1) ?? "", /session launch changed/i);
+	});
+}
+
+test("bulk removal keeps a record without a verifiable launch file", async t => {
+	const h = await harness(t);
+	const dir = h.record("a");
+	fs.mkdirSync(path.join(dir, "launch.json"));
+	await h.refresh();
+	await h.command("organize.deleteSelected", "a");
+	assert.equal(readRawMeta("a")?.status, "stopped");
+	assert.match(h.errors.at(-1) ?? "", /cannot verify the session launch/i);
 });
 
 test("transient unreadable metadata does not close existing chats", async t => {

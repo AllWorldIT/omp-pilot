@@ -155,16 +155,20 @@ export async function expandMentions(text: string, providers: MentionProviders, 
 	const kinds = findMentions(text);
 	const result: Expansion = { text, expanded: [], unavailable: [] };
 	if (!kinds.length) return result;
+	// Read @file and @selection before an earlier provider (e.g. @git) can yield to an editor switch.
+	// Promise.all preserves mention order for the shared context budget.
+	const values = await Promise.all(kinds.map(async kind => {
+		const provider = providers[kind];
+		try {
+			return provider ? await provider() : { unavailable: "not supported here" };
+		} catch (e) {
+			return { unavailable: e instanceof Error ? e.message : String(e) };
+		}
+	}));
 	const blocks: string[] = [];
 	let budget = totalCap;
-	for (const kind of kinds) {
-		const provider = providers[kind];
-		let res: MentionResult;
-		try {
-			res = provider ? await provider() : { unavailable: "not supported here" };
-		} catch (e) {
-			res = { unavailable: e instanceof Error ? e.message : String(e) };
-		}
+	for (const [i, kind] of kinds.entries()) {
+		const res = values[i];
 		if ("unavailable" in res) {
 			result.unavailable.push({ kind, reason: res.unavailable });
 			blocks.push(`**@${kind}** · _not available: ${res.unavailable}_`);

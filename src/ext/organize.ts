@@ -6,11 +6,13 @@
 // State lives in organize.json (shared/organize.ts) so every window and the CLI/daemon see it.
 
 import * as fs from "node:fs";
+import * as path from "node:path";
 import * as vscode from "vscode";
 import { sendToHost } from "../shared/launch";
 import { ORG_COLORS, type OrgColor, type OrgData, type OrgGroup, PRIORITIES, type Priority, childGroups, effectiveColor, groupPath } from "../shared/organize";
 import { GROUP_MODES, type GroupMode, ROOT_KEY, SORT_MODES, type SortMode, isGroupMode, isSortMode, resolveSort } from "../shared/organize-view";
 import { type SessionMeta, sessionDir } from "../shared/protocol";
+import { type SessionLaunchCheck, captureSessionLaunch } from "../shared/session-removal";
 import type { OmpApi } from "./api";
 import { setChatDecorator } from "./panel";
 import { plain } from "./plain";
@@ -283,13 +285,22 @@ export function registerOrganize(api: OmpApi): void {
 	};
 	const sessionIdsOf = (nodes: readonly Node[]): string[] => [...new Set(nodes.flatMap(n => (n.kind === "session" ? [n.meta.id] : n.kind === "file" ? [n.sessionId] : [])))];
 	const groupsOf = (nodes: readonly Node[]): OrgGroup[] => nodes.flatMap(n => (n.kind === "orgGroup" ? [n.group] : []));
-	async function targetSessions(arg: unknown, all: unknown, placeHolder: string, filter?: (m: SessionMeta) => boolean): Promise<SessionMeta[]> {
-		let ids = typeof arg === "string" ? [arg] : sessionIdsOf(pickedNodes(arg, all));
-		if (ids.length === 0 && !groupsOf(pickedNodes(arg, all)).length) {
-			const id = await api.pickSession(placeHolder, filter);
-			ids = id ? [id] : [];
+	function selectedSessions(arg: unknown, all: unknown): SessionMeta[] | undefined {
+		if (typeof arg === "string") {
+			const meta = sessions.get(arg);
+			return meta ? [meta] : [];
 		}
+		const nodes = pickedNodes(arg, all);
+		const ids = sessionIdsOf(nodes);
+		if (!ids.length && !groupsOf(nodes).length) return undefined;
 		return ids.map(id => sessions.get(id)).filter((m): m is SessionMeta => !!m);
+	}
+	async function targetSessions(arg: unknown, all: unknown, placeHolder: string, filter?: (m: SessionMeta) => boolean): Promise<SessionMeta[]> {
+		const picked = selectedSessions(arg, all);
+		if (picked) return picked;
+		const id = await api.pickSession(placeHolder, filter);
+		const meta = id ? sessions.get(id) : undefined;
+		return meta ? [meta] : [];
 	}
 	async function pickGroupFrom(arg: unknown, all: unknown, placeHolder: string): Promise<OrgGroup | undefined> {
 		const g = groupsOf(pickedNodes(arg, all))[0] ?? (typeof arg === "string" ? store.group(arg) : undefined);
@@ -692,45 +703,103 @@ export function registerOrganize(api: OmpApi): void {
 		if (started) vscode.window.setStatusBarMessage(`$(debug-start) Resuming ${started} session${started === 1 ? "" : "s"} in the background`, 4000);
 	});
 
-	reg("ompPilot.organize.deleteSelected", async (arg?: unknown, all?: unknown) => {
-		const picked = await targetSessions(arg, all, "Delete which stopped session?", m => m.status === "stopped");
-		const metas = picked.filter(m => m.status === "stopped");
-		const running = picked.length - metas.length;
-		if (!metas.length) {
-			if (running) void vscode.window.showWarningMessage("Stop the sessions before deleting them.");
+	const unpinned = (id: string) => !store.data.sessions[id]?.pinned;
+	const refreshPins = () => {
+		// Another window can pin a session before the file watcher delivers its change.
+		store.reload();
+		if (!store.lastError) return true;
+		void vscode.window.showErrorMessage(plain(`Stopped bulk removal. Cannot verify pinned sessions: ${store.lastError}`));
+		return false;
+	};
+	const stillUnpinned = (id: string) => refreshPins() && unpinned(id);
+
+	type StoppedRemoval = { meta: SessionMeta; checkLaunch: SessionLaunchCheck };
+	type RemovalSelection = { stopped: StoppedRemoval[]; running: number; picked: number };
+
+	function snapshotRemovalSelection(picked: readonly SessionMeta[]): RemovalSelection {
+		const stopped: StoppedRemoval[] = [];
+		let running = 0;
+		for (const meta of picked) {
+			if (meta.status !== "stopped") running++;
+			else if (unpinned(meta.id)) stopped.push({ meta, checkLaunch: captureSessionLaunch(meta.id) });
+		}
+		return { stopped, running, picked: picked.length };
+	}
+
+	async function removeStoppedSessions({ stopped, running, picked }: RemovalSelection, projectRoot?: string): Promise<void> {
+		const project = projectRoot && (path.basename(projectRoot) || projectRoot);
+		if (!stopped.length) {
+			if (project) void vscode.window.showInformationMessage(plain(`No stopped sessions to remove in “${project}”.`));
+			else if (picked > running) void vscode.window.showInformationMessage("Pinned sessions are kept. Unpin them before bulk removal.");
+			else if (running) void vscode.window.showWarningMessage("Stop the sessions before deleting them.");
 			return;
 		}
-		const ok = await vscode.window.showWarningMessage(
-			`Remove ${metas.length === 1 ? `“${metas[0].title}”` : `${metas.length} stopped sessions`} from the list?`,
-			{
-				modal: true,
-				detail: `Deletes the OMP Pilot records and file snapshots, not native OMP history. Removal is blocked if it would affect native transcripts or their storage.${running ? ` ${running} running session${running === 1 ? " is" : "s are"} skipped.` : ""}`,
-			},
-			"Remove",
-		);
+		const count = `${stopped.length} stopped session${stopped.length === 1 ? "" : "s"}`;
+		const question = project
+			? `Remove ${count} from “${project}”?`
+			: `Remove ${stopped.length === 1 ? `“${stopped[0].meta.title}”` : count} from the list?`;
+		const skipped = running ? ` ${running} running session${running === 1 ? " is" : "s are"} skipped.` : "";
+		const ok = await vscode.window.showWarningMessage(question, {
+			modal: true,
+			detail: `${projectRoot ? `${projectRoot}\n\n` : ""}Pinned sessions are kept.${skipped}\n\nDeletes OMP Pilot records, task queues, and file snapshots, not native OMP history or Git worktrees. Removal is blocked if it would affect native transcripts or their storage.`,
+		}, "Remove");
 		if (ok !== "Remove") return;
+
+		// Only narrow the confirmed list, even if the project gains more stopped sessions.
 		sessions.refresh();
-		for (const m of metas) {
-			if (sessions.get(m.id)?.status !== "stopped") continue;
+		if (!refreshPins()) return;
+		const eligible = (meta: SessionMeta) => {
+			const current = sessions.get(meta.id);
+			if (!current || !unpinned(meta.id)) return false;
+			if (current.status !== "stopped") {
+				void vscode.window.showWarningMessage("Stop the sessions before deleting them.");
+				return false;
+			}
+			return !projectRoot || (current.cwd === meta.cwd && tree.findSession(meta.id)?.project === projectRoot);
+		};
+		const candidates = stopped.filter(({ meta }) => eligible(meta));
+		for (const { meta, checkLaunch } of candidates) {
 			try {
-				await sessions.assertRemovalSafe(m.id);
+				await sessions.assertRemovalSafe(meta.id, undefined, checkLaunch);
 			} catch (error) {
-				void vscode.window.showErrorMessage(plain(`No sessions removed. Could not remove “${m.title}”: ${error instanceof Error ? error.message : String(error)}`));
+				void vscode.window.showErrorMessage(plain(`No sessions removed. Could not remove “${meta.title}”: ${error instanceof Error ? error.message : String(error)}`));
 				return;
 			}
 		}
-		for (const m of metas) {
-			const current = sessions.get(m.id);
-			if (!current) continue;
-			if (current.status !== "stopped") {
-				void vscode.window.showWarningMessage("Stop the sessions before deleting them.");
-				continue;
-			}
+		for (const { meta, checkLaunch } of candidates) {
+			if (!eligible(meta)) continue;
 			try {
-				await sessions.remove(m.id);
+				await sessions.remove(meta.id, stillUnpinned, checkLaunch);
+				if (store.lastError) return;
 			} catch (error) {
-				void vscode.window.showErrorMessage(plain(`Could not remove “${current.title}”: ${error instanceof Error ? error.message : String(error)}`));
+				void vscode.window.showErrorMessage(plain(`Could not remove “${meta.title}”: ${error instanceof Error ? error.message : String(error)}`));
 			}
 		}
+	}
+
+	reg("ompPilot.organize.deleteSelected", async (arg?: unknown, all?: unknown) => {
+		if (!refreshPins()) return;
+		const selected = selectedSessions(arg, all);
+		if (selected) {
+			await removeStoppedSessions(snapshotRemovalSelection(selected));
+			return;
+		}
+		// The quick pick can stay open while a session starts, too.
+		const offered = new Map<string, StoppedRemoval>();
+		const id = await api.pickSession("Delete which stopped session?", meta => {
+			if (meta.status !== "stopped" || !unpinned(meta.id)) return false;
+			offered.set(meta.id, { meta, checkLaunch: captureSessionLaunch(meta.id) });
+			return true;
+		});
+		const picked = id === undefined ? undefined : offered.get(id);
+		if (picked) await removeStoppedSessions({ stopped: [picked], running: 0, picked: 1 });
+	});
+
+	reg("ompPilot.removeAllStoppedSessions", async (arg?: unknown) => {
+		sessions.refresh();
+		if (!refreshPins()) return;
+		// Resolve the actual tree item, not IDs supplied by a caller or the multi-selection.
+		const project = tree.getChildren().find(node => node === arg);
+		if (project?.kind === "project") await removeStoppedSessions(snapshotRemovalSelection(project.sessions), project.root);
 	});
 }

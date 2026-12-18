@@ -176,7 +176,10 @@
 				"command": "ompPilot.bestOfN",
 				"title": "Best-of-N: Same Task in Parallel Worktrees…",
 				"category": "OMP Pilot",
-				"icon": "$(git-compare)"
+				"icon": {
+					"light": "media/best-of-n-light.svg",
+					"dark": "media/best-of-n-dark.svg"
+				}
 			},
 			{
 				"command": "ompPilot.worktree.diff",
@@ -282,6 +285,12 @@
 			{
 				"command": "ompPilot.deleteSession",
 				"title": "Remove Session",
+				"category": "OMP Pilot",
+				"icon": "$(trash)"
+			},
+			{
+				"command": "ompPilot.removeAllStoppedSessions",
+				"title": "Remove All Stopped Sessions",
 				"category": "OMP Pilot",
 				"icon": "$(trash)"
 			},
@@ -1205,6 +1214,11 @@
 					"group": "1_project@3"
 				},
 				{
+					"command": "ompPilot.removeAllStoppedSessions",
+					"when": "view == ompPilot.sessions && viewItem == project",
+					"group": "9_delete@1"
+				},
+				{
 					"command": "ompPilot.worktree.diff",
 					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.[a-z]+\\.worktree/",
 					"group": "3_worktree@1"
@@ -1358,6 +1372,11 @@
 					"command": "ompPilot.newSession",
 					"when": "view == ompPilot.sessions && viewItem == project",
 					"group": "inline@0"
+				},
+				{
+					"command": "ompPilot.bestOfN",
+					"when": "view == ompPilot.sessions && viewItem == project",
+					"group": "inline@1"
 				},
 				{
 					"command": "ompPilot.newSessionWithOptions",
@@ -1522,6 +1541,10 @@
 				}
 			],
 			"commandPalette": [
+				{
+					"command": "ompPilot.removeAllStoppedSessions",
+					"when": "false"
+				},
 				{
 					"command": "ompPilot.showOmpMissing",
 					"when": "false"

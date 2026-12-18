@@ -83,7 +83,10 @@ export interface FileAttachment {
 	path?: string;
 }
 
-export type BusySendAction = "steer" | "followUp" | "task" | "interrupt";
+/** Session defaults while working. Queuing a task applies to one draft only. */
+export const BUSY_SEND_ACTIONS = ["steer", "followUp", "interrupt"] as const;
+export type BusySendAction = typeof BUSY_SEND_ACTIONS[number];
+
 /** Invalidated when the host replaces the active conversation. */
 export interface ComposerContext { sessionId: string; generation: number }
 

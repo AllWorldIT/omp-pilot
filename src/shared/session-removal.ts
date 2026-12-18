@@ -72,16 +72,38 @@ async function scanTree(dir: string, kind: "record-root" | "record" | "blobs" | 
 	}
 }
 
-/** Throws before Pilot removes a record or a worktree that may contain native history. */
-export async function assertSessionRemovalSafe(id: string, extraArgs: readonly string[] = [], checkout?: string): Promise<void> {
+export type SessionLaunchCheck = () => void;
+
+function removalRecord(id: string): string {
 	if (!id || id === "." || id === ".." || id.includes("/") || id.includes("\\") || path.basename(id) !== id) throw new Error("Invalid Pilot session ID.");
+	return path.resolve(sessionDir(id));
+}
+
+function launchCheck(file: string, requireRegular = false): SessionLaunchCheck {
+	// Resume writes launch.json before spawning; stopped metadata can lag behind.
+	const launch = fs.lstatSync(file, { throwIfNoEntry: false, bigint: true });
+	if (requireRegular && launch && !launch.isFile()) throw new Error(`Cannot verify the session launch: ${file} is not a regular file.`);
+	return () => {
+		const current = fs.lstatSync(file, { throwIfNoEntry: false, bigint: true });
+		if (launch?.ino !== current?.ino || launch?.ctimeNs !== current?.ctimeNs || launch?.mtimeNs !== current?.mtimeNs) {
+			throw new Error("The session launch changed during removal. Wait for startup to finish and stop the session before retrying.");
+		}
+	};
+}
+
+/** Snapshot a bulk candidate's launch; defer any read error to that candidate's removal preflight. */
+export function captureSessionLaunch(id: string): SessionLaunchCheck {
+	try { return launchCheck(path.join(removalRecord(id), "launch.json"), true); }
+	catch (error) { return () => { throw error; }; }
+}
+
+/** Throws before Pilot removes a record or a worktree that may contain native history. */
+export async function assertSessionRemovalSafe(id: string, extraArgs: readonly string[] = [], checkout?: string, originalLaunch?: SessionLaunchCheck): Promise<void> {
+	const record = removalRecord(id);
 	const managed = sessionsRoot();
 	if (fs.lstatSync(managed, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`Refusing removal through a linked Pilot sessions directory: ${managed}`);
-	const record = path.resolve(sessionDir(id));
-	// Resume writes launch.json before spawning; stopped metadata alone cannot detect
-	// a launch begun while the asynchronous history scan was yielding.
-	const launchFile = path.join(record, "launch.json");
-	const launch = fs.lstatSync(launchFile, { throwIfNoEntry: false, bigint: true });
+	const checkLaunch = originalLaunch ?? launchCheck(path.join(record, "launch.json"));
+	originalLaunch?.();
 	const trees: { dir: string; real: string; dev: number; ino: number; recordRoot: boolean }[] = [];
 	for (const dir of checkout === undefined ? [record] : [record, path.resolve(checkout)]) {
 		let stat: fs.Stats;
@@ -97,10 +119,7 @@ export async function assertSessionRemovalSafe(id: string, extraArgs: readonly s
 	if (trees.length === 0) return;
 	for (const tree of trees) await scanTree(tree.real, tree.recordRoot ? "record-root" : "checkout");
 	if (fs.lstatSync(managed).isSymbolicLink()) throw new Error(`The Pilot sessions directory changed into a link: ${managed}`);
-	const currentLaunch = fs.lstatSync(launchFile, { throwIfNoEntry: false, bigint: true });
-	if (launch?.ino !== currentLaunch?.ino || launch?.ctimeNs !== currentLaunch?.ctimeNs || launch?.mtimeNs !== currentLaunch?.mtimeNs) {
-		throw new Error("The session launch changed during removal. Wait for startup to finish and stop the session before retrying.");
-	}
+	checkLaunch();
 	for (const tree of trees) {
 		const stat = fs.lstatSync(tree.dir);
 		if (!stat.isDirectory() || stat.dev !== tree.dev || stat.ino !== tree.ino || fs.realpathSync.native(tree.dir) !== tree.real) {

@@ -2115,7 +2115,7 @@
 		"@oh-my-pi/pi-utils": "latest",
 		"@types/mocha": "^10.0.10",
 		"@types/node": "^26.6.12",
-		"@types/vscode": "1.140.0",
+		"@types/vscode": "1.150.0",
 		"@vscode-elements/elements": "2.5.1",
 		"@vscode/test-electron": "^3.1.0",
 		"@vscode/vsce": "^4.1.1",

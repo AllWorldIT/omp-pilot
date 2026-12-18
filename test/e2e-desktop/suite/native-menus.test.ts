@@ -1729,21 +1729,24 @@ describe("OMP Pilot — Native menus", () => {
 		const nested = path.join(fixture, "nested");
 		fs.mkdirSync(nested);
 		await vscode.workspace.getConfiguration("ompPilot").update("groupBy", "project", global);
-		const first = await addSession(subject, fixture);
-		const second = await addSession("Amber nested session", nested);
+		// The tree virtualizes offscreen rows. Keep this project first and both filter probes at its top.
+		const now = Date.now();
+		const first = await addSession(subject, fixture, now);
+		const filtered = await addSession(comparison, fixture, now - 1_000);
+		const second = await addSession("Amber nested session", nested, now - 2_000);
+		const unrelated = await addSession("Amber in another project", workspace, now - 3_000);
 		const pinned = await addSession("Amber pinned", fixture);
 		const archived = await addSession("Amber archived", fixture);
-		const filtered = await addSession(comparison, fixture);
-		const unrelated = await addSession("Amber in another project");
 		await vscode.commands.executeCommand("ompPilot.organize.pin", pinned);
 		await vscode.commands.executeCommand("ompPilot.organize.archive", archived);
 
+		const project = path.basename(fixture);
 		await showSessions();
-		await workbench.waitForNativeControl(sessionLabels, comparison);
+		await workbench.waitForNativeChild(sessionLabels, project, comparison);
 		await workbench.useNativeControl(viewActions, "Filter Sessions…");
 		await workbench.quickInput("Filter Sessions", { text: "amber" });
 		await workbench.waitForNativeControl(sessionLabels, comparison, false);
-		const project = path.basename(fixture);
+		await workbench.waitForNativeChild(sessionLabels, project, subject);
 		await sessionMenu("Remove All Stopped Sessions", project);
 		await workbench.confirm("Remove", project, "2 stopped sessions");
 		await waitFor("both project records removed", () => !readMeta(first) && !readMeta(second));

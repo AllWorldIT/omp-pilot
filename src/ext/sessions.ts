@@ -8,9 +8,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
 import { type LaunchOptions, canConnect, findOmp, hostAlive, launchHost, readHostVersion, readMeta, sendToHost } from "../shared/launch";
 import { type OmpPaths, ompPathsForArgs } from "../shared/omp-paths";
-import { type FileChange, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta, type TaskQueue, sessionDir, sessionsRoot } from "../shared/protocol";
-import { applyQueueOps, readQueueFile, writeQueueFile } from "../shared/queue";
-import { assertSessionRemovalSafe } from "../shared/session-removal";
+import { type FileChange, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta, type TaskQueue, needsExtendedEdit, needsExtendedQueue, sessionDir, sessionsRoot } from "../shared/protocol";
+import { expandsTaskPrompt, prepareQueueEdit, QUEUE_INPUT_UPGRADE, readQueueFile, writeQueueFile } from "../shared/queue";
+import { type SessionLaunchCheck, assertSessionRemovalSafe } from "../shared/session-removal";
 import { STOPPED_QUEUE_BUSY, moveStoppedQueue, queueFilePath, withStoppedQueue, writeStoppedQueueSummary } from "../shared/stopped-queue";
 import { HostConnection, type OpenHostConnection } from "../shared/host-conn";
 import { isRecord, listTranscripts, parseHead, parseTranscriptLine, readTranscriptStart } from "../shared/transcript-files";
@@ -74,6 +74,7 @@ function metadataChanged(previous: SessionMeta | undefined, next: SessionMeta): 
 		previous.exitCode !== next.exitCode || previous.exitReason !== next.exitReason || previous.hostVersion !== next.hostVersion ||
 		previous.authProblem !== next.authProblem || previous.ompSessionFile !== next.ompSessionFile ||
 		beforeQueue?.autoRun !== afterQueue?.autoRun || beforeQueue?.pending !== afterQueue?.pending ||
+		beforeQueue?.done !== afterQueue?.done || beforeQueue?.total !== afterQueue?.total ||
 		beforeQueue?.running !== afterQueue?.running || beforeQueue?.startAt !== afterQueue?.startAt ||
 		beforeQueue?.interrupted !== afterQueue?.interrupted;
 }
@@ -105,7 +106,10 @@ export class SessionManager implements vscode.Disposable {
 		this.refresh();
 		this.timer = setInterval(() => this.refresh(), 1000);
 		try {
-			this.watcher = fs.watch(root, { recursive: true }, () => this.scheduleRefresh());
+			this.watcher = fs.watch(root, { recursive: true }, (_event, file) => {
+				// Typing in a chat does not change the session index.
+				if (!file || !/(?:^|[\\/])draft(?:-attachments)?\.json(?:\.\d+\.tmp)?$/.test(file)) this.scheduleRefresh();
+			});
 		} catch {
 			/* polling still covers it */
 		}
@@ -316,10 +320,12 @@ export class SessionManager implements vscode.Disposable {
 		if (meta.status !== "stopped") {
 			const guarded = ops.some(op => (op.op === "run" && op.expectedInterruption !== undefined)
 				|| (op.op === "schedule" && op.expectedInterruptions !== undefined));
-			if (guarded) {
+			const extended = ops.some(needsExtendedEdit);
+			if (guarded || extended || ops.some(expandsTaskPrompt)) {
 				const { conn, snapshot } = await HostConnection.open(meta.socket, "omp-pilot-tasks");
 				try {
-					if (snapshot.queueReplayGuards !== true) throw new Error("This host cannot check which tasks you approved. The queue was not changed. Use Upgrade Session Host, or stop and resume the session when idle, then retry.");
+					if (extended && snapshot.queueAttachments !== true) throw new Error(QUEUE_INPUT_UPGRADE);
+					if (guarded && snapshot.queueReplayGuards !== true) throw new Error("This host cannot check which tasks you approved. The queue was not changed. Use Upgrade Session Host, or stop and resume the session when idle, then retry.");
 					const result = await conn.editQueue(ops);
 					if (result.success !== true) throw new Error(String(result.error ?? "The session host did not acknowledge the queue edit."));
 				} finally { conn.close(); }
@@ -329,8 +335,9 @@ export class SessionManager implements vscode.Disposable {
 			return;
 		}
 		const edited = withStoppedQueue(id, (stopped, file) => {
-			const next = applyQueueOps(readQueueFile(file), ops);
-			writeQueueFile(file, next);
+			const current = readQueueFile(file);
+			const next = prepareQueueEdit(file, current, ops);
+			writeQueueFile(file, next, current);
 			try { writeStoppedQueueSummary(stopped, next); }
 			catch { /* queue.json is authoritative */ }
 			return true;
@@ -349,19 +356,23 @@ export class SessionManager implements vscode.Disposable {
 			catch (error) { return { kind: "unknown", message: `Could not connect to the queue owner: ${String(error)}` }; }
 			try {
 				if (opened.snapshot.queueMoves !== true) return { kind: "rejected", message: "This running host does not support safe task moves; update and restart it first." };
+				if (move.op === "admitHeld" && move.tasks.some(needsExtendedQueue) && opened.snapshot.queueAttachments !== true) return { kind: "rejected", message: QUEUE_INPUT_UPGRADE };
 				return await opened.conn.moveQueue(move);
 			} finally { opened.conn.close(); }
 		}
 		return moveStoppedQueue(id, move);
 	}
 
-	assertRemovalSafe(id: string, checkout?: string): Promise<void> {
-		return assertSessionRemovalSafe(id, vscode.workspace.getConfiguration("ompPilot").get<string[]>("extraArgs") ?? [], checkout);
+	assertRemovalSafe(id: string, checkout?: string, originalLaunch?: SessionLaunchCheck): Promise<void> {
+		return assertSessionRemovalSafe(id, vscode.workspace.getConfiguration("ompPilot").get<string[]>("extraArgs") ?? [], checkout, originalLaunch);
 	}
 
-	async remove(id: string): Promise<void> {
-		await this.assertRemovalSafe(id);
+	async remove(id: string, stillEligible?: (id: string) => boolean, originalLaunch?: SessionLaunchCheck): Promise<void> {
+		await this.assertRemovalSafe(id, undefined, originalLaunch);
+		// The history scan yields. Recheck bulk-removal exclusions before committing the delete.
+		if (stillEligible && !stillEligible(id)) return;
 		if (readMeta(id)?.status !== "stopped") throw new Error("The session is no longer stopped. Its Pilot record was not removed.");
+		originalLaunch?.();
 		fs.rmSync(sessionDir(id), { recursive: true, force: true });
 		this.removeEmitter.fire(id);
 		this.refresh();

@@ -75,7 +75,7 @@ export class HostClient implements vscode.Disposable {
 			if (traceEnabled === undefined || this.disposed || sock.destroyed) return;
 			const enabled = level === vscode.LogLevel.Trace;
 			traceEnabled = enabled;
-			sock.write(`${JSON.stringify({ t: "trace", enabled, debug: enabled || level === vscode.LogLevel.Debug } satisfies ClientToHost)}\n`);
+			sock.write(`${JSON.stringify({ t: "trace", enabled, owner: this.capture.owner, debug: enabled || level === vscode.LogLevel.Debug } satisfies ClientToHost)}\n`);
 		});
 		sock.on("connect", () => {
 			if (this.disposed) {
@@ -108,6 +108,11 @@ export class HostClient implements vscode.Disposable {
 				return;
 			}
 			if (msg.t !== "scale_sample") this.scale?.finishTiming("hostFrameParse", scaleStartedAt);
+			if (msg.t === "delivery_gap") {
+				// A warning queued behind a snapshot can outlive the Trace period that lost frames.
+				if (msg.traceOwner === undefined || msg.traceOwner === this.capture.owner) void vscode.window.showWarningMessage(msg.message);
+				return;
+			}
 			if (msg.t === "protocol_error" || (msg.t === "snapshot" && msg.protocolVersion !== HOST_PROTOCOL_VERSION)) {
 				this.incompatible = true;
 				const error = "This session host uses an incompatible OMP Pilot IPC version. Stop and restart the session host with this extension before reconnecting; its transcript is kept.";

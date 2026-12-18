@@ -7,6 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 import * as vscode from "vscode";
+import { attachedFilesPrompt, attachmentBasename } from "../shared/attached-files";
 import { INLINE_DIFF_TEXT_LIMIT, inlineDiffTexts } from "../shared/diff";
 import { parseModels, resolveModelSelector } from "../shared/models";
 import { archivedTranscriptPath, locateTranscript } from "../shared/omp-paths";
@@ -14,7 +15,8 @@ import { planCommandProblem } from "../shared/native-policy";
 import { isNativeSharePrompt } from "../shared/native-share";
 import { PLAN_PROMPT_PREFIX, permissionModeInArgs, permissionModeOf } from "../shared/permissions";
 import type { ChatTranscriptPage, FileChange, HostToClient, OmpFrame, SessionMeta, TaskQueue } from "../shared/protocol";
-import { DIALOG_METHODS, EMPTY_BLOB, blobPath, isManualCompactionPrompt, sessionDir } from "../shared/protocol";
+import { DIALOG_METHODS, EMPTY_BLOB, blobPath, isManualCompactionPrompt, needsExtendedQueue, sessionDir } from "../shared/protocol";
+import { fitsTaskTitle, isQueueAttachmentPath, MAX_NOTES, MAX_SUBTASKS, MAX_TITLE, QUEUE_INPUT_UPGRADE } from "../shared/queue";
 import { loadRecordedSubagents } from "../shared/recorded-subagents";
 import { newSessionLaunch, readFlags } from "../shared/session-config";
 import { parseConfigList, runOmp } from "../shared/session-discovery";
@@ -205,6 +207,28 @@ function mergeCommands(server: SlashCommand[], snippets: PromptSnippet[]): Slash
 	return [...available, ...LOCAL_COMMANDS.filter(c => !names.has(c.name)), ...snippetCommands(snippets)];
 }
 
+const COMMAND_PREFIX = /^\s*[/!$]/;
+
+function taskFields(message: string) {
+	const newline = message.indexOf("\n");
+	const first = newline < 0 ? message : message.slice(0, newline).trimEnd();
+	// Command arguments can contain literal :: (for example an IPv6 address).
+	const literal = COMMAND_PREFIX.test(first) || first.startsWith("::");
+	const { title, subtasks } = literal ? { title: first, subtasks: [] } : parseTaskInput(first);
+	// Display fields collapse whitespace, and dispatch separates the title from the details with a blank line.
+	const keepFirst = literal ? !fitsTaskTitle(message)
+		: !fitsTaskTitle(title) || subtasks.length > MAX_SUBTASKS || !subtasks.every(fitsTaskTitle);
+	let notes = "";
+	if (keepFirst) notes = message.trimEnd();
+	else if (newline >= 0) notes = message.slice(newline + 1).replace(/^\r?\n/, "").trimEnd();
+	if (notes.length > MAX_NOTES) throw new Error("Task details are too long after expanding context. Split the draft or attach long text as a file.");
+	return {
+		title: title.length > MAX_TITLE ? `${title.slice(0, MAX_TITLE - 1)}…` : title,
+		subtasks: keepFirst ? [] : subtasks,
+		notes: notes || undefined,
+	};
+}
+
 export class ChatPanel implements vscode.Disposable {
 	private static filePicker: { panel: ChatPanel; source: vscode.CancellationTokenSource } | undefined;
 	private get client(): HostClient | undefined { return this.connection.client; }
@@ -253,6 +277,7 @@ export class ChatPanel implements vscode.Disposable {
 	private readonly afterReset: ToWebview[] = [];
 	private resetGeneration = 0;
 	private composerGeneration = 0;
+	private webviewInstance = {};
 	private modelOptionsGeneration = 0;
 	private publishedModelOptions:
 		| { request: number; ready: true; model: SlimState["model"]; levels: string[] }
@@ -340,10 +365,14 @@ export class ChatPanel implements vscode.Disposable {
 		});
 		surface.webview.html = chatPage(surface.webview, extensionUri, sessions.version);
 		this.subs.push(
+			connection.draft.onDidChange(({ source, message }) => {
+				if (this.composerBound && source !== surface.webview) this.post(message);
+			}),
 			surface.webview.onDidReceiveMessage((raw: unknown) => {
 				try {
 					const message = parseFromWebview(raw);
 					if (message) void this.onWebviewMessage(message).catch(error => this.post({ type: "error", message: `Action failed: ${error instanceof Error ? error.message : String(error)}` }));
+					else if (messageRecord(raw) && (raw.type === "saveDraft" || raw.type === "saveDraftAttachments")) this.post({ type: "notice", level: "warning", text: "The draft or its attachments could not be saved. Keep a copy before closing this chat." });
 					else if (messageRecord(raw) && (raw.type === "prompt" || raw.type === "abort") && integer(raw.requestId)) this.post({ type: raw.type === "prompt" ? "promptResult" : "abortResult", requestId: raw.requestId, accepted: false, message: "Invalid action payload; draft and attachments were not sent." });
 					else if (messageRecord(raw) && raw.type === "uiResponse" && messageRecord(raw.res) && messageId(raw.res.id)) {
 						this.post({ type: "uiRejected", id: raw.res.id, message: "Invalid or oversized dialog answer; review it and try again." });
@@ -521,7 +550,13 @@ export class ChatPanel implements vscode.Disposable {
 			return;
 		}
 		const last = this.outbox.length - 1;
-		if (canReplacePanelMessage(this.outbox[last], msg)) {
+		const before = this.outbox[last];
+		// A native edit can also arrive directly in the event stream. Keep its ID as a merge boundary.
+		if (before?.type === "draftChanged" && msg.type === "draftChanged" && before.draft.id !== before.draft.revision && before.draft.id === msg.previousId) {
+			this.outbox[last] = { ...msg, previousId: before.previousId };
+		} else if (before?.type === "draftAttachmentsChanged" && msg.type === "draftAttachmentsChanged" && before.attachments.ids === msg.previousIds) {
+			this.outbox[last] = { ...msg, previousIds: before.previousIds };
+		} else if (canReplacePanelMessage(before, msg)) {
 			if (msg.type === "event") this.lifecycle.dropEvent("superseded-adjacent", msg.ev);
 			this.outbox[last] = msg;
 		}
@@ -602,6 +637,14 @@ export class ChatPanel implements vscode.Disposable {
 						summary = `${m.type} subagents=${m.transcriptPage?.subagents.length ?? m.subagents.length}`;
 						break;
 				}
+				// Hydrate once, at delivery: later snapshots must never replace unsent edits.
+				if (!this.composerBound && (m.type === "bootstrap" || m.type === "init")) {
+					m.draft = this.connection.draft.read();
+					m.draftAttachments = this.connection.draft.readAttachments();
+				}
+				// Only host-restored records and picker-authorized peer updates grant path access.
+				const tray = m.type === "draftAttachmentsChanged" ? m.attachments : m.type === "bootstrap" || m.type === "init" ? m.draftAttachments : undefined;
+				if (tray) for (const file of tray.files) if (file.path) this.pickedAttachments.add(file.path);
 				post(m, summary);
 				if (m.type === "bootstrap" || m.type === "init") {
 					// These messages bind the session and restore its draft before any explicit action.
@@ -1220,21 +1263,20 @@ export class ChatPanel implements vscode.Disposable {
 		return path.resolve(cwd, expanded);
 	}
 
-	/** Writes pasted/dropped files next to the session; returns prompt lines describing every attachment. */
-	private storeAttachments(files: FileAttachment[]): string[] {
+	private assertPicked(files: FileAttachment[]): void {
 		if (files.some(file => file.path && !this.pickedAttachments.has(file.path))) throw new Error("Attachment was not selected in this chat.");
+	}
+
+	/** Writes pasted/dropped chat files next to the session; picked files stay references. */
+	private storeAttachments(files: FileAttachment[]): string {
+		this.assertPicked(files);
 		const dir = path.join(sessionDir(this.sessionId), "attachments");
 		fs.mkdirSync(dir, { recursive: true });
-		const fmt = (n?: number) => (n === undefined ? "" : n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
-		return files.map(f => {
-			let file = f.path;
-			if (!file && f.data !== undefined) {
-				const safe = f.name.replace(/[^\w.@+-]+/g, "_").slice(-120) || "attachment";
-				file = path.join(dir, `${crypto.randomUUID()}-${safe}`);
-				fs.writeFileSync(file, Buffer.from(f.data, "base64"));
-			}
-			const info = [f.name !== path.basename(file ?? "") ? f.name : "", f.mimeType ?? "", fmt(f.size)].filter(Boolean).join(", ");
-			return `${file}${info ? ` (${info})` : ""}`;
+		return attachedFilesPrompt(files, f => {
+			if (f.path) return f.path;
+			const file = path.join(dir, `${crypto.randomUUID()}-${attachmentBasename(f.name)}`);
+			fs.writeFileSync(file, Buffer.from(f.data!, "base64"));
+			return file;
 		});
 	}
 
@@ -1350,7 +1392,18 @@ export class ChatPanel implements vscode.Disposable {
 		return { state, meta };
 	}
 
+	/** Capture the editor context now, even when the task runs after the editor has closed. */
+	private async withPromptContext(text: string): Promise<string> {
+		const cwd = this.meta?.cwd;
+		// Resolve editor mentions alongside snippet expansion, before dirty-buffer I/O can yield focus.
+		const [expansion, dirtyContext] = await Promise.all([expandContextMentions(text, cwd), prepareDirtyContext(cwd)]);
+		for (const u of expansion.unavailable) this.post({ type: "notice", level: "warning", text: `@${u.kind}: ${u.reason}` });
+		if (!dirtyContext) return expansion.text;
+		return expansion.text ? `${expansion.text}\n\n${dirtyContext}` : dirtyContext;
+	}
+
 	private async submitPrompt(m: Extract<FromWebview, { type: "prompt" }>, reportFailure?: (message: string) => void): Promise<void> {
+		const recipient = this.webviewInstance;
 		try {
 			this.assertComposerContext(m.context);
 			const context = m.context ?? { sessionId: this.sessionId, generation: this.composerGeneration };
@@ -1358,31 +1411,41 @@ export class ChatPanel implements vscode.Disposable {
 			const images = m.images ?? [];
 			const files = m.files ?? [];
 			const attached = images.length + files.length > 0;
-			if (!m.text.trim() && !attached) throw new Error("Enter a message before sending.");
-			if (m.delivery && /^\s*[/!$]/.test(m.text)) throw new Error("Busy-send choices apply to messages, not commands. Send this draft normally to preserve its command parsing and policy.");
-			const queued = /^\/(queue|task)\s+([\s\S]+)$/.exec(m.text.trim());
-			if (queued || m.delivery === "task") {
-				if (attached) throw new Error("Background tasks are text-only. Remove the attachments or choose message delivery; nothing was discarded.");
-				const delivery = m.delivery && client ? await this.deliveryState(context, client, true) : undefined;
-				const [first, ...rest] = (queued?.[2] ?? m.text).trim().split("\n");
-				const { title, subtasks } = parseTaskInput(first);
-				if (!title.trim()) throw new Error("A background task needs a title.");
+			const command = COMMAND_PREFIX.test(m.text);
+			if (m.delivery && command) throw new Error("Send this command normally to preserve its command parsing and policy.");
+			const queued = /^\/(?:queue|task)(?:\s+([\s\S]+))?$/.exec(m.text.trim());
+			const draft = queued ? queued[1] ?? "" : m.text;
+			if (!draft.trim() && !attached) throw new Error("Enter a message before sending.");
+			const snippet = matchSnippetCommand(draft, this.snippets);
+			const text = snippet ? [this.fillSnippet(snippet.snippet.prompt), snippet.rest].filter(Boolean).join("\n\n") : draft;
+			const imagePrompt = images.length === 1 ? "(see attached image)" : "(see attached images)";
+			if (queued) {
+				this.assertPicked(files);
+				const instructions = text.trim();
+				if (!instructions && !attached) throw new Error("A queued task needs a title.");
+				const fallback = !files.length ? imagePrompt : images.length ? "(see attached images and files)" : files.length === 1 ? "(see attached file)" : "(see attached files)";
+				const message = await this.withPromptContext(instructions || fallback);
+				const task = {
+					op: "add" as const, ...taskFields(message),
+					...(images.length ? { images } : {}), ...(files.length ? { files } : {}),
+				};
 				this.assertComposerContext(context);
 				if (!client?.connected) {
-					if (m.delivery || this.meta?.status !== "stopped") throw new Error("Resume the session before queuing this draft.");
-					await this.sessions.editQueue(this.sessionId, [{ op: "add", title, subtasks, notes: rest.join("\n").trim() || undefined }]);
+					if (this.meta?.status !== "stopped") throw new Error("Resume the session before queuing this draft.");
+					await this.sessions.editQueue(this.sessionId, [task]);
 				} else {
-					const result = await client.editQueue([{ op: "add", title, subtasks, notes: rest.join("\n").trim() || undefined }], delivery && { sessionId: delivery.meta.ompSessionId, sessionFile: delivery.meta.ompSessionFile, busy: true });
+					if (needsExtendedQueue(task) && this.snapshot?.queueAttachments !== true) throw new Error(QUEUE_INPUT_UPGRADE);
+					// The host checks the conversation and policy, but a turn ending does not invalidate a task.
+					const meta = this.snapshot?.meta;
+					if (meta?.permissionState?.status !== "ready") throw new Error("Session permission policy is not ready; nothing was queued.");
+					const result = await client.editQueue([task], { sessionId: meta.ompSessionId, sessionFile: meta.ompSessionFile });
 					if (!result.success) throw new Error(String(result.error ?? "Task queue rejected the draft."));
 				}
-				this.commandContext().post({ type: "notice", level: "info", text: `Queued task: ${title}` });
+				this.commandContext().post({ type: "notice", level: "info", text: `Queued task: ${task.title}` });
 			} else {
-				if (/^\s*[/!$]/.test(m.text) && attached && !matchSnippetCommand(m.text, this.snippets)) throw new Error("Command drafts cannot carry attachments. Remove them or send a message; nothing was discarded.");
-				let text = m.text;
-				const snippet = matchSnippetCommand(text, this.snippets);
-				if (snippet) text = [this.fillSnippet(snippet.snippet.prompt), snippet.rest].filter(Boolean).join("\n\n");
+				if (command && attached && !snippet) throw new Error("Command drafts cannot carry attachments. Remove them or send a message; nothing was discarded.");
 				if (/^\s*\/export(?:\s|$)/i.test(text)) throw new Error("Conversation export is not available in Pilot.");
-				if (attached && /^\s*[/!$]/.test(text)) throw new Error("Expanded command drafts cannot carry attachments; nothing was discarded.");
+				if (attached && COMMAND_PREFIX.test(text)) throw new Error("Expanded command drafts cannot carry attachments; nothing was discarded.");
 				let commandError: string | undefined;
 				let abandoned = false;
 				const baseContext = this.commandContext(m.requestId);
@@ -1401,12 +1464,7 @@ export class ChatPanel implements vscode.Disposable {
 				} else {
 					if (this.stoppedMeta || this.meta?.status === "stopped") throw new Error("Session is stopped. Resume it first.");
 					if (!client?.connected) throw new Error("Session is not connected. Wait for the chat to connect before trying again.");
-					const cwd = this.meta?.cwd;
-					const dirtyContext = cwd ? await prepareDirtyContext(cwd) : "";
-					const expansion = await expandContextMentions(text, cwd);
-					for (const u of expansion.unavailable) this.post({ type: "notice", level: "warning", text: `@${u.kind}: ${u.reason}` });
-					let message = expansion.text;
-					if (dirtyContext) message += `${message ? "\n\n" : ""}${dirtyContext}`;
+					let message = await this.withPromptContext(text);
 					if (isManualCompactionPrompt(message) && this.connection.mirror.contextActionGuards !== true) throw new Error(CONTEXT_HOST_UPGRADE);
 					let { state, meta } = await this.deliveryState(context, client, m.delivery !== undefined);
 					const type = m.delivery === "interrupt" ? "abort_and_prompt" : "prompt";
@@ -1414,8 +1472,8 @@ export class ChatPanel implements vscode.Disposable {
 						const problem = planCommandProblem({ type, message });
 						if (problem) throw new Error(problem);
 					}
-					if (files.length) message += `${message ? "\n\n" : ""}Attached files (read them with your read tool):\n${this.storeAttachments(files).map(file => `- ${file}`).join("\n")}`;
-					if (!message.trim() && images.length) message = images.length === 1 ? "(see attached image)" : "(see attached images)";
+					if (files.length) message += `${message ? "\n\n" : ""}${this.storeAttachments(files)}`;
+					if (!message.trim() && images.length) message = imagePrompt;
 					if (type === "prompt" && isNativeSharePrompt(message)) {
 						if (!(await confirmSessionShare("configured"))) throw new Error("Session sharing cancelled.");
 						const current = await this.deliveryState(context, client, m.delivery !== undefined);
@@ -1429,8 +1487,12 @@ export class ChatPanel implements vscode.Disposable {
 					this.checkpoints.clearRedo();
 				}
 			}
-			if (m.requestId !== undefined) this.post({ type: "promptResult", requestId: m.requestId, accepted: true });
+			// The tab may already be gone. Reconcile inline data before a text clear flushes it to disk.
+			if (m.attachmentIds?.length) this.connection.draft.acknowledgeAttachments(m.attachmentIds);
+			if (m.draftId) this.connection.draft.clearIf(m.draftId);
+			if (m.requestId !== undefined && recipient === this.webviewInstance) this.post({ type: "promptResult", requestId: m.requestId, accepted: true });
 		} catch (error) {
+			if (recipient !== this.webviewInstance && m.requestId !== undefined) return;
 			const message = error instanceof Error ? error.message : String(error);
 			if (m.requestId !== undefined) this.post({ type: "promptResult", requestId: m.requestId, accepted: false, message });
 			else if (reportFailure) reportFailure(message);
@@ -1483,7 +1545,7 @@ export class ChatPanel implements vscode.Disposable {
 			const picked = await pickSessionFiles(cwd, source.token, operationId !== undefined);
 			if (!current() || !picked?.length || operationId !== undefined && picked.length !== 1) return;
 			const images: ImageAttachment[] = [];
-			const files: (FileAttachment & { path: string })[] = [];
+			const files: FileAttachment[] = [];
 			let rejected: string[] | undefined;
 			for (const uri of picked) {
 				const filePath = uri.fsPath;
@@ -1495,6 +1557,10 @@ export class ChatPanel implements vscode.Disposable {
 					const bytes = await vscode.workspace.fs.readFile(uri);
 					if (!current()) return;
 					images.push({ data: Buffer.from(bytes).toString("base64"), mimeType, name });
+				} else if (target !== "reference" && stat.size <= WEBVIEW_LIMITS.attachmentBytes && isQueueAttachmentPath(filePath)) {
+					const bytes = await vscode.workspace.fs.readFile(uri);
+					if (!current()) return;
+					files.push({ name, data: Buffer.from(bytes).toString("base64"), size: bytes.byteLength });
 				} else {
 					if (!boundedString(filePath, WEBVIEW_LIMITS.path, 1) || /[\r\n]/.test(filePath)) {
 						if (operationId !== undefined) throw new Error("The selected path cannot be used in the composer.");
@@ -1504,7 +1570,7 @@ export class ChatPanel implements vscode.Disposable {
 					files.push({ name, path: filePath, size: stat.size });
 				}
 			}
-			if (target !== "reference") for (const file of files) this.pickedAttachments.add(file.path);
+			if (target !== "reference") for (const file of files) if (file.path) this.pickedAttachments.add(file.path);
 			if (images.length || files.length) result = { images, files };
 			if (rejected) this.post({ type: "notice", level: "warning", text: `Files not attached because their paths are unsupported: ${rejected.join(", ")}.` });
 		} catch (error) {
@@ -1558,6 +1624,7 @@ export class ChatPanel implements vscode.Disposable {
 				this.chatFocused = false;
 				this.composerBound = false;
 				// A reloaded webview cannot acknowledge deliveries to the previous instance.
+				this.webviewInstance = {};
 				// Request IDs restart on reload. Keep the compact reservation, not the old draft's claim on its result.
 				if (this.contextOperations?.compact) delete this.contextOperations.compact.promptId;
 				this.pendingEventBatch = undefined;
@@ -1594,6 +1661,19 @@ export class ChatPanel implements vscode.Disposable {
 			case "requestTranscriptPage":
 				this.relayTranscriptPage(m);
 				return;
+			case "saveDraftAttachments": {
+				if (!this.composerBound || m.sessionId !== this.sessionId) return;
+				this.assertPicked(m.attachments.files);
+				const saved = this.connection.draft.saveAttachments(m.attachments, m.previousIds, this.surface.webview);
+				if (saved !== m.attachments) this.post({ type: "draftAttachmentsChanged", sessionId: this.sessionId, previousIds: m.attachments.ids, attachments: saved });
+				return;
+			}
+			case "saveDraft": {
+				if (!this.composerBound || m.sessionId !== this.sessionId) return;
+				const saved = this.connection.draft.save(m.draft, m.previousId, this.surface.webview);
+				if (saved.id !== m.draft.id) this.post({ type: "draftChanged", sessionId: this.sessionId, previousId: m.draft.id, draft: saved });
+				return;
+			}
 			case "prompt":
 				await this.submitPrompt(m);
 				return;
@@ -1917,6 +1997,7 @@ export class ChatPanel implements vscode.Disposable {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.webviewReady = false;
+		this.connection.draft.flush();
 		this.deferredComposerActions = undefined;
 		this.cancelFilePicker();
 		this.stoppedRestore = undefined;

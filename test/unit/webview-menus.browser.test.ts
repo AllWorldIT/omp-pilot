@@ -42,6 +42,14 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 		}
 		function visible(node: HTMLElement | null): boolean { return node?.checkVisibility({ visibilityProperty: true }) ?? false; }
 		function active(): Element | null { return document.activeElement; }
+		function fullyVisible(control: HTMLElement, clip?: HTMLElement): void {
+			const bounds = control.getBoundingClientRect();
+			const limits = clip?.getBoundingClientRect();
+			check(visible(control) && bounds.width > 0 && bounds.height > 0
+				&& bounds.left >= Math.max(0, limits?.left ?? 0) - 1 && bounds.top >= Math.max(0, limits?.top ?? 0) - 1
+				&& bounds.right <= Math.min(innerWidth, limits?.right ?? innerWidth) + 1 && bounds.bottom <= Math.min(innerHeight, limits?.bottom ?? innerHeight) + 1,
+			`${control.getAttribute("aria-label") ?? control.textContent} was clipped at ${innerWidth}×${innerHeight}`);
+		}
 		function browserStep(step: string): Promise<void> {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			document.addEventListener("test-browser-step", () => resolve(), { once: true });
@@ -328,8 +336,8 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(active() === input && element<HTMLDetailsElement>(".session-menu").open, "Focus Chat did not focus the busy composer with Session actions still open");
 				check(press(input.wrappedElement, "Escape").defaultPrevented, "Escape did not consume Session actions after Focus Chat");
 				menuClosed(); expectPosts();
-				check(press(input.wrappedElement, "Escape").defaultPrevented, "Escape did not request interruption when no menu remained");
-				expectPosts({ type: "abort", requestId: 1, context });
+				press(input.wrappedElement, "Escape");
+				expectPosts();
 				break;
 			}
 			case "assistant-submenus": {
@@ -610,14 +618,6 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 					await updated();
 					check(innerWidth === width && innerHeight === 280 && help.open, "The short sidebar did not narrow with Help still open");
 				}
-				function fullyVisible(control: HTMLElement, clip?: HTMLElement): void {
-					const bounds = control.getBoundingClientRect();
-					const limits = clip?.getBoundingClientRect();
-					check(visible(control) && bounds.width > 0 && bounds.height > 0
-						&& bounds.left >= Math.max(0, limits?.left ?? 0) - 1 && bounds.top >= Math.max(0, limits?.top ?? 0) - 1
-						&& bounds.right <= Math.min(innerWidth, limits?.right ?? innerWidth) + 1 && bounds.bottom <= Math.min(innerHeight, limits?.bottom ?? innerHeight) + 1,
-					`${control.getAttribute("aria-label") ?? control.textContent} was clipped at ${innerWidth}×${innerHeight}`);
-				}
 				function hit(control: HTMLElement): void {
 					const bounds = control.getBoundingClientRect();
 					const target = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
@@ -712,15 +712,55 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				press(input.wrappedElement, "Enter", { repeat: true });
 				check(draftText() === `${draft}terminal ` && !visible(completion) && !posts.some(post => post.type === "prompt" || post.type === "abort"), "Holding Enter on the last completion sent or corrupted the draft");
 				setField(input, draft);
-				press(input.wrappedElement, "Escape");
-				event({ type: "agent_start" });
-				await updated();
-				const toggle = element<VscodeButton>(".busy-send-toggle");
+				const field = input.wrappedElement;
+				press(field, "Escape");
+				field.setSelectionRange(5, 15, "backward");
+				const toggle = element<VscodeButton>(".send-options");
 				click(toggle);
 				const chooser = element(".busy-send-chooser");
-				check(visible(chooser), "Busy delivery choices did not open at the short viewport edge");
-				for (const action of ["steer", "followUp", "task", "interrupt"]) {
-					const radio = element<HTMLInputElement>(`#busy-send-${action}`);
+				const idle = element<HTMLFieldSetElement>(".draft-send-options", chooser);
+				const immediate = element<HTMLInputElement>('#send-now[type="radio"]', idle);
+				const queue = element<HTMLInputElement>('#queue-new-task[type="radio"]', idle);
+				check(visible(chooser) && chooser.querySelectorAll("fieldset").length === 1 && chooser.querySelectorAll('input[type="radio"]').length === 2
+					&& element("legend", idle).textContent === "This draft" && !visible(chooser.querySelector(".delivery-settings")), "Idle Send did not offer just the This draft group");
+				check(immediate.checked && !queue.checked && active() === immediate && !immediate.disabled && !queue.disabled
+					&& immediate.labels?.[0]?.textContent?.trim() === "Send immediately" && queue.labels?.[0]?.textContent?.trim() === "Queue new task",
+					"Idle Send did not focus Send immediately and offer Queue new task");
+				queue.focus();
+				click(queue);
+				check(queue.checked && active() === queue && element(".send-draft", chooser).textContent === "Queue task", "Selecting Queue new task did not leave the idle action ready for confirmation");
+				expectPosts();
+				event({ type: "agent_start" });
+				await updated();
+				check(!visible(chooser) && toggle.getAttribute("aria-expanded") === "false" && active() === input && input.shadowRoot?.activeElement === field,
+					"Starting work did not dismiss idle Send options and restore native composer focus");
+				check(draftText() === draft && field.selectionStart === 5 && field.selectionEnd === 15 && field.selectionDirection === "backward",
+					"Starting work changed the draft or its selection");
+				click(toggle);
+				const [thisDraft, working, extra] = chooser.querySelectorAll<HTMLFieldSetElement>("fieldset");
+				const actions = [
+					["steer", "Steer current turn"],
+					["followUp", "Queue follow-up"],
+					["interrupt", "Interrupt and send"],
+				] as const;
+				check(visible(chooser) && thisDraft && working && !extra && element("legend", thisDraft).textContent?.trim() === "This draft"
+					&& element("legend", working).firstChild?.textContent === "Send while working" && element("legend span", working).textContent === "Session default"
+					&& visible(chooser.querySelector(".delivery-settings")), "Working Send did not offer This draft before the session defaults and settings");
+				const checkedRadios = () => chooser.querySelectorAll('input[type="radio"]:checked');
+				check(checkedRadios().length === 1 && active() === element("#busy-send-steer:checked", working), "Working Send did not focus the selected Steer current turn action after dismissing the idle queue choice");
+				const sendButton = element<VscodeButton>(".send-draft", chooser);
+				const once = element<HTMLInputElement>('#queue-new-task[type="radio"]', thisDraft);
+				check(thisDraft.querySelectorAll('input[type="radio"]').length === 1 && working.querySelectorAll('input[type="radio"]').length === actions.length
+					&& !visible(chooser.querySelector("#send-now")) && visible(once) && !once.disabled && !once.checked
+					&& once.labels?.[0]?.textContent?.trim() === "Queue new task", "Working Send did not offer just one one-shot choice and three session choices");
+				once.focus();
+				fullyVisible(once, chooser);
+				click(once);
+				check(once.checked && checkedRadios().length === 1 && active() === once && sendButton.textContent?.trim() === "Queue task", "Working Send could not select just this draft");
+				expectPosts();
+				for (const [action, label] of actions) {
+					const radio = element<HTMLInputElement>(`#busy-send-${action}[type="radio"]`, working);
+					check(!radio.disabled && radio.labels?.[0]?.textContent?.trim() === label, `Working Send did not offer ${label}`);
 					radio.focus();
 					radio.scrollIntoView({ block: "nearest" });
 					const rect = radio.getBoundingClientRect();
@@ -729,17 +769,20 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 					radio.click();
 					await updated();
 					const selected = element<HTMLInputElement>(`#busy-send-${action}`);
-					check(selected.checked && document.activeElement === selected && getComputedStyle(element(`label[for="busy-send-${action}"]`)).fontWeight === "600", `Selecting ${action} lost native radio focus or its checked marker`);
-					check(draftText() === draft && !posts.some(post => post.type === "prompt"), `Selecting ${action} changed or sent the draft`);
+					check(checkedRadios().length === 1 && selected.checked && active() === selected
+						&& getComputedStyle(element(`label[for="busy-send-${action}"]`)).fontWeight === "600", `Selecting ${action} did not leave it as the sole checked and focused delivery radio`);
+					check(draftText() === draft && !posts.some(post => post.type === "prompt" || post.type === "abort"), `Selecting ${action} changed or sent the draft`);
+					check(sendButton.textContent === label, `Working Send did not offer to confirm ${label}`);
+					fullyVisible(sendButton, chooser);
 				}
 				press(element<HTMLInputElement>("#busy-send-interrupt"), "Escape");
-				check(!visible(chooser) && draftText() === draft && !posts.some(post => post.type === "prompt"), "Escape from delivery choices submitted or changed the draft");
+				check(!visible(chooser) && active() === toggle && draftText() === draft && !posts.some(post => post.type === "prompt"), "Escape from delivery choices did not return focus to Send options without sending or changing the draft");
 				await browserStep("popup-shorter");
 				send({ type: "dialogs", requests: [{ type: "extension_ui_request", id: "popup-page-scroll", method: "confirm", title: "Concurrent confirmation", message: "Review this choice. ".repeat(90) }] });
 				await updated();
 				toggle.scrollIntoView({ block: "center" });
 				click(toggle);
-				check(visible(chooser), "The delivery chooser did not open at the visible trigger");
+				check(visible(chooser) && active() === element("#busy-send-interrupt:checked", chooser), "Reopening Send options did not focus the retained working delivery preference");
 				document.body.scrollTop = 0;
 				window.scrollTo(0, 0);
 				const frame = Reflect.get(window, "testAnimationFrame") as typeof requestAnimationFrame;
@@ -840,7 +883,7 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			}
 			case "permission-recovery": {
 				setField(input, "Read the project overview.");
-				const sendButton = element<VscodeButton>('[aria-label="Send message"]');
+				const sendButton = element<VscodeButton>(".send");
 				check(!sendButton.disabled, "The ready composer did not enable Send for a draft");
 				send({ type: "meta", meta: { ...meta, permissionMode: undefined, permissionState: { status: "error", revision: 2, error: "Policy was not acknowledged" } } });
 				await updated();
@@ -1076,7 +1119,8 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				const nextDrop = { name: "dropped.txt", path: "/project/selected/dropped.txt" };
 				send({ type: "attachFiles", operationId: replaceDrop, images: [], files: [nextDrop] });
 				check(visible(element('.att-file[title="/project/selected/dropped.txt"]', tray)) && !tray.querySelector('.att-file[title="dropped.txt"]') && draftText() === after, "A dropped file pill did not switch to the chosen path without changing the draft");
-				click(element('[aria-label="Send message"]'));
+				expectPosts();
+				click(element(".send"));
 				const sent = posts.shift();
 				check(sent?.type === "prompt" && sent.text === after && JSON.stringify(sent.files?.map(file => file.path)) === JSON.stringify([keep.path, nextAttachment.path, nextDrop.path]), "Explicit Send did not keep the replacement reference inline and the replacement attachments in the tray payload");
 				break;
@@ -1120,6 +1164,12 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 					element(".transcript").dispatchEvent(drop);
 					check(drop.defaultPrevented && draftText().includes(`@${name}`) && visible(element(`[title="${name}"]`, chips)), `Explorer ${type} did not stage its path`);
 				}
+				send({ type: "insertText", text: '@"docs/meeting notes/" ' });
+				await updated();
+				const folder = element('[title="docs/meeting notes/"]', chips);
+				const folderGlyph = folder.querySelector('.draft-context-icon svg')?.innerHTML;
+				const fileGlyph = element('[title="README"]', chips).querySelector('.draft-context-icon svg')?.innerHTML;
+				check(visible(folder) && folderGlyph && fileGlyph && folderGlyph !== fileGlyph, "The folder pill did not show a distinct icon from the file pill");
 				expectPosts();
 				break;
 			}
@@ -1457,8 +1507,13 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 			case "attachment-and-voice": {
 				const attach = element<VscodeButton>('vscode-button[aria-label="Add context"]');
 				const mic = element<VscodeButton>('[aria-label="Start voice mode"]');
-				const sendButton = element<VscodeButton>('[aria-label="Send message"]');
-				check(sendButton.disabled, "An empty composer offered to send");
+				const toggle = element<VscodeButton>('[aria-label="Send options"]');
+				click(toggle);
+				const sendButton = element<VscodeButton>(".send-draft");
+				const immediate = element<HTMLInputElement>('input.send-now[type="radio"]');
+				const queue = element<HTMLInputElement>('input.queue-new-task[type="radio"]');
+				check(element<VscodeButton>(".send").disabled && sendButton.disabled && immediate.disabled && queue.disabled, "An empty composer offered to send or queue");
+				click(toggle);
 				click(attach);
 				expectPosts();
 				mouseDown(element('#composer-completion [role="option"]:first-child'));
@@ -1469,7 +1524,16 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				send({ type: "attachFiles", images: [{ name: "sample.png", mimeType: "image/png", data }], files: [{ name: "brief.txt", path: "/project/brief.txt" }] });
 				await updated();
 				const tray = element(".attachments");
-				check(visible(element('.att-file[title="/project/brief.txt"]', tray)) && !sendButton.disabled && document.activeElement === input, "Picked file did not enable sending and return focus to the composer");
+				check(visible(element('.att-file[title="/project/brief.txt"]', tray)) && document.activeElement === input, "Picked file did not appear and return focus to the composer");
+				click(toggle);
+				check(!sendButton.disabled && !immediate.disabled && immediate.checked, "Picked file did not enable sending");
+				const queueDetail = document.getElementById(queue.getAttribute("aria-describedby") ?? "");
+				check(visible(queue) && !queue.disabled && queueDetail && visible(queueDetail) && queueDetail.textContent?.includes("attachments"),
+					"Send options did not offer to queue the attachment-only draft with its files and images");
+				click(queue);
+				check(queue.checked && !immediate.checked && sendButton.textContent === "Queue task", "Selecting the queue did not change the draft action");
+				expectPosts();
+				click(toggle);
 				const image = element<HTMLImageElement>('img[alt="sample.png"]', tray);
 				click(image);
 				const preview = element('.lightbox[title="Click to close"]');
@@ -1478,10 +1542,14 @@ async function browserAssertions(scenario: string | null): Promise<void> {
 				check(!visible(preview) && visible(image), "Closing the attachment preview removed the thumbnail or left the overlay visible");
 				click(element('.att-file [aria-label="Remove /project/brief.txt"]', tray));
 				const retainedImage = element<HTMLImageElement>('img[alt="sample.png"]', tray);
+				click(toggle);
 				check(visible(retainedImage) && retainedImage.src === image.src && !tray.textContent?.includes("brief.txt") && !sendButton.disabled, "Removing one attachment changed another or disabled the remaining message");
+				click(toggle);
 				click(element('.att-image [aria-label="Remove sample.png"]', tray));
 				await updated();
-				check(!tray.querySelector('.att-file, .att-image') && sendButton.disabled, "Removing the last attachment left an empty message sendable");
+				click(toggle);
+				check(!tray.querySelector('.att-file, .att-image') && sendButton.disabled && immediate.disabled && queue.disabled, "Removing the last attachment left an empty message sendable");
+				click(toggle);
 				expectPosts();
 				click(mic); expectPosts({ type: "command", name: "voiceStart" });
 				event({ type: "live_phase", phase: "listening" });
@@ -1542,7 +1610,7 @@ test("chat webview menus and actions in Chromium", async t => {
 		["header-shortcuts", "dashboard, board, captured history and redo shortcuts follow reported session state"],
 		["review-request", "cancelling one pending question retains Review request focus and Enter returns to the closed Questions toggle"],
 		["execution-settings", "acknowledgements refresh the retained Fast and auto-compaction controls without moving focus"],
-		["menu-switching", "busy menu Escape preserves the backward draft selection and interrupts only with no menu open"],
+		["menu-switching", "busy menu Escape preserves the backward draft selection and a second Escape does not interrupt"],
 		["assistant-submenus", "Advisor and Skillful submenus expose explicit actions only while connected"],
 		["prewalk", "Prewalk offers native arm and disarm actions without submitting or altering the draft"],
 		["tool-cards", "the menu and Alt+T toggle all tool cards and reveal their retained output"],
@@ -1550,7 +1618,7 @@ test("chat webview menus and actions in Chromium", async t => {
 		["keyboard-menu-focus", "keyboard menus focus the first Session action or selected Thinking level and refresh preserves focus"],
 		["model-list-results", "Model distinguishes pending, empty and failed replies and offers choices after recovery"],
 		["picker-layout", "Model and Thinking remain operable at short and narrow viewport edges with Help open"],
-		["popup-layout", "completion and all delivery radios stay reachable in a short split and offscreen triggers dismiss without sending"],
+		["popup-layout", "completion and exclusive idle and working Send choices stay reachable in a short split without losing draft focus"],
 		["permission-and-completion", "permission shortcuts and slash commands honor live completion selection without accepting stale suggestions"],
 		["permission-recovery", "the permission error chip can request recovery without unlocking the draft before acknowledgement"],
 		["file-completion", "inline paths preserve Unicode and quoted filenames or explain refusal, while Active File stages before a separate Send"],

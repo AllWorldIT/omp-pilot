@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { THINKING_LEVELS } from "./thinking";
-import { EVENT_DROP_REASONS, type FromWebview } from "./webview";
+import { BUSY_SEND_ACTIONS, type DraftAttachments, EVENT_DROP_REASONS, type FileAttachment, type FromWebview, type StoredDraft } from "./webview";
 import { validScaleStats } from "./scale-stats";
 
 /** Limits apply before decoding or dispatching any webview-controlled payload. */
@@ -23,6 +23,20 @@ const filename = (v: unknown): boolean => boundedString(v, 255, 1) && !/[\\/:*?"
 const mime = (v: unknown): boolean => boundedString(v, 127, 1) && /^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/.test(v);
 const composerContext = (v: unknown): boolean => messageRecord(v) && fields(v, ["sessionId", "generation"]) && messageId(v.sessionId) && integer(v.generation);
 
+function promptText(value: unknown): boolean {
+	if (typeof value !== "string") return false;
+	if (value.length <= WEBVIEW_LIMITS.text) return text(value);
+	// Only the fixed task envelope is exempt; any extra whitespace counts as draft text.
+	const queue = "/queue ";
+	const task = "/task ";
+	return ((value.length <= WEBVIEW_LIMITS.text + queue.length && value.startsWith(queue)) ||
+		(value.length <= WEBVIEW_LIMITS.text + task.length && value.startsWith(task))) && !value.includes("\0");
+}
+
+export function isStoredDraft(v: unknown): v is StoredDraft {
+	return messageRecord(v) && fields(v, ["id", "text", "revision"]) && messageId(v.id) && text(v.text) && optional(v.revision, messageId);
+}
+
 function decodedSize(v: unknown): number | undefined {
 	if (typeof v !== "string" || v.length % 4 !== 0 || v.length > Math.ceil(WEBVIEW_LIMITS.attachmentBytes / 3) * 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(v)) return;
 	const padding = v.endsWith("==") ? 2 : v.endsWith("=") ? 1 : 0;
@@ -32,27 +46,48 @@ function decodedSize(v: unknown): number | undefined {
 	return size >= 0 && size <= WEBVIEW_LIMITS.attachmentBytes ? size : undefined;
 }
 
-function attachments(v: Record<string, unknown>): boolean {
+export function isImageMimeType(value: unknown): value is string {
+	return oneOf(value, ["image/png", "image/jpeg", "image/gif", "image/webp"]);
+}
+
+export function validFileMetadata(file: Record<string, unknown>): file is Record<string, unknown> & Pick<FileAttachment, "name" | "mimeType" | "size"> {
+	return filename(file.name) && optional(file.mimeType, mime) && optional(file.size, n => integer(n));
+}
+
+export function validAttachmentPath(value: unknown): value is string {
+	return pathString(value) && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(value);
+}
+
+export function validAttachments(v: Record<string, unknown>): v is Record<string, unknown> & Partial<Pick<DraftAttachments, "images" | "files">> {
 	let total = 0;
 	const images = v.images === undefined ? [] : v.images;
 	const files = v.files === undefined ? [] : v.files;
 	if (!Array.isArray(images) || !Array.isArray(files) || images.length + files.length > WEBVIEW_LIMITS.attachments) return false;
 	for (const image of images) {
-		if (!messageRecord(image) || !fields(image, ["data", "mimeType", "name"]) || !oneOf(image.mimeType, ["image/png", "image/jpeg", "image/gif", "image/webp"]) || !optional(image.name, filename)) return false;
+		if (!messageRecord(image) || !fields(image, ["data", "mimeType", "name"]) || !isImageMimeType(image.mimeType) || !optional(image.name, filename)) return false;
 		const size = decodedSize(image.data);
 		if (size === undefined || size === 0) return false;
 		total += size;
 	}
 	for (const file of files) {
-		if (!messageRecord(file) || !fields(file, ["name", "mimeType", "size", "data", "path"]) || !filename(file.name) || !optional(file.mimeType, mime) || !optional(file.size, n => integer(n))) return false;
+		if (!messageRecord(file) || !fields(file, ["name", "mimeType", "size", "data", "path"]) || !validFileMetadata(file)) return false;
 		if ((file.data === undefined) === (file.path === undefined)) return false;
 		if (file.data !== undefined) {
 			const size = decodedSize(file.data);
 			if (size === undefined || (file.size !== undefined && size !== file.size)) return false;
 			total += size;
-		} else if (!pathString(file.path) || !/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(file.path)) return false;
+		} else if (!validAttachmentPath(file.path)) return false;
 	}
 	return total <= WEBVIEW_LIMITS.totalAttachmentBytes;
+}
+
+function attachmentIds(value: unknown): value is string[] {
+	return list(value, messageId, WEBVIEW_LIMITS.attachments) && new Set(value).size === value.length;
+}
+
+export function isDraftAttachments(value: unknown): value is DraftAttachments {
+	return messageRecord(value) && fields(value, ["ids", "images", "files"]) && attachmentIds(value.ids) &&
+		Array.isArray(value.images) && Array.isArray(value.files) && value.ids.length === value.images.length + value.files.length && validAttachments(value);
 }
 
 /** Form data is a bounded record of named scalar or multiple-choice values. */
@@ -108,7 +143,13 @@ export function parseFromWebview(raw: unknown): FromWebview | undefined {
 		case "eventDrop": valid = shape(["reason"]) && oneOf(v.reason, EVENT_DROP_REASONS); break;
 		case "abort": valid = shape(["requestId", "context"]) && optional(v.requestId, integer) && optional(v.context, composerContext); break;
 		case "deliverySettings": valid = shape(["context"]) && composerContext(v.context); break;
-		case "prompt": valid = shape(["text", "images", "files", "requestId", "context", "delivery"]) && text(v.text) && attachments(v) && optional(v.requestId, integer) && optional(v.context, composerContext) && optional(v.delivery, d => oneOf(d, ["steer", "followUp", "task", "interrupt"])) && (v.delivery === undefined || (integer(v.requestId) && composerContext(v.context))); break;
+		case "saveDraft": valid = shape(["sessionId", "previousId", "draft"]) && messageId(v.sessionId) && optional(v.previousId, messageId) && isStoredDraft(v.draft) && v.previousId !== v.draft.id; break;
+		case "saveDraftAttachments": valid = shape(["sessionId", "previousIds", "attachments"]) && messageId(v.sessionId) && attachmentIds(v.previousIds) && isDraftAttachments(v.attachments); break;
+		case "prompt": valid = shape(["text", "images", "files", "requestId", "context", "delivery", "draftId", "attachmentIds"]) &&
+			(v.delivery === undefined ? promptText(v.text) : text(v.text)) && validAttachments(v) && optional(v.requestId, integer) && optional(v.context, composerContext) &&
+			optional(v.draftId, messageId) && optional(v.delivery, d => oneOf(d, BUSY_SEND_ACTIONS)) &&
+			(v.attachmentIds === undefined || attachmentIds(v.attachmentIds) && v.attachmentIds.length === (Array.isArray(v.images) ? v.images.length : 0) + (Array.isArray(v.files) ? v.files.length : 0)) &&
+			((v.delivery === undefined && v.draftId === undefined && v.attachmentIds === undefined) || (integer(v.requestId) && composerContext(v.context))); break;
 		case "uiResponse": valid = shape(["res"]) && response(v.res); break;
 		case "openFile": valid = shape(["path", "line", "column"]) && pathString(v.path) && optional(v.line, n => integer(n, 1, 10_000_000)) && optional(v.column, n => integer(n, 1, 10_000_000)); break;
 		case "openDiff": valid = shape(["toolCallId", "path"]) && messageId(v.toolCallId) && optional(v.path, pathString); break;

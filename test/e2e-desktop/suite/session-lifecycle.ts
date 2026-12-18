@@ -31,6 +31,8 @@ export function readSessionLifecycle(id: string, log: string): SessionLifecycle 
 				completedTurns = settlements = 0;
 			}
 			hostStatus = host[1];
+		} else if (event.startsWith("host disconnected")) {
+			hostStatus = undefined;
 		} else if (event.startsWith("host session_settled")) {
 			++settlements;
 		} else {
@@ -43,10 +45,15 @@ export function readSessionLifecycle(id: string, log: string): SessionLifecycle 
 	return { id, hostPid, hostStatus, windowStatus, completedTurns, settlements };
 }
 
+/** An idle record or another viewer's handshake does not connect the editor's prompt transport. */
+export function windowHostIdle(meta: SessionMeta, observed: SessionLifecycle): boolean {
+	return meta.id === observed.id && meta.pid === observed.hostPid && observed.hostStatus === "idle";
+}
+
 /** A fresh survival fixture has exactly two file-changing turns. Startup already has an idle transcript. */
 export function seededSessionReady(meta: SessionMeta | undefined, observed: SessionLifecycle): boolean {
-	return meta?.id === observed.id && meta.pid === observed.hostPid && meta.status === "idle" && !!meta.ompSessionFile
-		&& meta.changedFiles === 2 && observed.hostStatus === "idle" && observed.windowStatus === "idle"
+	return meta?.status === "idle" && windowHostIdle(meta, observed) && !!meta.ompSessionFile
+		&& meta.changedFiles === 2 && observed.windowStatus === "idle"
 		&& observed.completedTurns === 2 && observed.settlements === 2;
 }
 

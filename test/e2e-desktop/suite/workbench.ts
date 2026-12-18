@@ -151,7 +151,8 @@ const workbenchWebviewHit = `(iframe, pointer) => {
 	const viewportMatches = !!pointer && Math.abs(box.width - pointer.viewport[0]) <= 1 &&
 		Math.abs(box.height - pointer.viewport[1]) <= 1;
 	return { point, visible, box, viewportMatches, workbenchHasFocus: document.hasFocus(), active: describe(document.activeElement),
-		hit: describe(hit), hitIntendedIframe: hit === iframe, matches: visible && viewportMatches && hit === iframe };
+		hit: describe(hit), hitIntendedIframe: hit === iframe, blockedByToast: hit !== iframe && !!hit?.closest('.notification-toast-container'),
+		matches: visible && viewportMatches && hit === iframe };
 }`;
 
 const startClickProbe = `
@@ -330,6 +331,8 @@ export class Workbench {
 	async beginNativeCase(): Promise<void> {
 		const overlay = await this.evaluateNative(nativeOverlay);
 		if (overlay) throw new Error(`Previous case left native UI open: ${JSON.stringify(overlay)}`);
+		// Hover can keep a previous case's toast over the composer indefinitely. Keep its notification in the center.
+		await vscode.commands.executeCommand("notifications.hideToasts");
 		this.caseStarted = true;
 	}
 
@@ -1365,7 +1368,11 @@ export class Workbench {
 		`);
 	}
 
-	async chooseChatSessionAction(label: string): Promise<void> {
+	async chooseChatSessionAction(label: string, observeClose?: () => Promise<void>): Promise<void> {
+		// An action that disposes the editor must run once, after detaching from its webview.
+		const activate = observeClose
+			? "item.focus(); return doc.hasFocus() && doc.activeElement === item;"
+			: "item.click(); return true;";
 		await this.waitForChat(`Session action “${label}”`, `
 			const summary = doc.querySelector('.session-menu > summary');
 			if (!summary?.checkVisibility()) return false;
@@ -1376,9 +1383,9 @@ export class Workbench {
 			const item = [...doc.querySelectorAll('.session-menu [role="menuitem"]')].find(item =>
 				item.querySelector(':scope > span')?.textContent === ${JSON.stringify(label)});
 			if (!item?.checkVisibility()) return false;
-			item.click();
-			return true;
+			${activate}
 		`);
+		if (observeClose) await this.pressActivationKey("Enter", observeClose);
 	}
 
 	waitForWorkingTranscriptTail(expectedLabel: string): Promise<void> {
@@ -1453,31 +1460,30 @@ export class Workbench {
 		`);
 	}
 
-	async sendComposerMessage(text: string): Promise<void> {
+	/** Send immediately in the idle chat, preserving the existing draft when no text is supplied. */
+	async sendComposerMessage(text?: string): Promise<void> {
 		const chat = await waitFor("active composer", () => this.findChat(`
 			const input = doc.querySelector('vscode-textarea.input');
 			return input?.checkVisibility() && input.shadowRoot?.querySelector('textarea')?.disabled === false
 				&& !!doc.querySelector('.footer [data-activity="ready"]')?.checkVisibility();
 		`));
 		try {
-			const entered = await chat.evaluate(`
-				const input = doc.querySelector('vscode-textarea.input');
-				const textarea = input?.shadowRoot?.querySelector('textarea');
-				if (!textarea || textarea.disabled) return false;
-				textarea.focus();
-				textarea.value = ${JSON.stringify(text)};
-				textarea.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true, composed: true }));
-				return input.value === ${JSON.stringify(text)};
-			`);
-			if (entered !== true) throw new Error("Composer did not accept the live draft");
-			await waitFor("enabled Send button", () => chat.evaluate(`
-				const send = doc.querySelector('vscode-button[aria-label="Send message"]');
-				return !!send?.checkVisibility() && !send.disabled;
-			`), 5_000);
-			await chat.evaluate(`doc.querySelector('vscode-button[aria-label="Send message"]').click(); return true;`);
+			if (text !== undefined) {
+				const entered = await chat.evaluate(`
+					const input = doc.querySelector('vscode-textarea.input');
+					const textarea = input?.shadowRoot?.querySelector('textarea');
+					if (!textarea || textarea.disabled) return false;
+					textarea.focus();
+					textarea.value = ${JSON.stringify(text)};
+					textarea.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true, composed: true }));
+					return input.value === ${JSON.stringify(text)};
+				`);
+				if (entered !== true) throw new Error("Composer did not accept the live draft");
+			}
 		} finally {
 			await chat.detach?.();
 		}
+		await this.activateChatControl("vscode-button.send:not([disabled])", "Send immediately");
 	}
 
 	async submitWithReadyDivider(text: string): Promise<void> {
@@ -2421,7 +2427,7 @@ export class Workbench {
 			try {
 				const observed = await chat?.evaluate(`return { title: doc.title, header: doc.querySelector('.header')?.innerText,
 					banner: doc.querySelector('.banner')?.innerText, composerDisabled: doc.querySelector('.input')?.disabled, focused: doc.hasFocus(),
-					viewport: [doc.documentElement.clientWidth, doc.documentElement.clientHeight] };`);
+					active: (${describeElement})(doc.activeElement), viewport: [doc.documentElement.clientWidth, doc.documentElement.clientHeight] };`);
 				throw new Error(`${String(error)}; visible webview: ${JSON.stringify(observed)}`, { cause: error });
 			} finally { await chat?.detach?.(); }
 		}
@@ -2448,17 +2454,18 @@ export class Workbench {
 		text: string | undefined = undefined,
 		observeClose?: () => Promise<void>,
 	): Promise<void> {
+		const closed = observeClose?.();
 		const down = this.request("Input.dispatchKeyEvent", text === undefined
 			? { ...event, type: "rawKeyDown" }
 			: { ...event, type: "keyDown", text, unmodifiedText: text });
 		const release = () => this.request("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
-		if (observeClose) {
-			// Closing the webview can lose either key ACK. Only the matching answer
-			// and closed tab prove success; explicit dispatch errors must still fail.
+		if (closed) {
+			// Closing the webview can lose either key ACK. Require the caller's independent
+			// close evidence; explicit dispatch errors must still fail.
 			const allowMissingAck = (error: unknown) => {
 				if (!(error instanceof RequestTimeoutError)) throw error;
 			};
-			await Promise.all([down.catch(allowMissingAck), release().catch(allowMissingAck), observeClose()]);
+			await Promise.all([down.catch(allowMissingAck), release().catch(allowMissingAck), closed]);
 			return;
 		}
 		await down;
@@ -2515,8 +2522,8 @@ export class Workbench {
 			let ready = false;
 			try {
 				const outer = await mapPoint(chat, initial.pointer);
-				if (!outer?.matches) return;
 				evidence.outer = outer;
+				if (!outer?.matches) return;
 				evidence.originalDispatchPoint = outer.point;
 				await chat.evaluate(`doc.defaultView.__pilotClickProbe.dispatchPoint = ${JSON.stringify(outer.point)};`);
 				await this.request("Input.dispatchMouseEvent", { type: "mouseMoved", ...outer.point });

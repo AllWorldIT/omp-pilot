@@ -9,8 +9,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { HostConnection, isBusy } from "./host-conn";
 import { type HostLauncher, canConnect, launchHost, listMetas, newSessionId, readMeta, sendToHost, waitForPolicyReady, withDefaultModel, writeMetaFile } from "./launch";
 import { type OrgData, OrganizeStore, readOrgFile, schedulingOrder } from "./organize";
-import { type QueueOp, type SessionMeta, type TaskQueue, sessionDir } from "./protocol";
-import { applyQueueOps, nextPending, queueSummary, readQueueFile, settleInterrupted, writeQueueFile } from "./queue";
+import { type QueueOp, type SessionMeta, type TaskQueue, needsExtendedEdit, sessionDir } from "./protocol";
+import { applyQueueOps, expandsTaskPrompt, nextPending, prepareQueueEdit, QUEUE_INPUT_UPGRADE, queueSummary, readQueueFile, settleInterrupted, writeQueueFile } from "./queue";
 import { type SlotWaiter, listLeases, listWaiting, readScheduler, writeScheduler } from "./scheduler";
 import type { Column, CreateArgs, OrganizeAction, SchedulerStatus, ServerOps, SessionInfo } from "./server-protocol";
 import { newSessionLaunch, writeSessionToggles } from "./session-config";
@@ -401,8 +401,8 @@ export class Control {
 		return unqueued;
 	}
 
-	private writeStoppedQueue(meta: SessionMeta, file: string, next: TaskQueue): void {
-		writeQueueFile(file, next);
+	private writeStoppedQueue(meta: SessionMeta, file: string, next: TaskQueue, previous?: TaskQueue): void {
+		writeQueueFile(file, next, previous);
 		writeStoppedQueueSummary(meta, next);
 	}
 
@@ -469,6 +469,17 @@ export class Control {
 		const meta = this.meta(args.id);
 		const file = queueFilePath(meta.id);
 		if (meta.status !== "stopped") {
+			const extended = args.ops.some(needsExtendedEdit);
+			if (extended || args.ops.some(expandsTaskPrompt)) {
+				const { conn, snapshot } = await HostConnection.open(meta.socket, this.env.clientName);
+				try {
+					if (extended && snapshot.queueAttachments !== true) throw new Error(QUEUE_INPUT_UPGRADE);
+					const result = await conn.editQueue(args.ops);
+					if (!result.success) throw new Error(String(result.error ?? "Task queue rejected the edit."));
+				} finally { conn.close(); }
+				this.env.changed?.();
+				return readQueueFile(file);
+			}
 			if (!(await sendToHost(meta, { t: "queue", ops: args.ops }))) throw new Error("Could not send the queue edit to its running host; no disk edit was made.");
 			// The host applies and saves asynchronously; give it a moment so the answer is current.
 			const before = fs.existsSync(file) ? fs.statSync(file).mtimeMs : 0;
@@ -479,8 +490,8 @@ export class Control {
 		const next = withStoppedQueue(meta.id, (stopped, file) => {
 			const current = readQueueFile(file);
 			settleInterrupted(current);
-			const edited = applyQueueOps(current, args.ops);
-			this.writeStoppedQueue(stopped, file, edited);
+			const edited = prepareQueueEdit(file, current, args.ops);
+			this.writeStoppedQueue(stopped, file, edited, current);
 			return edited;
 		});
 		if (!next) throw new Error(STOPPED_QUEUE_BUSY);

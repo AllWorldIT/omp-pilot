@@ -180,11 +180,12 @@ that already has access to them.
 ## Where data lives
 
 - **OMP Pilot** defaults to `~/.omp/pilot` on the workspace machine. Each
-  `sessions/<id>/` holds metadata, saved launch details and queue recovery
-  state. Ordinary file snapshots are in `sessions/<id>/blobs`; recorded review
-  has separate retained data in the same session directory. User and project
-  defaults, organization, scheduler state and runtime bundles also live under
-  the OMP Pilot root.
+  `sessions/<id>/` holds metadata, saved launch details, queue recovery state,
+  unsent chat text in `draft.json` and draft attachments in
+  `draft-attachments.json`. Ordinary file snapshots are in
+  `sessions/<id>/blobs`; recorded review has separate retained data in the
+  same session directory. User and project defaults, organization, scheduler
+  state and runtime bundles also live under the OMP Pilot root.
 - **OMP** owns transcripts, native model settings, provider credentials, skills,
   plugins and MCP settings. The default agent directory is `~/.omp/agent`;
   native environment overrides, profiles and arguments such as `--session-dir`

@@ -107,7 +107,7 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 	onDrop: ((target: Node | undefined, dragged: Node[]) => Promise<void> | void) | undefined;
 	/** Cached layout; node objects are also VS Code's keys for rendered rows. */
 	private layout: ViewNode[] | undefined;
-	private readonly renderedAges = new WeakMap<ViewNode, number>();
+	private readonly renderedRows = new WeakMap<ViewNode, { age: number; recordedFiles: boolean }>();
 	private visible = true;
 	private refreshOnReveal = false;
 
@@ -118,7 +118,7 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 		readonly organize: OrganizeStore,
 	) {
 		sessions.onDidChange(change => {
-			if ("recordedReviewId" in change) this.refreshRow(change.recordedReviewId);
+			if ("recordedReviewId" in change) this.refreshRow(change.recordedReviewId, true);
 			else this.updateLayout(change.ids, change.force);
 		});
 		organize.onDidChange(() => this.refresh());
@@ -144,10 +144,14 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 		else this.updateLayout(sessionId);
 	}
 
-	private refreshRow(id: string): void {
+	private refreshRow(id: string, reviewOnly = false): void {
 		if (!this.layout || this.deferWhileHidden()) return;
 		const node = this.findSession(id);
-		if (node) this.emitter.fire(node);
+		if (!node) return;
+		// A prompt invalidates review permits even without file edits. Refreshing an unchanged
+		// row can return focus to the tree while the user is opening its context menu.
+		if (reviewOnly && this.renderedRows.get(node)?.recordedFiles === false && !retainedReview(node.meta)?.snapshot.entries.length) return;
+		this.emitter.fire(node);
 	}
 
 	private updateLayout(ids?: ReadonlySet<string> | string, all = false): void {
@@ -176,7 +180,7 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 			const existing = previousByKey ? previousByKey.get(layoutKey(node)) : previous[i];
 			if (!existing) continue;
 			if (existing.kind === "session" && node.kind === "session") {
-				const renderedAge = this.renderedAges.get(existing);
+				const renderedAge = this.renderedRows.get(existing)?.age;
 				if (collect && (collect(node.meta.id) || (renderedAge !== undefined && renderedAge !== ageBucket(node.meta.updatedAt, now)))) {
 					targets.push(existing);
 				}
@@ -269,7 +273,7 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 		const where = worktree ? `⎇ ${branch ?? path.basename(worktree.root)}` : node.project ? path.relative(node.project, m.cwd) : inWs ? "" : path.basename(m.cwd);
 		const outdated = isOutdated(m, this.sessions.version);
 		const age = ageBucket(m.updatedAt, Date.now());
-		this.renderedAges.set(node, age);
+		this.renderedRows.set(node, { age, recordedFiles: recordedCount > 0 });
 		item.description = [unread ? "● new" : "", STATUS_LABEL[m.status], outdated ? "⟳ update available" : "", where, relTime(age)].filter(Boolean).join(" · ");
 		const tip = new vscode.MarkdownString(undefined, true);
 		tip.appendMarkdown(`**${m.title.replace(/[*_`[\]]/g, "\\$&")}**\n\n`);

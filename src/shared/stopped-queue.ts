@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { hostLockPath, readMeta, writeMetaFile } from "./launch";
 import { claimLock, releaseLock } from "./process-lock";
 import { type QueueMove, type QueueMoveResult, type SessionMeta, type TaskQueue, sessionDir } from "./protocol";
-import { type QueueMovePlan, planQueueMove, queueSummary, readQueueFile, writeQueueFile } from "./queue";
+import { type QueueMovePlan, prepareQueueMove, queueSummary, readQueueFile, writeQueueFile } from "./queue";
 
 export const STOPPED_QUEUE_BUSY = "The queue is busy, no longer stopped, or no longer exists. No stopped-queue write was attempted.";
 
@@ -35,10 +35,13 @@ export function moveStoppedQueue(id: string, move: QueueMove): QueueMoveResult {
 	try {
 		return withStoppedQueue(id, (meta, file): QueueMoveResult => {
 			let planned: QueueMovePlan;
-			try { planned = planQueueMove(readQueueFile(file), move); }
-			catch (error) { return { kind: "unknown", message: `Could not inspect stopped queue storage: ${String(error)}` }; }
+			let current: TaskQueue;
+			try {
+				current = readQueueFile(file);
+				planned = prepareQueueMove(file, current, move);
+			} catch (error) { return { kind: "unknown", message: `Could not inspect stopped queue storage: ${String(error)}` }; }
 			if (!planned.next) return planned.result;
-			try { writeQueueFile(file, planned.next); }
+			try { writeQueueFile(file, planned.next, current); }
 			catch (error) { return { kind: "unknown", message: `Could not confirm durable queue storage: ${String(error)}` }; }
 			try { writeStoppedQueueSummary(meta, planned.next); }
 			catch { /* queue.json is authoritative */ }

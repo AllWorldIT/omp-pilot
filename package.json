@@ -2,7 +2,7 @@
 	"name": "omp-pilot",
 	"displayName": "OMP Pilot",
 	"description": "Run Oh-My-Pi in VS Code. Chat with your agent, queue tasks, and review diffs. Sessions keep running when you close the editor.",
-	"version": "0.1.10",
+	"version": "0.1.11",
 	"publisher": "AllWorldIT",
 	"license": "MIT",
 	"author": "Nigel Kukard <nkukard@LBSD.net>",
@@ -176,7 +176,10 @@
 				"command": "ompPilot.bestOfN",
 				"title": "Best-of-N: Same Task in Parallel Worktrees…",
 				"category": "OMP Pilot",
-				"icon": "$(git-compare)"
+				"icon": {
+					"light": "media/best-of-n-light.svg",
+					"dark": "media/best-of-n-dark.svg"
+				}
 			},
 			{
 				"command": "ompPilot.worktree.diff",
@@ -286,6 +289,12 @@
 				"icon": "$(trash)"
 			},
 			{
+				"command": "ompPilot.removeAllStoppedSessions",
+				"title": "Remove All Stopped Sessions",
+				"category": "OMP Pilot",
+				"icon": "$(trash)"
+			},
+			{
 				"command": "ompPilot.renameSession",
 				"title": "Rename Session…",
 				"category": "OMP Pilot",
@@ -333,7 +342,7 @@
 			},
 			{
 				"command": "ompPilot.addToChat",
-				"title": "Add to omp Chat",
+				"title": "Add to OMP Pilot Chat",
 				"category": "OMP Pilot",
 				"icon": "$(mention)"
 			},
@@ -461,6 +470,12 @@
 				"icon": "$(debug-pause)"
 			},
 			{
+				"command": "ompPilot.tasks.pauseAuto",
+				"title": "Pause Queue",
+				"category": "OMP Pilot",
+				"icon": "media/auto-run.svg"
+			},
+			{
 				"command": "ompPilot.tasks.markDone",
 				"title": "Mark Done",
 				"category": "OMP Pilot",
@@ -534,7 +549,7 @@
 			},
 			{
 				"command": "ompPilot.fixFileProblems",
-				"title": "Fix File Problems with omp",
+				"title": "Fix File Problems with OMP Pilot",
 				"category": "OMP Pilot",
 				"icon": "$(wrench)"
 			},
@@ -552,7 +567,7 @@
 			},
 			{
 				"command": "ompPilot.explainFile",
-				"title": "Explain File with omp",
+				"title": "Explain File with OMP Pilot",
 				"category": "OMP Pilot",
 				"icon": "$(question)"
 			},
@@ -1038,12 +1053,17 @@
 				},
 				{
 					"command": "ompPilot.tasks.start",
-					"when": "view == ompPilot.tasks",
+					"when": "view == ompPilot.tasks && !ompPilot.tasks.toolbarAutoRun",
+					"group": "navigation@2"
+				},
+				{
+					"command": "ompPilot.tasks.pauseAuto",
+					"when": "view == ompPilot.tasks && ompPilot.tasks.toolbarAutoRun",
 					"group": "navigation@2"
 				},
 				{
 					"command": "ompPilot.tasks.pause",
-					"when": "view == ompPilot.tasks",
+					"when": "view == ompPilot.tasks && !ompPilot.tasks.toolbarAutoRun",
 					"group": "navigation@3"
 				},
 				{
@@ -1194,6 +1214,11 @@
 					"group": "1_project@3"
 				},
 				{
+					"command": "ompPilot.removeAllStoppedSessions",
+					"when": "view == ompPilot.sessions && viewItem == project",
+					"group": "9_delete@1"
+				},
+				{
 					"command": "ompPilot.worktree.diff",
 					"when": "view == ompPilot.sessions && viewItem =~ /^session\\.[a-z]+\\.worktree/",
 					"group": "3_worktree@1"
@@ -1234,7 +1259,7 @@
 					"group": "inline@2"
 				},
 				{
-					"command": "ompPilot.tasks.pause",
+					"command": "ompPilot.tasks.pauseAuto",
 					"when": "view == ompPilot.tasks && viewItem == tasks.session.auto",
 					"group": "inline@2"
 				},
@@ -1347,6 +1372,11 @@
 					"command": "ompPilot.newSession",
 					"when": "view == ompPilot.sessions && viewItem == project",
 					"group": "inline@0"
+				},
+				{
+					"command": "ompPilot.bestOfN",
+					"when": "view == ompPilot.sessions && viewItem == project",
+					"group": "inline@1"
 				},
 				{
 					"command": "ompPilot.newSessionWithOptions",
@@ -1512,6 +1542,10 @@
 			],
 			"commandPalette": [
 				{
+					"command": "ompPilot.removeAllStoppedSessions",
+					"when": "false"
+				},
+				{
 					"command": "ompPilot.showOmpMissing",
 					"when": "false"
 				},
@@ -1577,6 +1611,10 @@
 				},
 				{
 					"command": "ompPilot.tasks.runNow",
+					"when": "false"
+				},
+				{
+					"command": "ompPilot.tasks.pauseAuto",
 					"when": "false"
 				},
 				{

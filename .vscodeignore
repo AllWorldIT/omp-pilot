@@ -11,6 +11,9 @@
 !media/icon.png
 !media/pilot.svg
 !media/pilot-color.svg
+!media/auto-run.svg
+!media/best-of-n-light.svg
+!media/best-of-n-dark.svg
 !media/walkthrough/*.md
 !docs/*.md
 !docs/images/pilot-banner.png

@@ -302,7 +302,7 @@ export class OrganizeStore {
 	private current: OrgData = emptyOrgData();
 	private raw: string | undefined;
 	private readonly listeners = new Set<() => void>();
-	/** Last parse error, if the file on disk is corrupt. */
+	/** Last read or parse error. Keep the last good state until a successful reload. */
 	lastError: string | undefined;
 
 	constructor(
@@ -355,7 +355,12 @@ export class OrganizeStore {
 		let text: string;
 		try {
 			text = fs.readFileSync(this.file, "utf8");
-		} catch {
+		} catch (error) {
+			if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+				this.raw = undefined;
+				this.lastError = error instanceof Error ? error.message : String(error);
+				return false;
+			}
 			text = "";
 		}
 		if (text === this.raw) return false;

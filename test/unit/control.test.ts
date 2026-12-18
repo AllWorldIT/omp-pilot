@@ -14,7 +14,8 @@ import { hostLockPath, writeMetaFile } from "../../src/shared/launch";
 import { type OrgData, emptyOrgData, schedulingOrder } from "../../src/shared/organize";
 import { processStamp } from "../../src/shared/process-lock";
 import { type QueueMoveResult, type QueueTask, type SessionMeta, type TaskQueue, sessionDir } from "../../src/shared/protocol";
-import { readQueueFile, writeQueueFile } from "../../src/shared/queue";
+import { readQueueFile, taskInput, writeQueueFile } from "../../src/shared/queue";
+import { MAX_RPC_FRAME_BYTES } from "../../src/shared/rpc-frame";
 import { moveStoppedQueue, queueFilePath } from "../../src/shared/stopped-queue";
 
 const task = (status: QueueTask["status"], id: string = status): QueueTask => ({ id, title: id, subtasks: [], status, createdAt: 1 });
@@ -162,6 +163,54 @@ function stoppedQueue(t: TestContext, tasks: QueueTask[]) {
 	const control = new Control({ launcher: () => { throw new Error("must not launch"); }, serverUp: () => false, clientName: "test" });
 	return { id, file, session, control };
 }
+
+test("moving a mixed task copies owned bytes, keeps selected paths and removes only the last owned copy", async t => {
+	const { id, file, control } = stoppedQueue(t, []);
+	const source = "source";
+	fs.mkdirSync(sessionDir(source));
+	writeMetaFile(source, meta(source));
+	const image = { mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf1sAAAAASUVORK5CYII=" };
+	const selected = path.join(path.dirname(sessionDir(id)), "picked.txt");
+	const content = ["\tReview this  ", ""].join("\n");
+	fs.writeFileSync(selected, content);
+	const files = [{ name: "report.txt", data: Buffer.from(content).toString("base64") }, { name: "picked.txt", path: selected }];
+	const notes = "Review all sections. ".repeat(1000) + "Keep this last instruction.";
+	const original = await control.queue({ id: source, ops: [{ op: "add", title: "Review", notes, images: [image], files }] });
+	const input = (file: string, task: QueueTask) => taskInput(file, task, MAX_RPC_FRAME_BYTES, { index: 1, total: 1 });
+	const snapshot = original.tasks[0];
+	const refused = moveStoppedQueue(id, { op: "admitHeld", tasks: [{ ...snapshot, attachmentSource: "../source" }] });
+	assert.equal(refused.kind, "rejected");
+	assert.deepEqual(readQueueFile(file).tasks, []);
+	const partial = moveStoppedQueue(id, { op: "admitHeld", tasks: [
+		{ ...snapshot, attachmentSource: source },
+		{ ...snapshot, id: "missing", attachmentSource: "missing", images: [{ ...snapshot.images![0], sha256: "b".repeat(64) }] },
+	] });
+	assert.equal(partial.kind, "rejected");
+	assert.throws(() => input(file, snapshot), /file is missing/, "a failed move must not leave the first file at the destination");
+	assert.throws(() => input(file, { ...snapshot, files: undefined }), /image is missing/, "a failed move must not leave the screenshot at the destination");
+	const held = moveStoppedQueue(id, { op: "admitHeld", tasks: [{ ...snapshot, attachmentSource: source }] });
+	assert.ok(held.kind === "admitted");
+	assert.equal(hasRunnableWork(readQueueFile(file)), false);
+	assert.deepEqual(moveStoppedQueue(source, { op: "remove", tasks: [snapshot] }), { kind: "removed", count: 1 });
+	assert.throws(() => input(queueFilePath(source), snapshot), /file is missing/);
+	assert.throws(() => input(queueFilePath(source), { ...snapshot, files: undefined }), /image is missing/);
+	assert.deepEqual(moveStoppedQueue(id, { op: "release", ids: held.ids }), { kind: "released" });
+	const moved = readQueueFile(file).tasks[0];
+	const prompt = input(file, moved);
+	assert.deepEqual(prompt.images, [{ type: "image", ...image }]);
+	assert.ok(prompt.message.includes(notes));
+	assert.ok(prompt.message.includes(`- ${selected}\n`));
+	const location = prompt.message.split("\n").find(line => line.startsWith(`- ${sessionDir(id)}${path.sep}`))?.slice(2).split(" (report.txt")[0];
+	assert.ok(location);
+	assert.equal(fs.readFileSync(location, "utf8"), content);
+	await control.queue({ id, ops: [{ op: "duplicate", id: moved.id }, { op: "remove", id: moved.id }] });
+	const remaining = readQueueFile(file).tasks[0];
+	assert.deepEqual(input(file, remaining), prompt);
+	await control.queue({ id, ops: [{ op: "update", id: remaining.id, status: "done" }, { op: "clearDone" }] });
+	assert.equal(fs.existsSync(location), false);
+	assert.throws(() => input(file, { ...remaining, files: undefined }), /image is missing/);
+	assert.equal(fs.readFileSync(selected, "utf8"), content);
+});
 
 test("a live starting host keeps its lock despite older stopped metadata", async t => {
 	const { id, file, control } = stoppedQueue(t, [task("running"), task("pending")]);

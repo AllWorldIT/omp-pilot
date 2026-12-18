@@ -25,21 +25,51 @@ and a file marked **Reviewed** has not been restored or merged.
    tasks out of dispatch until it confirms removal. If a move is interrupted,
    inspect **both** queues and check for work already started. Do not retry the
    drag or run a held copy until you know which copy to keep.
-4. Choose **Start Queue** on the session row, or **Run Now** on a task to put
-   it first and enable the queue. **Run Now** is not a one-shot run: later tasks
-   can follow. Adding a task to an already enabled queue can make it eligible
-   immediately; pause the queue before preparing work you do not want to start
-   yet.
+4. Click the double-play button (**Start Queue**) on the session row. It turns
+   green while auto-run is on. The queue stays on even when empty: new tasks
+   run in order as soon as the session and scheduler are ready. Click the green
+   button (**Pause Queue**) before adding work you don't want to start yet.
+   **Run Now** moves a task to the front and also enables auto-run.
 5. Use **Open Chat** from the task to inspect the session's response and tool
    output. Review the relevant diff before accepting edits or starting work
    that depends on them.
 
-From chat, `/queue <task>` or **Alt+Enter** (**Option+Return** on macOS) also
-adds a task to the session's queue. While OMP is busy, **Queue background task**
-is the same text-only destination; **Queue follow-up** instead goes to OMP's
-conversation follow-up queue. Background tasks cannot carry attachments.
-`/tasks` focuses the **Tasks** view. See [Sessions and chat](sessions-and-chat.md)
-for delivery choices and approval modes.
+**Tasks** shows unfinished work first at each level: sessions, tasks, subtasks
+and items in OMP's separate plan. This doesn't change which task runs next.
+**Move Up** and **Move Down** reorder items within the unfinished or completed
+portion of the list.
+
+Completed items are checked off and crossed out. When every task in a nonempty
+queue is done, the session name is crossed out too. Adding or reopening a task
+removes the line from the session name. Skipped and failed tasks don't count
+as done.
+
+Whether OMP is idle or working, click the down arrow next to **Send** and
+select **Queue new task**. Press `Enter` or click **Queue task** to add just
+this draft without changing how later messages are sent.
+Use the first line for the title and optional checklist, and subsequent lines
+for details. If the title or checklist would shorten the first line or change
+its spacing, OMP Pilot keeps the full line in the details. In command text,
+`::` stays literal rather than starting a checklist. You can also queue any
+combination of [chat attachments](sessions-and-chat.md#attach-files-or-use-voice)
+with or without text. OMP Pilot saves images and pasted or dropped files with
+the task on the workspace machine. Files attached by path stay references:
+keep them available until OMP reads them. Retries, duplicates and tasks moved
+to another session keep their attachments.
+
+To queue several drafts in a row, press `Alt+Enter` (`Option+Return` on macOS)
+or `Ctrl/Cmd+Shift+Enter` for each one. You can also use `/queue` or `/task`
+followed by your task. **Queue follow-up** puts a message in OMP's conversation
+queue instead of creating a task.
+
+![Working Send options with Queue new task selected for this draft and the Queue task confirmation button.](screenshots/send-options-working.png)
+
+When you queue a task from chat, OMP Pilot expands prompt snippets and saves the current
+[editor context](sessions-and-chat.md#give-omp-editor-context) with the task,
+including any unsaved buffers enabled by `ompPilot.attachDirtyBuffers`.
+Commands are queued as instructions, not run in the current turn. To focus the
+**Tasks** view with `/tasks`, [send the command](sessions-and-chat.md#while-omp-is-working)
+without selecting **Queue new task**.
 
 **Task Options…** sets a model, thinking level, fresh context, automatic
 retries or a time limit for a task. Fresh context starts a new OMP conversation,
@@ -52,9 +82,13 @@ anything already done. Use retries only when another attempt is safe.
   session must be ready and idle with its approval policy applied, and the
   scheduler must allow a start. Neither queue admission nor **Run Now**
   bypasses approvals or frees a slot.
-- **Pause Queue** in the Tasks toolbar stops future automatic dispatch in that
-  session and clears its scheduled start. It does not interrupt the current
-  task. Right-click the session row for **Schedule Queue Start…**. Enter
+- With one running session in scope, the **Tasks** toolbar shows that session's
+  green double-play button when auto-run is on. With several running sessions,
+  use the session row or pick a session from the toolbar's separate **Start
+  Queue** and **Pause Queue** actions.
+- **Pause Queue** stops future automatic dispatch in that session and clears its
+  scheduled start. It does not interrupt the current task. Right-click the
+  session row for **Schedule Queue Start…**. Enter
   `+30m` or a date and time to set when work becomes eligible, not a guaranteed
   start time. With an existing schedule:
   - **Change scheduled time…** replaces the time; auto-run stays off until due.
@@ -98,7 +132,7 @@ sections stay collapsed. `Escape` dismisses an open card or bulk-action menu
 without clearing the selection. **Toggle full width** maximizes or restores
 the board’s current editor group without moving its tabs.
 
-![The Tasks sidebar lists individual work items; the Sessions Board shows four sessions grouped by status, with one running slot in use and one session waiting.](screenshots/sessions-board.png)
+![Tasks lists unfinished work above crossed-out completed tasks. The Sessions Board shows four sessions by status, with one running slot in use and one session waiting.](screenshots/sessions-board.png)
 
 When a run fails and any configured retries are exhausted, OMP Pilot marks the task
 failed and stops automatic dispatch for that queue. Inspect chat and any side
@@ -192,10 +226,16 @@ first chat prompt or **Just open the chat** to name the session and branch witho
 sending it. On hosts with a fourth step, keep **Review only** unless you need
 [guarded recorded restore](#restore-a-recorded-hunk-or-file). The worktree is a
 separate checkout, not a sandbox or a backup for shell, network, database or
-other external effects. **Best-of-N: Same Task in Parallel Worktrees…** starts
-independent alternatives from one base, without recorded restore. Neither wizard
-publishes a conversation from its first task prompt. To share, open the intended
-session and use `/share` or **Share Session…** to review the possible recipients.
+other external effects.
+
+To try the same task in parallel, hover over a project row in **Sessions** and
+select **+N** (**Best-of-N: Same Task in Parallel Worktrees…**) next to **+**.
+Enter the task and choose the models, number of runs and base. Each run gets a
+separate worktree without recorded restore.
+
+Neither wizard publishes a conversation from its first task prompt. To share,
+open the intended session and use `/share` or **Share Session…** to review the
+possible recipients.
 
 In **Sessions**, use **Open Worktree in New Window** to inspect the checkout or
 **Compare Worktree Branch with Base** to open all changes or a selected file.

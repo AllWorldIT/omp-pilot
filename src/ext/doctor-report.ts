@@ -158,7 +158,12 @@ export function assessSession(s: SessionFacts, extensionVersion: string): Check 
 	const settled = settleDeadHost(m, s.hostAlive);
 	const name = `${m.title} (${m.id})`;
 	const lines = [`Folder: ${m.cwd}`, `Snapshots: ${formatBytes(s.blobBytes)}`];
+	const failure = m.lastFailure;
+	if (failure && (m.status !== "stopped" || failure.reason !== m.exitReason)) {
+		lines.push(`Previous failure: ${failure.reason}${typeof failure.code === "number" ? ` (exit code ${failure.code})` : ""}`);
+	}
 	const showOutput: Fix = { label: "Show Output", command: "ompPilot.showOutput" };
+	const stop: Fix = { label: "Stop", command: "ompPilot.stopSession", args: [m.id] };
 	if (settled !== m) {
 		const crashed = settled.exitReason === HOST_CRASHED;
 		lines.unshift(`meta.json says "${m.status}" but host process ${m.pid} is gone${crashed ? " — it died mid-turn" : ""}.`);
@@ -180,7 +185,12 @@ export function assessSession(s: SessionFacts, extensionVersion: string): Check 
 	}
 	lines.unshift(`Running (${m.status}), host pid ${m.pid}, host version ${m.hostVersion ?? "unknown (older than 0.4)"}.`);
 	if (s.socketOk === false) {
-		return { level: "warn", title: `${name}: host is not answering`, detail: `${lines.join("\n")}\nThe host process is alive but does not accept connections on ${m.socket}.`, fixes: [showOutput, { label: "Stop", command: "ompPilot.stopSession", args: [m.id] }] };
+		return { level: "warn", title: `${name}: host is not answering`, detail: `${lines.join("\n")}\nThe host process is alive but does not accept connections on ${m.socket}.`, fixes: [showOutput, stop] };
+	}
+	const policy = m.permissionState;
+	if (policy?.status === "error") {
+		lines.unshift(policy.error ?? "Permission policy acknowledgement failed", "Prompts and queued work are blocked. Stop the session, then resume to retry.");
+		return { level: "error", title: `${name}: permission policy blocked`, detail: lines.join("\n"), fixes: [stop, showOutput] };
 	}
 	const fixes: Fix[] = [];
 	let level: Level = "ok";

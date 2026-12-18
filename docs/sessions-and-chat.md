@@ -69,6 +69,9 @@ whether the turn finished or an interruption succeeded.
 |Find a session outside the current filter|Use **Show All Sessions** or clear the view filter. Use **Show Archived Sessions** to find archived entries and **Unarchive** to return them to the regular list.|
 |Bring a native OMP conversation into OMP Pilot|Use **Resume omp Transcript in Background…**, then choose the original folder and a transcript. It creates a new Pilot record, even if another record already uses that transcript. Exit any other writer first. Native transcripts archived by `omp gc` are restored before resume.|
 |Remove OMP Pilot's record|Stop the session, then confirm **Remove Session**. This deletes the Pilot record, including its queue and snapshots, and closes its chats in this window. External transcripts stay in place. If native history is at risk, Pilot refuses removal; [protect the transcripts](how-it-works.md#where-data-lives) before retrying.|
+|Remove several stopped sessions at once|Right-click a project row in **Sessions**, choose **Remove All Stopped Sessions**, and confirm the count. Only stopped sessions listed under that row are included. Archived and filtered-out sessions stay in place. Both this command and **Remove Selected Stopped Sessions…** skip pinned sessions, even if you pin one while the confirmation is open.|
+
+![The weather-notes project menu in Sessions offers Best-of-N and Remove All Stopped Sessions.](screenshots/project-actions.png)
 
 **Archive** hides the entry by default and prevents the scheduler from
 automatically starting that stopped session, even when its work is due. It
@@ -119,6 +122,8 @@ opened the menu by typing `@`, choosing **@File…** removes only the typed quer
 and returns the caret to that spot on selection or cancellation. If you used
 **Add context**, there is no query to remove. The picker does not send the draft.
 
+![Add context lists @File… first, followed by Editor Selection, Active File, Problems, Git Changes and Terminal Output.](screenshots/chat-context.png)
+
 The other five choices insert editor-context shortcuts in the draft. When you
 use **Add context**, the shortcut goes at the caret or just after any selected
 text, without replacing the selection. OMP Pilot expands these shortcuts when you
@@ -138,10 +143,10 @@ was truncated. For a relevant passage near the end of a large file, send an
 **@Editor Selection** rather than relying on **@Active File**. Review what you
 intend to send: unsaved editor text and terminal output can contain secrets.
 
-![OMP Pilot chat with the context menu open, @File… listed first, and an Editor Selection pill beside the forecast-notes.txt attachment.](screenshots/chat-context.png)
+![The draft shows forecast-notes.txt, Editor Selection, an examples folder reference and other context pills above the message.](screenshots/draft-context.png)
 
-- **Add to omp Chat** inserts file or folder references from Explorer or an
-  editor tab. **Send Selection to omp** inserts the selection, or a file
+- **Add to OMP Pilot Chat** inserts file or folder references from Explorer or
+  an editor tab. **Send Selection to omp** inserts the selection, or a file
   reference if nothing is selected. To add terminal output without sending a
   prompt, select the text in the integrated terminal, right-click there, and
   choose **Send Terminal Selection to omp**. OMP Pilot inserts the text in the
@@ -199,6 +204,12 @@ bridge does not disable OMP's own tools or MCP servers.
 
 ## Send a message or command
 
+OMP Pilot saves unsent text and attachments for each session on the
+[workspace machine](how-it-works.md#where-data-lives). Reopen the session in an
+editor tab or the side bar, even after restarting VS Code, to continue without
+sending anything. Clearing the composer or removing an attachment clears that
+part of the saved draft. A successful send keeps newer edits and attachments.
+
 `Enter` sends a prompt when ready; `Shift+Enter` adds a newline. At the first or
 last draft line, the up and down arrows recall prompts. Type `/` to browse the
 commands available in that chat. Completion keys take precedence over sending
@@ -207,6 +218,24 @@ without sending anything; `/help` posts command help in the chat.
 **Session actions → Advisor…** and **Session actions → Skillful…** each open
 an **On**, **Off**, and **Status** menu. **Status** checks the current setting
 without changing it. Plan denies these menu commands, even when they are visible.
+
+Click the **down arrow** next to **Send** to choose a delivery without sending.
+The send arrow, `Enter` and the button at the bottom of the menu all use the
+selected option.
+
+- **Queue new task** adds just this draft to the [Tasks queue](tasks-and-reviews.md#queue-work-in-vs-code),
+  whether OMP is idle or working. It does not interrupt the current turn or
+  change your session default. Press `Escape` with the menu open to cancel the choice.
+- **When idle**, the default is **Send immediately**.
+- **While OMP is working**, choose a [session default](#while-omp-is-working)
+  for subsequent drafts. The initial setting is **Steer current turn**.
+
+![Idle Send options with Queue new task selected under This draft and the Queue task button ready to confirm.](screenshots/send-options-idle.png)
+
+`Alt+Enter` (`Option+Return` on macOS) or `Ctrl/Cmd+Shift+Enter` also queues
+just this draft. You can queue images and files together
+without typing a message. If auto-run is on, the task can start as soon as it's
+next in line and the session is ready.
 
 The composer shows **Sending…** while it waits for OMP Pilot to confirm your
 submission. On success, the label disappears without a visible success banner
@@ -269,17 +298,30 @@ for the result; OMP Pilot does not display an armed/off toggle.
 
 ### While OMP is working
 
-The busy delivery chooser sets what **Send** and `Enter` do for ordinary
-messages. Selecting a radio option does not send or clear the draft. It stays
-selected for that session across sends, session switches and webview
-restoration. The initial choice follows `ompPilot.sendWhileBusy` (`steer` by
-default, or `followUp`). Slash, shell and snippet drafts keep their own parsing.
+Open **Send options** and choose a delivery under **Send while working**.
+The send arrow and `Enter` use that choice. Selecting
+a radio option does not send or clear the draft.
+
+![While OMP works, Queue new task is selected under This draft, above the three Send while working defaults.](screenshots/send-options-working.png)
+
+The delivery preference stays with the session across sends, session switches
+and webview restoration. The initial choice follows `ompPilot.sendWhileBusy`
+(`steer` by default, or `followUp`).
+
+To add a separate task, select **Queue new task** under **This draft**.
+After submission, Send and `Enter` return to your session default. If you need
+another task, select **Queue new task** again or press `Alt+Enter`.
+
+OMP Pilot expands `/p:<name>` snippets and captures [editor context](#give-omp-editor-context)
+when you queue, not when the task runs. This includes unsaved buffers if
+`ompPilot.attachDirtyBuffers` is on. Other drafts starting with `/`, `!` or `$`
+become task instructions, not commands for the current turn. To run a command
+now, leave **Queue new task** unselected and look for **Send command**.
 
 |Delivery|What to expect|
 |---|---|
 |**Steer current turn**|OMP consumes it live where supported or at a turn or tool-batch boundary; it may not act immediately.|
 |**Queue follow-up**|Delivered when the agent would otherwise stop, not when every background job finishes.|
-|**Queue background task**|Adds a separate text-only task. `Alt+Enter` or `Ctrl/Cmd+Shift+Enter` also queues the draft as a task. See [Tasks and reviews](tasks-and-reviews.md).|
 |**Interrupt and send**|Makes the new prompt's admission depend on aborting the current turn. It is not a hard kill or proof that the earlier work completed.|
 
 An explicit rejection leaves a visible error and keeps the draft and attachments;
@@ -287,7 +329,7 @@ OMP Pilot does not try another delivery. Acceptance clears only the submitted
 draft and attachments that still match; newer text and files you added or
 replaced while waiting stay in the composer. If the acknowledgement times out or
 the connection drops after sending, the warning stays visible and admission is
-unknown even if the draft stays visible. Before retrying a background task,
+unknown even if the draft stays visible. Before retrying a queued task,
 check **Tasks**: the task may already be saved even if chat never showed it.
 Before resending a prompt, check the conversation, message queue and any effects
 of the earlier attempt. OMP Pilot does not replay the send
@@ -306,11 +348,12 @@ steering message that OMP already picked up can no longer be retracted. If
 removal is not confirmed, check the queue and conversation before resending,
 reconnecting first if needed.
 
+`Escape` dismisses an open menu, completion list, or delivery chooser. It never
+interrupts the agent.
+
 **Stop current turn** requests interruption without closing or stopping the
-session. `Escape` dismisses an open menu, completion list, or delivery chooser
-first. With none open, `Escape` in the busy composer requests interruption.
-Output and unfinished **Todos** remain while OMP Pilot waits for the outcome.
-Acknowledgement is not proof that work stopped.
+session. Output and unfinished **Todos** remain while OMP Pilot waits for the
+outcome. Acknowledgement is not proof that work stopped.
 
 While the main conversation is working, one spinner at the end of the transcript
 shows **Working...** until the provider supplies a nonblank summary line. The
@@ -332,7 +375,10 @@ Choose [**@File…** from the context menu](#give-omp-editor-context), or paste 
 drop a file. PNG, JPEG, GIF and WebP can be sent as model vision input and show a
 preview in the attachment tray. Other pasted or dropped files are staged beside
 the session on the workspace host and listed in the prompt for OMP to read.
-Wait for pasted or dropped files to finish loading, then choose **Send**.
+Wait for pasted or dropped files to finish loading before closing the chat or
+choosing **Send**. The saved draft includes the contents of inline files and
+images, but only the path for files attached by reference. Keep those files
+at the same location until OMP has read them. Drafts are not encrypted.
 Nothing is sent automatically. Files selected in the picker can be attached by
 their existing host path, even when the path cannot be written as an inline
 `@` reference.
@@ -341,8 +387,14 @@ replacing an inline path with that image leaves only a path in the draft.
 An Explorer drag can add an inline `@` path without attaching the file. A
 message accepts up to 20 attachments; inline data is capped at 20 MiB per
 attachment and 40 MiB total.
-Attachments cannot go through the background task queue. Review what you attach:
-inline images and anything OMP reads may reach your provider.
+
+Background tasks accept the same attachments and combinations as chat. The
+prompt, file paths and encoded images must fit in one OMP request (up to
+1 MiB). File contents read by OMP don't count toward that request. OMP Pilot
+can resize large still screenshots to fit. If the request is still too large,
+the original draft stays in the composer. Try fewer or smaller images, or
+split the task. Review what you attach: inline images and anything OMP reads
+may reach your provider.
 
 To inspect an image in a draft or conversation, focus its preview and press
 `Enter`. Press `Escape` to close it. A remote image does not load until you
@@ -439,7 +491,7 @@ the session is idle, then right-click it in **Sessions** and choose **Upgrade
 Session Host**, or stop and resume it. Press `Esc`, select **Context** again,
 or click outside to dismiss the popup.
 
-![Usage details in a running chat, with Compact now and Auto-compaction next to the current token counts.](screenshots/context-usage.png)
+![Usage details in a Ready chat, with Compact now and Auto-compaction next to the current token counts.](screenshots/context-usage.png)
 
 ## Read evidence and recover history
 
@@ -561,7 +613,7 @@ counted in the bar; it has separate **Yes**, **No** and **Dismiss** buttons.
 If there is no inline question, **Review request** focuses the confirmation
 controls instead.
 
-[![The expanded Questions (2) bar shows the active first form, 1 of 2, with a dropdown, Submit and Dismiss. The read-only transcript above shows the earlier answer “Celsius only.”](screenshots/chat-questions.png)](screenshots/chat-questions.png)
+[![The expanded Questions (2) bar shows the first of two pending forms, with a dropdown, Submit and Dismiss. The read-only transcript above shows the earlier answer “Celsius only.”](screenshots/chat-questions.png)](screenshots/chat-questions.png)
 
 For a request with several questions, select **Accept answer** to accept the
 current answer and move to the next unanswered question in that request. Accepted

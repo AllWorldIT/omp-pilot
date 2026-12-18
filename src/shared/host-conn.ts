@@ -5,7 +5,7 @@
 // Node-only; no VS Code import.
 import * as net from "node:net";
 import * as readline from "node:readline";
-import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type OmpFrame, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta } from "./protocol";
+import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type OmpFrame, type QueueMove, type QueueMoveResult, type QueueOp, type SessionMeta, needsExtendedEdit, needsExtendedQueue } from "./protocol";
 
 export type Snapshot = Extract<HostToClient, { t: "snapshot" }>;
 
@@ -128,12 +128,14 @@ export class HostConnection {
 	}
 
 	editQueue(ops: QueueOp[]): Promise<OmpFrame> {
-		return this.request(id => ({ t: "queue", requestId: id, ops }), "queue", 5000);
+		const timeout = ops.some(needsExtendedEdit) ? 60_000 : 5000;
+		return this.request(id => ({ t: "queue", requestId: id, ops }), "queue", timeout);
 	}
 
 	/** Uses the queue receipt, never an inferred success from transport delivery alone. */
 	moveQueue(move: QueueMove): Promise<QueueMoveResult> {
-		return this.request(id => ({ t: "queue", requestId: id, move }), "queue", 5000).then(res => {
+		const timeout = move.op === "admitHeld" && move.tasks.some(needsExtendedQueue) ? 60_000 : 5000;
+		return this.request(id => ({ t: "queue", requestId: id, move }), "queue", timeout).then(res => {
 			const receipt = res.move as Partial<QueueMoveResult> | undefined;
 			if (res.command === "queue" && receipt && typeof receipt === "object") {
 				if (res.success === false && (receipt.kind === "rejected" || receipt.kind === "unknown") && typeof receipt.message === "string") {

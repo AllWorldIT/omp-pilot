@@ -213,14 +213,17 @@ describe("Native context menus", function () {
 				return current.autoCompactionEnabled === value ? current : undefined;
 			});
 		}
+		function waitForChatView(what: string, body: string): Promise<void> {
+			return workbench.waitForWebview(what, body, true);
+		}
 		async function compactAndVerify(placement: string, activate: () => Promise<void>): Promise<void> {
-			await workbench.waitForWebview(`record prior compaction summaries before ${placement}`, `
+			await waitForChatView(`record prior compaction summaries before ${placement}`, `
 				const transcript = doc.querySelector('.transcript');
 				transcript.dataset.testContextRuleCount = String(transcript.querySelectorAll('.divider-context').length);
 				return true;
 			`);
 			await activate();
-			await workbench.waitForWebview(`${placement} adds a retained compaction summary`, `
+			await waitForChatView(`${placement} adds a retained compaction summary`, `
 				const transcript = doc.querySelector('.transcript');
 				const rules = transcript.querySelectorAll('.divider-context');
 				const previousCount = Number(transcript.dataset.testContextRuleCount);
@@ -236,7 +239,7 @@ describe("Native context menus", function () {
 			`);
 		}
 		async function activatePopup(selector: string, label: string): Promise<void> {
-			await workbench.waitForWebview(`activate ${label} in usage details`, `
+			await waitForChatView(`activate ${label} in usage details`, `
 				const popup = doc.querySelector('#usage-details');
 				const action = popup?.querySelector(${JSON.stringify(selector)});
 				if (!popup?.checkVisibility() || popup.hidden || !action?.checkVisibility() || action.getAttribute('aria-disabled') === 'true') return false;
@@ -251,14 +254,14 @@ describe("Native context menus", function () {
 			`);
 		}
 		assert.equal((await state("initial")).autoCompactionEnabled, true, "fixture OMP starts with auto-compaction enabled");
-		await workbench.waitForWebview("focus Context before opening its usage popup", `
+		await waitForChatView("focus Context before opening its usage popup", `
 			const pill = doc.querySelector('.footer .context-pill');
 			if (!pill?.checkVisibility()) return false;
 			pill.focus();
 			return doc.hasFocus() && doc.activeElement === pill;
 		`);
 		await workbench.pressActivationKey("Space");
-		await workbench.waitForWebview("usage popup opens focused without a Close action", `
+		await waitForChatView("usage popup opens focused without a Close action", `
 			const pill = doc.querySelector('.footer .context-pill');
 			const popup = doc.querySelector('#usage-details');
 			const content = popup?.querySelector('.usage-details-content');
@@ -274,19 +277,19 @@ describe("Native context menus", function () {
 		try {
 			for (const type of ["rawKeyDown", "keyUp"]) await desktop.request("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
 		} finally { desktop.close(); }
-		await workbench.waitForWebview("Escape closes the popup and restores trigger focus", `
+		await waitForChatView("Escape closes the popup and restores trigger focus", `
 			const popup = doc.querySelector('#usage-details');
 			const pill = doc.querySelector('.footer .context-pill');
 			return popup.hidden && pill.getAttribute('aria-expanded') === 'false' && doc.activeElement === pill;
 		`);
-		await workbench.waitForWebview("pointer activation toggles Context open and restores initial popup focus", `
+		await waitForChatView("pointer activation toggles Context open and restores initial popup focus", `
 			const pill = doc.querySelector('.footer .context-pill');
 			const popup = doc.querySelector('#usage-details');
 			pill.click();
 			return !popup.hidden && pill.getAttribute('aria-expanded') === 'true'
 				&& doc.activeElement === popup.querySelector('.usage-details-content');
 		`);
-		await workbench.waitForWebview("position usage content for scroll retention", `
+		await waitForChatView("position usage content for scroll retention", `
 			const content = doc.querySelector('.usage-details-content');
 			const maxScroll = Math.max(0, content.scrollHeight - content.clientHeight);
 			content.scrollTop = maxScroll;
@@ -295,7 +298,7 @@ describe("Native context menus", function () {
 		`);
 		await activatePopup('[data-context-auto-compaction]', "Auto-compaction");
 		await expectState("popup disables auto-compaction", false);
-		await workbench.waitForWebview("confirmed popup state and focus survive the refresh", `
+		await waitForChatView("confirmed popup state and focus survive the refresh", `
 			const popup = doc.querySelector('#usage-details');
 			const content = popup?.querySelector('.usage-details-content');
 			const action = popup?.querySelector('[data-context-auto-compaction]');
@@ -304,14 +307,14 @@ describe("Native context menus", function () {
 		`);
 		await workbench.chooseChatSessionAction("Auto-compaction: off");
 		await expectState("session menu enables auto-compaction", true);
-		await workbench.waitForWebview("popup reflects confirmed session-menu state after reopening", `
+		await waitForChatView("popup reflects confirmed session-menu state after reopening", `
 			const popup = doc.querySelector('#usage-details');
 			if (popup.hidden) doc.querySelector('.footer .context-pill').click();
 			const action = popup.querySelector('[data-context-auto-compaction]');
 			return !popup.hidden && action.getAttribute('aria-pressed') === 'true' && action.textContent.includes('On');
 		`);
 		await compactAndVerify("session menu", () => workbench.chooseChatSessionAction("Compact context"));
-		await workbench.waitForWebview("reopen Context popup for the second manual placement", `
+		await waitForChatView("reopen Context popup for the second manual placement", `
 			const popup = doc.querySelector('#usage-details');
 			if (popup?.hidden) doc.querySelector('.footer .context-pill').click();
 			return !popup.hidden;
@@ -718,7 +721,7 @@ describe("Native context menus", function () {
 			const tab = `.tab[data-resource-name=${JSON.stringify(fixtureName)}]`;
 			await workbench.waitForNativeListSettled(`.tabs-container:has(${tab})`);
 			await workbench.useNativeControl(`.tabs-container ${tab}`, undefined, "right");
-			await workbench.chooseNativeMenu("Explain File with omp");
+			await workbench.chooseNativeMenu("Explain File with OMP Pilot");
 			const prompt = await readPrompt();
 			assert.ok(prompt.startsWith(`Explain ${fixtureName}:`), prompt);
 			assert.ok(prompt.endsWith("Do not change any files."), prompt);
@@ -727,7 +730,7 @@ describe("Native context menus", function () {
 		for (const [source, route] of [["Command Palette", "palette"], ["Command Center", "center-from-palette"]] as const) {
 			it(`explains the active editor file from the ${source}`, async () => {
 				await vscode.window.showTextDocument(fixture, { preview: false });
-				await workbench.choosePilotCommand("Explain File with omp", route);
+				await workbench.choosePilotCommand("Explain File with OMP Pilot", route);
 				const prompt = await readPrompt();
 				assert.ok(prompt.startsWith(`Explain ${fixtureName}:`), prompt);
 				assert.ok(prompt.endsWith("Do not change any files."), prompt);
@@ -741,7 +744,7 @@ describe("Native context menus", function () {
 			await workbench.waitForNativeControl(explorerLabels, fixtureName);
 			await workbench.waitForNativeListSettled(".explorer-folders-view");
 			await workbench.useNativeControl(explorerLabels, fixtureName, "right");
-			await workbench.chooseNativeMenu("Explain File with omp");
+			await workbench.chooseNativeMenu("Explain File with OMP Pilot");
 			const prompt = await readPrompt();
 			assert.ok(prompt.startsWith(`Explain ${fixtureName}:`), prompt);
 			assert.ok(prompt.endsWith("Do not change any files."), prompt);
@@ -859,7 +862,7 @@ describe("Native context menus", function () {
 				if (source === "editor context menu") {
 					await workbench.openEditorContextMenu();
 				} else if (source === "Command Palette" || source === "Command Center") {
-					await workbench.choosePilotCommand("Fix File Problems with omp", source === "Command Palette" ? "palette" : "center-from-palette");
+					await workbench.choosePilotCommand("Fix File Problems with OMP Pilot", source === "Command Palette" ? "palette" : "center-from-palette");
 				} else {
 					// A webview, not the fixture editor, is active; the menu must pass the selected resource.
 					await vscode.commands.executeCommand("ompPilot.openInEditor", session);
@@ -873,7 +876,7 @@ describe("Native context menus", function () {
 						await workbench.useNativeControl('.explorer-folders-view [role="treeitem"] .label-name', fixtureName, "right");
 					}
 				}
-				if (source !== "Command Palette" && source !== "Command Center") await workbench.chooseNativeMenu("Fix File Problems with omp");
+				if (source !== "Command Palette" && source !== "Command Center") await workbench.chooseNativeMenu("Fix File Problems with OMP Pilot");
 				const prompt = await readPrompt();
 				assert.ok(prompt.startsWith(`Fix the problems VS Code reports in ${fixtureName} (1 error and 1 warning):`), prompt);
 				assert.ok(prompt.includes("- L2:1 error (fixture CTX01): Invalid fixture setting\n  `broken setting`"), prompt);

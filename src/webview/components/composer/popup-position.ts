@@ -13,7 +13,8 @@ export function revealPopupItem(popup: HTMLElement, item: Element): void {
 }
 
 /** A fixed popup follows its trigger while open. Match the draft width or align to the trigger's right edge. */
-export function createPopupPosition(popup: HTMLElement, activeItem: () => Element | null | undefined, onAnchorHidden: () => void, widthAnchor?: HTMLElement) {
+export function createPopupPosition(popup: HTMLElement, activeItem: () => Element | null | undefined, onAnchorHidden: () => void,
+	{ widthAnchor, scrollport = popup }: { widthAnchor?: HTMLElement; scrollport?: HTMLElement } = {}) {
 	let anchor: HTMLElement | undefined;
 	let cleanup: (() => void) | undefined;
 
@@ -45,10 +46,10 @@ export function createPopupPosition(popup: HTMLElement, activeItem: () => Elemen
 		const top = y + margin;
 		const bottom = viewportBottom - margin;
 		const match = widthAnchor === anchor ? trigger : widthAnchor?.getBoundingClientRect();
-		const scrollTop = popup.scrollTop;
+		const scrollTop = scrollport.scrollTop;
 		const item = activeItem();
 		const itemBounds = item?.getBoundingClientRect();
-		const oldBounds = itemBounds && popup.getBoundingClientRect();
+		const oldBounds = itemBounds && scrollport.getBoundingClientRect();
 		const keepVisible = itemBounds && oldBounds && itemBounds.bottom > oldBounds.top && itemBounds.top < oldBounds.bottom;
 
 		popup.style.maxWidth = `${Math.max(0, right - left)}px`;
@@ -66,8 +67,8 @@ export function createPopupPosition(popup: HTMLElement, activeItem: () => Elemen
 		popup.style.maxHeight = `${height}px`;
 		popup.style.top = `${Math.max(top, Math.min(targetTop, bottom - height))}px`;
 		popup.style.left = `${Math.max(left, Math.min(match?.left ?? trigger.right - bounds.width, right - bounds.width))}px`;
-		popup.scrollTop = scrollTop;
-		if (item && keepVisible) revealPopupItem(popup, item);
+		scrollport.scrollTop = scrollTop;
+		if (item && keepVisible) revealPopupItem(scrollport, item);
 	}
 
 	function open(trigger: HTMLElement): void {

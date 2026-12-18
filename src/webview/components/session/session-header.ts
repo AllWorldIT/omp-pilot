@@ -39,8 +39,10 @@ export function createSessionHeader({ session, contextActions, dialogs, menus, p
 	const reconnecting = createSpinner({ ...workingSpinner, message: "Connection lost — reconnecting. Current remote activity and interruption outcome are unknown." });
 	const loading = createSpinner({ ...workingSpinner, message: "Connecting to OMP…" });
 	const reviewRequest = h("button", { onclick: () => dialogs.reviewPending(), class: "review-request" }, "Review request");
-	const stoppedMessage = h("span");
+	const stoppedMessage = h("span", { role: "status" });
 	const resumeButton = h("button", { onclick: () => post({ type: "command", name: "resumeSession" }) }, "Resume");
+	const policyError = h("span", { role: "status" });
+	const stopButton = h("button", { onclick: () => post({ type: "command", name: "stopSession" }) }, "Stop session");
 
 	const cmd = (name: PanelCommand) => () => post({ type: "command", name });
 	const dashboardButton = h("button", { class: "icon-btn", title: "Usage Dashboard", onclick: cmd("openDashboard") }, icon("graph"));
@@ -171,16 +173,25 @@ export function createSessionHeader({ session, contextActions, dialogs, menus, p
 		const historyLoad = session.meta?.historyLoad;
 		const waitingForInput = session.connected && session.hasPendingInput;
 		const awaitingTranscript = status === "starting" || session.transcriptReady === false || session.restoringTranscript === true;
-		const showLoading = !waitingForInput && (lifecycle === "connecting" || (lifecycle === "loading" && session.meta?.permissionState?.status !== "error"));
+		const policy = session.meta?.permissionState;
+		const showPolicyError = session.connected && policy?.status === "error";
+		const showLoading = !waitingForInput && !showPolicyError && (lifecycle === "connecting" || lifecycle === "loading");
 		if (lifecycle !== "disconnected") reconnecting.stop();
 		if (!showLoading) loading.stop();
 		if (stopped) {
 			banner.className = "banner";
 			stoppedMessage.textContent = `Session stopped${session.meta?.exitReason && session.meta.exitReason !== "stopped" ? ` (${session.meta.exitReason})` : ""} — ${transcriptExcerpt() ? "transcript excerpt (read-only). Full history is unavailable." : "transcript is read-only."}`;
 			if (resumeButton.parentElement !== banner) banner.replaceChildren(stoppedMessage, resumeButton);
+		} else if (showPolicyError) {
+			banner.className = "banner warn";
+			const message = `${policy.error ?? "Permission policy acknowledgement failed"} — Prompts and queued work are blocked. Stop the session, then resume to retry.`;
+			if (policyError.textContent !== message) policyError.textContent = message;
+			if (policyError.parentElement !== banner) banner.replaceChildren(policyError, stopButton);
+			if (waitingForInput && reviewRequest.parentElement !== banner) banner.append(reviewRequest);
+			else if (!waitingForInput) reviewRequest.remove();
 		} else if (waitingForInput) {
 			banner.className = "banner waiting";
-			if (reviewRequest.parentElement !== banner) banner.replaceChildren(h("span", {}, "omp needs your input. Review the pending request before responding."), reviewRequest);
+			if (reviewRequest.parentElement !== banner || policyError.parentElement === banner) banner.replaceChildren(h("span", {}, "omp needs your input. Review the pending request before responding."), reviewRequest);
 		} else if (showLoading) {
 			const label = lifecycle === "connecting" ? "Connecting to OMP…"
 				: session.restoringTranscript || historyLoad?.phase === "restoring" ? "Restoring transcript…"
@@ -194,11 +205,9 @@ export function createSessionHeader({ session, contextActions, dialogs, menus, p
 			banner.className = "banner warn";
 			banner.replaceChildren(reconnecting.el);
 			reconnecting.start();
-		} else if (session.meta?.permissionState && session.meta.permissionState.status !== "ready") {
+		} else if (policy?.status === "initializing") {
 			banner.className = "banner warn";
-			banner.replaceChildren(h("span", { role: "status" }, session.meta.permissionState.status === "error"
-				? `Permission policy unavailable: ${session.meta.permissionState.error ?? "acknowledgement failed"}. Prompts and queued work are blocked.`
-				: "Applying permission policy; prompts and queued work wait for acknowledgement…"));
+			banner.replaceChildren(h("span", { role: "status" }, "Applying permission policy; prompts and queued work wait for acknowledgement…"));
 		} else banner.className = "banner hidden";
 		setInputDisabled(stopped);
 		setStartersHidden(stopped || awaitingTranscript);

@@ -24,13 +24,17 @@ const encoded = Buffer.from(JSON.stringify(large));
 test("v2 reassembles strict UTF-8 across physical and chunk boundaries", () => {
 	const frames: Record<string, unknown>[] = [];
 	const reader = decoder();
+	let receivedBytes = 0;
+	let expectedBytes = 0;
 	for (const frame of chunks(encoded)) {
 		const line = Buffer.from(`${JSON.stringify(frame)}\n`);
-		reader.write(line.subarray(0, 19), value => frames.push(value));
-		reader.write(line.subarray(19), value => frames.push(value));
+		expectedBytes += line.length;
+		reader.write(line.subarray(0, 19), (value, bytes) => { frames.push(value); receivedBytes += bytes; });
+		reader.write(line.subarray(19), (value, bytes) => { frames.push(value); receivedBytes += bytes; });
 	}
 	reader.end();
 	assert.deepEqual(frames, [large]);
+	assert.equal(receivedBytes, expectedBytes);
 });
 
 test("physical frame ceiling includes its newline and applies before EOF", () => {

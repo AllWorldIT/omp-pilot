@@ -32,10 +32,16 @@ test("existing flat composer state hydrates only its own session then uses the k
 
 test("session delivery selections survive saved-state restoration and empty admitted drafts", () => {
 	let state = writeComposerDraft(undefined, "alpha", { text: "", selectedBusySendAction: "interrupt" });
-	state = writeComposerDraft(state, "beta", { text: "Task draft", selectedBusySendAction: "task" });
+	state = writeComposerDraft(state, "beta", { text: "Follow-up draft", selectedBusySendAction: "followUp" });
 	const restored: unknown = JSON.parse(JSON.stringify(state));
 	assert.equal(readComposerDraft(restored, "alpha")?.selectedBusySendAction, "interrupt");
 	assert.equal(readComposerDraft(restored, "alpha")?.text, "");
-	assert.equal(readComposerDraft(restored, "beta")?.selectedBusySendAction, "task");
+	assert.equal(readComposerDraft(restored, "beta")?.selectedBusySendAction, "followUp");
 	assert.equal(readComposerDraft(restored, "gamma"), undefined);
+});
+
+test("a retired task preference does not discard the saved draft or its revision", () => {
+	const draft = { text: "Review @file", revision: "native-beta" };
+	const existing = { composerDrafts: { beta: { ...draft, selectedBusySendAction: "task" } } };
+	assert.deepEqual(readComposerDraft(existing, "beta"), draft);
 });

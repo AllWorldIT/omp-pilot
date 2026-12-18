@@ -6,10 +6,11 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type * as Esbuild from "esbuild";
 import type * as Panel from "../../src/ext/panel";
-import type { ChatTranscriptPage, DispatchGuard, HostToClient, OmpFrame, QueueOp, SessionMeta } from "../../src/shared/protocol";
+import { type ChatTranscriptPage, type DispatchGuard, type HostToClient, type OmpFrame, type QueueOp, type SessionMeta, sessionDir } from "../../src/shared/protocol";
+import { applyQueueOps, emptyQueue, MAX_NOTES, prepareQueueEdit, taskPrompt } from "../../src/shared/queue";
 import { readFlags } from "../../src/shared/session-config";
 import { parseConfigList } from "../../src/shared/session-discovery";
 import { TRANSCRIPT_PAGE_SIZE, TranscriptPageIndex } from "../../src/shared/transcript-page";
@@ -18,17 +19,20 @@ import { parseFromWebview } from "../../src/shared/webview-message";
 
 let bundle: Promise<string> | undefined;
 let sequence = 0;
-async function harness() {
+async function harness({ queueAttachments }: { queueAttachments?: true } = {}) {
 	const discovery = { args: [] as string[], launcher: {} as { model?: string }, config: "{}", models: "{}", calls: [] as string[][] };
 	const api = {
 		ThemeIcon: class {}, ThemeColor: class {},
+		Uri: { file: (fsPath: string) => ({ scheme: "file", fsPath }) },
 		DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
 		LogLevel: { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 },
 		workspace: {
-			getConfiguration: () => ({ get: (name: string) => name === "sendWhileBusy" ? "followUp" : name === "path" ? process.execPath : undefined }),
+			getConfiguration: () => ({ get: (name: string) => name === "sendWhileBusy" ? "followUp" : name === "attachDirtyBuffers" ? true : name === "path" ? process.execPath : undefined }),
+			textDocuments: [] as Array<{ uri: { scheme: string; fsPath: string }; isDirty: boolean; getText(): string }>,
+			notebookDocuments: [],
 			fs: { stat: async () => ({ size: 1 }), readFile: async () => Uint8Array.of(105) },
 		},
-		window: { showQuickPick: async (_items: unknown[]) => undefined as unknown },
+		window: { showQuickPick: async (_items: unknown[]) => undefined as unknown, visibleTextEditors: [] },
 		pickedFiles: [] as { fsPath: string }[],
 		discovery,
 		readFlags,
@@ -76,9 +80,14 @@ async function harness() {
 	const calls: Array<{ command: Record<string, unknown>; guard?: DispatchGuard }> = [];
 	let starredModels: string[] = [];
 	const queueEdits: Array<{ ops: QueueOp[]; guard?: DispatchGuard }> = [];
+	const draftEdits: Array<{ acknowledged: string[] } | { cleared: string }> = [];
+	const draft = {
+		acknowledgeAttachments(ids: string[]) { draftEdits.push({ acknowledged: ids }); },
+		clearIf(id: string) { draftEdits.push({ cleared: id }); },
+	};
 	const posts: ToWebview[] = [];
 	let admission: OmpFrame = { type: "response", success: true };
-	let queueAdmission: OmpFrame = { type: "response", success: true };
+	let queueAdmission = (): OmpFrame | Promise<OmpFrame> => ({ type: "response", success: true });
 	let rpc: ((command: Record<string, unknown>) => OmpFrame | Promise<OmpFrame>) | undefined;
 	const client = {
 		connected: true,
@@ -87,19 +96,22 @@ async function harness() {
 			if (rpc) return rpc(command);
 			return command.type === "get_state" ? { type: "response", success: true, data: state } : admission;
 		},
-		async editQueue(ops: QueueOp[], guard?: DispatchGuard) { queueEdits.push({ ops, guard }); return queueAdmission; },
+		async editQueue(ops: QueueOp[], guard?: DispatchGuard) {
+			queueEdits.push({ ops, guard });
+			return queueAdmission();
+		},
 		write() { return true; },
 	};
-	const mirror = { meta, conversationId: meta.ompSessionId, current: { meta }, contextActionGuards: true };
+	const mirror = { meta, conversationId: meta.ompSessionId, current: { meta, ...(queueAttachments && { queueAttachments }) }, contextActionGuards: true };
 	const panel = Object.create(module.ChatPanel.prototype) as Panel.ChatPanel;
-	Object.assign(panel, { sessionId: "pilot", composerGeneration: 3, resetGeneration: 0, modelOptionsGeneration: 0, modelChangeGeneration: 0, modelStateGeneration: 0, modelChange: Promise.resolve(), disposed: false, snippets: [], pickedAttachments: new Set<string>(), state, connection: { client, mirror }, sessions: { get: () => indexedMeta }, globalState: { get: () => starredModels, async update(_key: string, value: string[]) { starredModels = value; } }, checkpoints: { clearRedo() {} }, post: (message: ToWebview) => posts.push(message) });
+	Object.assign(panel, { sessionId: "pilot", composerGeneration: 3, resetGeneration: 0, modelOptionsGeneration: 0, modelChangeGeneration: 0, modelStateGeneration: 0, modelChange: Promise.resolve(), disposed: false, snippets: [], pickedAttachments: new Set<string>(), state, connection: { client, mirror, draft }, sessions: { get: () => indexedMeta }, globalState: { get: () => starredModels, async update(_key: string, value: string[]) { starredModels = value; } }, checkpoints: { clearRedo() {} }, post: (message: ToWebview) => posts.push(message) });
 	return {
-		api, discovery, meta, state, client, calls, queueEdits, posts, panel,
+		api, discovery, meta, state, client, calls, queueEdits, draftEdits, posts, panel,
 		setIndexedMeta(next: Partial<SessionMeta>) { indexedMeta = { ...meta, ...next }; },
 		setState(next: Record<string, unknown>) { state = next; },
 		setAdmission(next: OmpFrame) { admission = next; },
 		setRpc(handler: NonNullable<typeof rpc>) { rpc = handler; },
-		setQueueAdmission(next: OmpFrame) { queueAdmission = next; },
+		setQueueAdmission(next: typeof queueAdmission) { queueAdmission = next; },
 		showContext(next: Record<string, unknown>, nextMeta = meta, contextActionGuards = true) {
 			mirror.meta = nextMeta;
 			mirror.conversationId = nextMeta.ompSessionId;
@@ -663,7 +675,7 @@ for (const [delivery, expectedType, behavior] of [["steer", "prompt", "steer"], 
 	});
 }
 
-test("a mixed file pick warns about an unsupported path and sends only the valid picks", async t => {
+function attachmentWorkspace(t: TestContext): string {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilot-picked-files-"));
 	const previousHome = process.env.OMP_PILOT_HOME;
 	process.env.OMP_PILOT_HOME = path.join(root, "state");
@@ -672,6 +684,11 @@ test("a mixed file pick warns about an unsupported path and sends only the valid
 		else process.env.OMP_PILOT_HOME = previousHome;
 		fs.rmSync(root, { recursive: true, force: true });
 	});
+	return root;
+}
+
+test("a mixed file pick warns about an unsupported path and sends only the valid picks", async t => {
+	const root = attachmentWorkspace(t);
 	const h = await harness();
 	Object.assign(h.panel, { webviewReady: true, composerBound: true });
 	h.state.isStreaming = false;
@@ -737,35 +754,318 @@ test("native admission rejection remains correlated and never substitutes anothe
 });
 
 test("busy actions reject stale conversations, idle state, unavailable policy and command drafts without sending", async () => {
-	for (const variant of ["stale", "idle", "policy", "native-session", "command", "snippet"] as const) {
+	for (const variant of ["stale", "idle", "policy", "native-session", "snippet"] as const) {
 		const h = await harness();
 		if (variant === "idle") h.state.isStreaming = false;
 		if (variant === "policy") h.meta.permissionState = { status: "initializing", revision: 2 };
 		if (variant === "native-session") h.state.sessionId = "another";
-		await h.send({ type: "prompt", text: variant === "command" ? "!danger" : variant === "snippet" ? "/p:snippet" : "draft", delivery: "steer", requestId: 9, context: variant === "stale" ? { ...context, generation: 2 } : context });
+		await h.send({ type: "prompt", text: variant === "snippet" ? "/p:snippet" : "draft", delivery: "steer", requestId: 9, context: variant === "stale" ? { ...context, generation: 2 } : context });
 		assert.equal(h.calls.every(call => call.command.type === "get_state"), true, variant);
 		assert.equal(h.posts.at(-1)?.type, "promptResult");
 		assert.equal((h.posts.at(-1) as Extract<ToWebview, { type: "promptResult" }>).accepted, false, variant);
 	}
 });
 
-test("background task uses existing title/subtask/notes parsing and waits for durable admission", async () => {
-	const h = await harness();
-	h.setQueueAdmission({ type: "response", success: false, error: "Queue storage unavailable" });
-	await h.send({ type: "prompt", text: "Title :: first; second\nnotes", delivery: "task", requestId: 10, context });
-	assert.deepEqual(h.queueEdits, [{ ops: [{ op: "add", title: "Title", subtasks: ["first", "second"], notes: "notes" }], guard: { sessionId: "native", sessionFile: "/session.jsonl", busy: true } }]);
-	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 10, accepted: false, message: "Queue storage unavailable" });
-	assert.equal(h.calls.some(call => call.command.type === "prompt"), false);
+const screenshot = { data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==", mimeType: "image/png", name: "screenshot.png" };
+const animation = { data: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", mimeType: "image/gif" };
+const inlineFile = { name: "trace.bin", mimeType: "application/octet-stream", size: 2, data: "/wA=" };
+const emptyFile = { name: "empty.txt", mimeType: "text/plain", size: 0, data: "" };
+
+test("Queue new task captures the same snippet, editor context and mixed attachments as Send", async t => {
+	const root = attachmentWorkspace(t);
+	const h = await harness({ queueAttachments: true });
+	h.meta.cwd = root;
+	const dirtyFile = path.join(root, "src.ts");
+	fs.writeFileSync(dirtyFile, ["const fromDisk = false;", ""].join("\n"));
+	const dirtyText = ["const unsaved = true;"].join("\n");
+	h.api.workspace.textDocuments.push({ uri: h.api.Uri.file(dirtyFile), isDirty: true, getText: () => dirtyText });
+	const selection = "featureEnabled()";
+	const documentLines = [
+		"// unsaved editor text",
+		`const enabled = ${selection};`,
+	];
+	Object.assign(h.api.window, {
+		activeTextEditor: {
+			selections: [{ isEmpty: false }],
+			document: {
+				uri: { scheme: "untitled", path: "Untitled-1" },
+				lineCount: documentLines.length,
+				isDirty: true,
+				languageId: "typescript",
+				getText: (range?: unknown) => range ? selection : documentLines.join("\n"),
+			},
+		},
+	});
+	const first = "Review :: inspect; summarize";
+	Object.assign(h.panel, { snippets: [{ name: "review", source: "settings", prompt: `${first}\nCheck {{selection}}.` }] });
+	const text = "/p:review Include @file and the attachments.";
+	const attachments = { images: [screenshot], files: [inlineFile] };
+
+	await h.send({ type: "prompt", text, ...attachments, requestId: 21, context });
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 21, accepted: true });
+	const native = h.calls.at(-1)?.command;
+	assert.ok(native?.type === "prompt" && typeof native.message === "string");
+	assert.deepEqual(native.images, [{ type: "image", data: screenshot.data, mimeType: screenshot.mimeType }]);
+	const [instructions, fileReference] = native.message.split("\n\nAttached files (read them with your read tool):\n- ");
+	const fileInfo = ` (${inlineFile.name}, ${inlineFile.mimeType}, 1 KB)`;
+	assert.ok(fileReference?.endsWith(fileInfo));
+	const storedPath = fileReference.slice(0, -fileInfo.length);
+	assert.deepEqual(fs.readFileSync(storedPath), Buffer.from(inlineFile.data, "base64"));
+	assert.ok(instructions.startsWith(`${first}\nCheck ${selection}.\n\nInclude @file and the attachments.`));
+	assert.ok(instructions.includes(documentLines.join("\n")));
+	assert.ok(instructions.includes(dirtyText));
+	assert.doesNotMatch(instructions, /fromDisk/);
+	const notes = instructions.slice(first.length + 1).trimEnd();
+
+	const sendCallCount = h.calls.length;
+	await h.send({ type: "prompt", text: `/queue ${text}`, ...attachments, requestId: 22, context });
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 22, accepted: true });
+
+	const task = { op: "add", title: "Review", subtasks: ["inspect", "summarize"], notes, ...attachments };
+	assert.deepEqual(h.queueEdits, [{ ops: [task], guard: { sessionId: "native", sessionFile: "/session.jsonl" } }]);
+	assert.equal(h.calls.length, sendCallCount);
 });
 
-test("explicit tasks and slash queue never discard attachments", async () => {
-	for (const delivery of ["task", undefined] as const) {
-		const h = await harness();
-		await h.send({ type: "prompt", text: delivery ? "task" : "/queue task", delivery, images: [{ data: "aQ==", mimeType: "image/png" }], requestId: 11, context });
-		assert.deepEqual(h.calls, []);
-		assert.deepEqual(h.queueEdits, []);
-		assert.match((h.posts.at(-1) as Extract<ToWebview, { type: "promptResult" }>).message ?? "", /text-only/);
+test("queueing a snippet captures both editor mentions before the user switches editors", async t => {
+	const h = await harness({ queueAttachments: true });
+	const root = attachmentWorkspace(t);
+	h.meta.cwd = root;
+	h.api.workspace.textDocuments.push({ uri: h.api.Uri.file(path.join(root, "dirty.ts")), isDirty: true, getText: () => "unsaved buffer" });
+	function focusEditor(name: string) {
+		const selection = `${name}Token`;
+		const lines = [`const ${selection} = 1;`, ""];
+		Object.assign(h.api.window, { activeTextEditor: {
+			selections: [{ isEmpty: false, start: { line: 0 }, end: { line: 0, character: 6 + selection.length } }],
+			document: {
+				uri: h.api.Uri.file(path.join(root, `${name}.ts`)), languageId: "typescript", lineCount: lines.length,
+				getText: (range?: unknown) => range ? selection : lines.join("\n"),
+			},
+		} });
 	}
+	Object.assign(h.panel, { snippets: [{ name: "review", source: "settings", prompt: "Check {{selection}} in {{file}}" }] });
+	focusEditor("first");
+	const submission = h.send({ type: "prompt", text: "/queue /p:review Compare @selection with @file", requestId: 1, context });
+	focusEditor("other");
+	await submission;
+
+	const task = h.queueEdits[0]?.ops[0];
+	assert.ok(task?.op === "add" && task.notes);
+	assert.equal(task.title, "Check firstToken in first.ts");
+	assert.ok(task.notes.includes("`first.ts:1`"));
+	assert.ok(task.notes.includes("const firstToken = 1;"));
+	assert.ok(task.notes.includes("unsaved buffer"));
+	assert.doesNotMatch(task.notes, /otherToken|other\.ts/);
+});
+
+test("a command-looking draft is saved as a task but still runs only through normal Send", async () => {
+	const h = await harness();
+	const text = "!ping -6 ::1";
+	await h.send({ type: "prompt", text: `/queue ${text}`, requestId: 24, context });
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 24, accepted: true });
+	await h.send({ type: "prompt", text, delivery: "steer", requestId: 25, context });
+	const refusal = h.posts.at(-1);
+	assert.ok(refusal?.type === "promptResult" && refusal.requestId === 25 && refusal.accepted === false);
+	assert.match(refusal.message ?? "", /command/i);
+	assert.deepEqual(h.queueEdits, [{
+		ops: [{ op: "add", title: text, subtasks: [], notes: undefined }],
+		guard: { sessionId: "native", sessionFile: "/session.jsonl" },
+	}]);
+	assert.equal(h.calls.length, 0);
+
+	await h.send({ type: "prompt", text, requestId: 26, context });
+	assert.deepEqual(h.calls.map(call => call.command), [{ type: "bash", command: "ping -6 ::1" }]);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 26, accepted: true });
+});
+
+for (const text of ["!echo 'a  b'", "!printf '%s' 'a\x20\x20\nb'"]) {
+	test(`/queue and /task preserve quoted arguments in ${JSON.stringify(text)} when dispatched`, async () => {
+		const h = await harness();
+		await h.send({ type: "prompt", text: `/task ${text}`, requestId: 1, context });
+		await h.send({ type: "prompt", text: `/queue ${text}`, requestId: 2, context });
+		const queue = applyQueueOps(emptyQueue(), h.queueEdits.flatMap(edit => edit.ops));
+		assert.equal(queue.tasks.length, 2);
+		for (const [index, task] of queue.tasks.entries()) {
+			assert.deepEqual(task.subtasks, []);
+			assert.ok(taskPrompt(task, { index: index + 1, total: 2 }, "queue.json").includes(text));
+		}
+	});
+}
+
+test("Queue new task admits a full-length working draft without truncating its instructions", async () => {
+	const h = await harness({ queueAttachments: true });
+	const draft = "a".repeat(MAX_NOTES - 1) + "!";
+	const prompt = parseFromWebview({ type: "prompt", text: `/queue ${draft}`, requestId: 1, context });
+	assert.ok(prompt);
+	await h.send(prompt);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 1, accepted: true });
+	const queue = prepareQueueEdit("queue.json", emptyQueue(), h.queueEdits[0].ops);
+	assert.equal(queue.tasks[0].notes, draft);
+});
+
+test("snippet expansion beyond the task notes limit rejects the request without clearing the draft", async () => {
+	const h = await harness({ queueAttachments: true });
+	Object.assign(h.panel, { snippets: [{ name: "long", source: "settings", prompt: ["Review", "x".repeat(MAX_NOTES)].join("\n") }] });
+	const requestId = 27;
+	const prompt = parseFromWebview({ type: "prompt", text: "/queue /p:long Keep the final instruction.", files: [inlineFile], draftId: "long-task", attachmentIds: ["trace"], requestId, context });
+	assert.ok(prompt);
+	await h.send(prompt);
+	assert.deepEqual(h.queueEdits, []);
+	assert.deepEqual(h.draftEdits, []);
+	assert.ok(h.calls.every(call => call.command.type === "get_state"));
+	const result = h.posts.at(-1);
+	assert.ok(result?.type === "promptResult" && result.requestId === requestId && result.accepted === false);
+	assert.match(result.message ?? "", /Task details are too long after expanding context/i);
+});
+
+test("a file picked from an earlier task is staged independently of that task's lifetime", async () => {
+	const h = await harness({ queueAttachments: true });
+	Object.assign(h.panel, { webviewReady: true, composerBound: true });
+	const name = `queue.json.file-${"b".repeat(64)}-report.txt`;
+	h.api.pickedFiles = [{ fsPath: path.join(sessionDir("earlier"), name) }];
+	await h.send({ type: "pickFiles" });
+	const staged = h.posts.find(message => message.type === "attachFiles");
+	assert.ok(staged);
+	await h.send({ type: "prompt", text: "/queue", files: staged.files, requestId: 1, context });
+	const op = h.queueEdits[0]?.ops[0];
+	assert.ok(op?.op === "add");
+	assert.deepEqual(op.files, [{ name, data: "aQ==", size: 1 }]);
+});
+
+test("queueing a file preserves long instructions and never acknowledges a truncated draft", async () => {
+	const h = await harness({ queueAttachments: true });
+	const first = "Instruction ".repeat(50) + "read the report";
+	const text = `${first}\nKeep the final section.`;
+	await h.send({ type: "prompt", text: `/task ${text}`, files: [inlineFile], requestId: 1, context });
+	const op = h.queueEdits[0]?.ops[0];
+	assert.ok(op?.op === "add");
+	assert.equal(op.notes, text);
+	const notes = "a".repeat(20_001);
+	await h.send({ type: "prompt", text: `/task Review\n${notes}`, files: [inlineFile], requestId: 2, context });
+	const second = h.queueEdits[1]?.ops[0];
+	assert.ok(second?.op === "add");
+	assert.equal(second.notes, notes);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 2, accepted: true });
+});
+
+for (const variant of ["stale context", "unavailable policy"] as const) {
+	test(`Queue new task preserves its attached draft when ${variant} prevents admission`, async () => {
+		const h = await harness({ queueAttachments: true });
+		if (variant === "unavailable policy") h.meta.permissionState = { status: "initializing", revision: 2 };
+		const requestId = 9;
+		await h.send({ type: "prompt", text: "/queue", files: [inlineFile], draftId: "task-draft", attachmentIds: ["trace"], requestId, context: variant === "stale context" ? { ...context, generation: 2 } : context });
+		assert.deepEqual(h.queueEdits, []);
+		assert.deepEqual(h.calls, []);
+		assert.deepEqual(h.draftEdits, []);
+		const result = h.posts.at(-1);
+		assert.ok(result?.type === "promptResult" && result.requestId === requestId && result.accepted === false);
+	});
+}
+
+test("Queue new task keeps selected and inline files and the image until durable admission", { timeout: 3000 }, async () => {
+	const h = await harness({ queueAttachments: true });
+	Object.assign(h.panel, { webviewReady: true, composerBound: true });
+	const reportPath = path.join(os.tmpdir(), "report.txt");
+	h.api.pickedFiles = [{ fsPath: reportPath }];
+	await h.send({ type: "pickFiles" });
+	const staged = h.posts.find(message => message.type === "attachFiles");
+	const pickedFile = { name: "report.txt", path: reportPath, size: 1 };
+	assert.deepEqual(staged?.files, [pickedFile]);
+	assert.equal(h.queueEdits.length, 0, "picking files should not queue the draft");
+
+	const dispatched = Promise.withResolvers<void>();
+	const admission = Promise.withResolvers<OmpFrame>();
+	h.setQueueAdmission(() => {
+		dispatched.resolve();
+		return admission.promise;
+	});
+	const requestId = 10;
+	const images = [screenshot];
+	const files = [...staged!.files, emptyFile];
+	const draftId = "task-draft";
+	const attachmentIds = ["screenshot", "report", "empty"];
+	const prompt = parseFromWebview({ type: "prompt", text: "/queue Title :: first; second\nnotes", images, files, draftId, attachmentIds, requestId, context });
+	assert.ok(prompt);
+	const submission = h.send(prompt);
+	await Promise.race([dispatched.promise, submission]);
+	assert.deepEqual(h.queueEdits, [{ ops: [{ op: "add", title: "Title", subtasks: ["first", "second"], notes: "notes", images, files: [pickedFile, emptyFile] }], guard: { sessionId: "native", sessionFile: "/session.jsonl" } }]);
+	assert.deepEqual(h.draftEdits, []);
+	assert.equal(h.posts.some(message => message.type === "promptResult"), false);
+
+	const staleRequestId = requestId + 1;
+	await h.send({ type: "prompt", text: "/queue", files: [inlineFile], draftId: "stale-draft", attachmentIds: ["trace"], requestId: staleRequestId, context: { ...context, generation: 2 } });
+	const pendingResults = h.posts.filter(message => message.type === "promptResult");
+	assert.deepEqual(pendingResults.map(result => [result.requestId, result.accepted]), [[staleRequestId, false]]);
+	assert.deepEqual(h.draftEdits, []);
+
+	admission.resolve({ type: "response", success: true });
+	await submission;
+	assert.deepEqual(h.calls, []);
+	assert.deepEqual(h.draftEdits, [{ acknowledged: attachmentIds }, { cleared: draftId }]);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId, accepted: true });
+});
+
+for (const { text, images, files, title } of [
+	{ text: "/queue Review the screenshot", images: [screenshot], title: "Review the screenshot" },
+	{ text: "/queue ", images: [screenshot], title: "(see attached image)" },
+	{ text: "/task", images: [screenshot, animation], title: "(see attached images)" },
+	{ text: "/queue", files: [emptyFile], title: "(see attached file)" },
+	{ text: "/queue", files: [inlineFile, emptyFile], title: "(see attached files)" },
+	{ text: "/task", images: [screenshot], files: [inlineFile], title: "(see attached images and files)" },
+	{ text: "/queue Review the trace and screenshot", images: [screenshot], files: [inlineFile], title: "Review the trace and screenshot" },
+]) {
+	test(`${JSON.stringify(text)} queues attachments with title ${title} while idle`, async () => {
+		const h = await harness({ queueAttachments: true });
+		h.state.isStreaming = false;
+		const requestId = 11;
+		const prompt = parseFromWebview({ type: "prompt", text, ...(images && { images }), ...(files && { files }), requestId, context });
+		assert.ok(prompt);
+		await h.send(prompt);
+		assert.equal(h.queueEdits.length, 1);
+		assert.equal(h.queueEdits[0]?.ops.length, 1);
+		const op = h.queueEdits[0]?.ops[0];
+		assert.ok(op?.op === "add");
+		assert.equal(op.title, title);
+		if (images) assert.deepEqual(op.images, images);
+		if (files) assert.deepEqual(op.files, files);
+		assert.deepEqual(h.calls, []);
+		assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId, accepted: true });
+	});
+}
+
+for (const { kind, attachments, attachmentIds } of [
+	{ kind: "images", attachments: { images: [screenshot] }, attachmentIds: ["screenshot"] },
+	{ kind: "files", attachments: { files: [inlineFile] }, attachmentIds: ["trace"] },
+]) {
+	test(`an older host refuses queued ${kind} without discarding them or falling back to chat`, async () => {
+		const h = await harness();
+		const requestId = 13;
+		await h.send({ type: "prompt", text: "/task Review this", ...attachments, draftId: "task-draft", attachmentIds, requestId, context });
+		assert.equal(h.queueEdits.length, 0);
+		assert.ok(h.calls.every(call => call.command.type === "get_state"));
+		assert.deepEqual(h.draftEdits, []);
+		const result = h.posts.at(-1);
+		assert.ok(result?.type === "promptResult" && result.requestId === requestId && result.accepted === false);
+		assert.match(result.message ?? "", /\battachments\b/i);
+		assert.match(result.message ?? "", /\bhost\b/i);
+
+		await h.send({ type: "prompt", text: "/task Review the report", requestId: requestId + 1, context });
+		assert.equal(h.queueEdits.length, 1);
+		const op = h.queueEdits[0]?.ops[0];
+		assert.ok(op?.op === "add");
+		assert.equal(op.title, "Review the report");
+		assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: requestId + 1, accepted: true });
+	});
+}
+
+test("failed mixed task admission keeps the draft and reports the durable queue error", async () => {
+	const h = await harness({ queueAttachments: true });
+	h.setQueueAdmission(() => ({ type: "response", success: false, error: "Queue storage unavailable" }));
+	const requestId = 14;
+	await h.send({ type: "prompt", text: "/queue Review the trace and screenshot", images: [screenshot], files: [inlineFile], draftId: "task-draft", attachmentIds: ["screenshot", "trace"], requestId, context });
+	assert.equal(h.queueEdits.length, 1);
+	assert.ok(h.calls.every(call => call.command.type === "get_state"));
+	assert.deepEqual(h.draftEdits, []);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId, accepted: false, message: "Queue storage unavailable" });
 });
 
 for (const [index, command, mode] of [[0, "set_steering_mode", "all"], [1, "set_follow_up_mode", "all"], [2, "set_interrupt_mode", "immediate"]] as const) {
@@ -815,6 +1115,19 @@ test("unselected disk attachments reject before native admission", async () => {
 	await h.send({ type: "prompt", text: "message", files: [{ name: "private.txt", path: "/private.txt" }], delivery: "followUp", requestId: 12, context });
 	assert.deepEqual(h.calls.map(call => call.command.type), ["get_state"]);
 	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId: 12, accepted: false, message: "Attachment was not selected in this chat." });
+});
+
+test("a forged disk path rejects the entire attached task before admission", async () => {
+	const h = await harness({ queueAttachments: true });
+	const requestId = 15;
+	const files = [{ name: "private.txt", path: "/private.txt" }];
+	const prompt = parseFromWebview({ type: "prompt", text: "/queue", images: [screenshot], files, draftId: "task-draft", attachmentIds: ["screenshot", "private"], requestId, context });
+	assert.ok(prompt);
+	await h.send(prompt);
+	assert.deepEqual(h.queueEdits, []);
+	assert.ok(h.calls.every(call => call.command.type === "get_state"));
+	assert.deepEqual(h.draftEdits, []);
+	assert.deepEqual(h.posts.at(-1), { type: "promptResult", requestId, accepted: false, message: "Attachment was not selected in this chat." });
 });
 
 test("Stop correlates request acknowledgement without creating interruption outcome evidence", async () => {

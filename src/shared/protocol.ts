@@ -13,6 +13,7 @@ import type { SessionUsage } from "./response-usage";
 import type { ReviewSnapshot } from "./review";
 import type { ScaleStats } from "./scale-stats";
 import type { SubagentPlacement } from "./subagent-transcript";
+import type { FileAttachment, ImageAttachment } from "./webview";
 
 export type SessionStatus = "starting" | "idle" | "working" | "waiting" | "stopped";
 
@@ -46,6 +47,8 @@ export interface SessionMeta {
 	model?: string;
 	exitCode?: number | null;
 	exitReason?: string;
+	/** Most recent abnormal termination; never the current run's status. */
+	lastFailure?: { reason: string; code: number | null };
 	/** Number of distinct files the agent changed in this session. */
 	changedFiles: number;
 	/** Last assistant text (truncated), for tree tooltips. */
@@ -105,10 +108,22 @@ export interface QueueSubtask {
 	done: boolean;
 }
 
+/** Session-local image bytes stay out of queue snapshots and recovery markers. */
+export interface QueueImage {
+	sha256: string;
+	mimeType: string;
+	size: number;
+}
+
+/** Picker files stay references. Only pasted or dropped bytes belong to the queue. */
+export type QueueFile = Pick<FileAttachment, "name" | "mimeType" | "size"> & ({ path: string } | { sha256: string; size: number });
+
 export interface QueueTask {
 	id: string;
 	title: string;
 	notes?: string;
+	images?: readonly QueueImage[];
+	files?: readonly QueueFile[];
 	subtasks: QueueSubtask[];
 	status: QueueTaskStatus;
 	createdAt: number;
@@ -150,7 +165,7 @@ export interface TaskQueue {
 }
 
 export type QueueOp =
-	| { op: "add"; title: string; notes?: string; subtasks?: Array<string | { title: string; done?: boolean }>; index?: number; options?: QueueTaskOptions; done?: boolean }
+	| { op: "add"; title: string; notes?: string; images?: ImageAttachment[]; files?: FileAttachment[]; subtasks?: Array<string | { title: string; done?: boolean }>; index?: number; options?: QueueTaskOptions; done?: boolean }
 	| { op: "update"; id: string; title?: string; notes?: string; status?: QueueTaskStatus }
 	| { op: "remove"; id: string }
 	| { op: "move"; id: string; index: number }
@@ -164,17 +179,26 @@ export type QueueOp =
 	| { op: "clearDone" }
 	/** Replaces the task's options (normalized; empty clears them). */
 	| { op: "setOptions"; id: string; options: QueueTaskOptions }
-	/** Inserts a pending copy (title, notes, subtasks unchecked, options) right after the task. */
+	/** Inserts a pending copy (title, notes, attachments, subtasks unchecked, options) right after the task. */
 	| { op: "duplicate"; id: string }
 	/** Every failed task back to pending. */
 	| { op: "retryFailed" }
 	/** Start at this time (epoch ms); null cancels. A replay guard matches the full reviewed set. */
 	| { op: "schedule"; at: number | null; expectedInterruptions?: Array<{ id: string; interrupted: number }> };
 
+/** Older owners discard attachments and truncate task details to 20,000 characters. */
+export function needsExtendedQueue(task: { images?: unknown; files?: unknown; notes?: string }): boolean {
+	return task.images !== undefined || task.files !== undefined || (task.notes?.length ?? 0) > 20_000;
+}
+
+export function needsExtendedEdit(op: QueueOp): boolean {
+	return (op?.op === "add" || op?.op === "update") && needsExtendedQueue(op);
+}
+
 /** Private owner operations for a whole-task cross-session drag. */
 export type QueueMove =
 	| { op: "inspect"; ids: string[] }
-	| { op: "admitHeld"; tasks: QueueTask[]; before?: string }
+	| { op: "admitHeld"; tasks: Array<QueueTask & { attachmentSource?: string }>; before?: string }
 	| { op: "remove"; tasks: QueueTask[] }
 	| { op: "release"; ids: string[] };
 
@@ -259,6 +283,7 @@ export type HostToClient =
 			changes: FileChange[];
 			queue?: TaskQueue | null;
 			queueMoves?: true;
+			queueAttachments?: true;
 			queueReplayGuards?: true;
 			contextActionGuards?: true;
 			review?: ReviewSnapshot;
@@ -279,7 +304,9 @@ export type HostToClient =
 	| { t: "reset"; messages: unknown[]; state: unknown; inflight: TranscriptInflight; runningTools: RunningTool[]; pendingUi?: UiRequest[]; presentation: SessionPresentation; subagents: OmpFrame[]; runtimeEvents?: OmpFrame[]; conversationId?: string; transcriptPage?: ChatTranscriptPage }
 	| { t: "state"; state: unknown }
 	| { t: "queue"; queue: TaskQueue | null }
-	| { t: "protocol_error"; expected: number; received?: number; message: string };
+	| { t: "protocol_error"; expected: number; received?: number; message: string }
+	/** Trace loss belongs to one capture period. Transport recovery spans periods. */
+	| { t: "delivery_gap"; generation: number; message: string; traceOwner?: string };
 
 /** Session-local runtime UI state, retained by the detached host across editor disconnects. */
 export interface SessionPresentation {
@@ -317,7 +344,7 @@ export type ClientToHost =
 	| { t: "transcript_page"; generation: number; requestId: string; before: string | null; direction?: TranscriptPageDirection; anchor?: string }
 	| { t: "scale_sample"; id: number }
 	/** `enabled` controls raw trace independently of the optional Debug subscription update. */
-	| { t: "trace"; enabled: boolean; debug?: boolean }
+	| { t: "trace"; enabled: boolean; debug?: boolean; owner?: string }
 	| { t: "rpc"; cmd: { id?: string; type: string; [k: string]: unknown }; guard?: DispatchGuard }
 	| { t: "ui_response"; res: { id: string; [k: string]: unknown } }
 	| { t: "rename"; title: string }

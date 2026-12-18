@@ -8,8 +8,10 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { TaskQueue } from "../../src/shared/protocol";
+import type { FileAttachment } from "../../src/shared/webview";
 import { type Client, Host, alive, isRecord, launch, until } from "./harness";
 
+const screenshot = { name: "clipboard.png", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf1sAAAAASUVORK5CYII=" };
 const statuses = (q: TaskQueue): string[] => q.tasks.map(t => t.status);
 async function queueWhere(c: Client, pred: (q: TaskQueue) => boolean, from = 0, timeout = 8000): Promise<TaskQueue> {
 	const { queue } = await c.waitFor("queue", m => m.queue !== null && pred(m.queue), from, timeout);
@@ -68,6 +70,129 @@ test("autoRun feeds pending tasks to omp in order; each finishes done with its s
 	);
 	const { snapshot: late } = await h.connect("late");
 	assert.deepEqual(statuses(late.queue ?? { tasks: [], autoRun: false }), ["done", "done"]);
+});
+
+test("mixed task attachments survive restart, duplication and automatic retries", async t => {
+	const h = await launch(t, { env: { OMP_PILOT_RETRY_BASE_MS: "200" } });
+	const { client, snapshot } = await h.connect();
+	assert.equal(snapshot.queueAttachments, true);
+	const pickedPath = path.join(h.cwd, "picked report.txt");
+	const pickedBefore = Buffer.from(["before", ""].join("\n"));
+	fs.writeFileSync(pickedPath, pickedBefore);
+	// The raw file alone exceeds OMP's 1 MiB command limit, but only its reference goes to OMP.
+	const inline = Buffer.alloc(1024 * 1024 + 1, 0xab);
+	inline[0] = 0;
+	const inlineData = inline.toString("base64");
+	const inlineMarker = inlineData.slice(0, 64);
+	const files = [
+		{ name: "picked report.txt", path: pickedPath, mimeType: "text/plain", size: pickedBefore.length },
+		{ name: "capture.bin", data: inlineData, mimeType: "application/octet-stream", size: inline.length },
+		{ name: "empty.txt", data: "", mimeType: "text/plain", size: 0 },
+	];
+	const images = [screenshot, { mimeType: "image/gif", data: "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" }];
+	const admitted = client.waitFor("response", m => m.res.id === "queue-mixed");
+	client.send({ t: "queue", requestId: "queue-mixed", ops: [{ op: "add", title: "echo screenshot", files, images, options: { retries: 1 } }] });
+	const { res } = await admitted;
+	assert.equal(res.success, true, String(res.error));
+	const pending = await queueWhere(client, q => q.tasks[0]?.status === "pending");
+	assert.equal(pending.autoRun, false);
+	const broadcast = JSON.stringify(pending);
+	assert.ok(!broadcast.includes(screenshot.data), "image bytes should not be broadcast with task edits");
+	assert.ok(!broadcast.includes(inlineMarker), "inline file bytes should not be broadcast with task edits");
+	const stopped = client.waitFor("meta", m => m.meta.status === "stopped");
+	client.send({ t: "stop" });
+	await stopped;
+	await until(() => !fs.existsSync(h.socket) && !alive(h.meta().pid), "host exit");
+	await h.start();
+	const { client: resumed, snapshot: restored } = await h.connect("resumed");
+	assert.deepEqual(restored.queue, pending);
+	const pickedAfter = Buffer.from(["after!", ""].join("\n"));
+	fs.writeFileSync(pickedPath, pickedAfter);
+	const id = pending.tasks[0].id;
+	const copied = queueWhere(resumed, q => q.tasks.length === 2);
+	resumed.send({ t: "queue", ops: [{ op: "duplicate", id }] });
+	const copy = (await copied).tasks[1];
+	const failed = queueWhere(resumed, q => q.tasks[1]?.status === "failed", resumed.mark(), 15000);
+	resumed.send({ t: "queue", ops: [{ op: "update", id: copy.id, title: "fail retry image" }, { op: "run" }] });
+	const result = await failed;
+	assert.deepEqual(statuses(result), ["done", "failed"]);
+	const prompts = h.fakeCommands("prompt");
+	assert.equal(prompts.length, 3);
+	assert.match(String(prompts[0].message), /echo screenshot/);
+	const expected = images.map(({ data, mimeType }) => ({ type: "image", data, mimeType }));
+	const inlineFiles = [
+		{ metadata: /\bapplication\/octet-stream, 1\.0 MB$/, bytes: inline },
+		{ metadata: /\btext\/plain, 1 KB$/, bytes: Buffer.alloc(0) },
+	];
+	for (const [index, prompt] of prompts.entries()) {
+		assert.match(String(prompt.id), new RegExp(`^q:${index === 0 ? id : copy.id}:`));
+		assert.deepEqual(prompt.images, expected);
+		const message = String(prompt.message);
+		const lines = message.split("\n");
+		const header = lines.indexOf("Attached files (read them with your read tool):");
+		assert.ok(header > 0, "expected the chat attachment section");
+		const picked = /^- (.+) \(text\/plain, 1 KB\)$/.exec(lines[header + 1] ?? "");
+		assert.ok(picked, "expected the picked file path with chat metadata");
+		assert.equal(picked[1], pickedPath);
+		assert.deepEqual(fs.readFileSync(picked[1]), pickedAfter);
+		for (const [fileIndex, { metadata, bytes }] of inlineFiles.entries()) {
+			const listed = /^- (.+) \((.+)\)$/.exec(lines[header + 2 + fileIndex] ?? "");
+			assert.ok(listed && path.isAbsolute(listed[1]), "expected a readable inline file path with chat metadata");
+			assert.match(listed[2], metadata);
+			assert.deepEqual(fs.readFileSync(listed[1]), bytes);
+		}
+		assert.ok(!message.includes(inlineMarker), "inline file bytes should not appear in the prompt text");
+	}
+});
+
+test("a queued file-only task dispatches a readable attachment without a vision input", async t => {
+	const h = await launch(t);
+	const { client } = await h.connect();
+	const bytes = Buffer.from(["\tindented", "trailing space ", "", "last line", ""].join("\n"));
+	client.send({ t: "queue", ops: [
+		{ op: "add", title: "(see attached file)", files: [{ name: "notes.txt", data: bytes.toString("base64"), mimeType: "text/plain", size: bytes.length }] },
+		{ op: "run" },
+	] });
+	await queueWhere(client, q => q.tasks[0]?.status === "done");
+	const prompts = h.fakeCommands("prompt");
+	assert.equal(prompts.length, 1);
+	assert.deepEqual(prompts[0].images ?? [], []);
+	const listed = /^Attached files \(read them with your read tool\):\n- (.+) \([^\r\n]+\)$/m.exec(String(prompts[0].message));
+	assert.ok(listed && path.isAbsolute(listed[1]), "expected a readable file-only attachment path");
+	assert.deepEqual(fs.readFileSync(listed[1]), bytes);
+});
+
+test("invalid or oversized attachments reject mixed queue edits atomically", async t => {
+	const h = await launch(t);
+	const { client } = await h.connect();
+	const bytes = Buffer.from(["notes", ""].join("\n"));
+	const file = { name: "notes.txt", data: bytes.toString("base64"), size: bytes.length };
+	for (const { requestId, files, images, error } of [
+		{ requestId: "invalid-image", files: [file], images: [screenshot, { ...screenshot, data: "not base64" }], error: /images/ },
+		{ requestId: "unsupported-image", files: [file], images: [screenshot, { ...screenshot, mimeType: "image/svg+xml" }], error: /images/ },
+		{ requestId: "oversized-image", files: [file], images: [screenshot, { ...screenshot, data: Buffer.alloc(800 * 1024).toString("base64") }], error: /size limit/ },
+		// The socket can carry a malformed batch even though the typed client cannot produce one.
+		{ requestId: "malformed-file-batch", files: file as unknown as FileAttachment[], images: [screenshot], error: /attachments/ },
+		{ requestId: "invalid-file", files: [file, { ...file, data: "not base64" }], images: [screenshot], error: /attachments/ },
+		{ requestId: "incorrect-file-size", files: [file, { ...file, size: 0 }], images: [screenshot], error: /attachments/ },
+		{ requestId: "relative-picked-path", files: [file, { name: file.name, path: file.name }], images: [screenshot], error: /attachments/ },
+		{ requestId: "file-with-path-and-bytes", files: [file, { ...file, path: path.join(h.cwd, file.name) }], images: [screenshot], error: /attachments/ },
+		{ requestId: "too-many-mixed-attachments", files: Array.from({ length: 20 }, () => file), images: [screenshot], error: /attachments/ },
+	]) {
+		const answer = client.waitFor("response", m => m.res.id === requestId);
+		client.send({ t: "queue", requestId, ops: [
+			{ op: "add", title: "echo partial", files: [file], images: [screenshot] },
+			{ op: "add", title: "echo mixed", files, images },
+			{ op: "run" },
+		] });
+		const { res } = await answer;
+		assert.equal(res.success, false, requestId);
+		assert.match(String(res.error), error, requestId);
+	}
+	const { snapshot } = await h.connect("after-rejection");
+	assert.deepEqual(snapshot.queue, { tasks: [], autoRun: false });
+	assert.ok(!client.msgs.some(m => m.t === "queue" && m.queue && (m.queue.tasks.length !== 0 || m.queue.autoRun)), "partial edits must never be published");
+	assert.deepEqual(h.fakeCommands("prompt"), []);
 });
 
 test("aborting a running task puts it back to pending and disarms autoRun", async t => {

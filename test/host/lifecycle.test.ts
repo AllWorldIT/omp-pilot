@@ -60,8 +60,114 @@ test("omp exiting with an error: its last stderr line is the exit reason", async
 		const m = h.metaOrUndefined();
 		return m?.status === "stopped" ? m : undefined;
 	}, "host stopped");
-	assert.equal(stopped.exitCode, 2);
+	t.assert.equal(stopped.exitCode, 2);
 	assert.match(stopped.exitReason ?? "", /^exit code 2: Error: --restore requires an interactive terminal/);
+});
+
+test("RPC output failure after live acknowledgement loss remains the primary saved cause", async t => {
+	for (const [label, env, expected] of [
+		["diagnostic", {}, /RPC output delivery failed.*RPC output spool limit/],
+		["silent", { FAKE_OMP_SILENT_FAILURE: "1" }, /exit code 1/],
+	] as const) {
+		const h = await launch(t, { env });
+		const { client } = await h.connect(label);
+		const from = client.mark();
+		client.send({ t: "rpc", cmd: { id: "failure", type: "prompt", message: "rpc-delivery-failure" } });
+		await client.waitFor("meta", message => message.meta.permissionState?.status === "error", from);
+		const liveError = client.msgs.flatMap(message => message.t === "meta" ? [message.meta.permissionState?.error ?? ""] : []).find(error => /acknowledgement/i.test(error));
+		assert.ok(liveError);
+		assert.ok(!liveError.includes("ENOENT"));
+		fs.writeFileSync(path.join(h.cwd, ".release-rpc-failure"), "release");
+		const stderr = label === "diagnostic"
+			? await client.waitFor("log", message => message.message.includes("omp stderr") && message.message.includes("RPC output spool limit exceeded"), from)
+			: undefined;
+		const stopped = await client.waitFor("meta", message => message.meta.status === "stopped", from);
+		assert.match(stopped.meta.exitReason ?? "", expected);
+		assert.ok(!stopped.meta.exitReason?.includes("ENOENT"));
+		if (stderr) {
+			for (const diagnostic of [stderr.message, stopped.meta.exitReason ?? ""]) {
+				assert.ok(diagnostic.endsWith("invalid key [REDACTED]; api_key=[REDACTED]; reset [REDACTED]; color [REDACTED]; repeat [REDACTED]; utf8 [REDACTED]; label[REDACTED]"));
+				assert.doesNotMatch(diagnostic, /fixture-secret|fixture-rpc-credential/);
+				assert.ok(!diagnostic.includes("\u001b") && !diagnostic.includes("\u009b"), "terminal styling must be stripped");
+			}
+		}
+		assert.equal(stopped.meta.lastFailure?.reason, stopped.meta.exitReason);
+		assert.equal(stopped.meta.lastFailure?.code, 1);
+		const saved = h.meta();
+		assert.equal(saved.exitReason, stopped.meta.exitReason);
+		assert.deepEqual(saved.lastFailure, stopped.meta.lastFailure);
+	}
+});
+
+test("acknowledgement loss after the child exit barrier does not replace the exit cause", async t => {
+	const h = await launch(t);
+	const { client } = await h.connect();
+	const from = client.mark();
+	client.send({ t: "rpc", cmd: { id: "failure-after-exit", type: "prompt", message: "rpc-delivery-failure-after-exit" } });
+	await client.event("notice", event => event.message === "Fake OMP exited; output is still open", from);
+	fs.rmSync(path.join(h.dir, "policy-ack.json"), { force: true });
+	client.send({ t: "rpc", cmd: { id: "after-exit", type: "prompt", message: "echo must not run" } });
+	const response = await client.waitFor("response", message => message.res.id === "after-exit", from);
+	assert.equal(response.res.success, false);
+	assert.equal(client.msgs.some(message => message.t === "meta" && message.meta.permissionState?.status === "error"), false);
+	fs.writeFileSync(path.join(h.cwd, ".release-rpc-failure"), "release");
+	const stopped = await client.waitFor("meta", message => message.meta.status === "stopped", from);
+	assert.match(stopped.meta.exitReason ?? "", /RPC output delivery failed/);
+	assert.equal(h.meta().lastFailure?.reason, stopped.meta.exitReason);
+});
+
+test("intentional stop after acknowledgement removal does not become an RPC failure", async t => {
+	const h = await launch(t, { env: { FAKE_OMP_DROP_ACK_ON_STOP: "1" } });
+	const { client } = await h.connect();
+	const from = client.mark();
+	client.send({ t: "stop" });
+	const stopped = await client.waitFor("meta", message => message.meta.status === "stopped", from);
+	assert.equal(stopped.meta.exitReason, "stopped");
+	assert.equal(stopped.meta.lastFailure, undefined);
+	assert.equal(h.meta().lastFailure, undefined);
+});
+
+test("intentional stop after a recoverable stderr error does not record a failure", async t => {
+	const h = await launch(t, { env: { FAKE_OMP_DROP_ACK_ON_STOP: "1" } });
+	const { client } = await h.connect();
+	const from = client.mark();
+	const stderr = "Error: transient fixture error";
+	assert.equal((await client.rpc({ id: "emit-recoverable-error", type: "test_emit", stderr })).success, true);
+	await client.waitFor("log", message => message.message.endsWith(`omp stderr ${stderr}`), from);
+	client.send({ t: "stop" });
+	const stopped = await client.waitFor("meta", message => message.meta.status === "stopped", from);
+	assert.equal(stopped.meta.exitReason, "stopped");
+	assert.equal(stopped.meta.lastFailure, undefined);
+	const saved = h.meta();
+	assert.equal(saved.status, "stopped");
+	assert.equal(saved.exitReason, "stopped");
+	assert.equal(saved.lastFailure, undefined);
+});
+
+test("queue delivery failure resumes with a fresh acknowledgement and no task replay", async t => {
+	const h = await launch(t);
+	const { client } = await h.connect();
+	const oldNonce = JSON.parse(fs.readFileSync(path.join(h.dir, "policy-ack.json"), "utf8")).nonce;
+	client.send({ t: "queue", ops: [{ op: "add", title: "rpc-delivery-failure" }, { op: "add", title: "echo queued successor" }, { op: "run" }] });
+	await until(() => h.fakeCommands("prompt").length === 1, "queue failure prompt admitted");
+	const from = client.mark();
+	await client.waitFor("meta", message => message.meta.permissionState?.status === "error", from);
+	fs.writeFileSync(path.join(h.cwd, ".release-rpc-failure"), "release");
+	const stopped = await client.waitFor("meta", message => message.meta.status === "stopped", from);
+	assert.match(stopped.meta.exitReason ?? "", /RPC output delivery failed/);
+	assert.equal(h.meta().lastFailure?.reason, stopped.meta.exitReason);
+	await until(() => !fs.existsSync(h.socket) && !alive(h.meta().pid), "failed host exit");
+	await h.start();
+	const { client: resumed, snapshot } = await h.connect("resumed-failure");
+	assert.equal(snapshot.meta.status, "idle");
+	assert.equal(snapshot.meta.exitReason, undefined);
+	assert.equal(snapshot.meta.lastFailure?.reason, stopped.meta.exitReason);
+	assert.ok(snapshot.queue);
+	assert.deepEqual(snapshot.queue.tasks.map(task => task.status), ["pending", "pending"]);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(h.dir, "policy-ack.json"), "utf8")).nonce === oldNonce, false);
+	assert.equal(h.fakeCommands("prompt").length, 1, "resume does not replay the failed task or successor");
+	await resumed.prompt("echo explicit continuation");
+	assert.equal(h.fakeCommands("prompt").length, 2);
 });
 
 test("stop → meta stopped, socket removed, host and omp exit; restart with the same id resumes", async t => {

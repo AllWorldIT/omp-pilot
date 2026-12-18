@@ -67,12 +67,7 @@ describe("OMP Pilot — Live AI", function () {
 					await Promise.all([
 						client.next("live OMP agent_end", frame => frame.t === "event" && frame.ev.type === "agent_end", 100_000),
 						(async () => {
-							await workbench.waitForWebview("activate Send for the live composer draft", `
-								const send = doc.querySelector('vscode-button[aria-label="Send message"]');
-								if (!send?.checkVisibility() || send.disabled) return false;
-								send.click();
-								return true;
-							`);
+							await workbench.sendComposerMessage();
 							await workbench.waitForWebview("live composer admits and clears the draft", `
 								const input = doc.querySelector('vscode-textarea.input');
 								if (input?.checkVisibility() && input.value === '') return true;
@@ -103,13 +98,14 @@ describe("OMP Pilot — Live AI", function () {
 			await workbench.waitForRestoredAssistant(token);
 
 			const tasks = '.customview-tree [role="tree"][aria-label="Tasks"]';
-			const rows = `${tasks} [role="treeitem"]`;
-			const labels = `${rows} .label-name`;
-			async function taskAction(label: string): Promise<void> {
-				await workbench.waitForNativeControl(labels, resumed.title);
+			const sessions = `${tasks} [role="treeitem"][aria-level="1"]`;
+			async function taskAction(label: string, completed = false): Promise<void> {
+				const row = completed ? `${sessions}[aria-label^=${JSON.stringify(`${resumed.title}, 1/1 done`)}]` : sessions;
+				const labels = `${row} .monaco-icon-name-container`;
+				if (!completed) await workbench.waitForNativeControl(labels, resumed.title);
 				await workbench.waitForNativeListSettled(tasks);
-				await workbench.useNativeControl(`${rows}[aria-level="1"]`, undefined, "hover");
-				await workbench.useNativeControl(`${rows}:hover .action-label`, label);
+				await workbench.useNativeControl(labels, completed ? undefined : resumed.title, "hover");
+				await workbench.useNativeControl(`${row}:hover .action-label`, label);
 			}
 			await vscode.commands.executeCommand("ompPilot.tasks.focus");
 			const queuedToken = `PILOT-QUEUE-${randomUUID()}`;
@@ -126,7 +122,7 @@ describe("OMP Pilot — Live AI", function () {
 			}, 100_000);
 			assert.equal(done.summary, queuedToken);
 			await vscode.commands.executeCommand("ompPilot.tasks.focus");
-			await taskAction("Open Chat");
+			await taskAction("Open Chat", true);
 			await workbench.waitForRestoredAssistant(queuedToken);
 
 			await workbench.prepareNotification();
@@ -357,7 +353,7 @@ describe("OMP Pilot — Live AI", function () {
 				await workbench.waitForDraft("");
 				await vscode.window.showTextDocument(file, { preview: false, selection: new vscode.Range(0, 0, 0, 0) });
 				await workbench.openEditorContextMenu();
-				await workbench.chooseNativeMenu("Add to omp Chat");
+				await workbench.chooseNativeMenu("Add to OMP Pilot Chat");
 				const reference = `@${relative} `;
 				await workbench.waitForDraft(reference);
 				await workbench.waitForMentionPills(relative);
@@ -372,12 +368,7 @@ describe("OMP Pilot — Live AI", function () {
 					desktop.close();
 				}
 				await workbench.waitForDraft(`${reference}${prompt}`);
-				await workbench.waitForWebview("send the staged draft in its owning chat", `
-					const send = doc.querySelector('[aria-label="Send message"]');
-					if (!send?.checkVisibility() || send.disabled) return false;
-					send.click();
-					return true;
-				`, true);
+				await workbench.sendComposerMessage();
 				await workbench.waitForDraft("");
 				await workbench.waitForMentionPills();
 				await client.next("real OMP settles the file-mention turn", frame => frame.t === "event" && frame.ev.type === "agent_end", 65_000);
@@ -904,12 +895,7 @@ describe("OMP Pilot — Live AI", function () {
 
 				await Promise.all([
 					client.next("real OMP settles the attachment turn", frame => frame.t === "event" && frame.ev.type === "agent_end", 65_000),
-					workbench.waitForWebview("explicitly send the draft and its attachments", `
-						const send = doc.querySelector('[aria-label="Send message"]');
-						if (!send?.checkVisibility() || send.disabled) return false;
-						send.click();
-						return true;
-					`, true),
+					workbench.sendComposerMessage(),
 				]);
 				await workbench.waitForFirstPromptWithoutBanner(prompt);
 				await workbench.waitForDraft("");

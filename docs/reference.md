@@ -19,6 +19,7 @@ menu; those commands may need a target and are not all listed in the palette.
 |Change chat placement|**Open in Side Bar** / **Open in Editor Tab**|`ompPilot.openInSidebar` / `ompPilot.openInEditor`|
 |Manage the background process|**Stop Session** / **Resume Session**|`ompPilot.stopSession` / `ompPilot.resumeSession`|
 |Remove a stopped session's OMP Pilot state|**Remove Session**|`ompPilot.deleteSession`|
+|Remove the stopped sessions listed under a project row|**Remove All Stopped Sessions**|`ompPilot.removeAllStoppedSessions`|
 |Change session settings or permission mode|**Session Settings…** / **Set Permission Mode…**|`ompPilot.sessionSettings` / `ompPilot.setPermissionMode`|
 |Set per-user launch defaults|**Set Default Model for New Sessions…** / **Set Default Permission Mode for New Sessions…**|`ompPilot.setDefaultModel` / `ompPilot.setDefaultMode`|
 |Organize the Sessions view|**Group Sessions By…** / **Sort Sessions By…** / **Filter Sessions…** / **New Group…**|`ompPilot.toggleGrouping` / `ompPilot.organize.sortBy` / `ompPilot.organize.filter` / `ompPilot.organize.newGroup`|
@@ -60,12 +61,12 @@ ownership and the difference between ordinary and recorded reviews.
 
 |Where|Command label|ID|
 |---|---|---|
-|File in Explorer or editor without a selection|**Add to omp Chat**|`ompPilot.addToChat`|
+|File in Explorer or editor without a selection|**Add to OMP Pilot Chat**|`ompPilot.addToChat`|
 |Editor selection|**Send Selection to omp** / **Explain Selection with omp** / **Ask omp about Selection…**|`ompPilot.sendSelection` / `ompPilot.explainSelection` / `ompPilot.askAboutSelection`|
 |Writable file editor|**Edit with omp…**|`ompPilot.editWithOmp`|
 |Terminal with a selection|**Send Terminal Selection to omp**|`ompPilot.sendTerminalSelection`|
 |Terminal with a captured failure and its original live session|**Fix Failed Command with omp** (direct send; use **Send Terminal Selection to omp** for a draft)|`ompPilot.fixLastFailedCommand`|
-|Editor or workspace diagnostics|**Fix Problems at Cursor with omp** / **Fix File Problems with omp** / **Fix Workspace Errors with omp**|`ompPilot.fixDiagnostics` / `ompPilot.fixFileProblems` / `ompPilot.fixWorkspaceProblems`|
+|Editor or workspace diagnostics|**Fix Problems at Cursor with omp** / **Fix File Problems with OMP Pilot** / **Fix Workspace Errors with omp**|`ompPilot.fixDiagnostics` / `ompPilot.fixFileProblems` / `ompPilot.fixWorkspaceProblems`|
 |Git Source Control actions|**Commit with omp** / **Review Uncommitted Changes with omp** / **Write PR Description with omp** / **Open omp Git UI**|`ompPilot.scm.commit` / `ompPilot.scm.review` / `ompPilot.scm.pr` / `ompPilot.gitUi`|
 
 ## OMP configuration and OMP Pilot maintenance
@@ -273,7 +274,7 @@ you reinstall the service from VS Code.
 These overrides do not extend VS Code's separate acknowledgement deadline. An
 explicit rejection means Pilot did not admit the request. A timeout or lost
 acknowledgement leaves admission unknown: the client can stop waiting without
-cancelling the request. Before resending, check **Tasks** for a background
+cancelling the request. Before resending, check **Tasks** for a queued
 task, or check chat, its message queue and any side effects for a prompt. A
 reported lost-frame error stops the original host. Check the exit reason and
 recover from saved history; missing live output cannot be reconstructed. If

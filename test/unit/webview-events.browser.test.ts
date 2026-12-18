@@ -13,7 +13,7 @@ import { copyBrowserWebview, driveBrowser, readBrowserResult, type BrowserStep }
 import type * as Esbuild from "esbuild";
 import type { VscodeButton, VscodeRadio, VscodeTextarea, VscodeTextfield } from "@vscode-elements/elements";
 import type { ChatTranscriptPage, UiRequest } from "../../src/shared/protocol";
-import type { ContextActionsState, ToolEvidenceSettings } from "../../src/shared/webview";
+import type { ContextActionsState, DraftAttachments, FileAttachment, StoredDraft, ToolEvidenceSettings } from "../../src/shared/webview";
 import type { createSpinner as createSpinnerType, Spinner } from "../../src/webview/spinner";
 
 function chromium(): string {
@@ -67,6 +67,28 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const found = root.querySelector<T>(selector);
 		check(found, `Missing ${selector}`);
 		return found;
+	}
+	function sendChooserAction(): VscodeButton {
+		return element<VscodeButton>(".busy-send-chooser vscode-button.send-draft");
+	}
+	function queueDraftRadio(root: ParentNode = document): HTMLInputElement {
+		const radio = [...root.querySelectorAll<HTMLInputElement>('fieldset.draft-send-options input[type="radio"]')]
+			.find(option => option.labels?.[0]?.textContent?.trim() === "Queue new task");
+		check(radio, "Missing the Queue new task radio");
+		return radio;
+	}
+	function idleSendControls() {
+		return {
+			immediate: element<HTMLInputElement>('fieldset.draft-send-options input[type="radio"]:first-of-type'),
+			queue: queueDraftRadio(),
+			action: sendChooserAction(),
+		};
+	}
+	async function submitDraft(doc: Document = document): Promise<void> {
+		const button = element<VscodeButton>("vscode-button.send", doc);
+		await button.updateComplete;
+		check(button.checkVisibility() && !button.disabled, "Send was not available");
+		button.click();
 	}
 	function text(selector: string): string { return element(selector).textContent ?? ""; }
 	function includes(selector: string, expected: string): void {
@@ -135,6 +157,16 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	function noSubmission(): void {
 		check(!posts.some(post => post.type === "prompt"), "Draft-only activity submitted a prompt");
 	}
+	function waitForPromptCount(count: number): Promise<void> {
+		if (posts.filter(post => post.type === "prompt").length >= count) return Promise.resolve();
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const status = element(".prompt-status");
+		const observer = new MutationObserver(() => {
+			if (posts.filter(post => post.type === "prompt").length >= count) { observer.disconnect(); resolve(); }
+		});
+		observer.observe(status, { childList: true, characterData: true, subtree: true });
+		return promise;
+	}
 	const readyDivider = ".transcript > .divider-ready";
 	const contextColor = "color-mix(in srgb, var(--vscode-charts-orange) 50%, transparent)";
 	function assertReadyDivider(): void {
@@ -173,26 +205,23 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(match, `Expected a rendered RGB color, got ${value}`);
 		return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? 1 : Number(match[4])];
 	}
+	function compositeColor(value: string, background: [number, number, number]): [number, number, number] {
+		const color = rgb(value);
+		return background.map((channel, index) => color[index]! * color[3] + channel * (1 - color[3])) as [number, number, number];
+	}
 	function effectiveBackground(node: HTMLElement): [number, number, number] {
 		const ancestors: HTMLElement[] = [];
 		for (let current: HTMLElement | null = node; current; current = current.parentElement) ancestors.push(current);
-		let result: [number, number, number, number] = [255, 255, 255, 1];
-		for (const ancestor of ancestors.reverse()) {
-			const color = rgb(getComputedStyle(ancestor).backgroundColor);
-			result = [0, 1, 2].map(index => color[index] * color[3] + result[index] * (1 - color[3])) as [number, number, number, number];
-		}
-		return result.slice(0, 3) as [number, number, number];
+		return ancestors.reverse().reduce<[number, number, number]>((background, ancestor) => compositeColor(getComputedStyle(ancestor).backgroundColor, background), [255, 255, 255]);
+	}
+	function contrastRatio(color: string, background: [number, number, number]): number {
+		const luminance = (channels: number[]) => channels.map(channel => channel / 255).map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index]!, 0);
+		const values = [luminance(compositeColor(color, background)), luminance(background)].sort((a, b) => b - a);
+		return (values[0]! + 0.05) / (values[1]! + 0.05);
 	}
 	function contrast(node: HTMLElement, surface?: HTMLElement): number {
-		const foreground = rgb(getComputedStyle(node).color).slice(0, 3);
-		let background = effectiveBackground(node);
-		if (surface) {
-			const color = rgb(getComputedStyle(surface).backgroundColor);
-			background = [0, 1, 2].map(index => color[index] * color[3] + background[index] * (1 - color[3])) as [number, number, number];
-		}
-		const luminance = (color: number[]) => color.map(channel => channel / 255).map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index]!, 0);
-		const values = [luminance(foreground), luminance(background)].sort((a, b) => b - a);
-		return (values[0]! + 0.05) / (values[1]! + 0.05);
+		const background = effectiveBackground(node);
+		return contrastRatio(getComputedStyle(node).color, surface ? compositeColor(getComputedStyle(surface).backgroundColor, background) : background);
 	}
 	const cases: Array<{ name: string; body: () => void | Promise<void>; initialize: boolean }> = [];
 	function run(name: string, body: () => void | Promise<void>, initialize = true): void { cases.push({ name, body, initialize }); }
@@ -354,7 +383,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(confirmDialog.checkVisibility() && dialogScrollport.clientHeight > 0 && dialogScrollport.scrollHeight > dialogScrollport.clientHeight,
 			"The concurrent confirm controls did not remain visible in their own scrollport");
 		const stop = element<VscodeButton>(".stop", doc);
-		const delivery = element<VscodeButton>(".busy-send-toggle", doc);
+		const delivery = element<VscodeButton>(".send", doc);
 		await Promise.all([stop.updateComplete, delivery.updateComplete]);
 		check(stop.checkVisibility() && !stop.disabled && delivery.checkVisibility() && !delivery.disabled,
 			"The expanded dialogs did not retain Stop and the policy-ready delivery control for the busy turn");
@@ -413,7 +442,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(element<VscodeTextarea>(".input").value === "Saved before window reload", "Reload did not restore the session draft");
 		await updated();
 		check(!element<VscodeButton>(".send").disabled, "Restored session lost its admission context during init");
-		element<VscodeButton>(".send").click();
+		await submitDraft();
 		let prompt = posts.find(post => post.type === "prompt");
 		check(prompt?.text === "Saved before window reload" && JSON.stringify(prompt.context) === JSON.stringify({ sessionId: restoredId, generation: caseNumber }), "Restored draft did not use the host-issued context");
 		check(element<VscodeTextarea>(".input").value === "Saved before window reload", "Submission cleared the draft before admission");
@@ -426,8 +455,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		init([], { meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
 		check(element<VscodeTextarea>(".input").value === "", "Another session inherited the restored draft");
 		draft("Send from another already-open session");
-		await updated();
-		element<VscodeButton>(".send").click();
+		await submitDraft();
 		prompt = posts.filter(post => post.type === "prompt").at(-1);
 		check(prompt?.text === "Send from another already-open session" && JSON.stringify(prompt.context) === JSON.stringify({ sessionId: currentId, generation: caseNumber }), "Another session lost or reused the previous admission context");
 		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
@@ -783,6 +811,268 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(element<VscodeTextfield>('[data-request-id="pending-input"] vscode-textfield').wrappedElement.value === "", "A reused request ID carried an answer across sessions");
 	}, false);
 
+	async function freshComposer(body: (chat: {
+		doc: Document;
+		input: VscodeTextarea;
+		chatPosts: typeof posts;
+		sendToChat: typeof send;
+		start: (extra?: Record<string, unknown>) => void;
+		typeText: (text: string) => void;
+	}) => void | Promise<void>, savedState?: unknown): Promise<void> {
+		const { frame, loaded } = createChatFrame();
+		frame.width = "480";
+		frame.height = "340";
+		document.body.append(frame);
+		try {
+			await loaded;
+			const chatWindow = frame.contentWindow!;
+			const doc = chatWindow.document;
+			Reflect.set(chatWindow, "testSavedState", savedState);
+			const chatPosts = Reflect.get(chatWindow, "testPosts") as typeof posts;
+			const pendingFrames = Reflect.get(chatWindow, "testFrames") as typeof frames;
+			const input = element<VscodeTextarea>(".input", doc);
+			await input.updateComplete;
+			function sendToChat(data: Record<string, unknown>): void {
+				chatWindow.dispatchEvent(new MessageEvent("message", { data }));
+				flush(pendingFrames);
+			}
+			function start(extra?: Record<string, unknown>): void {
+				sendToChat({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber } });
+				sendToChat({
+					type: "init", meta: { ...meta, id: currentId, permissionState: { status: "ready" } }, conversationId: currentId, state: baseState,
+					commands: [], messages: [], inflight: null, runningTools: [], pendingUi: [],
+					presentation: { statuses: {}, widgets: {} }, subagents: [], changes: [], diffGeneration: 0,
+					inlineDiffSources: [], connected: true, home: "/home/test", queue: null, ...extra,
+				});
+			}
+			function typeText(text: string): void {
+				input.wrappedElement.value = text;
+				input.wrappedElement.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true }));
+				flush(pendingFrames);
+			}
+			await body({ doc, input, chatPosts, sendToChat, start, typeText });
+			const chatErrors = Reflect.get(chatWindow, "testErrors") as typeof errors;
+			check(chatErrors.length === 0, `Composer startup errors: ${chatErrors.join("; ")}`);
+		} finally {
+			frame.remove();
+		}
+	}
+
+	run("a disk draft restores exact text without webview state and protects it against older native snapshots", () => freshComposer(({ input, chatPosts, sendToChat, start, typeText }) => {
+		const stored = { id: "stored", text: "  first line  \n\n\tlast line \n", revision: "consumed" };
+		const saves = () => chatPosts.filter(message => message.type === "saveDraft");
+		sendToChat({ type: "bootstrap", meta: { ...meta, id: currentId, status: "starting" }, draft: stored, connected: true, commands: [], home: "/home/test" });
+		const presentation = { statuses: {}, widgets: {}, composerRevision: "older", composerText: "Older editor text" };
+		start({ presentation });
+		sendToChat({ type: "event", ev: { type: "extension_ui_request", id: stored.revision, method: "set_editor_text", text: "Previously consumed text" } });
+		check(input.value === stored.text && input.wrappedElement.value === stored.text && saves().length === 0,
+			"Startup altered exact disk text, lost the native revision, or echoed a restore");
+		input.wrappedElement.setSelectionRange(stored.text.length, stored.text.length);
+		sendToChat({ type: "insertText", text: "Selected source", requireFocus: true });
+		const selected = `${stored.text}Selected source`;
+		const insertion = saves()[0];
+		const inserted = insertion?.draft as StoredDraft | undefined;
+		check(input.value === selected && insertion?.sessionId === currentId && insertion.previousId === stored.id && inserted?.text === selected && inserted.revision === stored.revision,
+			"An explicit editor selection did not extend and save the restored draft");
+		typeText(selected);
+		check(saves().length === 1, "An input event without an edit saved the draft again");
+		sendToChat({ type: "event", ev: { type: "extension_ui_request", id: "new-editor", method: "set_editor_text", text: "New live editor text" } });
+		const replacement = saves()[1];
+		const replaced = replacement?.draft as StoredDraft | undefined;
+		check(input.wrappedElement.value === "New live editor text" && replacement?.previousId === inserted.id && replaced?.text === "New live editor text" && replaced.revision === "new-editor",
+			"Startup protection blocked a new native editor request or failed to save its revision");
+		check(!chatPosts.some(message => message.type === "prompt"), "Restoring or editing a draft submitted it");
+	}), false);
+
+	run("sending a native edit clears its other surface but not text retyped during admission", () => freshComposer(editor => freshComposer(async side => {
+		const request = { type: "extension_ui_request", id: "shared-editor", method: "set_editor_text", text: "Review this" };
+		for (const chat of [editor, side]) {
+			chat.start({ draft: null });
+			chat.sendToChat({ type: "event", ev: request });
+			check(chat.input.value === request.text && !chat.chatPosts.some(message => message.type === "prompt"), "The native edit was lost or sent automatically");
+		}
+		await submitDraft(editor.doc);
+		const prompt = editor.chatPosts.find(message => message.type === "prompt");
+		check(prompt?.text === request.text && typeof prompt.draftId === "string", "Send did not identify the native draft");
+		editor.typeText("");
+		editor.typeText(request.text);
+		const clear = { type: "draftChanged", sessionId: currentId, previousId: prompt.draftId, draft: { id: "accepted", text: "", revision: request.id } };
+		side.sendToChat(clear);
+		editor.sendToChat(clear);
+		editor.sendToChat({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		check(side.input.value === "" && editor.input.value === request.text, "Admission left the submitted native edit in the side bar or cleared the new edit");
+	})), false);
+
+	run("a saved clear beats stale webview state and never transfers to another session", () => freshComposer(({ input, chatPosts, sendToChat, start }) => {
+		const blank = { id: "clear", text: "", revision: "consumed" };
+		const presentation = { statuses: {}, widgets: {}, composerRevision: "earlier", composerText: "Already sent" };
+		start({ draft: blank, presentation });
+		check(input.value === "" && input.wrappedElement.value === "", "An accepted draft reappeared from stale webview or editor state");
+		start({ meta: { ...meta, id: `${currentId}-other` } });
+		sendToChat({ type: "draftChanged", sessionId: currentId, previousId: blank.id, draft: { id: "from-other-session", text: "Wrong session" } });
+		check(input.value === "" && !chatPosts.some(message => message.type === "saveDraft" || message.type === "prompt"), "A restore or stale session update changed the new session or was echoed");
+	}, { sessionId: currentId, draft: "Already sent", composerRevision: "earlier" }), false);
+
+	run("the first bind keeps edits typed while the stored draft was loading", () => freshComposer(({ input, chatPosts, start, typeText }) => {
+		const typed = "  typed before bind\n";
+		typeText(typed);
+		start({ draft: { id: "stored", text: "Older persisted text", revision: "native" } });
+		const saves = chatPosts.filter(message => message.type === "saveDraft");
+		const saved = saves[0]?.draft as StoredDraft | undefined;
+		check(input.value === typed && saves.length === 1 && saves[0].previousId === "stored" && saved?.text === typed && saved.revision === "native",
+			"Binding discarded or failed to persist the edit typed during startup");
+		check(!chatPosts.some(message => message.type === "prompt"), "Binding submitted the edit typed during startup");
+	}), false);
+
+	run("primary Send steers by default and respects the configured busy delivery without opening the chooser", () => freshComposer(async ({ doc, chatPosts, sendToChat, start, typeText }) => {
+		start({ state: { ...baseState, isStreaming: true } });
+		const button = element<VscodeButton>(".send", doc);
+		const chooser = element(".busy-send-chooser", doc);
+		for (const [delivery, label] of [["steer", "Steer current turn"], ["followUp", "Queue follow-up"]] as const) {
+			if (delivery === "followUp") sendToChat({ type: "chatConfig", sendWhileBusy: delivery, toolCardsCollapsed: true, settingDefaults: {} });
+			typeText(`Working draft for ${delivery}`);
+			check(button.getAttribute("aria-label") === label && !chooser.checkVisibility(), "Primary Send advertised the wrong busy destination or opened options");
+			await submitDraft(doc);
+			const prompts = chatPosts.filter(message => message.type === "prompt");
+			const prompt = prompts.at(-1);
+			check(prompts.length === (delivery === "steer" ? 1 : 2) && prompt?.text === `Working draft for ${delivery}` && prompt.delivery === delivery && !chooser.checkVisibility(),
+				"Primary Send did not submit exactly once to the busy destination with the chooser closed");
+			sendToChat({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		}
+	}), false);
+
+	run("a legacy draft is promoted once without persisting changes to the delivery choice", () => freshComposer(async ({ doc, input, chatPosts, sendToChat, start }) => {
+		start({ draft: null, state: { ...baseState, isStreaming: true } });
+		const saves = () => chatPosts.filter(message => message.type === "saveDraft");
+		const saved = saves()[0]?.draft as StoredDraft | undefined;
+		check(input.value === "  Legacy draft\n" && saves().length === 1 && saves()[0].previousId === undefined && saved?.text === input.value && saved.revision === "legacy",
+			"A missing draft file did not promote the unsent legacy state");
+		sendToChat({ type: "chatConfig", sendWhileBusy: "steer", toolCardsCollapsed: true, settingDefaults: {} });
+		const trigger = element<VscodeButton>(".send-options", doc);
+		await trigger.updateComplete;
+		trigger.click();
+		const followUp = element<HTMLInputElement>('[data-delivery="followUp"]', doc);
+		check(followUp.checkVisibility(), "The restored draft could not open the busy delivery choices");
+		followUp.click();
+		check(element<HTMLInputElement>('[data-delivery="followUp"]', doc).checked && saves().length === 1 && !chatPosts.some(message => message.type === "prompt"),
+			"Changing delivery wrote or submitted the stored draft");
+	}, { sessionId: currentId, draft: "  Legacy draft\n", composerRevision: "legacy" }), false);
+
+	run("admission clears only the submitted edit and draft updates from other surfaces are not echoed", () => freshComposer(async ({ doc, input, chatPosts, sendToChat, start, typeText }) => {
+		start({ draft: { id: "submitted", text: "First prompt", revision: "native" } });
+		const prompts = () => chatPosts.filter(message => message.type === "prompt");
+		const saves = () => chatPosts.filter(message => message.type === "saveDraft");
+		await submitDraft(doc);
+		const first = prompts()[0];
+		check(first?.draftId === "submitted" && input.value === "First prompt", "Submitting did not identify and keep the draft pending admission");
+		typeText("  New edit\n");
+		const edit = saves()[0]?.draft as StoredDraft | undefined;
+		check(edit?.text === "  New edit\n" && edit.id !== "submitted" && saves()[0].previousId === "submitted", "Typing while admission was pending did not save a new edit");
+		sendToChat({ type: "draftChanged", sessionId: currentId, previousId: "submitted", draft: { id: "stale-clear", text: "" } });
+		sendToChat({ type: "draftChanged", sessionId: `${currentId}-other`, previousId: edit.id, draft: { id: "wrong", text: "Wrong session" } });
+		sendToChat({ type: "promptResult", requestId: first.requestId, accepted: true });
+		check(input.wrappedElement.value === edit.text, "An older acknowledgement or unrelated update lost the newer edit");
+		sendToChat({ type: "draftChanged", sessionId: currentId, previousId: edit.id, draft: { id: "peer", text: "Peer edit", revision: "native" } });
+		check(String(input.wrappedElement.value) === "Peer edit" && saves().length === 1, "The matching peer update did not apply once without echoing");
+		await submitDraft(doc);
+		const second = prompts()[1];
+		check(second?.draftId === "peer", "The next prompt did not identify the synchronized edit");
+		sendToChat({ type: "draftChanged", sessionId: currentId, previousId: "peer", draft: { id: "clear", text: "", revision: "native" } });
+		sendToChat({ type: "promptResult", requestId: second.requestId, accepted: true });
+		check(String(input.value) === "" && saves().length === 1 && prompts().length === 2, "Admission did not leave the matching draft cleared without writing or resending");
+
+		typeText("Submitted from this surface");
+		await submitDraft(doc);
+		const third = prompts()[2];
+		check(third?.text === "Submitted from this surface", "Could not submit the next local edit");
+		// The host accepted the prompt but kept a divergent disk edit, so there is no draftChanged clear.
+		sendToChat({ type: "promptResult", requestId: third.requestId, accepted: true });
+		check(String(input.value) === "" && saves().length === 2, "Admission did not clear the local editor or tried to clear the newer disk draft");
+	}), false);
+
+	run("stored images and files hydrate quietly; replacement and removal save independent attachment edits", () => freshComposer(async ({ doc, chatPosts, sendToChat, start, typeText }) => {
+		const image = { name: "restored.png", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a+V0AAAAASUVORK5CYII=" };
+		const file = { name: "original.txt", path: "/project/original.txt" };
+		const saved = { images: [image], files: [file], ids: ["image", "file"] };
+		const saves = () => chatPosts.filter(message => message.type === "saveDraftAttachments");
+		start({ draft: null, draftAttachments: saved });
+		const imageElement = element<HTMLImageElement>(".attachments img", doc);
+		check(imageElement.src === `data:image/png;base64,${image.data}` && element(".att-file", doc).textContent?.includes(file.name), "Restored mixed attachments lost their inline bytes or file reference");
+		typeText("A text-only edit");
+		check(saves().length === 0 && !JSON.stringify(Reflect.get(doc.defaultView!, "testSavedState")).includes(image.data), "Restoring attachments or editing text wrote attachment bytes");
+
+		const replace = element<VscodeButton>(".att-file .draft-context-reselect", doc);
+		await replace.updateComplete;
+		replace.click();
+		const pick = chatPosts.find(message => message.type === "pickFiles");
+		check(typeof pick?.operationId === "number", "The staged file could not be reselected");
+		sendToChat({ type: "attachFiles", operationId: pick.operationId, images: [], files: [file] });
+		const changed = saves()[0]?.attachments as DraftAttachments | undefined;
+		check(changed && changed.ids[0] === "image" && changed.ids[1] !== "file" && changed.files[0]?.path === file.path
+			&& JSON.stringify(saves()[0].previousIds) === JSON.stringify(saved.ids), "Reselecting identical bytes did not give only the replaced file a new identity");
+		const remove = element<VscodeButton>(".att-image .att-x", doc);
+		await remove.updateComplete;
+		remove.click();
+		const removed = saves()[1]?.attachments as DraftAttachments | undefined;
+		check(removed?.images.length === 0 && removed.ids[0] === changed.ids[1] && !doc.querySelector(".att-image"), "Removing an image saved the wrong remaining attachment");
+
+		sendToChat({ type: "draftAttachmentsChanged", sessionId: currentId, previousIds: saved.ids, attachments: saved });
+		check(!doc.querySelector(".att-image"), "A stale peer update restored a removed image");
+		start({ meta: { ...meta, id: `${currentId}-other` }, draft: null });
+		sendToChat({ type: "draftAttachmentsChanged", sessionId: currentId, previousIds: [], attachments: saved });
+		check(!doc.querySelector(".attachments .att-file, .attachments .att-image") && saves().length === 2 && !chatPosts.some(message => message.type === "prompt"),
+			"Switching sessions carried over, rewrote, or submitted attachments");
+	}), false);
+
+	run("attachment admission preserves pending file reads and clears only submitted attachment identities", () => freshComposer(async ({ doc, chatPosts, sendToChat, start }) => {
+		const original = { name: "original.txt", path: "/project/original.txt" };
+		const empty = { images: [], files: [], ids: [] };
+		const saves = () => chatPosts.filter(message => message.type === "saveDraftAttachments");
+		const prompts = () => chatPosts.filter(message => message.type === "prompt");
+		start({ draft: null, draftAttachments: { ...empty, files: [original], ids: ["original"] } });
+		await submitDraft(doc);
+		const first = prompts()[0];
+		check(JSON.stringify(first?.attachmentIds) === '["original"]' && doc.querySelector(".att-file"), "Sending omitted the restored ID or removed the pending attachment");
+
+		const win = doc.defaultView! as Window & typeof globalThis;
+		const transfer = new DataTransfer();
+		for (const content of ["second", "third"]) transfer.items.add(new File([content], `${content}.txt`, { type: "text/plain" }));
+		const nativeRead = win.FileReader.prototype.readAsDataURL;
+		const reads: Array<{ reader: FileReader; blob: Blob }> = [];
+		win.FileReader.prototype.readAsDataURL = function (this: FileReader, blob: Blob) { reads.push({ reader: this, blob }); };
+		try {
+			element(".transcript", doc).dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }));
+			sendToChat({ type: "draftAttachmentsChanged", sessionId: currentId, previousIds: ["original"], attachments: empty });
+			sendToChat({ type: "promptResult", requestId: first.requestId, accepted: true });
+			check(!doc.querySelector(".att-file") && element(".attachment-read-status", doc).checkVisibility() && saves().length === 0,
+				"Applying the accepted clear canceled the pending reads or echoed the disk update");
+			for (let index = 0; index < 2; index++) {
+				const read = reads.shift();
+				check(read, "The attachment update interrupted the multi-file drop");
+				const { promise: loaded, resolve } = Promise.withResolvers<void>();
+				read.reader.addEventListener("loadend", () => resolve(), { once: true });
+				nativeRead.call(read.reader, read.blob);
+				await loaded;
+			}
+		} finally {
+			win.FileReader.prototype.readAsDataURL = nativeRead;
+		}
+		const dropped = saves()[0]?.attachments as DraftAttachments | undefined;
+		check(saves().length === 1 && dropped?.files[0]?.data === btoa("second") && dropped.files[1]?.data === btoa("third") && dropped.ids[0] !== dropped.ids[1]
+			&& prompts().length === 1, "The completed drop did not persist both files together without sending");
+		await submitDraft(doc);
+		const second = prompts()[1];
+		check(second && JSON.stringify(second.attachmentIds) === JSON.stringify(dropped.ids), "The next prompt did not identify both submitted files");
+		const later = { name: "later.txt", path: "/project/later.txt" };
+		sendToChat({ type: "attachFiles", files: [later], images: [] });
+		sendToChat({ type: "draftAttachmentsChanged", sessionId: currentId, previousIds: dropped.ids, attachments: empty });
+		sendToChat({ type: "promptResult", requestId: second.requestId, accepted: true });
+		const remaining = saves()[2]?.attachments as DraftAttachments | undefined;
+		check(saves().length === 3 && remaining?.files.length === 1 && remaining.files[0].path === later.path
+			&& doc.querySelector(".att-file")?.textContent?.includes(later.name) && doc.querySelectorAll(".att-file").length === 1,
+			"Admission restored old attachments, removed a newer attachment, or failed to persist the selective clear");
+	}), false);
+
 	run("an insert delivered before init preserves the unsent draft through startup editor history", async () => {
 		const starting = { ...meta, id: currentId, status: "starting" };
 		send({ type: "bootstrap", meta: starting, connected: true, home: "/home/test", commands: [] });
@@ -821,6 +1111,22 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(input.value === "Restored editor text\nSelected source", "Insertion did not extend the restored editor text exactly once");
 		noSubmission();
 	}, false);
+
+	run("Focus Chat returns to a stopped conversation without moving the reading position", () => shortChat(async (doc, sendToChat) => {
+		const transcript = pauseShortTranscript(doc, sendToChat);
+		sendToChat({ type: "meta", meta: { ...meta, id: currentId, status: "stopped" } });
+		const input = element<VscodeTextarea>(".input", doc);
+		await input.updateComplete;
+		const top = transcript.scrollTop;
+		check(input.disabled && top > 0, "Expected a read-only conversation paused in its history");
+		const source = element(".transcript");
+		source.focus({ preventScroll: true });
+		sendToChat({ type: "focusComposer", requireFocus: true });
+		check(document.activeElement === source && !doc.hasFocus(), "Deferred focus took over from another conversation");
+		sendToChat({ type: "focusComposer" });
+		check(doc.hasFocus() && doc.activeElement === transcript, "Explicit Focus Chat did not focus the stopped conversation");
+		check(transcript.scrollTop === top, "Focus Chat moved the stopped conversation away from the reading position");
+	}));
 
 	run("passive snapshot and confirmation leave external focus alone; actual chat focus is reported", async () => {
 		const source = document.createElement("input");
@@ -1043,7 +1349,12 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			init([], { meta: { ...meta, id: currentId, permissionState: { status: unavailable === "policy" ? "initializing" : "ready" } } }, unavailable === "missing-context" ? null : unavailable === "stale-context" ? previousId : currentId);
 			draft("Retain this unavailable draft");
 			await updated();
-			check(element<VscodeButton>(".send").disabled, "Unavailable session enabled Send");
+			for (const selector of [".send", ".send-options"]) {
+				const button = element<VscodeButton>(selector);
+				check(button.checkVisibility() && button.disabled, `Unavailable session did not disable ${selector}`);
+				button.click();
+			}
+			check(!element(".busy-send-chooser").checkVisibility(), "Unavailable session opened Send options");
 			element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
 			noSubmission();
 			check(element<VscodeTextarea>(".input").value === "Retain this unavailable draft", "Unavailable session lost its draft");
@@ -2237,9 +2548,9 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		draft("Start another turn");
 		await updated();
 		assertReadyDivider();
-		element<VscodeButton>(".send").click();
+		await submitDraft();
 		const prompt = posts.find(post => post.type === "prompt");
-		check(prompt?.text === "Start another turn", "The real Send control did not submit the draft");
+		check(prompt?.text === "Start another turn", "The real Send action did not submit the draft");
 		check(!document.querySelector(readyDivider), "Ready remained after sending while still awaiting host admission");
 		includes(".transcript .divider-context", "Context compacted");
 		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
@@ -2546,22 +2857,47 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 				check(selected.getAttribute("aria-checked") === "true" && getComputedStyle(selectedLabel, "::after").content.includes("Current"), `${theme.name}: current model lacks a visible marker or its checked state`);
 				check(contrast(selectedChoice, selectedSurface) >= 4.5, `${theme.name}: current model text is below 4.5:1 on its actual selected button surface`);
 				document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-				busy();
-				element<HTMLButtonElement>(".busy-send-toggle").click();
-				const choice = element<HTMLInputElement>('.busy-send-option input:not(:checked)');
-				const choiceId = choice.id;
-				choice.focus();
-				choice.click();
-				await updated();
-				const selectedDelivery = element<HTMLInputElement>(`#${choiceId}`);
-				const selectedDeliveryLabel = element<HTMLElement>('.busy-send-option:has(input:checked) > label');
-				const selectedDeliveryHint = element<HTMLElement>('.busy-send-option:has(input:checked) > p');
-				check(selectedDelivery.checked && document.activeElement === selectedDelivery && getComputedStyle(selectedDeliveryLabel).fontWeight === "600", `${theme.name}: checked delivery lacks its native selection or bold label`);
-				check(contrast(selectedDeliveryLabel) >= 4.5 && contrast(selectedDeliveryHint) >= 4.5, `${theme.name}: selected delivery text or its explanation is below 4.5:1 on the actual widget surface`);
-				check(getComputedStyle(selectedDelivery).accentColor === getComputedStyle(selectedDeliveryLabel).color, `${theme.name}: checked delivery radio does not use its readable selected foreground`);
-				document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-				check(!element(".busy-send-chooser").checkVisibility() && element(".busy-send-toggle").getAttribute("aria-expanded") === "false", `${theme.name}: Escape did not dismiss the delivery chooser`);
-				noSubmission();
+				const trigger = element<VscodeButton>(".send-options");
+				const chooser = element(".busy-send-chooser");
+				for (const mode of ["busy", "idle"] as const) {
+					if (mode === "busy") busy();
+					else init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } } });
+					draft("Unsent draft");
+					await trigger.updateComplete;
+					trigger.click();
+					const fieldset = element(`fieldset.${mode === "busy" ? "busy" : "draft"}-send-options`, chooser);
+					const choice = element<HTMLInputElement>('input:not(:checked)', fieldset);
+					choice.focus();
+					choice.click();
+					await updated();
+					const checked = element<HTMLInputElement>('input:checked', fieldset);
+					const unchecked = element<HTMLInputElement>('input:not(:checked)', fieldset);
+					const label = element<HTMLElement>('div:has(input:checked) > label', fieldset);
+					const hint = element<HTMLElement>('div:has(input:checked) > p', fieldset);
+					check(checked === choice && document.activeElement === checked && getComputedStyle(label).fontWeight === "600", `${theme.name} (${mode}): checked delivery lacks its native selection or bold label`);
+					check(contrast(label) >= 4.5 && contrast(hint) >= 4.5, `${theme.name} (${mode}): selected delivery text or its explanation is below 4.5:1 on the actual widget surface`);
+					for (const radio of [checked, unchecked]) {
+						const ring = getComputedStyle(radio);
+						check(ring.borderTopStyle !== "none" && parseFloat(ring.borderTopWidth) > 0 && contrastRatio(ring.borderTopColor, effectiveBackground(radio)) >= 3,
+							`${theme.name}: the ${radio.id} ring is not visible at 3:1 contrast`);
+					}
+					const dot = (radio: HTMLInputElement): CSSStyleDeclaration | undefined => {
+						const style = getComputedStyle(radio, "::before");
+						if (style.content !== "none" && style.content !== "normal" && style.display !== "none" && style.visibility === "visible" &&
+							Number(style.opacity) > 0 && parseFloat(style.width) > 0 && parseFloat(style.height) > 0) return style;
+						return undefined;
+					};
+					const checkedDot = dot(checked);
+					const uncheckedDot = dot(unchecked);
+					check(checkedDot && contrastRatio(checkedDot.backgroundColor, effectiveBackground(checked)) >= 3 &&
+						(!uncheckedDot || contrastRatio(uncheckedDot.backgroundColor, effectiveBackground(unchecked)) === 1),
+						`${theme.name}: ${checked.id} has no contrasting dot to distinguish it from ${unchecked.id}`);
+					const [red, green, blue] = rgb(checkedDot.backgroundColor);
+					check(red > green && green > blue, `${theme.name}: ${checked.id} did not use a warm orange selection dot`);
+					document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+					check(!chooser.checkVisibility() && trigger.getAttribute("aria-expanded") === "false", `${theme.name} (${mode}): Escape did not dismiss the delivery chooser`);
+					noSubmission();
+				}
 				init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } } });
 				const checkStatus = (selector: string, expected: string): HTMLElement => {
 					const label = element<HTMLElement>(selector);
@@ -2579,7 +2915,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 				send({ type: "connection", connected: true });
 				init([], { meta: { ...meta, id: currentId, permissionState: { status: "error", revision: 2, error: "Policy not acknowledged" } } });
 				checkStatus('.footer [data-activity="blocked"]', "Policy blocked");
-				const policy = checkStatus(".banner [role=status]", "Permission policy unavailable");
+				const policy = checkStatus(".banner [role=status]", "Policy not acknowledged");
 				check(parseFloat(getComputedStyle(element(".banner")).borderInlineStartWidth) >= 2 && policy.textContent?.includes("blocked"), `${theme.name}: policy banner has no leading accent or blocked-work explanation`);
 				busy();
 				event({ type: "agent_start" });
@@ -3986,17 +4322,20 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	});
 	run("disabled send cannot submit a retained draft while disconnected or stopped", async () => {
 		draft("Keep this draft");
-		const button = element<VscodeButton>(".send");
+		const buttons = [element<VscodeButton>(".send"), element<VscodeButton>(".send-options")];
 		send({ type: "meta", meta: { ...meta, id: currentId, status: "idle", permissionMode: "auto", permissionState: { status: "ready" } } });
 		await updated();
-		check(!button.disabled, "Connected ready session cannot send a draft");
+		check(buttons.every(button => !button.disabled), "Connected ready session cannot send a draft or choose its delivery");
 		for (const unavailable of ["disconnected", "stopped"] as const) {
 			if (unavailable === "disconnected") send({ type: "connection", connected: false });
 			else send({ type: "meta", meta: { ...meta, id: currentId, status: "stopped" } });
 			await updated();
-			check(button.disabled, `${unavailable} send remains enabled`);
-			button.click();
-			button.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+			for (const button of buttons) {
+				check(button.checkVisibility() && button.disabled, `${unavailable} did not retain disabled Send controls`);
+				button.click();
+				button.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+			}
+			check(!element(".busy-send-chooser").checkVisibility(), `${unavailable} allowed opening Send options`);
 			noSubmission();
 			check(element<VscodeTextarea>(".input").value === "Keep this draft", `${unavailable} activation discarded the draft`);
 			send({ type: "connection", connected: true });
@@ -4052,8 +4391,9 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		let previousId: number | undefined;
 		for (const attempt of [1, 2]) {
 			draft(message);
-			await updated();
-			button.click();
+			check(button.getAttribute("aria-label") === "Send immediately", "Idle primary Send advertised the wrong destination");
+			await submitDraft();
+			check(!element(".busy-send-chooser").checkVisibility(), "Idle primary Send opened the chooser");
 			const prompts = posts.filter(post => post.type === "prompt");
 			const prompt = prompts.at(-1);
 			check(prompts.length === attempt && prompt?.text === message && prompt.delivery === undefined && typeof prompt.requestId === "number" && prompt.requestId !== previousId,
@@ -4079,22 +4419,38 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			event({ type: "agent_end", isTerminal: true });
 		}
 	});
-	run("busy delivery chooser and settings never submit or clear the draft; Escape only closes chooser", async () => {
+	run("busy delivery settings do not submit and Escape discards only the one-off action", async () => {
 		busy("followUp");
 		draft("Unsent question");
 		const input = element<VscodeTextarea>(".input");
 		await updated();
 		input.focus(); input.wrappedElement.setSelectionRange(2, 8);
-		element<VscodeButton>(".busy-send-toggle").click();
+		const trigger = element<VscodeButton>(".send-options");
+		trigger.focus();
+		await browserStep("keyboard-enter");
 		await updated();
-		check(!element("#busy-send-chooser").classList.contains("hidden"), "Delivery chooser did not open");
+		const chooser = element("#busy-send-chooser");
+		check(chooser.checkVisibility() && trigger.getAttribute("aria-expanded") === "true", "Delivery chooser did not open");
+		check(document.activeElement === chooser.querySelector('[data-delivery="followUp"]:checked'), "Opening the working chooser did not focus the selected radio");
 		noSubmission();
-		element<VscodeButton>(".delivery-settings").click();
+		const settings = element<VscodeButton>(".delivery-settings", chooser);
+		check(settings.checkVisibility() && !settings.disabled, "Delivery settings were unavailable while working");
+		settings.click();
 		check(posts.filter(post => post.type === "deliverySettings").length === 1, "Delivery settings did not reach the host exactly once");
 		noSubmission();
 		check(input.value === "Unsent question" && input.wrappedElement.selectionStart === 2 && input.wrappedElement.selectionEnd === 8, "Opening chooser or settings changed the draft selection");
-		element("#busy-send-chooser").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-		check(element("#busy-send-chooser").classList.contains("hidden"), "Escape did not close delivery chooser");
+		const queue = queueDraftRadio(chooser);
+		queue.focus();
+		queue.click();
+		check(queue.checked && text(".busy-send-hint") === "Enter: Queue new task", "Setup did not select the working one-off action");
+		await browserStep("keyboard-escape");
+		check(!chooser.checkVisibility() && trigger.getAttribute("aria-expanded") === "false", "Escape did not close delivery chooser");
+		check(document.activeElement === trigger, "Escape did not return focus to Send options");
+		check(input.value === "Unsent question" && input.wrappedElement.selectionStart === 2 && input.wrappedElement.selectionEnd === 8, "Escape cleared the draft or moved the caret");
+		check(element(".send").getAttribute("aria-label") === "Queue follow-up", "Escape left the one-off action selected");
+		trigger.click();
+		check(!queueDraftRadio(chooser).checked && document.activeElement === chooser.querySelector('[data-delivery="followUp"]:checked'),
+			"Reopening after Escape did not restore the working preference and its focus");
 		check(!posts.some(post => post.type === "abort"), "Closing delivery chooser interrupted the agent");
 		noSubmission();
 	});
@@ -4104,7 +4460,8 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			const input = element<VscodeTextarea>(".input");
 			input.focus();
 			input.wrappedElement.setSelectionRange(6, 6);
-			element<VscodeButton>(".busy-send-toggle").click();
+			await element<VscodeButton>(".send-options").updateComplete;
+			element<VscodeButton>(".send-options").click();
 			const chooser = element("#busy-send-chooser");
 			check(chooser.checkVisibility() && chooser.contains(document.activeElement), "Opening the chooser did not focus a delivery option");
 			const outside = element<HTMLButtonElement>('button[aria-label="Follow output"]');
@@ -4127,25 +4484,34 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			check(!posts.some(post => post.type === "abort"), "Invalidation interrupted current work");
 		});
 	}
-	for (const [delivery, receipt] of [["steer", "Steering sent to the current turn."], ["followUp", "Follow-up queued."], ["task", "Background task queued."], ["interrupt", "Message sent."]] as const) {
+	for (const [delivery, expectedDestination, receipt] of [
+		["steer", "Steer current turn", "Steering sent to the current turn."],
+		["followUp", "Queue follow-up", "Follow-up queued."],
+		["interrupt", "Interrupt and send", "Message sent."],
+	] as const) {
 		run(`busy ${delivery} radio selects without sending; Send and Enter retain its session choice`, async () => {
 			busy("followUp");
 			draft(`Selected ${delivery}`);
 			const input = element<VscodeTextarea>(".input");
 			await updated();
 			input.wrappedElement.setSelectionRange(2, 8);
-			element<VscodeButton>(".busy-send-toggle").click();
+			element<VscodeButton>(".send-options").click();
 			await updated();
 			const radio = element<HTMLInputElement>(`[data-delivery="${delivery}"]`);
-			check(radio.type === "radio", "Delivery choice is not a radio input");
+			check(radio.type === "radio" && radio.checkVisibility(), "Delivery choice is not a visible radio input");
 			radio.click();
 			noSubmission();
 			check(input.value === `Selected ${delivery}` && input.wrappedElement.selectionStart === 2 && input.wrappedElement.selectionEnd === 8, "Selecting delivery changed draft or caret selection");
-			check(element<HTMLInputElement>(`[data-delivery="${delivery}"]`).checked && document.querySelectorAll(".busy-send-options input:checked").length === 1, "Selected delivery is not exclusively checked");
+			check(element<HTMLInputElement>(`fieldset.busy-send-options input[type="radio"][data-delivery="${delivery}"]`).checked
+				&& document.querySelectorAll("fieldset.busy-send-options input[type=radio]:checked").length === 1, "Selected delivery is not exclusively checked");
 			const mounted = politeRegions();
-			element<VscodeButton>(".send").click();
+			const action = sendChooserAction();
+			check(action.checkVisibility() && !action.disabled && action.textContent === expectedDestination, "The footer did not identify the selected delivery");
+			check(element(".send").getAttribute("aria-label") === expectedDestination, "Primary Send did not identify the selected delivery");
+			await submitDraft();
 			const prompts = posts.filter(post => post.type === "prompt");
 			check(prompts.length === 1 && prompts[0].delivery === delivery && prompts[0].text === `Selected ${delivery}`, "Send did not post exactly the selected action and complete draft");
+			check(!element(".busy-send-chooser").checkVisibility() && input.shadowRoot?.activeElement === input.wrappedElement, "Submitting the selected action did not close the chooser and refocus the composer");
 			check(input.value === `Selected ${delivery}`, "Unacknowledged delivery discarded draft");
 			check(visibleDeliveryText("Sending…"), `Pending ${delivery} did not show visible progress`);
 			const queued = delivery === "steer" || delivery === "followUp";
@@ -4173,74 +4539,239 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			send({ type: "promptResult", requestId: next[1].requestId, accepted: true });
 		});
 	}
-	run("busy background task selection rejects attached Send and Enter without fallback or loss", async () => {
-		busy(); draft("Attached context");
-		send({ type: "attachFiles", images: [], files: [{ name: "context.txt", path: "/project/context.txt", mimeType: "text/plain" }] });
+	const taskScreenshot = { name: "screenshot.png", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a+V0AAAAASUVORK5CYII=" };
+	const taskScreenshotUrl = `data:${taskScreenshot.mimeType};base64,${taskScreenshot.data}`;
+	const taskFile = { name: "context.txt", path: "/project/context.txt", mimeType: "text/plain" };
+	const screenshotSelector = ".attachments .att-image img";
+	const taskFileSelector = ".attachments .att-file";
+	function checkTaskFiles(prompt: Record<string, unknown>, expected: readonly FileAttachment[]): void {
+		const { files } = prompt;
+		check(Array.isArray(files) && files.length === expected.length && expected.every((file, i) => {
+			const actual = files[i];
+			return actual?.name === file.name && actual.mimeType === file.mimeType && actual.path === file.path && actual.data === file.data && actual.size === file.size;
+		}), "Queued prompt lost or changed its file attachments");
+	}
+	function checkTaskScreenshot(prompt: Record<string, unknown>, files: readonly FileAttachment[] = []): void {
+		const { images } = prompt;
+		check(Array.isArray(images) && images.length === 1 && images[0]?.name === taskScreenshot.name && images[0].mimeType === taskScreenshot.mimeType && images[0].data === taskScreenshot.data,
+			"Queued prompt lost or changed the screenshot");
+		checkTaskFiles(prompt, files);
+	}
+	function checkTaskAttachmentIds(prompt: Record<string, unknown>, count: number): void {
+		const attachments = posts.findLast(post => post.type === "saveDraftAttachments")?.attachments as DraftAttachments | undefined;
+		check(attachments?.ids.length === count && JSON.stringify(prompt.attachmentIds) === JSON.stringify(attachments.ids),
+			"Queue submission did not identify all staged attachments in order");
+	}
+	function checkRetainedTaskDraft(message: string, screenshotUrl: string, reason: string): void {
+		check(element<VscodeTextarea>(".input").value === message && element<HTMLImageElement>(screenshotSelector).src === screenshotUrl && text(taskFileSelector).includes(taskFile.name), reason);
+	}
+	async function stageTaskScreenshot(ingress: "paste" | "drop", file?: File): Promise<void> {
+		const transfer = new DataTransfer();
+		const bytes = Uint8Array.from(atob(taskScreenshot.data), byte => byte.charCodeAt(0));
+		transfer.items.add(new File([bytes], taskScreenshot.name, { type: taskScreenshot.mimeType }));
+		if (file) transfer.items.add(file);
+		const { promise: staged, resolve } = Promise.withResolvers<void>();
+		const observer = new MutationObserver(() => { if (document.querySelector(screenshotSelector)) resolve(); });
+		observer.observe(element(".attachments"), { childList: true });
+		try {
+			const options = { bubbles: true, composed: true, cancelable: true };
+			if (ingress === "drop") element(".transcript").dispatchEvent(new DragEvent("drop", { ...options, dataTransfer: transfer }));
+			else element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new ClipboardEvent("paste", { ...options, clipboardData: transfer }));
+			await staged;
+		} finally { observer.disconnect(); }
+	}
+	async function stageLargeTaskScreenshot(): Promise<string> {
+		const canvas = document.createElement("canvas");
+		canvas.width = canvas.height = 800;
+		const pixels = new ImageData(canvas.width, canvas.height);
+		let random = 0x12345678;
+		for (let index = 0; index < pixels.data.length; index += 4) {
+			random ^= random << 13; random ^= random >>> 17; random ^= random << 5;
+			pixels.data[index] = random & 255;
+			pixels.data[index + 1] = (random >>> 8) & 255;
+			pixels.data[index + 2] = (random >>> 16) & 255;
+			pixels.data[index + 3] = 255;
+		}
+		canvas.getContext("2d")!.putImageData(pixels, 0, 0);
+		const { promise: encoded, resolve, reject } = Promise.withResolvers<Blob>();
+		canvas.toBlob(value => value ? resolve(value) : reject(new Error("Canvas could not encode the screenshot")), "image/png");
+		const blob = await encoded;
+		check(blob.size > 700 * 1024, "Generated screenshot did not exceed the task-fit threshold");
+		const transfer = new DataTransfer();
+		transfer.items.add(new File([blob], "large-screenshot.png", { type: "image/png" }));
+		const { promise: staged, resolve: resolveStaged } = Promise.withResolvers<void>();
+		const observer = new MutationObserver(() => { if (element(".attachments").querySelector(".att-image img")) resolveStaged(); });
+		observer.observe(element(".attachments"), { childList: true });
+		try {
+			element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, composed: true, cancelable: true, clipboardData: transfer }));
+			await staged;
+		} finally { observer.disconnect(); }
+		return element<HTMLImageElement>(screenshotSelector).src;
+	}
+	run("Queue new task fits a large pasted PNG alongside a small image and a file without changing the draft", async () => {
+		const message = "Inspect the large screenshot";
+		init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } }, draft: { id: "large-image-draft", text: message } });
+		const source = await stageLargeTaskScreenshot();
+		send({ type: "attachFiles", images: [taskScreenshot], files: [taskFile] });
 		await updated();
-		element<VscodeButton>(".busy-send-toggle").click();
-		element<HTMLInputElement>('[data-delivery="task"]').click();
+		const originalAttachment = posts.find(post => post.type === "saveDraftAttachments")?.attachments as DraftAttachments | undefined;
+		const originalId = originalAttachment?.ids[0];
+		check(originalId && originalAttachment.images[0]?.mimeType === "image/png", "Large screenshot did not retain its original draft attachment ID and PNG data");
+		const input = element<VscodeTextarea>(".input");
+		element<VscodeButton>(".send-options").click();
+		const { queue, action } = idleSendControls();
+		await action.updateComplete;
+		queue.click();
 		noSubmission();
-		element<VscodeButton>(".send").click();
-		element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
+		const posted = waitForPromptCount(1);
+		action.click();
+		const primary = element<VscodeButton>(".send");
+		check(primary.disabled, "Primary Send stayed enabled while preparing the queued images");
+		primary.click();
+		input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true, cancelable: true }));
 		noSubmission();
-		includes(".delivery-status", "text-only");
-		check(element<VscodeTextarea>(".input").value === "Attached context" && text(".attachments").includes("context.txt"), "Blocked task discarded draft or attachments");
-		element<VscodeButton>(".attachments .att-x").click();
-	});
+		await posted;
+		const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+		check(!duplicate && prompt?.text === `/queue ${message}` && !("delivery" in prompt), "Image fitting allowed a duplicate or bypassed Queue new task");
+		const images = prompt.images;
+		check(Array.isArray(images) && images.length === 2 && images[0].mimeType === "image/webp" && images[0].data.length < originalAttachment.images[0].data.length
+			&& images[1].data === taskScreenshot.data && images[1].mimeType === taskScreenshot.mimeType && JSON.stringify(prompt).length < 1024 * 1024,
+			"Large PNG did not fit alongside the unchanged smaller screenshot in its original order");
+		checkTaskFiles(prompt, [taskFile]);
+		checkTaskAttachmentIds(prompt, 3);
+		check(Array.isArray(prompt.attachmentIds) && prompt.attachmentIds[0] === originalId && prompt.draftId === "large-image-draft",
+			"Fitted prompt did not preserve the original draft and screenshot identity");
+		checkRetainedTaskDraft(message, source, "Fitting or pending admission changed the original draft");
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: false, message: "Queue storage unavailable" });
+		checkRetainedTaskDraft(message, source, "Queue rejection discarded a draft attachment or text");
+	}, false);
+	run("working Queue new task confirms a dropped image and file without text using radio Enter", async () => {
+		init([], { draft: null });
+		busy("followUp");
+		const contents = ["Background context."].join("\n");
+		const file = new File([contents], "dropped.txt", { type: "text/plain" });
+		await stageTaskScreenshot("drop", file);
+		await updated();
+		element<VscodeButton>(".send-options").click();
+		const queue = queueDraftRadio();
+		check(queue.checkVisibility() && !queue.disabled, "The dropped attachments did not enable Queue new task");
+		queue.focus();
+		queue.click();
+		noSubmission();
+		await browserStep("keyboard-enter");
+		const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+		check(!duplicate && prompt?.text === "/queue " && !("delivery" in prompt), "Radio Enter did not queue the attachment-only draft exactly once");
+		checkTaskScreenshot(prompt, [{ name: file.name, mimeType: file.type, size: contents.length, data: btoa(contents) }]);
+		checkTaskAttachmentIds(prompt, 2);
+		check(element<HTMLImageElement>(screenshotSelector).src === taskScreenshotUrl && text(taskFileSelector).includes(file.name), "Pending delivery cleared an attachment");
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		check(!document.querySelector(screenshotSelector) && !document.querySelector(taskFileSelector), "Matching acknowledgement did not clear both attachments");
+		includes(".busy-send-hint", "Queue follow-up");
+	}, false);
+	run("Alt+Enter queues mixed attachments without using the selected busy delivery", async () => {
+		init([], { draft: null });
+		busy("followUp");
+		send({ type: "attachFiles", images: [taskScreenshot], files: [taskFile] });
+		await updated();
+		const input = element<VscodeTextarea>(".input");
+		input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, composed: true, cancelable: true }));
+		const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+		check(!duplicate && prompt?.text === "/queue " && !("delivery" in prompt), "Alt+Enter did not queue the mixed draft exactly once");
+		checkTaskScreenshot(prompt, [taskFile]);
+		checkTaskAttachmentIds(prompt, 2);
+		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		check(!document.querySelector(screenshotSelector) && !document.querySelector(taskFileSelector), "Matching acknowledgement did not clear both attachments");
+		includes(".busy-send-hint", "Queue follow-up");
+	}, false);
 	run("empty draft allows delivery selection and session switches restore independent choices", async () => {
 		busy("followUp"); draft("");
-		element<VscodeButton>(".busy-send-toggle").click();
+		const primary = element<VscodeButton>(".send");
+		const trigger = element<VscodeButton>(".send-options");
+		await updated();
+		check(primary.checkVisibility() && primary.disabled, "Empty draft did not disable primary Send");
+		primary.click();
+		check(!element(".busy-send-chooser").checkVisibility(), "Activating disabled primary Send opened options");
+		noSubmission();
+		check(trigger.checkVisibility() && !trigger.disabled, "Empty draft disabled Send options");
+		trigger.click();
+		await updated();
+		const radios = [...document.querySelectorAll<HTMLInputElement>('fieldset.busy-send-options input[type="radio"][data-delivery]')];
+		const action = sendChooserAction();
+		check(radios.length === 3 && radios.every(radio => radio.checkVisibility() && !radio.disabled), "Empty draft blocked choosing a working delivery");
+		const queue = queueDraftRadio();
+		check(queue.checkVisibility() && queue.disabled, "Empty draft did not disable Queue new task");
+		check(action.checkVisibility() && action.disabled, "Empty draft did not disable confirmation");
 		check(element<HTMLInputElement>('[data-delivery="followUp"]').checked, "Initial delivery ignored configured default");
-		element<HTMLInputElement>('[data-delivery="interrupt"]').click();
+		const interrupt = element<HTMLInputElement>('[data-delivery="interrupt"]');
+		interrupt.click();
+		interrupt.focus();
+		await browserStep("keyboard-enter");
+		action.click();
+		check(interrupt.checked, "Blocked confirmation cleared the selected delivery");
 		noSubmission();
 		includes(".busy-send-hint", "Interrupt and send");
-		check(element(".send").title.includes("Interrupt and send"), "Send tooltip omitted selected interruption action");
+		check(trigger.title.includes("Interrupt and send"), "Send tooltip omitted selected interruption action");
 		const firstSession = currentId;
 		currentId = `${firstSession}-other`; init(); busy("steer");
-		element<VscodeButton>(".busy-send-toggle").click();
+		await trigger.updateComplete;
+		trigger.click();
 		check(element<HTMLInputElement>('[data-delivery="steer"]').checked, "Another session inherited the previous selection");
-		element<HTMLInputElement>('[data-delivery="task"]').click();
+		element<HTMLInputElement>('[data-delivery="followUp"]').click();
+		const otherDraft = "One-off draft in the other session";
+		draft(otherDraft);
+		queueDraftRadio().click();
+		check(text(".busy-send-hint") === "Enter: Queue new task", "Setup did not select the other session's one-off action");
+		noSubmission();
 		currentId = firstSession; init(); busy("steer");
 		includes(".busy-send-hint", "Interrupt and send");
-		element<VscodeButton>(".busy-send-toggle").click();
+		await trigger.updateComplete;
+		trigger.click();
 		check(element<HTMLInputElement>('[data-delivery="interrupt"]').checked, "Returning session lost selected radio");
 		send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber + 1 } });
 		includes(".busy-send-hint", "Interrupt and send");
 		currentId = `${firstSession}-other`; init(); busy("steer");
-		includes(".busy-send-hint", "Queue background task");
-		draft("Restored session task");
-		await updated();
-		element<VscodeButton>(".send").click();
-		const prompt = posts.find(post => post.type === "prompt");
-		check(prompt?.delivery === "task" && prompt.context !== null && typeof prompt.context === "object" && "sessionId" in prompt.context && prompt.context.sessionId === currentId, "Restored selection sent wrong action or session context");
+		includes(".busy-send-hint", "Queue follow-up");
+		check(element<VscodeTextarea>(".input").value === otherDraft, "Returning to the other session lost its draft");
+		noSubmission();
+		await submitDraft();
+		const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+		check(!duplicate && prompt?.text === otherDraft && prompt.delivery === "followUp"
+			&& JSON.stringify(prompt.context) === JSON.stringify({ sessionId: currentId, generation: caseNumber }), "Restored selection sent the wrong draft, action, or session context");
 		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
-		check(posts.filter(post => post.type === "prompt").length === 1, "Restored selection duplicated submission");
 	});
-	run("restored webview composer state hydrates saved delivery even with an empty draft", async () => {
-		const restoredSession = `${currentId}-restored`;
-		const saved = Reflect.get(window, "testSavedState") as Record<string, unknown>;
-		Reflect.set(window, "testSavedState", { ...saved, composerDrafts: { ...saved.composerDrafts as Record<string, unknown>, [restoredSession]: { text: "", selectedBusySendAction: "task" } } });
-		currentId = restoredSession; init(); busy("followUp");
-		includes(".busy-send-hint", "Queue background task");
-		element<VscodeButton>(".busy-send-toggle").click();
-		check(element<HTMLInputElement>('[data-delivery="task"]').checked, "Restoration did not check saved delivery");
-		draft("Restored webview task");
-		await updated();
-		element<VscodeButton>(".send").click();
-		const prompt = posts.find(post => post.type === "prompt");
-		check(prompt?.delivery === "task", "Restored webview did not dispatch saved delivery");
-		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
-		check(posts.filter(post => post.type === "prompt").length === 1, "Restored webview duplicated submission");
-	});
+	for (const [savedAction, restoredText, expectedDelivery, label] of [
+		["interrupt", "", "interrupt", "Interrupt and send"],
+		["task", "  Keep this saved draft\n", "followUp", "Queue follow-up"],
+	] as const) {
+		run(`saved ${savedAction} preference restores ${label} without losing or submitting the draft`, () => freshComposer(async ({ doc, input, chatPosts, sendToChat, start, typeText }) => {
+			start({ state: { ...baseState, isStreaming: true } });
+			sendToChat({ type: "chatConfig", sendWhileBusy: "followUp", toolCardsCollapsed: true, settingDefaults: {} });
+			const trigger = element<VscodeButton>(".send-options", doc);
+			await trigger.updateComplete;
+			trigger.click();
+			const chooser = element(".busy-send-chooser", doc);
+			const selected = element<HTMLInputElement>(`[data-delivery="${expectedDelivery}"]:checked`, chooser);
+			check(selected.checkVisibility() && doc.activeElement === selected && selected.labels?.[0]?.textContent?.trim() === label
+				&& chooser.querySelectorAll('input[type="radio"]:checked').length === 1, "Restore did not focus the expected delivery as the sole checked choice");
+			check(input.value === restoredText && !chatPosts.some(post => post.type === "prompt" || post.type === "abort"), "Restoration changed or submitted the saved draft");
+			const message = restoredText || "Type into the restored composer";
+			if (!restoredText) typeText(message);
+			await submitDraft(doc);
+			const [prompt, duplicate] = chatPosts.filter(post => post.type === "prompt");
+			check(!duplicate && prompt?.text === message.trim() && prompt.delivery === expectedDelivery && !chatPosts.some(post => post.type === "abort"),
+				"Explicit Send did not use the restored delivery for exactly one prompt");
+			sendToChat({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+		}, { sessionId: currentId, composerDrafts: { [currentId]: { text: restoredText, selectedBusySendAction: savedAction } } }), false);
+	}
 	run("selected busy action does not replace idle Send or Enter and returns when work resumes", async () => {
 		busy();
-		element<VscodeButton>(".busy-send-toggle").click();
+		await element<VscodeButton>(".send-options").updateComplete;
+		element<VscodeButton>(".send-options").click();
 		element<HTMLInputElement>('[data-delivery="interrupt"]').click();
 		send({ type: "meta", meta: { ...meta, id: currentId, status: "idle", permissionState: { status: "ready" } } });
 		send({ type: "state", state: baseState });
 		draft("Idle message");
-		await updated();
-		element<VscodeButton>(".send").click();
+		await submitDraft();
 		const prompt = posts.find(post => post.type === "prompt");
 		check(prompt?.text === "Idle message" && prompt.delivery === undefined, "Idle Send attempted busy delivery");
 		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
@@ -4255,28 +4786,62 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	for (const command of ["/queue Task title", "/task Task title", "/tasks", "/snippet:test", "!pwd", "$pwd"]) {
 		run(`selected busy action preserves command parser for ${command}`, async () => {
 			busy();
-			element<VscodeButton>(".busy-send-toggle").click();
+			await element<VscodeButton>(".send-options").updateComplete;
+			element<VscodeButton>(".send-options").click();
 			element<HTMLInputElement>('[data-delivery="interrupt"]').click();
 			draft(command);
-			await updated();
-			element<VscodeButton>(".send").click();
+			await submitDraft();
 			const prompt = posts.find(post => post.type === "prompt");
 			check(prompt?.text === command && prompt.delivery === undefined, "Selected action replaced command parsing");
 			send({ type: "promptResult", requestId: prompt.requestId, accepted: false, message: "Command rejected" });
 			check(element<VscodeTextarea>(".input").value === command && posts.filter(post => post.type === "prompt").length === 1, "Rejected command lost draft or retried another action");
 		});
 	}
+	for (const [shape, message] of [
+		["slash command", ["  /p:review @file and the screenshot", ...Array.from({ length: 64 }, (_, index) => `Preserve review item ${index + 1}.`), ""].join("\n")],
+		["snippet command", "/snippet:test"],
+		["shell command", "!pwd"],
+		["dollar command", "$HOME/project"],
+	] as const) {
+		run(`Queue new task keeps a ${shape} and its attachments out of the active turn`, async () => {
+			init([], { draft: null });
+			busy("followUp");
+			draft(message);
+			send({ type: "attachFiles", images: [taskScreenshot], files: [taskFile] });
+			await updated();
+			element<VscodeButton>(".send-options").click();
+			queueDraftRadio().click();
+			const action = sendChooserAction();
+			check(action.textContent === "Queue task" && element(".send").getAttribute("aria-label") === "Queue new task"
+				&& text(".busy-send-hint") === "Enter: Queue new task", "A command-like draft bypassed the one-shot task destination");
+			noSubmission();
+			action.click();
+			const [queued, duplicate] = posts.filter(post => post.type === "prompt");
+			check(!duplicate && queued?.text === `/queue ${message.trim()}` && !("delivery" in queued) && !posts.some(post => post.type === "abort"),
+				"Queue new task did not send the complete command-like draft exactly once outside the active turn");
+			checkTaskScreenshot(queued, [taskFile]);
+			checkTaskAttachmentIds(queued, 2);
+			send({ type: "promptResult", requestId: queued.requestId, accepted: true });
+			check(!element<VscodeTextarea>(".input").value && !document.querySelector(screenshotSelector) && !document.querySelector(taskFileSelector), "Task admission left submitted content in the composer");
+		}, false);
+	}
 	run("busy slash command and ordinary message advertise the action they actually send", async () => {
 		busy();
-		element<VscodeButton>(".busy-send-toggle").click();
+		const button = element<VscodeButton>(".send-options");
+		await button.updateComplete;
+		button.click();
 		element<HTMLInputElement>('[data-delivery="interrupt"]').click();
-		const button = element<VscodeButton>(".send");
 		for (const [message, label, delivery] of [["/tasks", "Send command", undefined], ["Ordinary request", "Interrupt and send", "interrupt"]] as const) {
 			draft(message);
 			await updated();
 			const hint = element(".busy-send-hint");
 			check(hint.checkVisibility() && hint.textContent === `Enter: ${label}`, "Visible delivery hint advertised the wrong action");
-			check(button.title === `${label} (Enter)` && button.getAttribute("aria-label") === `${label} (Enter)`, "Send tooltip or accessible name advertised the wrong action");
+			check(button.title.includes(`${label} (Enter)`) && button.getAttribute("aria-label") === "Send options", "Send options lost its stable name or destination tooltip");
+			check(element(".send").getAttribute("aria-label") === label, "Primary Send advertised the wrong action");
+			if (button.getAttribute("aria-expanded") !== "true") button.click();
+			const action = sendChooserAction();
+			check(element<HTMLInputElement>('[data-delivery="interrupt"]').checked, "A command changed the working preference");
+			check(action.checkVisibility() && !action.disabled && action.textContent === label, "The visible draft action advertised the wrong destination");
 			const disclosure = element<HTMLDetailsElement>(".session-menu");
 			disclosure.open = true;
 			disclosure.dispatchEvent(new Event("toggle"));
@@ -4287,7 +4852,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			await updated();
 			includes("#composer-shortcuts .composer-shortcuts-body > p", `Enter: ${label}`);
 			element<VscodeButton>("#composer-shortcuts vscode-button").click();
-			button.click();
+			await submitDraft();
 			const prompt = posts.filter(post => post.type === "prompt").at(-1);
 			check(prompt?.text === message && prompt.delivery === delivery, `Incorrect delivery posted for ${message}`);
 			check(!posts.some(post => post.type === "abort"), "Send requested an independent abort");
@@ -4295,18 +4860,337 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		}
 		check(posts.filter(post => post.type === "prompt").length === 2, "Command and ordinary message did not each send once");
 	});
-	run("task shortcut overrides selected busy action without changing session selection", () => {
-		busy(); draft("Shortcut task");
-		element<VscodeButton>(".busy-send-toggle").click();
-		element<HTMLInputElement>('[data-delivery="interrupt"]').click();
+	run("idle Send options confirm a draft radio choice and Escape resets it without sending", async () => {
+		init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } } });
+		const message = "  Review the proposal :: Check sources; Summarize findings\nKeep the review brief.  ";
+		draft(message);
+		await updated();
+		const primary = element<VscodeButton>(".send-split > vscode-button.send");
+		const trigger = element<VscodeButton>('.send-split > vscode-button.send-options[aria-label="Send options"][aria-controls="busy-send-chooser"]');
+		check(primary.nextElementSibling === trigger && trigger.checkVisibility() && !trigger.disabled && trigger.getAttribute("aria-expanded") === "false", "Send did not expose adjacent primary and closed options controls");
+		check(document.querySelectorAll('[aria-controls="busy-send-chooser"]').length === 1, "Idle Send exposed multiple dropdown triggers");
+		const chooser = element("#busy-send-chooser.busy-send-chooser");
+		check(!chooser.checkVisibility(), "Idle actions were available before opening Send options");
+		trigger.click();
+		await updated();
+		check(chooser.checkVisibility() && trigger.getAttribute("aria-expanded") === "true", "The Send options chevron did not open the dropdown");
+		const { immediate, queue, action } = idleSendControls();
+		const fieldset = element<HTMLFieldSetElement>("fieldset.draft-send-options", chooser);
+		const radios = [...fieldset.querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+		check(chooser.querySelectorAll("fieldset").length === 1 && element("legend", fieldset).textContent?.trim() === "This draft" && radios.length === 2 && radios[0] === immediate && radios[1] === queue,
+			"Idle dropdown did not expose a single This draft group with its two radios");
+		for (const [radio, name] of [[immediate, "Send immediately"], [queue, "Queue new task"]] as const) {
+			const label = radio.labels?.[0];
+			check(label && label.htmlFor === radio.id && label.contains(radio) && label.checkVisibility() && label.textContent?.trim() === name, `Draft radio is missing its visible ${name} label`);
+		}
+		const description = document.getElementById(queue.getAttribute("aria-describedby") ?? "");
+		check(description?.checkVisibility() && description.textContent?.includes("attachments"), "Queue new task did not describe what happens to attachments");
+		const buttons = [...chooser.querySelectorAll<HTMLElement>("button, vscode-button")].filter(button => button.checkVisibility());
+		check(buttons.length === 1 && buttons[0] === action && action.textContent === "Send", "Idle dropdown did not expose exactly one confirm button");
+		check([immediate, queue, action].every(control => control.checkVisibility() && !control.disabled) && immediate.matches(":checked") && !queue.matches(":checked") && document.activeElement === immediate,
+			"Idle dropdown did not enable the draft controls and focus its default radio");
+		await browserStep("keyboard-arrow-down");
+		check(queue.matches(":checked") && !immediate.matches(":checked") && document.activeElement === queue && action.textContent?.trim() === "Queue task", "Keyboard selection did not choose and advertise Queue new task");
+		check(primary.getAttribute("aria-label") === "Queue new task" && text(".busy-send-hint") === "Enter: Queue new task", "Idle primary Send or Enter hint advertised the wrong destination");
+		const queueRow = queue.labels?.[0]?.parentElement;
+		check(queueRow, "Queue new task has no labelled row to indicate keyboard focus");
+		const focusStyle = getComputedStyle(queueRow);
+		check(focusStyle.outlineStyle !== "none" && parseFloat(focusStyle.outlineWidth) > 0, "The focused draft radio row did not show a keyboard focus outline");
+		noSubmission();
+		await browserStep("keyboard-escape");
+		check(!chooser.checkVisibility() && trigger.getAttribute("aria-expanded") === "false" && document.activeElement === trigger, "Escape did not dismiss Send options and restore trigger focus");
+		check(primary.getAttribute("aria-label") === "Send immediately", "Escape did not reset the idle send action");
+		noSubmission();
+		trigger.click();
+		const reopened = idleSendControls();
+		check(reopened.immediate.matches(":checked") && !reopened.queue.matches(":checked") && document.activeElement === reopened.immediate && reopened.action.textContent === "Send",
+			"Reopening Send options carried over the discarded one-off action");
 		const mounted = politeRegions();
-		element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, composed: true, cancelable: true }));
-		const prompt = posts.find(post => post.type === "prompt");
-		check(prompt?.text === "/queue Shortcut task" && prompt.delivery === undefined, "Task shortcut did not preserve queue parser");
-		send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
-		assertDeliveryReceipt(mounted, "Background task queued.");
-		includes(".busy-send-hint", "Interrupt and send");
+		await browserStep("keyboard-arrow-down");
+		check(reopened.queue.matches(":checked") && document.activeElement === reopened.queue, "Keyboard did not reach Queue new task after reopening");
+		noSubmission();
+		await browserStep("keyboard-enter");
+		await updated();
+		const [queued, duplicate] = posts.filter(post => post.type === "prompt");
+		check(!duplicate && queued?.text === `/queue ${message.trim()}` && !("delivery" in queued), "Queue new task did not send the complete task command exactly once");
+		const input = element<VscodeTextarea>(".input");
+		check(input.value === message, "Queue new task cleared the draft before acknowledgement");
+		check(trigger.disabled && trigger.getAttribute("aria-expanded") === "false" && !chooser.checkVisibility(), "Pending admission left dropdown actions available");
+		check(input.shadowRoot?.activeElement === input.wrappedElement, "Queue new task did not refocus the composer");
+		send({ type: "promptResult", requestId: queued.requestId, accepted: true });
+		await updated();
+		check(element<VscodeTextarea>(".input").value === "", "Queue acknowledgement did not clear the unchanged draft");
+		assertDeliveryReceipt(mounted, "Task queued.");
+		trigger.click();
+		await updated();
+		const empty = idleSendControls();
+		check([empty.immediate, empty.queue, empty.action].every(control => control.checkVisibility() && control.disabled), "Idle Send did not disable both draft choices and confirmation when empty");
+	}, false);
+	for (const mode of ["idle", "working"] as const) {
+		for (const activation of ["primary Send", "composer Enter"] as const) {
+			run(`${mode} ${activation} queues the selected draft once without changing the default`, async () => {
+				const working = mode === "working";
+				if (working) busy();
+				else send({ type: "meta", meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
+				const message = "Review the next proposal";
+				draft(message);
+				const primary = element<VscodeButton>(".send");
+				const trigger = element<VscodeButton>(".send-options");
+				const chooser = element("#busy-send-chooser");
+				const input = element<VscodeTextarea>(".input");
+				await trigger.updateComplete;
+				trigger.click();
+				if (working) element<HTMLInputElement>('input[type="radio"][data-delivery="followUp"]', chooser).click();
+				const queue = queueDraftRadio(chooser);
+				queue.click();
+				check(queue.checked && sendChooserAction().textContent?.trim() === "Queue task", "Selecting a task did not update the checked radio and confirmation");
+				noSubmission();
+				if (activation === "composer Enter") {
+					input.wrappedElement.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true }));
+					input.focus();
+					check(!chooser.checkVisibility() && input.shadowRoot?.activeElement === input.wrappedElement, "An outside press did not dismiss the chooser and let the composer take focus");
+				}
+				check(primary.getAttribute("aria-label") === "Queue new task" && element(".busy-send-hint").checkVisibility() && text(".busy-send-hint") === "Enter: Queue new task",
+					"Selecting a task did not update the primary Send and Enter destinations");
+				const mounted = politeRegions();
+				if (activation === "primary Send") await submitDraft();
+				else await browserStep("keyboard-enter");
+				const [queued, duplicate] = posts.filter(post => post.type === "prompt");
+				check(!duplicate && queued?.text === `/queue ${message}` && !("delivery" in queued), `${activation} did not queue the new task exactly once`);
+				check(!posts.some(post => post.type === "abort"), "Queue new task interrupted current work");
+				check(!chooser.checkVisibility() && input.shadowRoot?.activeElement === input.wrappedElement, `${activation} did not leave focus in the composer`);
+				send({ type: "promptResult", requestId: queued.requestId, accepted: true });
+				assertDeliveryReceipt(mounted, "Task queued.");
+				check(primary.getAttribute("aria-label") === (working ? "Queue follow-up" : "Send immediately"), "Queue acknowledgement did not restore the previous primary action");
+				draft("Continue the conversation");
+				await submitDraft();
+				const prompts = posts.filter(post => post.type === "prompt");
+				const sent = prompts[1];
+				check(prompts.length === 2 && sent?.text === "Continue the conversation" && sent.delivery === (working ? "followUp" : undefined), "The next ordinary draft did not use the prior default");
+				send({ type: "promptResult", requestId: sent.requestId, accepted: true });
+			});
+		}
+		for (const change of ["activity change", "composer context"] as const) {
+			run(`${change} resets a one-off task from ${mode} without sending`, async () => {
+				const working = mode === "working";
+				if (working) busy("followUp");
+				else send({ type: "meta", meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
+				draft("Keep this draft");
+				const trigger = element<VscodeButton>(".send-options");
+				await trigger.updateComplete;
+				trigger.click();
+				queueDraftRadio().click();
+				check(element(".send").getAttribute("aria-label") === "Queue new task", "Setup did not select the one-off action");
+				if (change === "composer context") {
+					send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber + 1 } });
+				} else if (working) {
+					send({ type: "meta", meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
+					send({ type: "state", state: baseState });
+				} else busy();
+				const expected = change === "activity change" ? (working ? "Send immediately" : "Steer current turn") : (working ? "Queue follow-up" : "Send immediately");
+				check(!element("#busy-send-chooser").checkVisibility() && element(".send").getAttribute("aria-label") === expected, `${change} carried over the one-off action or left its chooser open`);
+				check(element<VscodeTextarea>(".input").value === "Keep this draft", `${change} discarded the unsent draft`);
+				trigger.click();
+				check(!queueDraftRadio().checked, `${change} left Queue new task selected on reopen`);
+				noSubmission();
+			});
+		}
+	}
+	run("working Send options separate the one-off task from session defaults and Enter confirms the selected radio", async () => {
+		busy(); draft("Check the proposal");
+		const trigger = element<VscodeButton>(".send-options");
+		await trigger.updateComplete;
+		trigger.click();
+		await updated();
+		const chooser = element(".busy-send-chooser");
+		const [draftOptions, sessionOptions, extra] = chooser.querySelectorAll<HTMLFieldSetElement>("fieldset");
+		check(draftOptions && sessionOptions && !extra && element("legend", draftOptions).textContent?.trim() === "This draft"
+			&& element("legend", sessionOptions).textContent?.startsWith("Send while working"), "Working dropdown did not expose This draft before Send while working");
+		const queue = queueDraftRadio(chooser);
+		const queueLabel = queue.labels?.[0];
+		check(draftOptions.querySelectorAll('input[type="radio"]').length === 1 && queue.checkVisibility() && !queue.disabled
+			&& queueLabel?.checkVisibility() && queueLabel.textContent?.trim() === "Queue new task", "Working This draft group did not expose only Queue new task");
+		const checkedRadios = () => chooser.querySelectorAll('input[type="radio"]:checked');
+		const steer = element<HTMLInputElement>('[data-delivery="steer"]', sessionOptions);
+		const followUp = element<HTMLInputElement>('[data-delivery="followUp"]', sessionOptions);
+		const action = sendChooserAction();
+		check(checkedRadios().length === 1 && steer.checked && document.activeElement === steer && action.checkVisibility() && !action.disabled && action.textContent === "Steer current turn",
+			"Working dropdown did not focus and advertise the default steering action");
+		await browserStep("keyboard-arrow-up");
+		check(checkedRadios().length === 1 && queue.checked && document.activeElement === queue, "ArrowUp did not select the one-off task exclusively across both fieldsets");
+		noSubmission();
+		followUp.focus();
+		followUp.click();
+		check(checkedRadios().length === 1 && followUp.checked && action.textContent?.trim() === "Queue follow-up", "Selecting follow-up did not replace the one-off task and update the footer");
+		noSubmission();
+		await browserStep("keyboard-enter");
+		const [sent, duplicate] = posts.filter(post => post.type === "prompt");
+		check(!duplicate && sent?.text === "Check the proposal" && sent.delivery === "followUp", "Enter on the working radio did not submit the selected delivery exactly once");
+		const input = element<VscodeTextarea>(".input");
+		check(!chooser.checkVisibility() && input.shadowRoot?.activeElement === input.wrappedElement && input.value === "Check the proposal",
+			"Working radio confirmation did not dismiss the chooser and refocus the unacknowledged draft");
+		send({ type: "promptResult", requestId: sent.requestId, accepted: true });
+		draft("Continue after this turn");
+		await updated();
+		includes(".busy-send-hint", "Queue follow-up");
+		trigger.click();
+		const nextAction = sendChooserAction();
+		await nextAction.updateComplete;
+		check(document.activeElement === element('[data-delivery="followUp"]:checked', chooser) && nextAction.textContent === "Queue follow-up",
+			"Confirming with Enter did not retain the working preference for the next draft");
+		nextAction.click();
+		const prompts = posts.filter(post => post.type === "prompt");
+		const next = prompts[1];
+		check(prompts.length === 2 && next?.text === "Continue after this turn" && next.delivery === "followUp", "The footer button did not submit the same selected delivery as radio Enter");
+		send({ type: "promptResult", requestId: next.requestId, accepted: true });
 	});
+	for (const mode of ["idle", "working"] as const) {
+		run(`${mode} Queue new task retains mixed attachments and text through rejection and matching acknowledgement`, async () => {
+			const message = "Review the screenshot and context";
+			const draftId = "mixed-task-draft";
+			init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } }, draft: { id: draftId, text: message } });
+			if (mode === "working") busy("followUp");
+			send({ type: "attachFiles", images: [taskScreenshot], files: [taskFile] });
+			const input = element<VscodeTextarea>(".input");
+			const trigger = element<VscodeButton>(".send-options");
+			const mounted = politeRegions();
+			const receipt = "Task queued.";
+			let rejectedRequestId: number | undefined;
+			for (const attempt of [1, 2]) {
+				await updated();
+				trigger.click();
+				const queue = queueDraftRadio();
+				const action = sendChooserAction();
+				await action.updateComplete;
+				const defaultSelected = mode === "working"
+					? element<HTMLInputElement>('fieldset.busy-send-options input[type="radio"][data-delivery="followUp"]').checked
+					: idleSendControls().immediate.checked;
+				check(defaultSelected && !queue.checked, "Opening the chooser inherited a previously submitted one-off task");
+				check(queue.checkVisibility() && !queue.disabled, "Queue new task was unavailable for a mixed draft");
+				queue.click();
+				check(sendChooserAction().textContent?.trim() === "Queue task", "Queue new task did not expose its confirmation label");
+				check(posts.filter(post => post.type === "prompt").length === attempt - 1, "Selecting Queue new task submitted a mixed draft before confirmation");
+				action.click();
+				input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, composed: true, cancelable: true }));
+				const prompts = posts.filter(post => post.type === "prompt");
+				const prompt = prompts.at(-1);
+				check(prompts.length === attempt && prompt?.text === `/queue ${message}` && !("delivery" in prompt) && typeof prompt.requestId === "number" && prompt.requestId !== rejectedRequestId,
+					"Queue new task did not send the draft once as a new task request");
+				checkTaskScreenshot(prompt, [taskFile]);
+				checkTaskAttachmentIds(prompt, 2);
+				check(prompt.draftId === draftId, "Queue new task did not identify the submitted draft");
+				if (rejectedRequestId !== undefined) send({ type: "promptResult", requestId: rejectedRequestId, accepted: true });
+				checkRetainedTaskDraft(message, taskScreenshotUrl, "Pending submission or a stale acknowledgement discarded the draft");
+				check(!politeRegions().some(region => region.textContent?.includes(receipt)), "An unaccepted task announced success");
+				if (attempt === 1) {
+					const failure = "The task was not saved.";
+					send({ type: "promptResult", requestId: prompt.requestId, accepted: false, message: failure });
+					check(visibleDeliveryText(failure) && posts.filter(post => post.type === "prompt").length === attempt
+						&& !politeRegions().some(region => region.textContent?.includes(receipt)), "Queue rejection did not report the failure without fallback or a success receipt");
+					checkRetainedTaskDraft(message, taskScreenshotUrl, "Queue rejection discarded a draft attachment or text");
+					check(element(".send").getAttribute("aria-label") === (mode === "working" ? "Queue follow-up" : "Send immediately"), "A rejected task changed the retained draft's default action");
+					rejectedRequestId = prompt.requestId;
+				} else send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+			}
+			check(input.value === "" && !document.querySelector(screenshotSelector) && !document.querySelector(taskFileSelector),
+				"Matching acknowledgement did not clear the submitted text and both attachments");
+			assertDeliveryReceipt(mounted, receipt);
+			check(posts.filter(post => post.type === "prompt").length === 2 && !posts.some(post => post.type === "abort"), "Queue admission retried or interrupted the active turn");
+		}, false);
+	}
+	for (const mode of ["idle", "working"] as const) {
+		run(`${mode} Queue new task confirmation submits a picked file without text or images`, async () => {
+			init([], { meta: { ...meta, id: currentId, permissionMode: "ask", permissionState: { status: "ready", revision: 1 } }, draft: null });
+			if (mode === "working") busy("followUp");
+			send({ type: "attachFiles", images: [], files: [taskFile] });
+			await updated();
+			element<VscodeButton>(".send-options").click();
+			const queue = queueDraftRadio();
+			check(queue.checkVisibility() && !queue.disabled, "A file-only draft could not choose Queue new task");
+			queue.click();
+			noSubmission();
+			sendChooserAction().click();
+			const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+			check(!duplicate && prompt?.text === "/queue " && !("delivery" in prompt) && Array.isArray(prompt.images) && prompt.images.length === 0,
+				"Queue new task did not submit the file-only draft exactly once");
+			checkTaskFiles(prompt, [taskFile]);
+			checkTaskAttachmentIds(prompt, 1);
+			check(text(taskFileSelector).includes(taskFile.name), "Pending admission cleared the picked file");
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+			check(!document.querySelector(taskFileSelector), "Matching acknowledgement did not clear the picked file");
+		}, false);
+	}
+	for (const activation of ["Alt+Enter", "/queue", "Alt+Enter with /queue"] as const) {
+		run(`${activation} queues a new task without changing the working preference`, async () => {
+			busy(); draft(activation === "Alt+Enter" ? "Shortcut task" : "/queue Shortcut task");
+			await element<VscodeButton>(".send-options").updateComplete;
+			element<VscodeButton>(".send-options").click();
+			element<HTMLInputElement>('[data-delivery="interrupt"]').click();
+			const mounted = politeRegions();
+			if (activation === "/queue") await submitDraft();
+			else element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, composed: true, cancelable: true }));
+			const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+			check(!duplicate && prompt?.text === "/queue Shortcut task" && !("delivery" in prompt), `${activation} did not queue exactly once outside the working delivery`);
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+			assertDeliveryReceipt(mounted, "Task queued.");
+			includes(".busy-send-hint", "Interrupt and send");
+		});
+	}
+	run("Queue new task preserves editor-context text and queues it once", async () => {
+		init([], { draft: null });
+		busy("followUp");
+		const message = "Review the selected editor context";
+		ui("set_editor_text", { text: message });
+		await updated();
+		check(element<VscodeTextarea>(".input").value === message, "Editor context did not become the composer draft");
+		element<VscodeButton>(".send-options").click();
+		queueDraftRadio().click();
+		noSubmission();
+		const mounted = politeRegions();
+		await submitDraft();
+		const [queued, duplicate] = posts.filter(post => post.type === "prompt");
+		check(!duplicate && queued?.text === `/queue ${message}` && !("delivery" in queued), "Queue new task changed editor-context text or submitted it more than once");
+		send({ type: "promptResult", requestId: queued.requestId, accepted: true });
+		check(element<VscodeTextarea>(".input").value === "", "Matching task acknowledgement did not clear editor-context text");
+		assertDeliveryReceipt(mounted, "Task queued.");
+		includes(".busy-send-hint", "Queue follow-up");
+	}, false);
+	for (const modifier of ["Ctrl", "Cmd"] as const) {
+		run(`${modifier}+Shift+Enter queues a pasted image without text or changing busy delivery`, async () => {
+			busy("followUp");
+			await stageTaskScreenshot("paste");
+			element<VscodeTextarea>(".input").wrappedElement.dispatchEvent(new KeyboardEvent("keydown", {
+				key: "Enter", ctrlKey: modifier === "Ctrl", metaKey: modifier === "Cmd", shiftKey: true, bubbles: true, composed: true, cancelable: true,
+			}));
+			const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+			check(!duplicate && prompt?.text === "/queue " && prompt.delivery === undefined, "Task shortcut did not queue the image-only draft exactly once");
+			checkTaskScreenshot(prompt);
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+			check(!document.querySelector(screenshotSelector), "Matching acknowledgement did not clear the pasted screenshot");
+			includes(".busy-send-hint", "Queue follow-up");
+		});
+	}
+	for (const command of ["/task", "/queue"]) {
+		run(`Queue new task preserves typed ${command} with a pasted image and empty file`, async () => {
+			init([], { draft: null });
+			busy();
+			const file = new File([], "empty.txt", { type: "text/plain" });
+			await stageTaskScreenshot("paste", file);
+			draft(command);
+			await updated();
+			element<VscodeButton>(".send-options").click();
+			queueDraftRadio().click();
+			noSubmission();
+			sendChooserAction().click();
+			const [prompt, duplicate] = posts.filter(post => post.type === "prompt");
+			check(!duplicate && prompt?.text === command && !("delivery" in prompt), "Queue new task changed the typed task prefix or submitted twice");
+			checkTaskScreenshot(prompt, [{ name: file.name, mimeType: file.type, size: 0, data: "" }]);
+			checkTaskAttachmentIds(prompt, 2);
+			send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
+			check(element<VscodeTextarea>(".input").value === "" && !document.querySelector(screenshotSelector) && !document.querySelector(taskFileSelector),
+				"Matching command acknowledgement did not clear the draft and both attachments");
+		}, false);
+	}
 	run("Help exposes live composer shortcuts without sending or interrupting", async () => {
 		busy("followUp"); draft("Keep help draft");
 		const disclosure = element<HTMLDetailsElement>(".session-menu");
@@ -4318,7 +5202,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		await updated();
 		const surface = element<HTMLDetailsElement>("#composer-shortcuts");
 		check(surface.open && !surface.classList.contains("hidden"), "Help did not open the shortcut surface");
-		for (const shortcut of ["Enter: Queue follow-up", "Shift+Enter", "Escape", "text-only"]) check(surface.textContent?.includes(shortcut), `Help omitted ${shortcut}`);
+		for (const shortcut of ["Enter: Queue follow-up", "Shift+Enter", "Escape", "Tasks accept text, images, and other file attachments, alone or together."]) check(surface.textContent?.includes(shortcut), `Help omitted ${shortcut}`);
 		check(element<VscodeTextarea>(".input").value === "Keep help draft", "Help mutated composer draft");
 		check(!posts.some(post => post.type === "prompt" || post.type === "abort"), "Help sent or interrupted work");
 		const close = [...surface.querySelectorAll<VscodeButton>("vscode-button")].find(button => button.textContent === "Close help");
@@ -4329,8 +5213,8 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		run(`a compaction refresh reconciles only the submitted draft: ${outcome}`, async () => {
 			send({ type: "meta", meta: { ...meta, id: currentId, permissionState: { status: "ready" } } });
 			draft("/compact");
-			await updated();
-			element<VscodeButton>(".send").click();
+			check(element(".send").getAttribute("aria-label") === "Send immediately", "An idle slash command did not retain the primary Send name");
+			await submitDraft();
 			const prompt = posts.find(post => post.type === "prompt");
 			check(prompt?.text === "/compact" && typeof prompt.requestId === "number", "Missing compaction request");
 			const retainPromptId = outcome === "unrelated request" ? prompt.requestId + 1 : prompt.requestId;
@@ -4344,17 +5228,21 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 	}
 	run("pending admission retains newer edits and rejected delivery retains the original draft", async () => {
 		busy(); draft("Original request");
-		await updated();
-		element<VscodeButton>(".send").click();
+		await submitDraft();
 		const first = posts.find(post => post.type === "prompt");
 		check(first, "Send did not request admission");
 		draft("Newer unsent edits");
 		await updated();
-		check(element<VscodeButton>(".send").disabled, "Pending admission allowed duplicate submission");
+		for (const selector of [".send", ".send-options"]) {
+			const button = element<VscodeButton>(selector);
+			check(button.checkVisibility() && button.disabled, `Pending admission did not disable ${selector}`);
+			button.click();
+		}
+		check(!element(".busy-send-chooser").checkVisibility() && posts.filter(post => post.type === "prompt").length === 1, "Pending admission allowed opening the dropdown or duplicate submission");
 		send({ type: "promptResult", requestId: first.requestId, accepted: true });
 		await updated();
 		check(element<VscodeTextarea>(".input").value === "Newer unsent edits", "Admission acknowledgement discarded newer draft edits");
-		element<VscodeButton>(".send").click();
+		await submitDraft();
 		const second = posts.filter(post => post.type === "prompt").at(-1);
 		check(second && second.requestId !== first.requestId, "Next draft did not receive its own admission request");
 		send({ type: "promptResult", requestId: second.requestId, accepted: false, message: "Delivery rejected" });
@@ -4370,8 +5258,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			busy(); draft("Keep this request");
 			const file = { name: "context.txt", path: "/project/context.txt", mimeType: "text/plain" };
 			send({ type: "attachFiles", images: [], files: [file] });
-			await updated();
-			element<VscodeButton>(".send").click();
+			await submitDraft();
 			const prompt = posts.find(post => post.type === "prompt");
 			check(prompt && visibleDeliveryText("Sending…"), "The request never entered visible pending admission");
 			const timeout = "Timed out waiting for omp; the command may have been accepted. It has not been replayed.";
@@ -4394,8 +5281,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			const fileA = { name: "A.txt", path: "/project/A.txt", mimeType: "text/plain" };
 			const fileB = { name: "B.txt", path: "/project/B.txt", mimeType: "text/plain" };
 			send({ type: "attachFiles", images: [], files: [fileA] });
-			await updated();
-			element<VscodeButton>(".send").click();
+			await submitDraft();
 			const first = posts.find(post => post.type === "prompt");
 			check(first?.text === "First draft" && Array.isArray(first.files) && first.files.length === 1 && first.files[0]?.path === fileA.path, "First admission did not include only A");
 			send({ type: "attachFiles", images: [], files: [fileB] });
@@ -4405,8 +5291,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			const chips = text(".attachments");
 			check(chips.includes(fileB.name) && chips.includes(fileA.name) === !accepted, "Admission acknowledged the wrong attachment chips");
 			if (accepted) draft("Send B next");
-			await updated();
-			element<VscodeButton>(".send").click();
+			await submitDraft();
 			const prompts = posts.filter(post => post.type === "prompt");
 			const next = prompts[1];
 			const expected = accepted ? [fileB.path] : [fileA.path, fileB.path];
@@ -4420,10 +5305,15 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		run(`${ingress} blocks sending and queueing until all attachment reads settle`, async () => {
 			busy(); draft("Keep this text");
 			const input = element<VscodeTextarea>(".input");
-			const button = element<VscodeButton>(".send");
+			const primary = element<VscodeButton>(".send");
+			const trigger = element<VscodeButton>(".send-options");
 			const statusSelector = '.attachment-read-status[role="status"]';
 			await updated();
-			check(!button.disabled, "Draft was not sendable before attaching a file");
+			trigger.click();
+			await updated();
+			const action = sendChooserAction();
+			check(action.checkVisibility() && !action.disabled, "Draft was not sendable before attaching a file");
+			trigger.click();
 			const attachments = [{ name: "pending.txt", contents: "contents" }];
 			if (ingress === "drop") attachments.push({ name: "second.txt", contents: "other bytes" });
 			const transfer = new DataTransfer();
@@ -4438,8 +5328,20 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 				await updated();
 				check(reads.length > 0, "File event did not begin reading the attached file");
 				const status = element(statusSelector);
-				check(status.checkVisibility() && status.textContent?.includes("Reading attachments") && button.disabled, "Pending file read did not show visible progress and disable Send");
-				button.click();
+				check(status.checkVisibility() && status.textContent?.includes("Reading attachments"), "Pending file read did not show visible progress");
+				check(primary.disabled, "Pending file read left primary Send enabled");
+				primary.click();
+				check(trigger.checkVisibility() && !trigger.disabled, "Pending file read disabled the Send options trigger");
+				trigger.click();
+				await updated();
+				check(action.checkVisibility() && action.disabled, "Pending file read did not disable confirmation");
+				action.click();
+				const followUp = element<HTMLInputElement>('[data-delivery="followUp"]');
+				check(followUp.checkVisibility() && !followUp.disabled, "Pending file reads blocked changing the busy delivery preference");
+				followUp.click();
+				followUp.focus();
+				check(followUp.checked, "Busy delivery could not be selected during a pending read");
+				followUp.dispatchEvent(new KeyboardEvent("keydown", { ...options, key: "Enter" }));
 				for (const altKey of [false, true]) input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { ...options, key: "Enter", altKey }));
 				noSubmission();
 				if (ingress === "failed paste") reads[0].reader.dispatchEvent(new ProgressEvent("error"));
@@ -4449,7 +5351,9 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 						check(read, `No pending read for ${attachment.name}`);
 						if (index > 0) {
 							send({ type: "composerContext", context: { sessionId: currentId, generation: caseNumber + 1 } });
-							check(element(statusSelector).checkVisibility() && button.disabled, "Finishing one read released Send before the remaining file was ready");
+							if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
+							await updated();
+							check(element(statusSelector).checkVisibility() && primary.disabled && action.checkVisibility() && action.disabled, "Finishing one read released the draft controls before the remaining file was ready");
 							input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", { ...options, key: "Enter" }));
 							noSubmission();
 						}
@@ -4463,17 +5367,20 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 				await updated();
 				flush();
 				noSubmission();
-				check(!document.querySelector(statusSelector)?.checkVisibility() && !button.disabled && input.value === "Keep this text", "Settled read left Send blocked or lost the draft");
+				if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
+				await updated();
+				check(!document.querySelector(statusSelector)?.checkVisibility() && !primary.disabled && action.checkVisibility() && !action.disabled && input.value === "Keep this text",
+					"Settled read left draft controls blocked or lost the draft");
 				if (ingress === "failed paste") {
 					includes(".notice.warning", "pending.txt could not be read and was not attached");
 					check(element(".notice.warning").checkVisibility(), "Read failure warning was not visible");
 					check(!text(".attachments").includes(attachments[0].name), "A failed read appeared as a staged file");
 				} else {
 					for (const { name } of attachments) includes(".attachments", name);
-					button.click();
+					await submitDraft();
 					const prompts = posts.filter(post => post.type === "prompt");
 					const prompt = prompts[0];
-					check(prompts.length === 1 && prompt?.text === "Keep this text", "Explicit Send lost the draft or submitted more than once");
+					check(prompts.length === 1 && prompt?.text === "Keep this text" && prompt.delivery === "followUp", "Explicit Send lost the draft or selected delivery, or submitted more than once");
 					const files = prompt.files;
 					check(Array.isArray(files) && files.length === attachments.length && attachments.every(({ name, contents }) => files.some(file => file?.name === name && file.data === btoa(contents))), "Explicit Send lost or misread attachment bytes");
 					send({ type: "promptResult", requestId: prompt.requestId, accepted: true });
@@ -4483,7 +5390,7 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 			}
 		});
 	}
-	run("composing Escape is left to the IME; ordinary Escape interrupts once", () => {
+	run("composing Escape is left to the IME and ordinary Escape does not interrupt work", () => {
 		busy(); draft("Draft while working");
 		const input = element<VscodeTextarea>(".input");
 		input.focus();
@@ -4491,9 +5398,9 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		const composing = new KeyboardEvent("keydown", { ...options, isComposing: true });
 		input.wrappedElement.dispatchEvent(composing);
 		check(!composing.defaultPrevented && !posts.some(post => post.type === "abort"), "Composing Escape was consumed or interrupted active work");
-		const ordinary = new KeyboardEvent("keydown", options);
-		input.wrappedElement.dispatchEvent(ordinary);
-		check(ordinary.defaultPrevented && posts.filter(post => post.type === "abort").length === 1, "Ordinary Escape did not request exactly one interruption");
+		input.wrappedElement.dispatchEvent(new KeyboardEvent("keydown", options));
+		check(!posts.some(post => post.type === "abort"), "Ordinary Escape interrupted active work");
+		check(input.value === "Draft while working", "Escape changed the draft");
 	});
 	run("interruption acknowledgement is pending outcome and prevents duplicate interruption", async () => {
 		busy(); draft("Retained while interrupting");
@@ -4514,6 +5421,12 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		includes(".delivery-status", "awaiting reported outcome");
 		includes(".todos", "Unfinished work");
 		check(element<VscodeTextarea>(".input").value === "Retained while interrupting" && stop.disabled, "Acknowledgement cleared the draft or claimed interruption was complete");
+		for (const selector of [".send", ".send-options"]) {
+			const button = element<VscodeButton>(selector);
+			check(button.checkVisibility() && button.disabled, `Pending interruption did not disable ${selector}`);
+			button.click();
+		}
+		check(!element(".busy-send-chooser").checkVisibility(), "Pending interruption allowed opening Send options");
 		noSubmission();
 	});
 	run("session menu groups and raw wrapping preserve exact evidence and output layout", async () => {
@@ -5240,6 +6153,9 @@ test("root operational events and non-dialog extension UI reach production brows
 		["welcome-end", "Input.dispatchKeyEvent", { type: "keyDown", key: "End", code: "End", windowsVirtualKeyCode: 35 }],
 		["welcome-home", "Input.dispatchKeyEvent", { type: "keyDown", key: "Home", code: "Home", windowsVirtualKeyCode: 36 }],
 		["keyboard-enter", "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }],
+		["keyboard-arrow-down", "Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 }],
+		["keyboard-arrow-up", "Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38 }],
+		["keyboard-escape", "Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }],
 		["keyboard-tab", "Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 }],
 		["keyboard-space", "Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", windowsVirtualKeyCode: 32 }],
 		["keyboard-shift-tab", "Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, modifiers: 8 }],

@@ -1,12 +1,15 @@
 // Copyright 2026, AllWorldIT
 // SPDX-License-Identifier: MIT
 
-const counters = ["runtimeVisited", "diagnosticsCompared", "diagnosticTreeVisited", "diagnosticsMaterialized"] as const;
+const counters = ["runtimeVisited", "diagnosticsCompared", "diagnosticTreeVisited", "diagnosticsMaterialized",
+	"ompInputBytes", "ompInputFrames", "ompMessageFrames", "ompToolFrames", "ompSubagentFrames", "ompResponseFrames", "ompLifecycleFrames", "ompOtherFrames",
+	"ompMessageBytes", "ompToolBytes", "ompSubagentBytes", "ompResponseBytes", "ompLifecycleBytes", "ompOtherBytes",
+	"socketDrains"] as const;
 const timingNames = [
 	"hostStdoutIngest", "hostFrameHandle", "hostEventRetention", "hostEventBroadcast", "hostRootHistoryMerge",
 	"hostRuntimeRebase", "hostRuntimeRetract", "hostChildRebase", "hostSnapshotBuild", "hostTranscriptPage",
 	"hostHistoryReset", "hostHistoryLoadWall", "hostToolFileSnapshot",
-	"hostFrameParse", "mirrorReduce", "dialogRoute", "panelDispatch", "panelFlush", "panelInit", "editIndex", "stoppedIndex", "stoppedPage",
+	"hostFrameParse", "hostSocketDrain", "mirrorReduce", "dialogRoute", "panelDispatch", "panelFlush", "panelInit", "editIndex", "stoppedIndex", "stoppedPage",
 	"postToReceive", "receiveToApply", "receiveToAck", "batchPostToReceive", "batchReceiveToApply", "batchApplyToAck",
 	"toolMerge", "cardRender", "composerInputToFrame", "composerKeyDispatch",
 	"orderedDrain", "orderedMessage", "transcriptReplaySlice", "transcriptReplayElapsed", "transcriptEarlierReplay",
@@ -29,7 +32,7 @@ export function setScaleWorkEnabled(enabled: boolean): void {
 }
 
 function emptyWork(): ScaleWork {
-	return { runtimeVisited: 0, diagnosticsCompared: 0, diagnosticTreeVisited: 0, diagnosticsMaterialized: 0, postToReceiveCount: 0, postToReceiveMs: 0, receiveToAckCount: 0, receiveToAckMs: 0, toolMergeCount: 0, toolMergeMs: 0, cardRenderCount: 0, cardRenderMs: 0 };
+	return { runtimeVisited: 0, diagnosticsCompared: 0, diagnosticTreeVisited: 0, diagnosticsMaterialized: 0, ompInputBytes: 0, ompInputFrames: 0, ompMessageFrames: 0, ompToolFrames: 0, ompSubagentFrames: 0, ompResponseFrames: 0, ompLifecycleFrames: 0, ompOtherFrames: 0, ompMessageBytes: 0, ompToolBytes: 0, ompSubagentBytes: 0, ompResponseBytes: 0, ompLifecycleBytes: 0, ompOtherBytes: 0, socketDrains: 0, postToReceiveCount: 0, postToReceiveMs: 0, receiveToAckCount: 0, receiveToAckMs: 0, toolMergeCount: 0, toolMergeMs: 0, cardRenderCount: 0, cardRenderMs: 0 };
 }
 
 export function resetScaleWork(): void {
@@ -63,7 +66,7 @@ const gaugeKeys = [
 	"rootRows", "childRows", "runtimeSlots", "invocationEntries", "jobEntries", "previewEntries",
 	"pageEntries", "transcriptEntries", "priorOutputs", "priorDiagnostics", "childPriorOutputs",
 	"childPriorDiagnostics", "socketPendingBytes",
-	"clientSocketPendingBytes", "ompStdinPendingBytes", "ompStdoutBufferedBytes", "startupTraceFrames", "clientTraceQueuedFrames",
+	"clientSocketPendingBytes", "ompStdinPendingBytes", "ompStdoutBufferedBytes", "ompLargestFrameBytes", "socketPendingHighWaterBytes", "startupTraceFrames", "clientTraceQueuedFrames", "queuedSocketBytes", "slowClients", "deliveryGaps",
 	"pendingTransitionFrames", "pendingOmpRequests", "pendingPromptAdmissions", "pendingBashRequests", "pendingModelRequests",
 	"pendingThinkingRequests", "pendingSubagentSteering", "pendingDialogs", "historyLoads", "historyLoadingRows",
 	"usageCacheEntries", "responseCacheEntries", "rootToolOwners", "rootToolPlacements", "runningTools", "endedTools",

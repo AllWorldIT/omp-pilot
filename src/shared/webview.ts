@@ -83,9 +83,18 @@ export interface FileAttachment {
 	path?: string;
 }
 
-export type BusySendAction = "steer" | "followUp" | "task" | "interrupt";
+/** Session defaults while working. Queuing a task applies to one draft only. */
+export const BUSY_SEND_ACTIONS = ["steer", "followUp", "interrupt"] as const;
+export type BusySendAction = typeof BUSY_SEND_ACTIONS[number];
+
 /** Invalidated when the host replaces the active conversation. */
 export interface ComposerContext { sessionId: string; generation: number }
+
+/** A native edit uses its request revision as the ID; subsequent edits get fresh IDs and retain the revision. */
+export interface StoredDraft { id: string; text: string; revision?: string }
+
+/** IDs follow images then files and survive tray edits, including duplicate names and bytes. */
+export interface DraftAttachments { images: ImageAttachment[]; files: FileAttachment[]; ids: string[] }
 
 /** Folder/launcher defaults, never the active session's flags or resolved thinking. */
 export interface ChatSettingDefaults {
@@ -138,10 +147,12 @@ export type EventDropReason = typeof EVENT_DROP_REASONS[number];
 export type ToWebview =
 	| { type: "eventDiagnostics"; enabled: boolean }
 	| { type: "scaleSample"; id: number }
-	| { type: "bootstrap"; meta: SessionMeta; connected: boolean; home: string; commands: SlashCommand[] }
+	| { type: "bootstrap"; meta: SessionMeta; connected: boolean; home: string; commands: SlashCommand[]; draft?: StoredDraft | null; draftAttachments?: DraftAttachments }
 	| {
 			type: "init";
 			meta: SessionMeta;
+			draft?: StoredDraft | null;
+			draftAttachments?: DraftAttachments;
 			messages: unknown[];
 			inflight: { messageId: string; message: unknown } | null;
 			runningTools: RunningTool[];
@@ -196,6 +207,8 @@ export type ToWebview =
 	| { type: "chatConfig"; toolCardsCollapsed: boolean; sendWhileBusy: "steer" | "followUp"; settingDefaults: ChatSettingDefaults; readEvidence?: ReadEvidenceSettings; toolEvidence?: ToolEvidenceSettings }
 	/** Only the named pending prompt still owns its outcome across this history refresh. */
 	| { type: "composerContext"; context: ComposerContext; retainPromptId?: number }
+	| { type: "draftChanged"; sessionId: string; previousId?: string; draft: StoredDraft }
+	| { type: "draftAttachmentsChanged"; sessionId: string; previousIds: string[]; attachments: DraftAttachments }
 	/** Admission only, not completion of the requested work. */
 	| { type: "promptResult"; requestId: number; accepted: boolean; message?: string }
 	| { type: "abortResult"; requestId: number; accepted: boolean; message?: string }
@@ -246,7 +259,9 @@ export type FromWebview =
 	| { type: "eventBatchStage"; receipt: number; stage: "received" | "applied"; at: number }
 	| { type: "eventBatchApplied"; receipt: number; handled: number; drops?: Partial<Record<EventDropReason, number>> }
 	| { type: "eventDrop"; reason: EventDropReason }
-	| { type: "prompt"; text: string; images?: ImageAttachment[]; files?: FileAttachment[]; requestId?: number; context?: ComposerContext; delivery?: BusySendAction }
+	| { type: "saveDraft"; sessionId: string; previousId?: string; draft: StoredDraft }
+	| { type: "saveDraftAttachments"; sessionId: string; previousIds: string[]; attachments: DraftAttachments }
+	| { type: "prompt"; text: string; images?: ImageAttachment[]; files?: FileAttachment[]; requestId?: number; context?: ComposerContext; delivery?: BusySendAction; draftId?: string; attachmentIds?: string[] }
 	| { type: "abort"; requestId?: number; context?: ComposerContext }
 	| { type: "deliverySettings"; context: ComposerContext }
 	| { type: "uiResponse"; res: { id: string; [k: string]: unknown } }

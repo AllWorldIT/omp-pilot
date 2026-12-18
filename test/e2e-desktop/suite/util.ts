@@ -84,7 +84,8 @@ export function readChanges(id: string): FileChange[] {
 /** The raw queue.json (undefined when absent/unparsable). */
 export function readQueue(id: string): TaskQueue | undefined {
 	try {
-		return JSON.parse(fs.readFileSync(path.join(sessionDir(id), "queue.json"), "utf8")) as TaskQueue;
+		const raw = JSON.parse(fs.readFileSync(path.join(sessionDir(id), "queue.json"), "utf8")) as TaskQueue | { version: number; queue: TaskQueue };
+		return "version" in raw ? raw.queue : raw;
 	} catch {
 		return undefined;
 	}

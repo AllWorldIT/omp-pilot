@@ -839,7 +839,7 @@ function bindSession(msg: Extract<ToWebview, { type: "bootstrap" | "init" }>): v
 	if (meta.status === "stopped") hasConnected = false;
 	if (meta.status === "starting") transcriptReady = false;
 	commands = msg.commands;
-	composer.restoreDraft(meta.id);
+	composer.restoreDraft(meta.id, msg.draft, msg.draftAttachments);
 	setConnected(msg.connected);
 	home = msg.home;
 }
@@ -1749,6 +1749,12 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 		case "composerContext":
 			composer.onContext(msg);
 			return;
+		case "draftChanged":
+			composer.onDraftChanged(msg);
+			return;
+		case "draftAttachmentsChanged":
+			composer.onDraftAttachmentsChanged(msg);
+			return;
 		case "promptResult":
 			composer.onPromptResult(msg);
 			return;
@@ -1785,7 +1791,9 @@ function handleMessage(msg: Exclude<OrderedMessage, SnapshotMessage | WebviewEve
 			composer.attachFiles(msg);
 			return;
 		case "focusComposer":
-			if (!msg.requireFocus || document.hasFocus()) input.focus();
+			if (msg.requireFocus && !document.hasFocus()) return;
+			if (input.disabled) viewport.el.focus({ preventScroll: true });
+			else input.focus();
 			return;
 		case "followOutput": {
 			const storage = rec(vscode.getState()) ?? {};

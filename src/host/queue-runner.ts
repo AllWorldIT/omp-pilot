@@ -9,10 +9,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { readOrgFile, schedulingOrder } from "../shared/organize";
 import { type OmpFrame, type QueueMove, type QueueMoveResult, type QueueOp, type QueueTask, type SessionMeta, type TaskQueue, stateRoot } from "../shared/protocol";
-import { type QueueMovePlan, applyQueueOps, isInterruptedRun, nextPending, planQueueMove, queueSummary, readQueueFile, retryDelay, settleInterrupted, taskPrompt, writeQueueFile } from "../shared/queue";
+import { type QueueMovePlan, isInterruptedRun, nextPending, prepareQueueEdit, prepareQueueMove, queueSummary, readQueueFile, retryDelay, settleInterrupted, taskInput, writeQueueFile } from "../shared/queue";
 import { type AcquireResult, leaveWaiting, releaseSlot, slotsDir, tryAcquireSlot } from "../shared/scheduler";
 
 export interface QueueRunnerHost {
+	readonly inputLimit: number;
 	log(...parts: unknown[]): void;
 	sendOmp(cmd: Record<string, unknown>): void;
 	request(cmd: Record<string, unknown>): Promise<OmpFrame>;
@@ -147,7 +148,7 @@ export class QueueRunner {
 	/** Returns success only after the edited queue has been persisted. */
 	apply(ops: QueueOp[], requireAdmission = false): boolean {
 		if (!this.recoverQueue()) return false;
-		const next = applyQueueOps(this.queue, ops);
+		const next = prepareQueueEdit(this.file, this.queue, ops, this.host.inputLimit);
 		if (requireAdmission && next.tasks.length < this.queue.tasks.length + ops.filter(op => op.op === "add").length && ops.every(op => op.op === "add")) throw new Error("Task queue could not admit every task. Check its capacity and task titles; nothing was added.");
 		return this.commitEdit(next);
 	}
@@ -155,7 +156,7 @@ export class QueueRunner {
 	moveQueue(move: QueueMove): QueueMoveResult {
 		if (!this.recoverQueue()) return { kind: "rejected", message: this.failure ?? "Cannot read the task queue." };
 		let plan: QueueMovePlan;
-		try { plan = planQueueMove(this.queue, move); }
+		try { plan = prepareQueueMove(this.file, this.queue, move, this.host.inputLimit); }
 		catch (error) {
 			this.host.log("queue move planning failed", String(error));
 			return { kind: "rejected", message: "The task move request could not be planned; it did not change the queue." };
@@ -229,7 +230,7 @@ export class QueueRunner {
 
 	private save(uncertainTaskId?: string, next = this.queue): boolean {
 		try {
-			writeQueueFile(this.file, next);
+			writeQueueFile(this.file, next, this.queue);
 		} catch (err) {
 			this.blocked = true;
 			this.queue.autoRun = false;
@@ -380,7 +381,9 @@ export class QueueRunner {
 		const requirePersistence = () => {
 			if (a.persistenceFailed) throw new Error("queue persistence failed while preparing this task; review its effects before explicitly requeueing it");
 		};
+		let input: ReturnType<typeof taskInput>;
 		try {
+			input = taskInput(this.file, task, this.host.inputLimit, { index, total: this.queue.tasks.length });
 			if (opts.freshContext) {
 				const res = await this.host.request({ type: "new_session" });
 				if (!res.success) throw new Error(`new session: ${String(res.error)}`);
@@ -431,7 +434,7 @@ export class QueueRunner {
 					Math.min(opts.timeoutMinutes * 60_000, MAX_TIMER_MS),
 				);
 			}
-			this.host.sendOmp({ type: "prompt", id: a.promptId, message: taskPrompt(task, { index, total: this.queue.tasks.length }) });
+			this.host.sendOmp({ type: "prompt", id: a.promptId, ...input });
 		} catch (err) {
 			a.result = "error";
 			a.error = `Could not dispatch the task (${String(err)}).`;

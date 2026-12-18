@@ -108,6 +108,105 @@ test("startup replay preserves large frames and does not mix domain messages int
 	assert.equal(owner.msgs.filter(message => message.t === "trace" && message.frame.type === "ready").length, 1);
 });
 
+async function emitTracePayload(client: Client, id: string, payload: string): Promise<void> {
+	// The fake echoes the payload in an internal response, so only Trace sees it in either direction.
+	const frames = [{ type: "response", id: "h:trace-payload", command: "test_emit", success: true, data: payload }];
+	assert.equal((await client.rpc({ id, type: "test_emit", frames })).success, true);
+}
+
+test("startup trace truncation reports one delivery gap after the owner's snapshot", async t => {
+	const window = "vscode:startup-trace-gap";
+	const name = `${window}/1`;
+	const payload = "x".repeat(960 * 1024);
+	for (const trace of [true, false]) {
+		const h = await launch(t, { args: ["--trace-client", name] });
+		const { client: other } = await h.connect("trace-payload-source");
+		// Nine traced calls plus their echoed responses exceed 16 MiB before the owner says hello.
+		for (let i = 0; i < 9; i++) await emitTracePayload(other, `startup-fill-${i}`, payload);
+
+		const owner = await Client.open(h.socket);
+		t.after(() => owner.close());
+		const snapshot = owner.waitFor("snapshot");
+		const warning = trace ? owner.waitFor("delivery_gap") : Promise.resolve(undefined);
+		owner.send({ t: "hello", client: trace ? name : window, protocolVersion: HOST_PROTOCOL_VERSION, trace });
+		const [first, gap] = await Promise.all([snapshot, warning]);
+		assert.equal((await owner.rpc({ id: "startup-gap-barrier", type: "get_state" })).success, true);
+		assert.deepEqual(owner.msgs.filter(message => message.t === "delivery_gap"), gap ? [gap] : [],
+			trace ? "report the startup gap once" : "Trace-off hello does not report a trace gap");
+		if (gap) {
+			assert.equal(gap.traceOwner, name);
+			assert.match(gap.message, /trace/i);
+			assert.ok(owner.msgs.indexOf(first) < owner.msgs.indexOf(gap), "snapshot precedes the trace warning");
+		}
+		await owner.close();
+
+		const reconnected = await Client.open(h.socket);
+		t.after(() => reconnected.close());
+		const reconnectSnapshot = reconnected.waitFor("snapshot");
+		reconnected.send({ t: "hello", client: name, protocolVersion: HOST_PROTOCOL_VERSION, trace: true });
+		await reconnectSnapshot;
+		assert.equal((await reconnected.rpc({ id: "reconnect-gap-barrier", type: "get_state" })).success, true);
+		assert.ok(!reconnected.msgs.some(message => message.t === "delivery_gap"), "the same owner does not receive a second startup warning");
+	}
+});
+
+test("trace overflow during backpressured startup replay warns once without disconnecting the owner", async t => {
+	const name = "vscode:replay-trace-gap/1";
+	const h = await launch(t, { args: ["--trace-client", name] });
+	const other = await Client.open(h.socket);
+	t.after(() => other.close());
+	const ready = other.waitFor("snapshot", message => message.meta.status === "idle");
+	other.send({ t: "hello", client: "trace-replay-observer", protocolVersion: HOST_PROTOCOL_VERSION, debug: true });
+	await ready;
+	let sampleId = 0;
+	const sample = async () => {
+		const id = ++sampleId;
+		const pending = other.waitFor("scale_sample", message => message.id === id);
+		other.send({ t: "scale_sample", id });
+		return (await pending).stats;
+	};
+
+	const payload = "x".repeat(960 * 1024);
+	// Retain several MiB for replay, comfortably below the 16 MiB startup capture limit.
+	for (let i = 0; i < 4; i++) await emitTracePayload(other, `replay-fill-${i}`, payload);
+	const owner = await Client.open(h.socket);
+	t.after(() => {
+		owner.resume();
+		return owner.close();
+	});
+	const snapshot = owner.waitFor("snapshot", () => {
+		owner.pause();
+		return true;
+	});
+	owner.send({ t: "hello", client: name, protocolVersion: HOST_PROTOCOL_VERSION, trace: true });
+	const first = await snapshot;
+	const [gap, live] = await Promise.all([
+		owner.waitFor("delivery_gap"),
+		owner.waitFor("trace", message => message.frame.type === "after_replay_gap"),
+		(async () => {
+			try {
+				const blocked = await sample();
+				assert.ok((blocked.clientTraceQueuedFrames ?? 0) > 0, "startup replay still has queued frames");
+				assert.ok((blocked.clientSocketPendingBytes ?? 0) > 0, "the paused owner has backpressured its socket");
+				// The call and its echo together exceed the 1 MiB live Trace queue while replay is blocked.
+				await emitTracePayload(other, "replay-overflow", payload);
+				assert.equal((await sample()).clientTraceQueuedFrames, 0, "overflow discarded the pending trace queue before resume");
+				// Write more live Trace while the owner is still paused: it must follow the warning.
+				const frames = [{ type: "after_replay_gap" }];
+				assert.equal((await other.rpc({ id: "live-after-overflow", type: "test_emit", frames })).success, true);
+			} finally {
+				owner.resume();
+			}
+		})(),
+	]);
+	assert.equal(gap.traceOwner, name);
+	assert.match(gap.message, /trace/i);
+	assert.ok(owner.msgs.indexOf(first) < owner.msgs.indexOf(gap), "the warning follows the first snapshot");
+	assert.ok(owner.msgs.indexOf(gap) < owner.msgs.indexOf(live), "the warning precedes live Trace emitted before replay could drain");
+	assert.equal((await owner.rpc({ id: "after-replay-gap", type: "get_state" })).success, true);
+	assert.deepEqual(owner.msgs.filter(message => message.t === "delivery_gap"), [gap], "the live connection reports the replay gap once");
+});
+
 test("a restarted host never replays a predecessor's startup trace", async t => {
 	const h = await launch(t, { args: ["--trace-client", "old-window"] });
 	const { client } = await h.connect("other-window");

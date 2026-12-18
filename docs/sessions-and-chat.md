@@ -502,7 +502,7 @@ asked while OMP continues working. It doesn't rewind the session or change your
 draft. In a stopped transcript you can jump through the available history
 without resuming the session.
 
-![Chat header focused after jumping to the last user prompt; the conversation shows the prompt above OMP's README edit.](screenshots/prompt-navigation.png)
+![The session title and path have keyboard focus. Follow output is paused at the last prompt, above the README edit that adds npm install.](screenshots/prompt-navigation.png)
 
 Use **Jump to start** in the chat header to reach the oldest retained evidence
 and pause **Follow output**. **Jump to latest** goes straight to the current

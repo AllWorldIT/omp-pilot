@@ -9,7 +9,8 @@ export function chatPage(webview: Webview, extensionUri: Uri, version: string): 
 	const js = webview.asWebviewUri(Uri.joinPath(extensionUri, "out", "webview.js"));
 	const css = webview.asWebviewUri(Uri.joinPath(extensionUri, "out", "webview.css"));
 	const emptyBanner = webview.asWebviewUri(Uri.joinPath(extensionUri, "docs", "images", "pilot-banner.svg"));
-	const versionAttr = version.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+	const versionAttr = process.env.OMP_PILOT_SCREENSHOT === "1" ? ""
+		: ` data-pilot-version="${version.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}"`;
 	return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -19,7 +20,7 @@ export function chatPage(webview: Webview, extensionUri: Uri, version: string): 
 <link rel="stylesheet" href="${css}">
 <title>OMP Pilot</title>
 </head>
-<body data-empty-banner="${emptyBanner}" data-pilot-version="${versionAttr}">
+<body data-empty-banner="${emptyBanner}"${versionAttr}>
 <div id="app"></div>
 <script nonce="${nonce}" src="${js}"></script>
 </body>

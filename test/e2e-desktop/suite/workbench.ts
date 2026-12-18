@@ -1842,9 +1842,11 @@ export class Workbench {
 	}
 
 	waitForEmptyChatBanner(): Promise<void> {
-		return this.waitForChat("loaded SVG banner in the ready, empty chat", `
+		return this.waitForChat("loaded SVG banner and Pilot version in the ready, empty chat", `
 			const banner = doc.querySelector('.transcript .empty img.empty-banner');
+			const version = doc.querySelector('.empty-banner-version');
 			return !!doc.querySelector('.footer [data-activity="ready"]')?.checkVisibility()
+				&& version?.checkVisibility() && version.textContent === 'v' + doc.body.dataset.pilotVersion
 				&& !!banner?.checkVisibility({ visibilityProperty: true, opacityProperty: true })
 				&& banner.offsetWidth > 0 && banner.offsetHeight > 0
 				&& new URL(banner.src).pathname.endsWith('/docs/images/pilot-banner.svg')

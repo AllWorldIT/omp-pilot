@@ -42,9 +42,10 @@ Choose **Plan** to limit an investigation to supported reads and searches.
 If you spot a clue mid-turn, choose **Steer current turn** rather than starting over.
 
 Here, the quick start skips dependency installation. The **edit** card shows
-the line OMP replaced; **Diff** opens the change from that tool call.
+where OMP added `npm install` before `npm start`. **Diff** opens the change
+from that tool call.
 
-[![OMP Pilot shows the completed README edit, its inline diff and the Send arrow beside Send options.](docs/screenshots/session-chat.png)](docs/screenshots/session-chat.png)
+[![The README edit shows npm install and npm start in the inline diff. The chat is Ready, with Send options beside the Send arrow.](docs/screenshots/session-chat.png)](docs/screenshots/session-chat.png)
 
 Select **Context** below the composer to see remaining tokens, **Compact now**,
 or change **Auto-compaction**. [Check and manage context usage](docs/sessions-and-chat.md#check-context-usage).

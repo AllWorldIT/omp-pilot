@@ -334,16 +334,22 @@ export class SessionManager implements vscode.Disposable {
 			if (!(await sendToHost(meta, { t: "queue", ops }))) throw new Error("Could not send the queue edit to its running host; no disk edit was made.");
 			return;
 		}
+		this.editStoppedQueue(id, ops);
+		this.refresh();
+	}
+
+	/** Never redirect a stopped-only edit to a newly started host. Bulk callers refresh once. */
+	editStoppedQueue(id: string, ops: QueueOp[], eligible?: (meta: SessionMeta, queue: TaskQueue) => boolean): void {
 		const edited = withStoppedQueue(id, (stopped, file) => {
 			const current = readQueueFile(file);
+			if (eligible && !eligible(stopped, current)) return false;
 			const next = prepareQueueEdit(file, current, ops);
 			writeQueueFile(file, next, current);
 			try { writeStoppedQueueSummary(stopped, next); }
 			catch { /* queue.json is authoritative */ }
 			return true;
 		});
-		if (!edited) throw new Error(STOPPED_QUEUE_BUSY);
-		this.refresh();
+		if (edited === undefined) throw new Error(STOPPED_QUEUE_BUSY);
 	}
 	/** Executes one cross-session move action at the queue owner and acknowledges durable saves. */
 	async moveQueue(id: string, move: QueueMove): Promise<QueueMoveResult> {
@@ -367,13 +373,17 @@ export class SessionManager implements vscode.Disposable {
 		return assertSessionRemovalSafe(id, vscode.workspace.getConfiguration("ompPilot").get<string[]>("extraArgs") ?? [], checkout, originalLaunch);
 	}
 
-	async remove(id: string, stillEligible?: (id: string) => boolean, originalLaunch?: SessionLaunchCheck): Promise<void> {
+	async remove(id: string, stillEligible?: (meta: SessionMeta) => boolean, originalLaunch?: SessionLaunchCheck): Promise<void> {
 		await this.assertRemovalSafe(id, undefined, originalLaunch);
-		// The history scan yields. Recheck bulk-removal exclusions before committing the delete.
-		if (stillEligible && !stillEligible(id)) return;
-		if (readMeta(id)?.status !== "stopped") throw new Error("The session is no longer stopped. Its Pilot record was not removed.");
-		originalLaunch?.();
-		fs.rmSync(sessionDir(id), { recursive: true, force: true });
+		// The history scan yields. Keep queue writers out between the final check and removal.
+		const removed = withStoppedQueue(id, meta => {
+			if (stillEligible && !stillEligible(meta)) return false;
+			originalLaunch?.();
+			fs.rmSync(sessionDir(id), { recursive: true, force: true });
+			return true;
+		});
+		if (removed === undefined) throw new Error("The session is busy or no longer stopped. Its Pilot record was not removed.");
+		if (!removed) return;
 		this.removeEmitter.fire(id);
 		this.refresh();
 	}

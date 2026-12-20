@@ -53,6 +53,10 @@ export function isNode(v: unknown): v is TaskNode {
 	return !!v && typeof v === "object" && "kind" in v && typeof v.kind === "string";
 }
 
+function nodeSessionId(node: TaskNode): string {
+	return node.kind === "session" ? node.meta.id : node.sessionId;
+}
+
 function queueDone({ queue }: SessionMeta): boolean {
 	return !!queue && queue.total > 0 && queue.done === queue.total;
 }
@@ -343,7 +347,7 @@ export class TasksProvider implements vscode.TreeDataProvider<TaskNode>, vscode.
 		const subs = dragged.filter((n): n is Extract<TaskNode, { kind: "subtask" }> => n.kind === "subtask");
 		let movedAcrossQueues = false;
 		if (tasks.length) {
-			const targetSession = target.kind === "session" ? target.meta.id : target.sessionId;
+			const targetSession = nodeSessionId(target);
 			if (tasks.every(task => task.sessionId === targetSession)) {
 				let index = target.kind === "task" ? target.index : target.kind === "subtask" ? Number.POSITIVE_INFINITY : this.sessions.queue(targetSession).tasks.length;
 				for (const task of tasks) {
@@ -490,7 +494,7 @@ export function registerTasks(api: OmpApi): TasksProvider {
 
 	const sessionFor = async (arg: unknown): Promise<string | undefined> => {
 		if (typeof arg === "string") return arg;
-		if (isNode(arg)) return arg.kind === "session" ? arg.meta.id : arg.sessionId;
+		if (isNode(arg)) return nodeSessionId(arg);
 		return toolbarTarget?.id ?? pickSession("Add the task to which session?", m => sessions.inScope(m));
 	};
 
@@ -606,13 +610,8 @@ export function registerTasks(api: OmpApi): TasksProvider {
 	reg("ompPilot.tasks.moveUp", move(-1));
 	reg("ompPilot.tasks.moveDown", move(1));
 
-	reg("ompPilot.tasks.clearDone", async (arg?: unknown) => {
-		const id = await sessionFor(arg);
-		if (id) await sessions.editQueue(id, [{ op: "clearDone" }]);
-	});
-
 	reg("ompPilot.tasks.openChat", (arg?: unknown) => {
-		if (isNode(arg)) void vscode.commands.executeCommand("ompPilot.openSession", arg.kind === "session" ? arg.meta.id : arg.sessionId);
+		if (isNode(arg)) void vscode.commands.executeCommand("ompPilot.openSession", nodeSessionId(arg));
 	});
 
 	context.subscriptions.push(

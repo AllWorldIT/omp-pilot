@@ -82,7 +82,7 @@ session’s chat to reply while the forecast check keeps running.
 
 [![The Sessions Board shows Needs input, Working, Queued and Idle beside Tasks, where unfinished work comes before crossed-out completed items.](docs/screenshots/sessions-board.png)](docs/screenshots/sessions-board.png)
 
-[Build a task queue](docs/tasks-and-reviews.md#queue-work-in-vs-code) · [Schedule work and set the concurrency limit](docs/tasks-and-reviews.md#control-dispatch-and-inspect-the-board)
+[Build a queue and clean up finished work in stopped sessions](docs/tasks-and-reviews.md#queue-work-in-vs-code) · [Schedule work and set the concurrency limit](docs/tasks-and-reviews.md#control-dispatch-and-inspect-the-board)
 
 In chat, open **Questions (N)** above the composer to answer one question at a time.
 When more than one step is pending, right-aligned arrows and a separate position

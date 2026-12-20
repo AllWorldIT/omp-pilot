@@ -7,11 +7,13 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import * as vscode from "vscode";
-import { sendToHost } from "../shared/launch";
+import { backgroundOmpDescendantsUnknown, sendToHost, terminalHandoffActive } from "../shared/launch";
 import { ORG_COLORS, type OrgColor, type OrgData, type OrgGroup, PRIORITIES, type Priority, childGroups, effectiveColor, groupPath } from "../shared/organize";
 import { GROUP_MODES, type GroupMode, ROOT_KEY, SORT_MODES, type SortMode, isGroupMode, isSortMode, resolveSort } from "../shared/organize-view";
-import { type SessionMeta, sessionDir } from "../shared/protocol";
+import { type SessionMeta, type TaskQueue, sessionDir } from "../shared/protocol";
+import { isFinishedTask } from "../shared/queue";
 import { type SessionLaunchCheck, captureSessionLaunch } from "../shared/session-removal";
 import type { OmpApi } from "./api";
 import { setChatDecorator } from "./panel";
@@ -711,7 +713,7 @@ export function registerOrganize(api: OmpApi): void {
 		void vscode.window.showErrorMessage(plain(`Stopped bulk removal. Cannot verify pinned sessions: ${store.lastError}`));
 		return false;
 	};
-	const stillUnpinned = (id: string) => refreshPins() && unpinned(id);
+	const removalDetail = "Deletes OMP Pilot records, task queues, and file snapshots, not native OMP history or Git worktrees. Removal is blocked if it would affect native transcripts or their storage.";
 
 	type StoppedRemoval = { meta: SessionMeta; checkLaunch: SessionLaunchCheck };
 	type RemovalSelection = { stopped: StoppedRemoval[]; running: number; picked: number };
@@ -741,15 +743,14 @@ export function registerOrganize(api: OmpApi): void {
 		const skipped = running ? ` ${running} running session${running === 1 ? " is" : "s are"} skipped.` : "";
 		const ok = await vscode.window.showWarningMessage(question, {
 			modal: true,
-			detail: `${projectRoot ? `${projectRoot}\n\n` : ""}Pinned sessions are kept.${skipped}\n\nDeletes OMP Pilot records, task queues, and file snapshots, not native OMP history or Git worktrees. Removal is blocked if it would affect native transcripts or their storage.`,
+			detail: `${projectRoot ? `${projectRoot}\n\n` : ""}Pinned sessions are kept.${skipped}\n\n${removalDetail}`,
 		}, "Remove");
 		if (ok !== "Remove") return;
 
 		// Only narrow the confirmed list, even if the project gains more stopped sessions.
 		sessions.refresh();
 		if (!refreshPins()) return;
-		const eligible = (meta: SessionMeta) => {
-			const current = sessions.get(meta.id);
+		const eligible = ({ meta }: StoppedRemoval, current = sessions.get(meta.id)) => {
 			if (!current || !unpinned(meta.id)) return false;
 			if (current.status !== "stopped") {
 				void vscode.window.showWarningMessage("Stop the sessions before deleting them.");
@@ -757,7 +758,10 @@ export function registerOrganize(api: OmpApi): void {
 			}
 			return !projectRoot || (current.cwd === meta.cwd && tree.findSession(meta.id)?.project === projectRoot);
 		};
-		const candidates = stopped.filter(({ meta }) => eligible(meta));
+		await removeConfirmedSessions(stopped.filter(candidate => eligible(candidate)), eligible);
+	}
+
+	async function removeConfirmedSessions<T extends StoppedRemoval>(candidates: T[], eligible: (candidate: T, current: SessionMeta) => boolean): Promise<void> {
 		for (const { meta, checkLaunch } of candidates) {
 			try {
 				await sessions.assertRemovalSafe(meta.id, undefined, checkLaunch);
@@ -766,16 +770,71 @@ export function registerOrganize(api: OmpApi): void {
 				return;
 			}
 		}
-		for (const { meta, checkLaunch } of candidates) {
-			if (!eligible(meta)) continue;
+		for (const candidate of candidates) {
+			const { meta, checkLaunch } = candidate;
 			try {
-				await sessions.remove(meta.id, stillUnpinned, checkLaunch);
+				await sessions.remove(meta.id, current => refreshPins() && unpinned(meta.id) && eligible(candidate, current), checkLaunch);
 				if (store.lastError) return;
 			} catch (error) {
 				void vscode.window.showErrorMessage(plain(`Could not remove “${meta.title}”: ${error instanceof Error ? error.message : String(error)}`));
 			}
 		}
 	}
+
+	// This Tasks action owns a bulk session removal, not a row or selection command.
+	reg("ompPilot.tasks.clearDone", async () => {
+		sessions.refresh();
+		if (!refreshPins()) return;
+		type Cleanup = StoppedRemoval & { queue: TaskQueue };
+		const remove: Cleanup[] = [];
+		const retain: Cleanup[] = [];
+		const inScope = (meta: SessionMeta) => meta.status === "stopped" && sessions.inScope(meta) &&
+			!terminalHandoffActive(meta.id) && !backgroundOmpDescendantsUnknown(meta);
+		const unchanged = ({ meta, queue }: Cleanup, current: SessionMeta, latest: TaskQueue) =>
+			current.id === meta.id && current.createdAt === meta.createdAt && current.cwd === meta.cwd && inScope(current) && isDeepStrictEqual(queue, latest);
+		let failed = false;
+		const report = (meta: SessionMeta, error: unknown) => {
+			failed = true;
+			void vscode.window.showErrorMessage(plain(`Could not clear finished tasks in “${meta.title}”: ${error instanceof Error ? error.message : String(error)}`));
+		};
+		for (const meta of sessions.all()) {
+			try {
+				if (sessions.get(meta.id) !== meta || !inScope(meta)) continue;
+				// Queue summaries do not distinguish skipped tasks from failed ones.
+				const queue = sessions.queue(meta.id);
+				if (!queue.tasks.some(isFinishedTask)) continue;
+				const candidate = { meta, queue, checkLaunch: captureSessionLaunch(meta.id) };
+				if (unpinned(meta.id) && !store.data.sessions[meta.id]?.archived && queue.tasks.every(isFinishedTask)) remove.push(candidate);
+				else retain.push(candidate);
+			} catch (error) { report(meta, error); }
+		}
+
+		if (remove.length) {
+			const count = `${remove.length} stopped session${remove.length === 1 ? "" : "s"}`;
+			const ok = await vscode.window.showWarningMessage(`Clear finished tasks and remove ${count}?`, {
+				modal: true,
+				detail: `Clears done and skipped tasks from all stopped sessions in scope. Removes only sessions whose queues contain nothing else. Pinned and archived sessions are kept.\n\n${removalDetail}`,
+			}, "Remove");
+			if (ok !== "Remove") return;
+			if (!refreshPins()) return;
+		} else if (!retain.length && !failed) {
+			void vscode.window.showInformationMessage("No finished tasks in stopped sessions in scope.");
+		}
+
+		// Never promote a retained or newly arrived queue to a removal after confirmation.
+		// Recheck the authoritative queue under the host lock, including recovery markers.
+		for (const candidate of retain) {
+			try {
+				sessions.editStoppedQueue(candidate.meta.id, [{ op: "clearDone" }], (current, queue) => {
+					candidate.checkLaunch();
+					return unchanged(candidate, current, queue);
+				});
+			} catch (error) { report(candidate.meta, error); }
+		}
+		await removeConfirmedSessions(remove, (candidate, current) => !store.data.sessions[current.id]?.archived &&
+			unchanged(candidate, current, sessions.queue(candidate.meta.id)));
+		sessions.refresh(true);
+	});
 
 	reg("ompPilot.organize.deleteSelected", async (arg?: unknown, all?: unknown) => {
 		if (!refreshPins()) return;

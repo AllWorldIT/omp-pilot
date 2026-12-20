@@ -342,6 +342,11 @@ export function prepareQueueEdit(file: string, queue: TaskQueue, ops: QueueOp[],
 	return next;
 }
 
+/** Only these outcomes may be discarded by Clear Finished Tasks. */
+export function isFinishedTask(task: QueueTask): boolean {
+	return task.status === "done" || task.status === "skipped";
+}
+
 /** Applies edits; a stale replay guard or invalid attachment rejects the whole edit. */
 export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now(), pendingAttachments?: Map<StoredAttachment, Buffer>): TaskQueue {
 	const q: TaskQueue = { ...queue, tasks: queue.tasks.map(t => ({ ...t, subtasks: t.subtasks.map(s => ({ ...s })) })) };
@@ -448,7 +453,7 @@ export function applyQueueOps(queue: TaskQueue, ops: QueueOp[], now = Date.now()
 				delete q.startAt;
 				break;
 			case "clearDone":
-				q.tasks = q.tasks.filter(t => t.status !== "done" && t.status !== "skipped");
+				q.tasks = q.tasks.filter(t => !isFinishedTask(t));
 				break;
 			case "run": {
 				// Promote the task to the front of the pending work and arm the runner.

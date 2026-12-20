@@ -1269,11 +1269,6 @@
 					"group": "inline@3"
 				},
 				{
-					"command": "ompPilot.tasks.clearDone",
-					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.session/",
-					"group": "1_session@1"
-				},
-				{
 					"command": "ompPilot.tasks.schedule",
 					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.session/",
 					"group": "1_session@2"

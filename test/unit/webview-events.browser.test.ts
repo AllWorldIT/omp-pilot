@@ -3304,6 +3304,27 @@ async function browserAssertions(createSpinner: typeof createSpinnerType): Promi
 		check(details.open && row.textContent?.includes(active), "The expanded Todo omitted part of the task");
 		readEnding(todos, row, "TranslationEnd");
 	}));
+	run("opening a long Todos list in a short pane only scrolls the list", () => shortChat((doc, sendToChat) => {
+		const tasks = Array.from({ length: 23 }, (_, i) => ({ content: `Review checklist item ${i + 1}`, status: "pending" }));
+		sendToChat({ type: "state", state: { ...baseState, todoPhases: [{ name: "Rollout", tasks }] } });
+		const todos = element(".todos", doc);
+		const details = element<HTMLDetailsElement>("details", todos);
+		const summary = element("summary", details);
+		const composer = element(".composer", doc);
+		const page = doc.scrollingElement!;
+		const frame = doc.defaultView!.frameElement as HTMLIFrameElement;
+		// Measure the collapsed layout below its minimum, then give Todos room for a few rows, not its full cap.
+		frame.height = String(page.scrollHeight + 48);
+		check(page.scrollHeight <= page.clientHeight + 1 && isHit(summary), "The collapsed Todo panel did not fit the fixture");
+		summary.focus();
+		summary.click();
+		check(details.open && doc.activeElement === summary && isHit(summary), "Expanding Todos lost the disclosure or its focus");
+		check(todos.scrollHeight > todos.clientHeight && page.scrollHeight <= page.clientHeight + 1,
+			`Expanding Todos made the pane scroll: pane=${page.scrollHeight}/${page.clientHeight}, list=${todos.scrollHeight}/${todos.clientHeight}; ${[...element("#app", doc).children].map(node => `${node.className}/${node.getBoundingClientRect().height}/${getComputedStyle(node).flexShrink}`).join(", ")}; ${boxDetails(element("#app", doc))}`);
+		readEnding(todos, element(".todo:last-child", details), "Review checklist item 23");
+		check(todos.scrollTop > 0 && page.scrollTop === 0 && composer.getBoundingClientRect().bottom <= page.clientHeight + 1,
+			"Reading the last Todo moved the pane or pushed the composer out of view");
+	}, 100, 390));
 	run("todo_auto_clear: mirrored plan and reminder status clear", () => {
 		init([], { state: { ...baseState, todoPhases: [{ name: "Plan", tasks: [{ content: "Work", status: "pending" }] }] } });
 		event({ type: "todo_reminder", todos: [{ content: "Work", status: "pending" }], attempt: 1, maxAttempts: 3 });

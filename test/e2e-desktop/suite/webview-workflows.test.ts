@@ -144,6 +144,74 @@ describe("OMP Pilot — Webview workflows", () => {
 			await joinEditorGroups();
 		}
 	}
+	it("scrolls long Todos inside a short editor split without moving the composer", () => withChat(async id => {
+		const meta = readMeta(id);
+		assert.ok(meta);
+		const { client } = await HostClient.connect(meta.socket, "e2e-long-todos");
+		const config = vscode.workspace.getConfiguration("workbench");
+		const originalTheme = config.inspect<string>("colorTheme")?.globalValue;
+		const tasks = Array.from({ length: 30 }, (_, i) => ({ content: `Check forecast ${i + 1}`, status: "pending" }));
+		try {
+			const settled = client.next("forecast fixture turn settled", frame => frame.t === "event" && frame.ev.type === "session_settled");
+			client.send({ t: "rpc", cmd: { id: "forecast", type: "prompt", message: "echo Forecast checklist is ready." } });
+			await settled;
+			await waitForChatView("forecast reply replaces the empty starter", `
+				return [...doc.querySelectorAll('.transcript .msg.assistant')].some(item => item.textContent.includes('Forecast checklist is ready.'));
+			`);
+			await vscode.commands.executeCommand("vscode.setEditorLayout", { orientation: 0, groups: [
+				{ size: 0.62, groups: [{ size: 0.52 }, { size: 0.48 }] }, { size: 0.38 },
+			] });
+			await vscode.commands.executeCommand("workbench.action.focusFirstEditorGroup");
+			client.send({ t: "rpc", cmd: { id: "long-todos", type: "get_test_emit",
+				state: { todoPhases: [{ name: "Forecast", tasks }] }, frames: [{ type: "config_update" }] } });
+			for (const [theme, cssClass] of [
+				["Default Dark Modern", "vscode-dark"], ["Default Light Modern", "vscode-light"],
+				["Default High Contrast", "vscode-high-contrast"], ["Default High Contrast Light", "vscode-high-contrast-light"],
+			]) {
+				await config.update("colorTheme", theme, global);
+				await waitForChatView(`disclose Todos in ${theme}`, `
+					const details = doc.querySelector('.todos details');
+					const summary = details?.querySelector('summary');
+					if (!doc.body.classList.contains(${JSON.stringify(cssClass)}) || doc.documentElement.clientWidth > 640
+						|| doc.documentElement.clientHeight > 420 || !summary?.checkVisibility() || details.open
+						|| doc.querySelector('.banner')?.checkVisibility()
+						|| summary.querySelector('.todo-summary').textContent !== 'Todos 0/30') return false;
+					const page = doc.scrollingElement;
+					if (page.scrollHeight > page.clientHeight + 1) throw new Error('Collapsed pane did not fit: ' + page.scrollHeight + '/' + page.clientHeight);
+					summary.focus();
+					summary.click();
+					return true;
+				`);
+				await waitForChatView(`last Todo and composer reachable in ${theme}`, `
+					const page = doc.scrollingElement;
+					const todos = doc.querySelector('.todos');
+					const summary = todos.querySelector('summary');
+					const composer = doc.querySelector('.composer');
+					const last = todos.querySelector('.todo:last-child');
+					if (!todos.querySelector('details').open || doc.activeElement !== summary) return false;
+					const composerBottom = composer.getBoundingClientRect().bottom;
+					if (page.scrollHeight > page.clientHeight + 1 || composerBottom > page.clientHeight + 1) {
+						throw new Error('Todos overflowed the pane: pane=' + page.scrollHeight + '/' + page.clientHeight + ', composer bottom=' + composerBottom);
+					}
+					todos.scrollTop = todos.scrollHeight;
+					const { left, top, width, height } = last.getBoundingClientRect();
+					return todos.scrollTop > 0 && page.scrollTop === 0 && last.textContent.includes('Check forecast 30')
+						&& last.contains(doc.elementFromPoint(left + width / 2, top + height / 2));
+				`);
+				await waitForChatView(`collapse Todos in ${theme}`, `
+					const todos = doc.querySelector('.todos');
+					todos.scrollTop = 0;
+					todos.querySelector('summary').click();
+					return !todos.querySelector('details').open;
+				`);
+			}
+		} finally {
+			client.close();
+			await config.update("colorTheme", originalTheme, global);
+			await joinEditorGroups();
+		}
+	}));
+
 	it("keeps the last reported context usage readable after the chat stops", () => withChat(async id => {
 		const meta = readMeta(id);
 		assert.ok(meta);

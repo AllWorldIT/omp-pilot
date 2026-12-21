@@ -70,6 +70,7 @@ whether the turn finished or an interruption succeeded.
 |Bring a native OMP conversation into OMP Pilot|Use **Resume omp Transcript in Background…**, then choose the original folder and a transcript. It creates a new Pilot record, even if another record already uses that transcript. Exit any other writer first. Native transcripts archived by `omp gc` are restored before resume.|
 |Remove OMP Pilot's record|Stop the session, then confirm **Remove Session**. This deletes the Pilot record, including its queue and snapshots, and closes its chats in this window. External transcripts stay in place. If native history is at risk, Pilot refuses removal; [protect the transcripts](how-it-works.md#where-data-lives) before retrying.|
 |Remove several stopped sessions at once|Right-click a project row in **Sessions**, choose **Remove All Stopped Sessions**, and confirm the count. Only stopped sessions listed under that row are included. Archived and filtered-out sessions stay in place. Both this command and **Remove Selected Stopped Sessions…** skip pinned sessions, even if you pin one while the confirmation is open.|
+|Remove stopped sessions that finished their queues|Choose [**Tasks > … > Clear Finished Tasks**](tasks-and-reviews.md#queue-work-in-vs-code). It checks all stopped sessions in scope, not just selected or filtered rows. Confirm to remove unpinned, unarchived sessions whose nonempty queues contain only done or skipped tasks.|
 
 ![The weather-notes project menu in Sessions offers Best-of-N and Remove All Stopped Sessions.](screenshots/project-actions.png)
 
@@ -502,7 +503,7 @@ asked while OMP continues working. It doesn't rewind the session or change your
 draft. In a stopped transcript you can jump through the available history
 without resuming the session.
 
-![Chat header focused after jumping to the last user prompt; the conversation shows the prompt above OMP's README edit.](screenshots/prompt-navigation.png)
+![The session title and path have keyboard focus. Follow output is paused at the last prompt, above the README edit that adds npm install.](screenshots/prompt-navigation.png)
 
 Use **Jump to start** in the chat header to reach the oldest retained evidence
 and pause **Follow output**. **Jump to latest** goes straight to the current

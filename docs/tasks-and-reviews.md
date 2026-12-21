@@ -44,6 +44,17 @@ queue is done, the session name is crossed out too. Adding or reopening a task
 removes the line from the session name. Skipped and failed tasks don't count
 as done.
 
+Choose **Tasks > … > Clear Finished Tasks** to remove done and skipped tasks
+from **all stopped sessions in scope**, regardless of selection or filters in
+**Sessions**. Live sessions are untouched. Pending, running and failed tasks
+stay, along with their checklists.
+
+If a stopped session had only done or skipped tasks, OMP Pilot asks once
+before removing its record and snapshots. **Cancel** leaves all queues and
+sessions unchanged. Pinned and archived sessions keep their records, as do
+sessions that already had empty queues. Native OMP history and Git worktrees
+stay in place. Both **Tasks** and **Sessions** refresh after cleanup.
+
 Whether OMP is idle or working, click the down arrow next to **Send** and
 select **Queue new task**. Press `Enter` or click **Queue task** to add just
 this draft without changing how later messages are sent.

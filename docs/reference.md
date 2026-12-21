@@ -48,6 +48,7 @@ See [sessions and chat](sessions-and-chat.md) for the chat controls and
 |Set per-task launch options|**Task Options…**|`ompPilot.tasks.editOptions`|
 |Start or requeue a task|**Run Now** / **Mark Pending (re-run)**|`ompPilot.tasks.runNow` / `ompPilot.tasks.markPending`|
 |Manage the session queue|**Start Queue** / **Pause Queue** / **Schedule Queue Start…** / **Retry Failed Tasks**|`ompPilot.tasks.start` / `ompPilot.tasks.pause` / `ompPilot.tasks.schedule` / `ompPilot.tasks.retryFailed`|
+|Clear done and skipped tasks in all stopped sessions in scope and confirm removal of fully finished sessions|**Clear Finished Tasks**|`ompPilot.tasks.clearDone`|
 |Inspect sessions and queue capacity|**Open Sessions Board** / **Set Max Concurrent Queued Tasks…** / **Pause / Resume Queued Tasks**|`ompPilot.board` / `ompPilot.scheduler.setConcurrency` / `ompPilot.scheduler.togglePause`|
 |Start in a separate checkout|**New Session in Git Worktree…** / **Best-of-N: Same Task in Parallel Worktrees…**|`ompPilot.newWorktreeSession` / `ompPilot.bestOfN`|
 |Manage a session worktree|**Compare Worktree Branch with Base** / **Merge Worktree Branch into Main Checkout…** / **Remove Worktree and Session…**|`ompPilot.worktree.diff` / `ompPilot.worktree.merge` / `ompPilot.worktree.remove`|

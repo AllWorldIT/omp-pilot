@@ -9,6 +9,7 @@ import * as vscode from "vscode";
 import { SessionManager } from "../../../src/ext/sessions";
 import { TasksProvider } from "../../../src/ext/tasks";
 import { launchHost, readHostVersion, sendToHost } from "../../../src/shared/launch";
+import { OrganizeStore } from "../../../src/shared/organize";
 import { type QueueSubtask, type QueueTask, type SessionMeta, type TaskQueue, sessionDir } from "../../../src/shared/protocol";
 import { queueSummary } from "../../../src/shared/queue";
 import { ServerClient, stopServer } from "../../../src/shared/server-client";
@@ -30,6 +31,20 @@ const sessionsTree = '.customview-tree [role="tree"][aria-label="Sessions"]';
 const sessionLabels = `${sessionsTree} [role="treeitem"] .monaco-icon-name-container`;
 const dialogButtons = ".monaco-dialog-box .monaco-button";
 const pauseQueueHint = "Pause Queue in the Tasks toolbar";
+const clearFinished = "Clear Finished Tasks";
+const clearWarning = [
+	"Clears done and skipped tasks from all stopped sessions in scope. Removes only sessions whose queues contain nothing else. Pinned and archived sessions are kept.",
+	"Deletes OMP Pilot records, task queues, and file snapshots, not native OMP history or Git worktrees. Removal is blocked if it would affect native transcripts or their storage.",
+];
+
+interface QueueFixtureOptions {
+	title?: string;
+	autoRun?: boolean;
+	startAt?: number;
+	reply?: string;
+	cwd?: string;
+	plan?: SessionMeta["plan"];
+}
 
 function strikeAscii(title: string): string {
 	return title.replace(/./g, "$&\u0336");
@@ -58,17 +73,15 @@ describe("OMP Pilot — Native queue", () => {
 	let originalTabs: Set<vscode.Tab>;
 	const fixtures = new Map<string, string>();
 
-	async function showQueue(tasks: QueueTask[], { title = sessionTitle, autoRun = false, startAt, reply, visibleRows }: {
-		title?: string; autoRun?: boolean; startAt?: number; reply?: string; visibleRows?: string[];
-	} = {}): Promise<string> {
+	function seedQueue(tasks: QueueTask[], { title = sessionTitle, autoRun = false, startAt, reply, cwd = workspace, plan }: QueueFixtureOptions = {}): string {
 		const id = randomUUID();
 		fixtures.set(id, title);
 		const dir = sessionDir(id);
 		const now = Date.now();
 		const queue: TaskQueue = { tasks, autoRun, startAt };
 		const meta: SessionMeta = {
-			id, title, cwd: workspace, status: "stopped", pid: 0, socket: path.join(dir, "s.sock"),
-			createdAt: now, updatedAt: now, changedFiles: 0, queue: queueSummary(queue),
+			id, title, cwd, status: "stopped", pid: 0, socket: path.join(dir, "s.sock"),
+			createdAt: now, updatedAt: now, changedFiles: 0, queue: queueSummary(queue), plan,
 		};
 		fs.mkdirSync(dir, { recursive: true });
 		fs.writeFileSync(path.join(dir, "queue.json"), JSON.stringify(queue));
@@ -78,7 +91,7 @@ describe("OMP Pilot — Native queue", () => {
 			meta.ompSessionId = id;
 			meta.ompSessionFile = path.join(dir, "transcript.jsonl");
 			const entries = [
-				{ type: "session", version: 3, id, timestamp, cwd: workspace },
+				{ type: "session", version: 3, id, timestamp, cwd },
 				{ type: "message", id: "00000001", parentId: null, timestamp, message: {
 					role: "assistant", content: [{ type: "text", text: reply }], timestamp: now,
 					provider: "fake", api: "fake", model: "fake-model", stopReason: "stop",
@@ -87,10 +100,16 @@ describe("OMP Pilot — Native queue", () => {
 			fs.writeFileSync(meta.ompSessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
 		}
 		fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta));
+		return id;
+	}
+
+	async function showQueue(tasks: QueueTask[], options: QueueFixtureOptions & { visibleRows?: string[] } = {}): Promise<string> {
+		const id = seedQueue(tasks, options);
 		await vscode.commands.executeCommand("ompPilot.refresh");
 		await vscode.commands.executeCommand("ompPilot.tasks.focus");
+		const title = options.title ?? sessionTitle;
 		const label = tasks.length > 0 && tasks.every(task => task.status === "done") ? strikeAscii(title) : title;
-		const rows = visibleRows ?? tasks.flatMap(task => [
+		const rows = options.visibleRows ?? tasks.flatMap(task => [
 			task.status === "done" ? strikeAscii(task.title) : task.title,
 			...task.subtasks.map(sub => sub.done ? strikeAscii(sub.title) : sub.title),
 		]);
@@ -127,8 +146,6 @@ describe("OMP Pilot — Native queue", () => {
 	}
 
 	async function resumeSelectionFixtures(...ids: string[]): Promise<void> {
-		// With one running session the command deliberately skips the picker. Start both
-		// fixtures so the placement must choose a target, even in a focused run.
 		const extension = vscode.extensions.getExtension("allworldit.omp-pilot");
 		const omp = vscode.workspace.getConfiguration("ompPilot").get<string>("path");
 		assert.ok(extension && omp);
@@ -341,7 +358,7 @@ describe("OMP Pilot — Native queue", () => {
 		assert.deepEqual(readQueue(id), { autoRun: false, tasks: [build, archived, publish, reordered] });
 	});
 
-	it("skips and requeues a task, then clears only finished tasks from its queue", async () => {
+	it("skips and requeues a task without exposing Clear Finished Tasks in the session menu", async () => {
 		const first = pendingTask("Check generated files");
 		const keep = pendingTask("Leave pending");
 		const id = await showQueue([first, keep]);
@@ -355,11 +372,9 @@ describe("OMP Pilot — Native queue", () => {
 		await workbench.waitForNativeControl(doneTaskLabels, strikeAscii(first.title));
 		await workbench.waitForNativeOrder(taskLabels, [sessionTitle, keep.title, strikeAscii(first.title)]);
 		assert.deepEqual(readQueue(id)?.tasks.map(row => row.id), [first.id, keep.id]);
-		await useTaskMenu(sessionTitle, "Clear Finished Tasks");
-		await waitFor("only the pending task remains in the queue", () => readQueue(id)?.tasks.length === 1);
-		assert.deepEqual(readQueue(id)?.tasks, [keep]);
-		await workbench.waitForNativeControl(taskLabels, strikeAscii(first.title), false);
-		await workbench.waitForNativeControl(taskLabels, keep.title);
+		await openTaskMenu(sessionTitle);
+		await workbench.assertNativeMenu(["Schedule Queue Start…"], [clearFinished]);
+		await workbench.dismissNativeOverlay();
 	});
 
 	const markDone = "Mark Done";
@@ -431,10 +446,6 @@ describe("OMP Pilot — Native queue", () => {
 		await workbench.pickByPlaceholder("Add the task to which session?", sessionTitle);
 		await waitFor("paused the selected queue", () => readQueue(id)?.autoRun === false);
 		await workbench.waitForNativeControl(doneTaskLabels, strikeAscii(pending.title));
-		await activate("Clear Finished Tasks");
-		await workbench.pickByPlaceholder("Add the task to which session?", sessionTitle);
-		await waitFor("clears the executed task", () => readQueue(id)?.tasks.length === 0);
-		await workbench.waitForNativeControl(taskLabels, strikeAscii(pending.title), false);
 		await workbench.waitForNativeControl(taskLabels, otherTask.title);
 		assert.deepEqual(readQueue(otherId), { autoRun: false, tasks: [otherTask] });
 		assert.equal(readMeta(otherId)?.status, "idle");
@@ -445,18 +456,201 @@ describe("OMP Pilot — Native queue", () => {
 			if (placement !== "Tasks toolbar") {
 				await workbench.choosePilotCommand(label, placement === "Command Palette" ? "palette" : "center-shortcut");
 			} else {
-				if (label === "Clear Finished Tasks") {
-					await workbench.chooseViewAction("Tasks", label, "pointer");
-				} else {
-					await vscode.commands.executeCommand("ompPilot.tasks.focus");
-					await workbench.useNativeControl(`${tasksToolbar} .action-label`, label);
-				}
+				await vscode.commands.executeCommand("ompPilot.tasks.focus");
+				await workbench.useNativeControl(`${tasksToolbar} .action-label`, label);
 			}
 		}
 
 		it(`adds a pending task only to the session picked from the ${placement}`, () => checkAddTask(activate));
-		it(`starts, pauses, and clears only the queue selected through the ${placement}`, () => checkQueueControls(activate));
+		it(`starts and pauses only the queue selected through the ${placement}`, () => checkQueueControls(activate));
 	}
+
+	it("Clear Finished Tasks cleans mixed stopped queues in scope regardless of selection", async () => {
+		const check = subtask("Keep the completed checklist item", true);
+		const pending = { ...pendingTask("Keep the pending task"), subtasks: [check] };
+		const skipped: QueueTask = { ...pendingTask("Remove the skipped task"), status: "skipped" };
+		const done: QueueTask = { ...pendingTask("Remove the done task"), status: "done" };
+		const failed: QueueTask = { ...pendingTask("Keep the failed task"), status: "failed" };
+		const otherDone: QueueTask = { ...pendingTask("Remove the other done task"), status: "done" };
+		const liveDone: QueueTask = { ...pendingTask("Keep the live done task"), status: "done" };
+		const outsideDone: QueueTask = { ...pendingTask("Keep the out-of-scope done task"), status: "done" };
+		const plan = [{ name: "Separate plan", tasks: [{ content: "Keep the plan item", status: "completed" }] }];
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const target = vscode.ConfigurationTarget.Global;
+		const previousScope = config.inspect<string>("sessionScope")?.globalValue;
+		const cwd = fs.mkdtempSync(path.join(path.dirname(workspace), "native-queue-outside-"));
+		try {
+			await config.update("sessionScope", "workspace", target);
+			const outside = seedQueue([outsideDone], { title: "Outside clear scope", cwd });
+			const live = seedQueue([liveDone], { title: "Live clear queue" });
+			const empty = seedQueue([], { title: "Already empty clear queue" });
+			const second = seedQueue([failed, otherDone], { title: "Unselected mixed clear queue" });
+			const first = await showQueue([pending, skipped, done], { title: "Selected mixed clear queue", plan });
+			await resumeSelectionFixtures(live);
+			const liveQueue = readQueue(live);
+			assert.equal(liveQueue?.tasks[0]?.id, liveDone.id);
+
+			const checkLabel = strikeAscii(check.title);
+			await workbench.waitForNativeListSettled(tasksTree);
+			await workbench.useNativeControl(taskLabels, checkLabel);
+			await workbench.waitForNativeControl(`${taskRows}[aria-selected="true"] .monaco-icon-name-container`, checkLabel);
+			await workbench.chooseViewAction("Tasks", clearFinished, "pointer");
+
+			await waitFor("both stopped mixed queues retain one task without confirmation", () =>
+				readQueue(first)?.tasks.length === 1 && readQueue(second)?.tasks.length === 1);
+			for (const label of [skipped.title, strikeAscii(done.title), strikeAscii(otherDone.title)]) {
+				await workbench.waitForNativeControl(taskLabels, label, false);
+			}
+			await workbench.waitForNativeControl(taskLabels, checkLabel);
+			await workbench.waitForNativeControl(taskLabels, failed.title);
+			assert.deepEqual(readQueue(first), { autoRun: false, tasks: [pending] });
+			assert.deepEqual(readMeta(first)?.plan, plan);
+			assert.deepEqual(readQueue(second), { autoRun: false, tasks: [failed] });
+			assert.deepEqual(readQueue(empty), { autoRun: false, tasks: [] });
+			assert.equal(readMeta(empty)?.status, "stopped");
+			assert.deepEqual(readQueue(live), liveQueue);
+			assert.equal(readMeta(live)?.status, "idle");
+			assert.deepEqual(readQueue(outside), { autoRun: false, tasks: [outsideDone] });
+			assert.equal(readMeta(outside)?.status, "stopped");
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+			await config.update("sessionScope", previousScope, target);
+		}
+	});
+
+	it("Clear Finished Tasks removes finished-only sessions despite the Sessions filter and refreshes both trees", async () => {
+		const done: QueueTask = { ...pendingTask("Remove the finished-only task"), status: "done" };
+		const skipped: QueueTask = { ...pendingTask("Remove the finished-only skipped task"), status: "skipped" };
+		const visible = "Clear visible finished queue";
+		const hidden = "Clear hidden finished queue";
+		const pinnedTitle = "Clear visible pinned queue";
+		const id = seedQueue([done], { title: visible });
+		const hiddenId = seedQueue([skipped], { title: hidden });
+		const pinned = seedQueue([{ ...done, id: randomUUID() }], { title: pinnedTitle });
+		const archived = seedQueue([{ ...skipped, id: randomUUID() }], { title: "Archived clear queue" });
+		const snapshot = path.join(sessionDir(id), "blobs", "clear-snapshot");
+		fs.mkdirSync(path.dirname(snapshot));
+		fs.writeFileSync(snapshot, ["Pilot snapshot fixture", ""].join("\n"));
+		const organize = new OrganizeStore();
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const target = vscode.ConfigurationTarget.Global;
+		const previousGrouping = config.inspect<string>("groupBy")?.globalValue;
+		try {
+			await config.update("groupBy", "none", target);
+			organize.setPinned([pinned], true);
+			organize.setArchived([archived], true);
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			await vscode.commands.executeCommand("ompPilot.sessions.focus");
+			await workbench.waitForNativeControl(sessionLabels, hidden);
+			await vscode.commands.executeCommand("ompPilot.organize.filter");
+			await workbench.quickInput("Filter Sessions", { text: "Clear visible" });
+			await workbench.waitForNativeControl(sessionLabels, hidden, false);
+			await workbench.waitForNativeControl(sessionLabels, visible);
+			await vscode.commands.executeCommand("ompPilot.tasks.focus");
+			await workbench.waitForNativeControl(taskLabels, strikeAscii(visible));
+			await workbench.waitForNativeControl(taskLabels, hidden);
+
+			await workbench.choosePilotCommand(clearFinished, "center-shortcut");
+			await workbench.waitForNativeControl(dialogButtons, "Cancel");
+			await workbench.confirm("Remove", "Clear finished tasks and remove 2 stopped sessions?", ...clearWarning);
+			await waitFor("both finished-only Pilot records and queues removed", () =>
+				!fs.existsSync(sessionDir(id)) && !fs.existsSync(sessionDir(hiddenId)));
+			assert.equal(fs.existsSync(snapshot), false);
+			for (const label of [visible, strikeAscii(visible), hidden, strikeAscii(done.title), skipped.title]) {
+				await workbench.waitForNativeControl(taskLabels, label, false);
+			}
+			await workbench.waitForNativeControl(taskLabels, pinnedTitle);
+			await vscode.commands.executeCommand("ompPilot.sessions.focus");
+			await workbench.waitForNativeControl(sessionLabels, visible, false);
+			await workbench.waitForNativeControl(sessionLabels, pinnedTitle);
+			for (const retained of [pinned, archived]) {
+				assert.equal(readMeta(retained)?.status, "stopped");
+				assert.deepEqual(readQueue(retained), { tasks: [], autoRun: false });
+			}
+		} finally {
+			organize.setPinned([pinned], false);
+			organize.setArchived([archived], false);
+			await vscode.commands.executeCommand("ompPilot.organize.clearFilter");
+			await config.update("groupBy", previousGrouping, target);
+		}
+	});
+
+	it("Clear Finished Tasks reports when there are no finished tasks in stopped sessions in scope", async () => {
+		const liveDone: QueueTask = { ...pendingTask("Keep the live done task without stopped work"), status: "done" };
+		const outsideDone: QueueTask = { ...pendingTask("Keep the out-of-scope done task without stopped work"), status: "done" };
+		const config = vscode.workspace.getConfiguration("ompPilot");
+		const target = vscode.ConfigurationTarget.Global;
+		const previousScope = config.inspect<string>("sessionScope")?.globalValue;
+		const cwd = fs.mkdtempSync(path.join(path.dirname(workspace), "native-queue-no-finished-outside-"));
+		try {
+			await config.update("sessionScope", "workspace", target);
+			const empty = seedQueue([], { title: "No-finished empty queue" });
+			const live = seedQueue([liveDone], { title: "No-finished live queue" });
+			const outside = seedQueue([outsideDone], { title: "No-finished out-of-scope queue", cwd });
+			await resumeSelectionFixtures(live);
+			const queues = [readQueue(empty), readQueue(live), readQueue(outside)];
+
+			await workbench.prepareNotification();
+			await workbench.choosePilotCommand(clearFinished, "palette");
+			await workbench.waitForNotification("No finished tasks in stopped sessions in scope.");
+			assert.deepEqual([readQueue(empty), readQueue(live), readQueue(outside)], queues);
+			for (const id of [empty, live, outside]) assert.ok(readMeta(id));
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+			await config.update("sessionScope", previousScope, target);
+		}
+	});
+
+	it("Clear Finished Tasks preserves every stopped queue when Escape cancels removal", async () => {
+		const done: QueueTask = { ...pendingTask("Keep finished work after cancellation"), status: "done" };
+		const skipped: QueueTask = { ...pendingTask("Keep skipped work after cancellation"), status: "skipped" };
+		const pending = pendingTask("Keep pending work after cancellation");
+		const removable = seedQueue([done], { title: "Cancelled finished-only removal" });
+		const mixed = await showQueue([pending, skipped], { title: "Cancelled mixed cleanup" });
+		const queues = [readQueue(removable), readQueue(mixed)];
+		const records = [readMeta(removable), readMeta(mixed)];
+
+		await workbench.choosePilotCommand(clearFinished, "palette");
+		await workbench.waitForNativeControl(".monaco-dialog-box .dialog-message-text", "Clear finished tasks and remove 1 stopped session?");
+		await workbench.waitForNativeControl(dialogButtons, "Cancel");
+		assert.deepEqual([readQueue(removable), readQueue(mixed)], queues);
+		await workbench.dismissNativeOverlay(() => workbench.waitForNativeControl(dialogButtons, "Remove", false));
+		assert.deepEqual([readQueue(removable), readQueue(mixed)], queues);
+		assert.deepEqual([readMeta(removable), readMeta(mixed)], records);
+	});
+
+	it("Clear Finished Tasks skips candidates pinned or edited during confirmation", async () => {
+		const pinTask: QueueTask = { ...pendingTask("Keep the queue pinned during confirmation"), status: "done" };
+		const changedTask: QueueTask = { ...pendingTask("Keep the queue edited during confirmation"), status: "done" };
+		const cleanTask: QueueTask = { ...pendingTask("Clean the unchanged mixed queue"), status: "skipped" };
+		const pending = pendingTask("Keep pending work in the unchanged queue");
+		const pinned = seedQueue([pinTask], { title: "Pinned during clear confirmation" });
+		const changed = seedQueue([changedTask], { title: "Edited during clear confirmation" });
+		const mixed = await showQueue([pending, cleanTask], { title: "Unchanged during clear confirmation" });
+		const installed = vscode.extensions.getExtension("allworldit.omp-pilot")!.extensionPath;
+		const otherWindow = new SessionManager(path.join(installed, "out", "host.js"), () => undefined);
+		const organize = new OrganizeStore();
+		try {
+			await workbench.choosePilotCommand(clearFinished, "palette");
+			await workbench.waitForNativeControl(dialogButtons, "Remove");
+			organize.setPinned([pinned], true);
+			const added = "New unfinished work from the other window";
+			await otherWindow.editQueue(changed, [{ op: "add", title: added }]);
+			const revised = readQueue(changed);
+			assert.deepEqual(revised?.tasks.map(task => [task.title, task.status]), [[changedTask.title, "done"], [added, "pending"]]);
+
+			await workbench.confirm("Remove", "Clear finished tasks and remove 2 stopped sessions?");
+			await waitFor("unchanged mixed queue cleared", () => readQueue(mixed)?.tasks.length === 1);
+			await workbench.waitForNativeControl(taskLabels, cleanTask.title, false);
+			assert.deepEqual(readQueue(mixed), { autoRun: false, tasks: [pending] });
+			assert.deepEqual(readQueue(pinned), { autoRun: false, tasks: [pinTask] });
+			assert.deepEqual(readQueue(changed), revised);
+			for (const retained of [pinned, changed]) assert.equal(readMeta(retained)?.status, "stopped");
+		} finally {
+			otherWindow.dispose();
+			organize.setPinned([pinned], false);
+		}
+	});
 
 	it("keeps auto-run armed after a drain and runs newly added work until paused inline", async () => {
 		const title = "Native queue stays armed";

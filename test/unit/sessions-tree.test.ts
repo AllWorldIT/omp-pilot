@@ -134,11 +134,23 @@ test("Sessions tree provider", async t => {
 	await t.test("a session pinned during the removal scan keeps its record", async t => {
 		const { a, sessions, tree, update } = fixture(t, provider);
 		update({ ...a, status: "stopped", pid: 0 });
-		const removing = sessions.remove(a.id, id => !tree.organize.session(id).pinned);
+		const removing = sessions.remove(a.id, meta => !tree.organize.session(meta.id).pinned);
 		tree.organize.setPinned([a.id], true);
 		await removing;
 		assert.ok(fs.existsSync(path.join(sessionDir(a.id), "meta.json")));
 		assert.equal(sessions.get(a.id)?.title, a.title);
+	});
+
+	await t.test("a queue writer that takes ownership during the removal scan keeps the stopped session", async t => {
+		const { a, sessions, updateQueue, queueTask } = fixture(t, provider);
+		const queue = { autoRun: false, tasks: [queueTask("completed", "done")] };
+		updateQueue({ ...a, status: "stopped", pid: 0 }, queue);
+		const before = sessions.queue(a.id);
+		const removing = sessions.remove(a.id);
+		fs.writeFileSync(path.join(sessionDir(a.id), "host.lock"), JSON.stringify({ pid: process.ppid, queueEdit: true }));
+		await assert.rejects(removing, /busy/);
+		assert.deepEqual(sessions.queue(a.id), before);
+		assert.ok(fs.existsSync(path.join(sessionDir(a.id), "meta.json")));
 	});
 
 	await t.test("refreshes the rendered Bravo command row without invalidating its project", t => {

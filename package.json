@@ -2,7 +2,7 @@
 	"name": "omp-pilot",
 	"displayName": "OMP Pilot",
 	"description": "Run Oh-My-Pi in VS Code. Chat with your agent, queue tasks, and review diffs. Sessions keep running when you close the editor.",
-	"version": "0.1.11",
+	"version": "0.1.12",
 	"publisher": "AllWorldIT",
 	"license": "MIT",
 	"author": "Nigel Kukard <nkukard@LBSD.net>",
@@ -1267,11 +1267,6 @@
 					"command": "ompPilot.tasks.openChat",
 					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.session/",
 					"group": "inline@3"
-				},
-				{
-					"command": "ompPilot.tasks.clearDone",
-					"when": "view == ompPilot.tasks && viewItem =~ /^tasks\\.session/",
-					"group": "1_session@1"
 				},
 				{
 					"command": "ompPilot.tasks.schedule",

@@ -42,9 +42,10 @@ Choose **Plan** to limit an investigation to supported reads and searches.
 If you spot a clue mid-turn, choose **Steer current turn** rather than starting over.
 
 Here, the quick start skips dependency installation. The **edit** card shows
-the line OMP replaced; **Diff** opens the change from that tool call.
+where OMP added `npm install` before `npm start`. **Diff** opens the change
+from that tool call.
 
-[![OMP Pilot shows the completed README edit, its inline diff and the Send arrow beside Send options.](docs/screenshots/session-chat.png)](docs/screenshots/session-chat.png)
+[![The README edit shows npm install and npm start in the inline diff. The chat is Ready, with Send options beside the Send arrow.](docs/screenshots/session-chat.png)](docs/screenshots/session-chat.png)
 
 Select **Context** below the composer to see remaining tokens, **Compact now**,
 or change **Auto-compaction**. [Check and manage context usage](docs/sessions-and-chat.md#check-context-usage).
@@ -81,7 +82,7 @@ session’s chat to reply while the forecast check keeps running.
 
 [![The Sessions Board shows Needs input, Working, Queued and Idle beside Tasks, where unfinished work comes before crossed-out completed items.](docs/screenshots/sessions-board.png)](docs/screenshots/sessions-board.png)
 
-[Build a task queue](docs/tasks-and-reviews.md#queue-work-in-vs-code) · [Schedule work and set the concurrency limit](docs/tasks-and-reviews.md#control-dispatch-and-inspect-the-board)
+[Build a queue and clean up finished work in stopped sessions](docs/tasks-and-reviews.md#queue-work-in-vs-code) · [Schedule work and set the concurrency limit](docs/tasks-and-reviews.md#control-dispatch-and-inspect-the-board)
 
 In chat, open **Questions (N)** above the composer to answer one question at a time.
 When more than one step is pending, right-aligned arrows and a separate position

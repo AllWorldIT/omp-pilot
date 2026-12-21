@@ -682,17 +682,17 @@ async function editTool(rel, oldText, newText, signal) {
 	const at = before.indexOf(oldText);
 	const lineNo = at >= 0 ? before.slice(0, at).split("\n").length : 1;
 	const oldLines = before.split("\n");
-	const input = `[${rel}#ABCD]\nPUT ${lineNo}.=${lineNo}:\n+${(oldLines[lineNo - 1] ?? "").replace(oldText, newText)}`;
+	const added = (oldLines[lineNo - 1] ?? "").replace(oldText, () => newText).split("\n");
+	const input = `[${rel}#ABCD]\nPUT ${lineNo}.=${lineNo}:\n+${added.join("\n+")}`;
 	await toolCall("edit", { input }, async () => {
 		if (!oldText || at < 0) return { text: `Text not found in ${rel}: ${oldText}`, isError: true };
 		const after = before.slice(0, at) + newText + before.slice(at + oldText.length);
 		fs.writeFileSync(abs, after);
-		const newLines = after.split("\n");
 		const rows = [];
 		if (lineNo > 1) rows.push(` ${lineNo - 1}|${oldLines[lineNo - 2]}`);
 		rows.push(`-${lineNo}|${oldLines[lineNo - 1]}`);
-		rows.push(`+${lineNo}|${newLines[lineNo - 1]}`);
-		if (lineNo < newLines.length && newLines[lineNo] !== undefined && newLines[lineNo] !== "") rows.push(` ${lineNo + 1}|${newLines[lineNo]}`);
+		for (const [index, line] of added.entries()) rows.push(`+${lineNo + index}|${line}`);
+		if (oldLines[lineNo]) rows.push(` ${lineNo + added.length}|${oldLines[lineNo]}`);
 		return {
 			text: `Updated ${rel}`,
 			details: { path: abs, diff: rows.join("\n"), oldText: before, newText: after, firstChangedLine: lineNo, op: "update" },

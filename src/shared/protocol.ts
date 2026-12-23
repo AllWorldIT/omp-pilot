@@ -19,6 +19,8 @@ export type SessionStatus = "starting" | "idle" | "working" | "waiting" | "stopp
 
 export interface SessionMeta {
 	id: string;
+	/** Immediate Pilot parent of a full-conversation fork, not an OMP transcript ID. */
+	parentSessionId?: string;
 	cwd: string;
 	/** Opt-in managed worktree session; legacy checkpoint writes are fenced. */
 	reviewRestore?: boolean;

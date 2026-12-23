@@ -1645,6 +1645,135 @@ describe("OMP Pilot — Native menus", () => {
 	it("starts a workspace session from New Session in the Command Palette", () => checkNewSession(clickPaletteCommand));
 	it("starts a workspace session from New Session in the Command Center", () => checkNewSession(chooseCenterCommand));
 
+	it("Full conversation fork opens independent chats and nests them in Sessions", async function () {
+		this.timeout(180_000); // Three sequential host launches, editor handoffs and native history search.
+		type Conversation = SessionMeta & { ompSessionFile: string; ompSessionId: string };
+		const ready = (meta: SessionMeta | undefined): meta is Conversation =>
+			meta?.status === "idle" && meta.permissionState?.status === "ready" && !!meta.ompSessionFile && !!meta.ompSessionId;
+		const activeTab = (title: string) => caseWebviewTabs("ompPilot.chat").some(tab => tab.isActive && tab.label === title);
+		async function nextConversation(before: ReadonlySet<string>): Promise<Conversation> {
+			const meta = await waitFor("new idle conversation with its own transcript", () => {
+				const id = sessionIds().find(id => !before.has(id));
+				const current = id ? readMeta(id) : undefined;
+				return ready(current) || current?.status === "stopped" ? current : undefined;
+			});
+			assert.ok(ready(meta), `Fork fixture stopped: ${meta.exitReason ?? meta.title}`);
+			return meta;
+		}
+		function readTurns({ ompSessionFile }: Conversation) {
+			return fs.readFileSync(ompSessionFile, "utf8").split("\n").filter(Boolean).flatMap(line => {
+				const entry = JSON.parse(line) as { type: string; message?: { role: string; content: { text?: string }[] } };
+				const message = entry.message;
+				if (entry.type !== "message" || (message?.role !== "user" && message?.role !== "assistant")) return [];
+				return [{ role: message.role, text: message.content.map(part => part.text ?? "").join("") }];
+			});
+		}
+		const turn = (reply: string) => [{ role: "user", text: `echo ${reply}` }, { role: "assistant", text: reply }];
+		const chatReady = ({ title }: Conversation, reply: string) => workbench.waitForWebview(`${title} renders ${reply} without an admission warning`, `
+			return doc.querySelector('.header .title')?.textContent === ${JSON.stringify(title)}
+				&& !!doc.querySelector('.footer [data-activity="ready"]')?.checkVisibility()
+				&& [...doc.querySelectorAll('.transcript .msg.assistant')].some(row => row.checkVisibility() && row.textContent.includes(${JSON.stringify(reply)}))
+				&& ![...doc.querySelectorAll('.notice.warning, .notice.error, .delivery-status, .prompt-status:not(.sr-only)')]
+					.some(item => /admi(?:t|ssion)|conversation changed|nothing was sent/i.test(item.textContent));
+		`);
+		async function send(meta: Conversation, reply: string): Promise<void> {
+			await workbench.sendComposerMessage(`echo ${reply}`);
+			await waitFor(`${meta.title} saves the assistant's ${reply} and becomes idle`, () => {
+				const tail = readTurns(meta).at(-1);
+				return tail?.role === "assistant" && tail.text === reply && ready(readMeta(meta.id));
+			});
+			await chatReady(meta, reply);
+		}
+		async function fork(parent: Conversation, activate: () => Promise<void>): Promise<Conversation> {
+			const before = new Set(sessionIds());
+			await activate();
+			const child = await nextConversation(before);
+			assert.equal(child.parentSessionId, parent.id);
+			assert.equal(child.title, `Fork of ${parent.title}`);
+			assert.equal(child.cwd, parent.cwd);
+			assert.equal(child.permissionMode, parent.permissionMode);
+			assert.notEqual(child.ompSessionFile, parent.ompSessionFile);
+			assert.notEqual(child.ompSessionId, parent.ompSessionId);
+			assert.equal(readMeta(parent.id)?.ompSessionFile, parent.ompSessionFile);
+			await waitFor(`separate active editor for ${child.title}`, () => activeTab(child.title));
+			assert.ok(caseWebviewTabs("ompPilot.chat").some(tab => tab.label === parent.title), "fork keeps its source tab open");
+			return child;
+		}
+
+		await joinEditorGroups();
+		await vscode.commands.executeCommand("ompPilot.newSession", fixture);
+		const launched = await nextConversation(originalSessions);
+		const { client } = await HostClient.connect(launched.socket, "e2e-full-fork");
+		try {
+			client.send({ t: "rename", title: subject });
+			await waitFor("original conversation renamed", () => readMeta(launched.id)?.title === subject);
+		} finally { client.close(); }
+		const parent = { ...launched, title: subject };
+		await vscode.commands.executeCommand("ompPilot.openInEditor", parent.id);
+		workbench.targetChatByDirectory(fixture);
+		await send(parent, "first shared turn");
+		await send(parent, "second shared turn");
+		const shared = [...turn("first shared turn"), ...turn("second shared turn")];
+
+		await showSessions();
+		const child = await fork(parent, () => workbench.chooseChatSessionAction("Fork conversation"));
+		await chatReady(child, "first shared turn");
+		assert.deepEqual(readTurns(child), shared);
+		assert.deepEqual(readTurns(parent), shared);
+		await send(child, "child-only turn");
+
+		await vscode.commands.executeCommand("ompPilot.openInEditor", parent.id);
+		await waitFor("original chat is still selectable", () => activeTab(parent.title));
+		await chatReady(parent, "second shared turn");
+		await send(parent, "original-only turn");
+
+		await vscode.commands.executeCommand("ompPilot.openInEditor", child.id);
+		await waitFor("child chat is still selectable", () => activeTab(child.title));
+		const grandchild = await fork(child, () => workbench.sendComposerMessage("/fork"));
+		await chatReady(grandchild, "child-only turn");
+		assert.notEqual(grandchild.ompSessionFile, parent.ompSessionFile);
+		assert.notEqual(grandchild.ompSessionId, parent.ompSessionId);
+		assert.deepEqual(readTurns(parent), [...shared, ...turn("original-only turn")]);
+		assert.deepEqual(readTurns(child), [...shared, ...turn("child-only turn")]);
+		assert.deepEqual(readTurns(grandchild), readTurns(child));
+		assert.deepEqual(caseWebviewTabs("ompPilot.chat").map(tab => tab.label).sort(), [parent.title, child.title, grandchild.title].sort());
+		await vscode.commands.executeCommand("ompPilot.openInEditor", child.id);
+		await chatReady(child, "child-only turn");
+
+		await showSessions();
+		const childLabel = `↳ ${child.title}`;
+		const grandchildLabel = `↳ ${grandchild.title}`;
+		await workbench.waitForNativeChild(sessionLabels, parent.title, childLabel);
+		await workbench.waitForNativeChild(sessionLabels, childLabel, grandchildLabel);
+		const devtools = await DevTools.connect();
+		try {
+			const rows = `[...document.querySelectorAll(${JSON.stringify(treeRows("Sessions"))})]`;
+			const row = (title: string) => `${rows}.find(row => row.checkVisibility() && row.querySelector('.monaco-icon-name-container')?.textContent.trim() === ${JSON.stringify(title)})`;
+			const { result } = await devtools.request<{ result: { value: { expanded: string; description: string }[] } }>("Runtime.evaluate", {
+				expression: `[${row(parent.title)}, ${row(childLabel)}].map(row => ({ expanded: row?.getAttribute('aria-expanded'), description: row?.querySelector('.label-description')?.textContent.trim() }))`,
+				returnByValue: true,
+			});
+			for (const item of result.value) {
+				assert.equal(item.expanded, "true", "Sessions discloses forks by default");
+				assert.match(item.description, /^(?:● new · )?1 fork(?: · |$)/);
+			}
+			await devtools.request("Runtime.evaluate", { expression: `(${row(childLabel)})?.querySelector('.monaco-tl-twistie')?.click()` });
+			await workbench.waitForNativeControl(sessionLabels, grandchildLabel, false);
+			await workbench.waitForNativeControl(sessionLabels, childLabel);
+			await workbench.expandNativeTreeRow(sessionLabels, childLabel);
+			await workbench.waitForNativeChild(sessionLabels, childLabel, grandchildLabel);
+
+			await workbench.chooseViewAction("Sessions", "Search Session History…");
+			await workbench.useNativeControl('.quick-input-widget input[placeholder^="Search omp transcripts"]');
+			await devtools.request("Input.insertText", { text: '"child-only turn"' });
+			await workbench.waitForNativeControl(".quick-input-widget .quick-input-title", "2 matching sessions");
+			const results = ".quick-input-list .monaco-list-row .label-name";
+			await workbench.waitForNativeControl(results, child.title);
+			await workbench.waitForNativeControl(results, grandchild.title);
+			await workbench.quickInput("2 matching sessions", { key: "Escape" });
+		} finally { devtools.close(); }
+	});
+
 	const launchFlags = [
 		["Plan first", "--plan-yolo"], ["Advisor", "--advisor"], ["Prewalk", "--prewalk"],
 		["No LSP", "--no-lsp"], ["No extensions", "--no-extensions"], ["No skills", "--no-skills"], ["No rules", "--no-rules"],

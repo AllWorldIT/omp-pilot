@@ -13,10 +13,13 @@ import * as readline from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { settleDeadHost } from "./health";
 import { record, writePrivateJson } from "./native-policy";
+import { TRANSCRIPT_SUFFIX } from "./omp-paths";
 import { type PermissionMode, isPermissionMode, nativeApprovalMode, permissionModeInArgs, withoutApprovalArgs } from "./permissions";
 import { type ProcessStamp, beforeBoot, claimLock, lockOwner, processStamp, stampAlive } from "./process-lock";
 import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type SessionMeta, sessionDir, sessionsRoot, stateRoot } from "./protocol";
 import { type SessionToggles, applyFlags, newSessionLaunch, readFlags, readLaunchArgs, readLaunchTitle, sessionOverlayArgs, writeSessionToggles } from "./session-config";
+import { readTranscriptHead } from "./transcript-files";
+import { isSessionId } from "./vscode-open";
 import { canonicalWorktreePath, withUnboundWorktreeHandoff, withWorktreeLaunch, withWorktreeLaunchTicket } from "./worktree-lock";
 
 /** Options for starting (or resuming, with `id`) a background session. */
@@ -26,6 +29,8 @@ export interface LaunchOptions {
 	id?: string;
 	/** omp transcript (.jsonl) to resume. */
 	resumeFile?: string;
+	/** One-shot source of a fresh full-conversation fork; never persisted as a launch argument. */
+	forkFrom?: { sessionId: string; file: string };
 	/** Explicit title, given to omp as the session name (omp keeps it instead of generating one). */
 	title?: string;
 	goal?: string;
@@ -418,14 +423,39 @@ function readReviewRestoreOptIn(file: string): boolean | undefined {
 	return typeof value === "boolean" ? value : undefined;
 }
 
+/** Validates the one-shot input and returns the parent transcript's native OMP ID. */
+export function validateForkLaunch(id: string, source: NonNullable<LaunchOptions["forkFrom"]>, ompArgs: readonly string[]): string {
+	if (!isSessionId(id) || typeof source?.sessionId !== "string" || !isSessionId(source.sessionId) || id === source.sessionId) {
+		throw new Error("Forking needs distinct, valid Pilot session IDs.");
+	}
+	// Never let an inherited selector reopen, replace, or redirect the requested conversation.
+	const conflicting = ompArgs.find(arg => /^(?:--(?:continue|fork|from-(?:agy|claude|codex)|goal|no-session|restore|resume|session|session-id)|-[cr])(?:=|$)/.test(arg));
+	if (conflicting) throw new Error(`Cannot fork with the saved OMP option ${conflicting.split("=", 1)[0]}. Remove that session selection option before forking.`);
+	const file = source.file;
+	if (typeof file !== "string" || !path.isAbsolute(file) || (process.platform === "win32" && path.parse(file).root.length === 1) || !file.endsWith(TRANSCRIPT_SUFFIX)) {
+		throw new Error("Forking needs an absolute path to the parent OMP .jsonl transcript.");
+	}
+	// Do not open a FIFO or device while checking the transcript header.
+	let isFile = false;
+	try { isFile = fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true; } catch { /* unreadable */ }
+	const idInHeader = isFile ? readTranscriptHead(file)?.id : undefined;
+	if (!idInHeader) throw new Error("The parent OMP transcript is missing, unreadable, or invalid. No fork was started.");
+	return idInHeader;
+}
+
 /**
  * Launches a detached host and returns the session id. Reusing an existing id resumes that
  * session's omp transcript with the omp arguments it was created with (persisted in `launch.json`).
  * Interrupted turns are not replayed automatically.
  */
 export function launchHost(launcher: HostLauncher, opts: LaunchOptions): string {
+	const forkFrom = opts.forkFrom;
+	if (forkFrom !== undefined && (opts.id !== undefined || opts.resumeFile !== undefined || opts.goal !== undefined)) {
+		throw new Error("A fork must start a new Pilot session without a resume file or a startup goal.");
+	}
 	const id = opts.id ?? newSessionId();
-	const launchFile = path.join(sessionDir(id), "launch.json");
+	const dir = sessionDir(id);
+	const launchFile = path.join(dir, "launch.json");
 	let ompArgs = opts.ompArgs ?? (opts.id ? readLaunchArgs(opts.id) : undefined);
 	let toggles = opts.toggles;
 	if (!ompArgs) {
@@ -437,10 +467,12 @@ export function launchHost(launcher: HostLauncher, opts: LaunchOptions): string 
 		} else ompArgs = launcher.extraArgs;
 	}
 	if (!opts.id) ompArgs = withDefaultModel(ompArgs);
+	if (forkFrom !== undefined) validateForkLaunch(id, forkFrom, ompArgs);
 	// A queued session created with an explicit title names omp's session on its first launch.
 	const title = opts.title ?? (opts.id ? readLaunchTitle(opts.id) : undefined);
 	const argv = [launcher.hostScript, "--daemonize", "--id", id, "--cwd", opts.cwd, "--omp", launcher.omp, "--host-version", launcher.hostVersion];
 	if (opts.resumeFile) argv.push("--resume", opts.resumeFile);
+	if (forkFrom) argv.push("--fork", forkFrom.file, "--parent-session-id", forkFrom.sessionId);
 	if (title) argv.push("--title", title);
 	if (opts.goal) argv.push("--goal", opts.goal);
 	if (opts.launchedBy) argv.push("--launched-by", opts.launchedBy);
@@ -460,9 +492,13 @@ export function launchHost(launcher: HostLauncher, opts: LaunchOptions): string 
 			// A verified reboot killed those descendants. Do not copy the shim's stale uncertainty into the next host.
 			writeMetaFile(id, { ...previous, ompDescendantsUnknown: false });
 		}
+		if (forkFrom) {
+			// Reserve only a fresh directory; a generated ID collision must not overwrite an existing launch.
+			fs.mkdirSync(sessionsRoot(), { recursive: true, mode: 0o700 });
+			fs.mkdirSync(dir, { mode: 0o700 });
+		} else fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		const reviewRestore = opts.reviewRestore ?? readReviewRestoreOptIn(launchFile);
 		if (reviewRestore) argv.push("--review-restore", "1");
-		fs.mkdirSync(sessionDir(id), { recursive: true, mode: 0o700 });
 		// Rewritten without the pending title: it is handed over once.
 		fs.writeFileSync(launchFile, JSON.stringify({ ompArgs, reviewRestore }));
 		if (toggles) writeSessionToggles(id, toggles);

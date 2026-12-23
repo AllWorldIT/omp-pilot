@@ -4,6 +4,8 @@
 
 [![CI](https://github.com/AllWorldIT/omp-pilot/actions/workflows/ci.yml/badge.svg)](https://github.com/AllWorldIT/omp-pilot/actions/workflows/ci.yml)
 [![Agent: Oh-My-Pi](https://img.shields.io/badge/Agent-Oh--My--Pi-6e40c9)](https://omp.sh)
+[![Open VSX version](https://img.shields.io/open-vsx/v/AllWorldIT/omp-pilot)](https://open-vsx.org/extension/AllWorldIT/omp-pilot)
+[![Open VSX downloads](https://img.shields.io/open-vsx/dt/AllWorldIT/omp-pilot)](https://open-vsx.org/extension/AllWorldIT/omp-pilot)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](#license-and-credits)
 
 **OMP Pilot** is a VS Code extension that runs [Oh-My-Pi](https://omp.sh)
@@ -73,6 +75,10 @@ without sending your draft or switching models immediately.
 [![OMP Pilot’s Prewalk submenu showing Arm Prewalk (/prewalk) and Disarm Prewalk (/prewalk off).](docs/screenshots/prewalk.png)](docs/screenshots/prewalk.png)
 
 ### See which session needs you
+
+Choose [**Fork conversation**](docs/sessions-and-chat.md#fork-a-conversation) to
+try a different approach in a new chat tab. **Sessions** nests forks under the
+original. The conversations stay separate, but they share the same files.
 
 Use **Tasks** to order the work *inside* a session. Start its queue now or
 schedule it for later. The **Sessions Board** shows work *across* sessions:

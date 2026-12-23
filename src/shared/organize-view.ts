@@ -24,12 +24,22 @@ export const STATUS_BUCKETS: ReadonlyArray<{ bucket: StatusBucket; label: string
 
 export type SectionKind = "pinned" | "archived" | "ungrouped" | "status" | "other";
 
-/** Layout node. Containers carry their already-sorted children; `key` is stable per container. */
+interface SessionNode {
+	kind: "session";
+	key: string;
+	parent: string;
+	children: SessionNode[];
+	meta: SessionMeta;
+	project?: string;
+	forkParentTitle?: string;
+}
+
+/** Layout node with a stable key and sorted children. `parent` is the displayed parent, not the fork origin. */
 export type ViewNode =
-	| { kind: "project"; key: string; root: string; isRepo: boolean; inWorkspace: boolean; sessions: SessionMeta[]; children: ViewNode[] }
-	| { kind: "section"; key: string; section: SectionKind; label: string; status?: StatusBucket; sessions: SessionMeta[]; children: ViewNode[] }
-	| { kind: "orgGroup"; key: string; group: OrgGroup; sessions: SessionMeta[]; children: ViewNode[] }
-	| { kind: "session"; meta: SessionMeta; parent: string; project?: string };
+	| { kind: "project"; key: string; parent: string; root: string; isRepo: boolean; inWorkspace: boolean; sessions: SessionMeta[]; children: ViewNode[] }
+	| { kind: "section"; key: string; parent: string; section: SectionKind; label: string; status?: StatusBucket; sessions: SessionMeta[]; children: ViewNode[] }
+	| { kind: "orgGroup"; key: string; parent: string; group: OrgGroup; sessions: SessionMeta[]; children: ViewNode[] }
+	| SessionNode;
 
 export const ROOT_KEY = "root";
 
@@ -100,8 +110,44 @@ export interface ViewInput {
 	noWorkspace: boolean;
 }
 
-function sessionNodes(list: readonly SessionMeta[], parent: string, project?: string): ViewNode[] {
-	return list.map(meta => (project ? { kind: "session", meta, parent, project } : { kind: "session", meta, parent }));
+/** Attach forks only inside this display bucket, preserving the sorted order of every sibling list. */
+function nestForks(nodes: SessionNode[]): SessionNode[] {
+	if (!nodes.some(node => node.meta.parentSessionId)) return nodes;
+	const byId = new Map(nodes.map(node => [node.meta.id, node]));
+	const parents = new Map<SessionNode, SessionNode>();
+	for (const node of nodes) {
+		const id = node.meta.parentSessionId;
+		const parent = id ? byId.get(id) : undefined;
+		if (parent && parent !== node) parents.set(node, parent);
+	}
+	if (!parents.size) return nodes;
+
+	// Ignore the parent links of every member of a cycle, but keep their legitimate children.
+	const walkedBy = new Map<SessionNode, SessionNode>();
+	for (const start of parents.keys()) {
+		let node: SessionNode | undefined = start;
+		while (node && !walkedBy.has(node)) {
+			walkedBy.set(node, start);
+			node = parents.get(node);
+		}
+		if (!node || walkedBy.get(node) !== start) continue;
+		const cycleStart = node;
+		do {
+			const parent: SessionNode | undefined = parents.get(node);
+			parents.delete(node);
+			node = parent;
+		} while (node && node !== cycleStart);
+	}
+
+	const roots: SessionNode[] = [];
+	for (const node of nodes) {
+		const parent = parents.get(node);
+		if (parent) {
+			node.parent = parent.key;
+			parent.children.push(node);
+		} else roots.push(node);
+	}
+	return roots;
 }
 
 /** Root nodes of the Sessions view. */
@@ -109,6 +155,14 @@ export function buildView(input: ViewInput): ViewNode[] {
 	const { data, groupBy } = input;
 	const sort = resolveSort(input.sortBy, groupBy);
 	const sorted = (list: readonly SessionMeta[]) => sortSessions(list, sort, data);
+	// Parent titles remain available for detached forks; only build the lookup when lineage exists.
+	const titles = input.sessions.some(meta => meta.parentSessionId)
+		? new Map(input.sessions.map(({ id, title }) => [id, title]))
+		: undefined;
+	const sessionNodes = (list: readonly SessionMeta[], parent: string, project?: string): SessionNode[] => nestForks(list.map(meta => ({
+		kind: "session", key: `session:${meta.id}`, parent, children: [], meta, project,
+		forkParentTitle: meta.parentSessionId && meta.parentSessionId !== meta.id ? titles?.get(meta.parentSessionId) : undefined,
+	})));
 	const query = input.filter.trim();
 	const shown = input.sessions.filter(m => {
 		if (!input.visible(m)) return false;
@@ -120,7 +174,7 @@ export function buildView(input: ViewInput): ViewNode[] {
 	const rest = shown.filter(m => !data.sessions[m.id]?.archived && !data.sessions[m.id]?.pinned);
 	const section = (section: SectionKind, key: string, label: string, list: readonly SessionMeta[], status?: StatusBucket): ViewNode => {
 		const s = sorted(list);
-		return { kind: "section", key, section, label, ...(status ? { status } : {}), sessions: s, children: sessionNodes(s, key) };
+		return { kind: "section", key, parent: ROOT_KEY, section, label, ...(status ? { status } : {}), sessions: s, children: sessionNodes(s, key) };
 	};
 
 	const nodes: ViewNode[] = [];
@@ -137,7 +191,7 @@ export function buildView(input: ViewInput): ViewNode[] {
 		const projects = [...byRoot].map(([root, v]) => {
 			const key = `project:${root}`;
 			const s = sorted(v.sessions);
-			return { kind: "project" as const, key, root, isRepo: v.isRepo, inWorkspace: s.some(m => input.inWorkspace(m)), sessions: s, children: sessionNodes(s, key, root) };
+			return { kind: "project" as const, key, parent: ROOT_KEY, root, isRepo: v.isRepo, inWorkspace: s.some(m => input.inWorkspace(m)), sessions: s, children: sessionNodes(s, key, root) };
 		});
 		const recent = (p: (typeof projects)[number]) => Math.max(...p.sessions.map(m => m.updatedAt));
 		projects.sort((a, b) => Number(b.inWorkspace) - Number(a.inWorkspace) || recent(b) - recent(a));
@@ -150,22 +204,22 @@ export function buildView(input: ViewInput): ViewNode[] {
 			const key = gid && known.has(gid) ? gid : undefined;
 			byGroup.set(key, [...(byGroup.get(key) ?? []), m]);
 		}
-		const build = (g: OrgGroup, seen: Set<string>): ViewNode | undefined => {
+		const build = (g: OrgGroup, parent: string, seen: Set<string>): ViewNode | undefined => {
 			if (seen.has(g.id)) return undefined;
 			seen.add(g.id);
 			const key = `group:${g.id}`;
 			const subs = childGroups(data, g.id)
-				.map(c => build(c, seen))
+				.map(c => build(c, key, seen))
 				.filter((n): n is ViewNode => !!n);
 			const own = sorted(byGroup.get(g.id) ?? []);
 			const all = [...own, ...subs.flatMap(n => (n.kind === "session" ? [] : n.sessions))];
 			// While filtering, groups without matches disappear; otherwise empty groups stay as drop targets.
 			if (query && all.length === 0) return undefined;
-			return { kind: "orgGroup", key, group: g, sessions: all, children: [...subs, ...sessionNodes(own, key)] };
+			return { kind: "orgGroup", key, parent, group: g, sessions: all, children: [...subs, ...sessionNodes(own, key)] };
 		};
 		const seen = new Set<string>();
 		const tops = childGroups(data, undefined)
-			.map(g => build(g, seen))
+			.map(g => build(g, ROOT_KEY, seen))
 			.filter((n): n is ViewNode => !!n);
 		nodes.push(...tops);
 		const loose = byGroup.get(undefined) ?? [];
@@ -187,17 +241,17 @@ export function buildView(input: ViewInput): ViewNode[] {
 	return nodes;
 }
 
-/** Ids of the sessions directly inside the container `parent` (display order), for Move Up/Down. */
+export function findViewNode(nodes: readonly ViewNode[], key: string): ViewNode | undefined {
+	for (const node of nodes) {
+		if (node.key === key) return node;
+		const hit = findViewNode(node.children, key);
+		if (hit) return hit;
+	}
+	return undefined;
+}
+
+/** Ids of the sessions directly inside the displayed `parent`, in display order. */
 export function siblingIds(roots: readonly ViewNode[], parent: string): string[] {
-	const find = (nodes: readonly ViewNode[]): readonly ViewNode[] | undefined => {
-		for (const n of nodes) {
-			if (n.kind === "session") continue;
-			if (n.key === parent) return n.children;
-			const hit = find(n.children);
-			if (hit) return hit;
-		}
-		return undefined;
-	};
-	const list = parent === ROOT_KEY ? roots : (find(roots) ?? []);
-	return list.flatMap(n => (n.kind === "session" ? [n.meta.id] : []));
+	const list = parent === ROOT_KEY ? roots : findViewNode(roots, parent)?.children;
+	return list?.flatMap(n => (n.kind === "session" ? [n.meta.id] : [])) ?? [];
 }

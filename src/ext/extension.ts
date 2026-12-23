@@ -6,11 +6,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { type LaunchOptions, hostLockPath, readHostVersion, readMeta, sendToHost, writeMetaFile } from "../shared/launch";
+import { type LaunchOptions, hostLockPath, readHostVersion, readMeta, sendToHost, waitForPolicyReady, writeMetaFile } from "../shared/launch";
 import { formatPathMention } from "../shared/mentions";
 import { OrganizeStore, organizeFile } from "../shared/organize";
+import { withoutApprovalArgs } from "../shared/permissions";
 import { lockOwner } from "../shared/process-lock";
 import { type SessionMeta, sessionDir, stateRoot } from "../shared/protocol";
+import { readLaunchArgs, readSessionToggles } from "../shared/session-config";
 import { cornerRollFirstFrame } from "../webview/spinner";
 import type { OmpApi } from "./api";
 import { registerBoard } from "./board";
@@ -195,7 +197,7 @@ export function activate(context: vscode.ExtensionContext): void {
 	// ---------- panels ----------
 	const chatIcon = vscode.Uri.joinPath(context.extensionUri, "media", "pilot.svg");
 	function adopt(id: string, webviewPanel: vscode.WebviewPanel): ChatPanel {
-		const panel = new ChatPanel(id, panelSurface(webviewPanel, chatIcon), sessions, snapshots, context.extensionUri, context.globalState, hosts.get(id), pilotLog);
+		const panel = new ChatPanel(id, panelSurface(webviewPanel, chatIcon), sessions, snapshots, context.extensionUri, context.globalState, hosts.get(id), pilotLog, openFork);
 		panels.set(id, panel);
 		panel.onDidFocus(() => {
 			if (panels.get(id) === panel) lastActive = panel;
@@ -240,7 +242,7 @@ export function activate(context: vscode.ExtensionContext): void {
 			if (sideView !== view || sideChat) return;
 			clearSidebarSelection(id);
 			sidePlaceholder(view);
-		}), sessions, snapshots, context.extensionUri, context.globalState, hosts.get(id), pilotLog);
+		}), sessions, snapshots, context.extensionUri, context.globalState, hosts.get(id), pilotLog, openFork);
 		chat.onDidDispose(() => {
 			if (sideChat === chat) sideChat = undefined;
 			if (lastActive === chat) lastActive = undefined;
@@ -381,6 +383,7 @@ export function activate(context: vscode.ExtensionContext): void {
 			id = sessions.launch(opts);
 		} catch (err) {
 			// A missing omp gets the doctor's install/set-path notification instead.
+			if (opts.forkFrom) throw err;
 			if (!(err instanceof OmpMissingError)) void vscode.window.showErrorMessage(plain(String((err as Error).message ?? err)));
 			return undefined;
 		}
@@ -389,6 +392,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		if (!ok) {
 			const reason = sessions.get(id)?.exitReason;
 			pilotLog.error(`Session ${id} did not start${reason ? `: ${reason}` : ""}.`);
+			if (opts.forkFrom) throw new Error(`Could not start the fork${reason ? `: ${reason}` : ". Check Sessions before trying again."}`);
 			void vscode.window.showErrorMessage(plain(`omp session did not start${reason ? `: ${reason}` : ""}.`), "Show Output").then(a => {
 				if (a) pilotLog.show();
 			});
@@ -399,13 +403,44 @@ export function activate(context: vscode.ExtensionContext): void {
 	async function launchAndOpen(opts: LaunchOptions) {
 		const id = await launchSession(opts);
 		if (!id) return undefined;
-		const panel = openPanel(id).catch(error => {
+		const panel = openPanel(id, opts.forkFrom ? "editor" : undefined).catch(error => {
 			const message = `Could not open the chat for session ${id}: ${String(error)}`;
 			pilotLog.error(message);
 			void vscode.window.showErrorMessage(plain(message));
 			return undefined;
 		});
 		return { id, panel };
+	}
+
+	async function openFork(parent: SessionMeta): Promise<void> {
+		const file = parent.ompSessionFile;
+		if (!file) throw new Error("This conversation has no saved transcript to fork yet.");
+		const args = readLaunchArgs(parent.id);
+		if (!args || !parent.permissionMode) throw new Error("Cannot read the session settings required to fork this conversation.");
+		// Copy launch settings, not the queue, checkpoint history or worktree restore authority.
+		const launched = await launchAndOpen({
+			cwd: parent.cwd, title: `Fork of ${parent.title}`,
+			forkFrom: { sessionId: parent.id, file },
+			ompArgs: [...withoutApprovalArgs(args), "--approval-mode", parent.permissionMode],
+			toggles: readSessionToggles(parent.id),
+		});
+		if (!launched) throw new Error("Could not start the fork.");
+		const { id, panel } = launched;
+		const { groupId, pinned } = organize.session(parent.id);
+		if (groupId || pinned) {
+			try {
+				organize.update(data => { data.sessions[id] = { groupId, pinned }; });
+			} catch (error) {
+				void vscode.window.showWarningMessage(plain(`Could not copy the fork's group and pin: ${String(error)}`));
+			}
+		}
+		const chat = await panel;
+		chat?.focusComposer();
+		const row = treeView.visible && tree.findSession(id);
+		if (row) void treeView.reveal(row, { select: true, focus: false }).then(undefined, error => pilotLog.warn(`Could not reveal fork ${id}: ${String(error)}`));
+		// The host opens its socket before OMP loads history and may need a startup dialog in the new tab.
+		const child = await waitForPolicyReady(id);
+		if (!child?.ompSessionFile || child.ompSessionFile === file) throw new Error("Could not confirm the fork started. Check its chat in Sessions before trying again.");
 	}
 
 	async function chooseSession(placeHolder: string, choices: SessionMeta[]): Promise<string | undefined> {

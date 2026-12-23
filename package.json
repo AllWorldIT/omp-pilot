@@ -1911,7 +1911,7 @@
 						"Group sessions under their project (git repository, else folder).",
 						"Your custom groups and sub-groups; ungrouped sessions at the bottom.",
 						"By status: needs input, working, idle, stopped.",
-						"Flat list for this workspace."
+						"List sessions without project groups. Forks stay nested under their parents."
 					],
 					"description": "How the Sessions view organizes sessions."
 				},

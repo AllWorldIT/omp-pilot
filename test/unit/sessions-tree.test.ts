@@ -181,6 +181,64 @@ test("Sessions tree provider", async t => {
 		assert.match(text, /\$12\.34/);
 	});
 
+	await t.test("nests visible forks, resolves ancestor lookup, and keeps fork and changed-file children together", t => {
+		const { a, tree, update, sessions } = fixture(t, provider);
+		const child: SessionMeta = { ...a, id: "c", title: "Charlie", updatedAt: a.updatedAt + 3, parentSessionId: a.id };
+		const sibling: SessionMeta = { ...child, id: "e", title: "Echo", updatedAt: a.updatedAt + 5 };
+		const grandchild: SessionMeta = { ...child, id: "d", title: "Delta", updatedAt: a.updatedAt + 4, parentSessionId: child.id };
+		update(child);
+		update(sibling);
+		update(grandchild);
+
+		const parent = tree.findSession(a.id);
+		const fork = tree.findSession(child.id);
+		const nested = tree.findSession(grandchild.id);
+		assert.ok(parent && fork && nested);
+		assert.strictEqual(tree.getParent(fork), parent);
+		assert.strictEqual(tree.getParent(nested), fork);
+		assert.deepEqual(tree.getChildren(parent).map(node => node.kind === "session" ? node.meta.id : node.kind), [sibling.id, child.id]);
+		assert.deepEqual(tree.siblingsOf(fork), [sibling.id, child.id]);
+		const forkItem = tree.getTreeItem(fork);
+		assert.equal(typeof forkItem.label === "object" ? forkItem.label.label : forkItem.label, "↳ Charlie");
+		assert.match(String(tree.getTreeItem(parent).description), /2 forks/);
+		assert.equal(forkItem.collapsibleState, 2);
+		assert.ok(typeof forkItem.tooltip === "object");
+		assert.match(forkItem.tooltip.value, /Fork of Alpha/);
+
+		tree.filter = "Charlie";
+		tree.refresh();
+		const detached = tree.findSession(child.id);
+		assert.ok(detached);
+		assert.equal(tree.getParent(detached)?.kind, "project");
+		const detachedItem = tree.getTreeItem(detached);
+		assert.doesNotMatch(String(detachedItem.description), /fork/);
+		assert.ok(typeof detachedItem.tooltip === "object");
+		assert.match(detachedItem.tooltip.value, /Fork of Alpha/);
+		tree.filter = "";
+		tree.refresh();
+
+		const file = path.join(a.cwd, "fork-parent.txt");
+		fs.writeFileSync(path.join(sessionDir(a.id), "changes.jsonl"), JSON.stringify({ toolCallId: "edit", toolName: "edit", timestamp: 1, files: [{ path: file, op: "update", before: "before", after: "after" }] }));
+		update({ ...a, changedFiles: 1 });
+		sessions.refresh(true);
+		const children = tree.getChildren(tree.findSession(a.id)!);
+		assert.deepEqual(children.map(node => node.kind), ["session", "session", "file"]);
+		assert.strictEqual(tree.getParent(children[2]), tree.findSession(a.id));
+	});
+	await t.test("breaks fork cycles without hiding session rows", t => {
+		const { a, tree, update } = fixture(t, provider);
+		const child: SessionMeta = { ...a, id: "c", title: "Charlie", updatedAt: a.updatedAt + 3, parentSessionId: a.id };
+		update(child);
+		update({ ...a, parentSessionId: child.id });
+
+		const parent = tree.findSession(a.id);
+		const fork = tree.findSession(child.id);
+		assert.ok(parent && fork);
+		assert.equal(tree.getParent(parent)?.kind, "project");
+		assert.equal(tree.getParent(fork)?.kind, "project");
+		assert.deepEqual(tree.getChildren(parent).map(node => node.kind === "session" ? node.meta.id : node.kind), []);
+		assert.deepEqual(tree.getChildren(fork).map(node => node.kind === "session" ? node.meta.id : node.kind), []);
+	});
 	await t.test("observes a short live turn once without replaying it from disk or on reconnect", t => {
 		const { b, sessions, update } = fixture(t, provider);
 		const transitions: string[] = [];

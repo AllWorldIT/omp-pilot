@@ -33,7 +33,7 @@ export interface CommandContext {
 	reserveContextAction(name: "compact" | "toggleAutoCompact"): ContextActionRequest | string;
 	post(msg: ToWebview): void;
 	insertText(text: string): void;
-	/** Show a notice after the next transcript replacement (fork/new/switch reset the view). */
+	/** Show a notice after the next transcript replacement. */
 	postAfterReset(msg: ToWebview): void;
 }
 
@@ -57,7 +57,7 @@ export const LOCAL_COMMANDS: SlashCommand[] = [
 	{ name: "redo", description: "Bring back what the last undo / checkpoint restore removed", local: true },
 	{ name: "voice", description: "Native OMP realtime voice: start | stop | mute | unmute", input: { hint: "[start|stop|mute|unmute]" }, local: true },
 	{ name: "tui", description: "Continue this session in omp's terminal UI; it returns to the background when you exit", local: true },
-	{ name: "fork", description: "Copy this conversation into a new transcript and continue there", local: true },
+	{ name: "fork", description: "Open a copy of this conversation in a new session and editor tab", local: true },
 	{ name: "goal", description: "Goal mode: /goal <objective> | pause | resume | drop | status", input: { hint: "<objective|pause|resume|drop|status>" }, local: true },
 	{ name: "btw", description: "Ask a side question without interrupting the agent", input: { hint: "<question>" }, local: true },
 	{ name: "login", description: "Log in to a model provider", input: { hint: "[provider]" }, local: true },
@@ -366,16 +366,6 @@ export async function runSessionAction(name: PanelCommand, ctx: CommandContext):
 			if (fail(ctx, br)) return true;
 			const data = rec(br.data) ?? {};
 			if (!data.cancelled) ctx.insertText(String(data.text ?? pick.text));
-			return true;
-		}
-		case "fork": {
-			const c = need(ctx);
-			if (!c) return true;
-			const res = await c.rpc({ type: "fork" });
-			if (!fail(ctx, res)) {
-				if (rec(res.data)?.cancelled) ctx.post({ type: "notice", level: "info", text: "Fork cancelled." });
-				else ctx.postAfterReset({ type: "notice", level: "info", text: "Forked: continuing in a copy of this conversation." });
-			}
 			return true;
 		}
 		case "stats": {

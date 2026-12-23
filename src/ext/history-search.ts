@@ -70,8 +70,9 @@ async function candidates(api: OmpApi, all: boolean): Promise<Candidate[]> {
 	const out: Candidate[] = [];
 	for (const { file, mtimeMs } of files) {
 		const head = readTranscriptHead(file);
-		if (!head || head.parentSession) continue;
 		const meta = byFile.get(path.resolve(file));
+		// A Pilot fork is a top-level conversation, even though OMP records its native parent.
+		if (!head || (head.parentSession && !meta?.parentSessionId)) continue;
 		const cwd = meta?.cwd ?? head.cwd;
 		if (!all && !folders.some(f => cwd && (isWithin(cwd, f) || isWithin(f, cwd)))) continue;
 		out.push({ file, mtimeMs, head, meta });

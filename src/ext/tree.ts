@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { HOST_CRASHED, isOutdated } from "../shared/health";
 import { type OrganizeStore, effectiveColor, groupPath } from "../shared/organize";
-import { type ViewNode, buildView, isGroupMode, isSortMode, siblingIds } from "../shared/organize-view";
+import { ROOT_KEY, type ViewNode, buildView, findViewNode, isGroupMode, isSortMode, siblingIds } from "../shared/organize-view";
 import type { SessionMeta } from "../shared/protocol";
 import { sessionSettingsChip } from "../shared/session-config";
 import { agentState } from "../shared/session-report";
@@ -18,7 +18,7 @@ import { headOf } from "./worktree-git";
 /** Layout nodes (projects, custom groups, sections, sessions; see shared/organize-view) plus changed files. */
 export type Node = ViewNode | { kind: "file"; sessionId: string; cwd: string; file: string; op: string; count: number; entryId?: string };
 
-/** Container nodes (everything with children computed by the layout). */
+/** Project and organization containers, independent of session ancestry. */
 export type ContainerNode = Exclude<Node, { kind: "session" } | { kind: "file" }>;
 
 const DND_MIME = "application/vnd.code.tree.omp-pilot.sessions.organize";
@@ -60,10 +60,6 @@ function sessionActivity(sessions: readonly SessionMeta[]): { active: boolean; w
 function groupSummary(sessions: readonly SessionMeta[]): string {
 	const { working, waiting } = sessionActivity(sessions);
 	return [`${sessions.length}`, working ? `${working} working` : "", waiting ? `${waiting} needs input` : ""].filter(Boolean).join(" · ");
-}
-
-function layoutKey(node: ViewNode): string {
-	return node.kind === "session" ? `session:${node.meta.id}` : node.key;
 }
 
 /** Session state shapes for colored session icons (the color is the user's label, the shape the status). */
@@ -168,27 +164,22 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 
 	/** Keep existing objects for siblings that survived. A changed ancestor covers all its descendants. */
 	private reconcile(previous: ViewNode[], next: ViewNode[], targets: ViewNode[], now: number, affectsRow?: (id: string) => boolean): boolean {
-		const reordered = previous.length !== next.length || next.some((node, i) => {
-			const existing = previous[i];
-			return node.kind === "session"
-				? existing.kind !== "session" || node.meta.id !== existing.meta.id
-				: existing.kind === "session" || node.key !== existing.key;
-		});
-		const previousByKey = reordered ? new Map(previous.map(node => [layoutKey(node), node])) : undefined;
+		const reordered = previous.length !== next.length || next.some((node, i) => node.key !== previous[i].key);
+		const previousByKey = reordered ? new Map(previous.map(node => [node.key, node])) : undefined;
 		const collect = reordered ? undefined : affectsRow;
 		for (const [i, node] of next.entries()) {
-			const existing = previousByKey ? previousByKey.get(layoutKey(node)) : previous[i];
+			const existing = previousByKey ? previousByKey.get(node.key) : previous[i];
 			if (!existing) continue;
-			if (existing.kind === "session" && node.kind === "session") {
+			let presentationChanged = false;
+			if (collect && existing.kind === "session" && node.kind === "session") {
 				const renderedAge = this.renderedRows.get(existing)?.age;
-				if (collect && (collect(node.meta.id) || (renderedAge !== undefined && renderedAge !== ageBucket(node.meta.updatedAt, now)))) {
-					targets.push(existing);
-				}
-			} else if (existing.kind !== "session" && node.kind !== "session") {
-				const presentationChanged = !!collect && this.containerPresentationChanged(existing, node);
-				const childrenReordered = this.reconcile(existing.children, node.children, targets, now, presentationChanged ? undefined : collect);
-				if (collect && (presentationChanged || childrenReordered)) targets.push(existing);
+				presentationChanged = collect(node.meta.id) || existing.children.length !== node.children.length || existing.forkParentTitle !== node.forkParentTitle ||
+					(renderedAge !== undefined && renderedAge !== ageBucket(node.meta.updatedAt, now));
+			} else if (collect && existing.kind !== "session" && node.kind !== "session") {
+				presentationChanged = this.containerPresentationChanged(existing, node);
 			}
+			const childrenReordered = this.reconcile(existing.children, node.children, targets, now, presentationChanged ? undefined : collect);
+			if (collect && (presentationChanged || childrenReordered)) targets.push(existing);
 			next[i] = Object.assign(existing, node);
 		}
 		return reordered;
@@ -204,11 +195,6 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 			previous.isRepo !== next.isRepo || previous.inWorkspace !== next.inWorkspace ||
 			this.collapsible(previous, previous.inWorkspace || before.active) !== this.collapsible(next, next.inWorkspace || after.active)
 		);
-	}
-
-	/** Ids of the sessions directly inside the container `key`, in display order (organize.ts drop/move). */
-	sessionIdsIn(key: string): string[] {
-		return siblingIds(this.layout ?? [], key);
 	}
 
 	getTreeItem(node: Node): vscode.TreeItem {
@@ -263,10 +249,14 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 		const m = node.meta;
 		const inWs = this.sessions.inWorkspace(m);
 		const unread = this.isUnread(m.id);
-		const label: vscode.TreeItemLabel = { label: m.title, highlights: unread ? [[0, m.title.length]] : undefined };
+		const prefix = m.parentSessionId ? "↳ " : "";
+		const label: vscode.TreeItemLabel = { label: `${prefix}${m.title}`, highlights: unread ? [[prefix.length, prefix.length + m.title.length]] : undefined };
 		const recordedCount = new Set(retainedReview(m)?.snapshot.entries.map(row => row.path)).size;
-		const item = new vscode.TreeItem(label, recordedCount > 0 || m.changedFiles > 0 ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
-		item.id = `session:${m.id}`;
+		const disclosure = node.children.length > 0 ? vscode.TreeItemCollapsibleState.Expanded
+			: recordedCount > 0 || m.changedFiles > 0 ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None;
+		const item = new vscode.TreeItem(label, disclosure);
+		// VS Code owns disclosure state after the first render, keyed by the stable session ID.
+		item.id = node.key;
 		item.iconPath = m.status === "stopped" && m.exitCode && m.exitCode !== 0 ? new vscode.ThemeIcon("error", new vscode.ThemeColor("charts.red")) : STATUS_ICON[m.status];
 		const worktree = projectRoot(m.cwd).worktree;
 		const branch = worktree && headOf(worktree.gitDir);
@@ -274,9 +264,15 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 		const outdated = isOutdated(m, this.sessions.version);
 		const age = ageBucket(m.updatedAt, Date.now());
 		this.renderedRows.set(node, { age, recordedFiles: recordedCount > 0 });
-		item.description = [unread ? "● new" : "", STATUS_LABEL[m.status], outdated ? "⟳ update available" : "", where, relTime(age)].filter(Boolean).join(" · ");
+		const forkCount = node.children.length;
+		const forks = forkCount ? `${forkCount} fork${forkCount === 1 ? "" : "s"}` : "";
+		item.description = [unread ? "● new" : "", forks, STATUS_LABEL[m.status], outdated ? "⟳ update available" : "", where, relTime(age)].filter(Boolean).join(" · ");
 		const tip = new vscode.MarkdownString(undefined, true);
 		tip.appendMarkdown(`**${m.title.replace(/[*_`[\]]/g, "\\$&")}**\n\n`);
+		if (m.parentSessionId) {
+			const parent = node.forkParentTitle?.replace(/[\\*_`[\]<>$]/g, "\\$&").replace(/\r?\n/g, " ") ?? "a session that is no longer available";
+			tip.appendMarkdown(`Fork of ${parent}  \n`);
+		}
 		tip.appendMarkdown(`$(folder) \`${m.cwd}\`  \n$(pulse) ${STATUS_LABEL[m.status]}${m.exitReason && m.status === "stopped" ? ` (${m.exitReason})` : ""}  \n`);
 		if (worktree) tip.appendMarkdown(`$(git-branch) worktree on \`${branch ?? "?"}\`  \n`);
 		if (m.model) tip.appendMarkdown(`$(hubot) ${m.model}  \n`);
@@ -341,20 +337,14 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 		return siblingIds(this.layout ?? [], node.parent);
 	}
 
-	/** The rendered node of a session (first match), e.g. for keyboard commands. */
+	/** The rendered node of a session, e.g. for keyboard commands and revealing a new fork. */
 	findSession(id: string): Extract<Node, { kind: "session" }> | undefined {
-		const walk = (nodes: readonly ViewNode[]): Extract<Node, { kind: "session" }> | undefined => {
-			for (const n of nodes) {
-				if (n.kind === "session") {
-					if (n.meta.id === id) return n;
-				} else {
-					const hit = walk(n.children);
-					if (hit) return hit;
-				}
-			}
-			return undefined;
-		};
-		return this.layout && walk(this.layout);
+		if (!this.layout) {
+			this.layout = this.buildLayout();
+			this.onRender?.();
+		}
+		const node = findViewNode(this.layout, `session:${id}`);
+		return node?.kind === "session" ? node : undefined;
 	}
 
 	handleDrag(source: readonly Node[], data: vscode.DataTransfer): void {
@@ -370,20 +360,8 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 
 	getParent(node: Node): Node | undefined {
 		if (node.kind === "file") return this.findSession(node.sessionId);
-		const key = node.kind === "session" ? node.parent : node.key;
-		const walk = (nodes: readonly ViewNode[], parent: Node | undefined): Node | undefined | null => {
-			for (const n of nodes) {
-				if (n.kind === "session") {
-					if (node.kind === "session" && n.meta.id === node.meta.id) return parent;
-					continue;
-				}
-				if (node.kind !== "session" && n.key === key) return parent;
-				const hit = walk(n.children, n);
-				if (hit !== null) return hit;
-			}
-			return null;
-		};
-		return this.layout ? walk(this.layout, undefined) ?? undefined : undefined;
+		if (node.parent === ROOT_KEY) return undefined;
+		return this.layout && findViewNode(this.layout, node.parent);
 	}
 
 	private buildLayout(): ViewNode[] {
@@ -433,17 +411,23 @@ export class SessionTree implements vscode.TreeDataProvider<Node>, vscode.TreeDr
 				recorded.set(row.path, { op: "recorded", count: (prev?.count ?? 0) + 1, entryId: row.latest ? row.id : prev?.entryId ?? row.id });
 			}
 			const history = new Map<string, { op: string; count: number }>();
-			for (const c of this.sessions.changes(node.meta.id)) {
-				for (const f of c.files) {
-					const prev = history.get(f.path);
-					if (!prev) history.set(f.path, { op: f.op, count: 1 });
-					else {
-						prev.count++;
-						if (f.op === "delete") prev.op = prev.op === "create" ? "created+deleted" : "delete";
+			if (node.meta.changedFiles > 0) {
+				for (const c of this.sessions.changes(node.meta.id)) {
+					for (const f of c.files) {
+						const prev = history.get(f.path);
+						if (!prev) history.set(f.path, { op: f.op, count: 1 });
+						else {
+							prev.count++;
+							if (f.op === "delete") prev.op = prev.op === "create" ? "created+deleted" : "delete";
+						}
 					}
 				}
 			}
-			return [...recorded, ...history].map(([file, value]) => ({ kind: "file", sessionId: node.meta.id, cwd: node.meta.cwd, file, ...value }));
+			if (!recorded.size && !history.size) return node.children;
+			const files: Node[] = [...node.children];
+			for (const [file, value] of recorded) files.push({ kind: "file", sessionId: node.meta.id, cwd: node.meta.cwd, file, ...value });
+			for (const [file, value] of history) files.push({ kind: "file", sessionId: node.meta.id, cwd: node.meta.cwd, file, ...value });
+			return files;
 		}
 		return [];
 	}

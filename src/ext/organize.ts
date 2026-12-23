@@ -89,7 +89,7 @@ const GROUP_MODE_INFO: Record<GroupMode, { label: string; detail: string }> = {
 	project: { label: "$(repo) Project", detail: "One folder per git repository / folder" },
 	group: { label: "$(folder-library) Custom Groups", detail: "Your groups and sub-groups; ungrouped sessions at the bottom" },
 	status: { label: "$(pulse) Status", detail: "Needs input · Working · Idle · Stopped" },
-	none: { label: "$(list-flat) None", detail: "A flat list (other folders in their own section)" },
+	none: { label: "$(list-flat) None", detail: "No grouping except forks and other folders" },
 };
 
 const SORT_MODE_INFO: Record<SortMode, { label: string; detail: string }> = {
@@ -361,23 +361,23 @@ export function registerOrganize(api: OmpApi): void {
 	}
 
 	// ---------- drag & drop ----------
+	const displayBox = (node: Node | undefined): ContainerNode | undefined => {
+		while (node?.kind === "session") node = tree.getParent(node);
+		return node?.kind === "file" ? undefined : node;
+	};
 	tree.onDrop = async (target, dragged) => {
 		const ids = sessionIdsOf(dragged.filter(n => n.kind === "session"));
 		const groups = groupsOf(dragged);
-		let container: Node | undefined = target?.kind === "file" ? tree.findSession(target.sessionId) : target;
-		let before: string | undefined;
-		if (container?.kind === "session") {
-			before = container.meta.id;
-			container = tree.getParent(container);
-		}
-		const box: ContainerNode | undefined = container && container.kind !== "session" && container.kind !== "file" ? container : undefined;
+		const anchor = target?.kind === "file" ? tree.findSession(target.sessionId) : target?.kind === "session" ? target : undefined;
+		const box = displayBox(anchor ? tree.getParent(anchor) : target);
 		for (const g of groups) {
 			const parentId = box?.kind === "orgGroup" ? box.group.id : undefined;
 			if (g.id === parentId) continue;
 			if (!store.moveGroup(g.id, parentId)) void vscode.window.showWarningMessage(plain(`Can't move “${g.name}” into its own sub-group.`));
 		}
 		if (ids.length === 0) return;
-		const sameBox = dragged.every(n => n.kind !== "session" || n.parent === (box?.key ?? ROOT_KEY));
+		const boxKey = box?.key ?? ROOT_KEY;
+		const sameBox = dragged.every(n => n.kind !== "session" || (displayBox(tree.getParent(n))?.key ?? ROOT_KEY) === boxKey);
 		if (!sameBox) {
 			store.update(d => {
 				for (const id of ids) {
@@ -396,12 +396,17 @@ export function registerOrganize(api: OmpApi): void {
 				}
 			});
 		}
-		if (!before || ids.includes(before)) return;
-		const siblings = tree.sessionIdsIn(box?.key ?? ROOT_KEY);
+		if (!anchor || ids.includes(anchor.meta.id)) return;
+		const before = tree.findSession(anchor.meta.id);
+		if (!before) return;
+		const siblings = tree.siblingsOf(before);
+		// Within a display bucket only reorder direct siblings; cross-bucket drops retain the existing move behavior.
+		const moving = sameBox ? ids.filter(id => siblings.includes(id)) : ids;
+		if (!moving.length) return;
 		if (sameBox) await ensureManual(siblings);
 		else if (resolveSort(sortBy(), groupBy()) !== "manual") return;
-		const rest = siblings.filter(id => !ids.includes(id));
-		store.place(ids, siblings, rest.indexOf(before));
+		const rest = siblings.filter(id => !moving.includes(id));
+		store.place(moving, siblings, rest.indexOf(before.meta.id));
 	};
 
 	// ---------- view title ----------
@@ -598,7 +603,7 @@ export function registerOrganize(api: OmpApi): void {
 			}
 			const sessionNode: SessionNode | undefined = node.kind === "session" ? node : node.kind === "file" ? tree.findSession(node.sessionId) : undefined;
 			if (!sessionNode) return;
-			const siblings = tree.sessionIdsIn(sessionNode.parent);
+			const siblings = tree.siblingsOf(sessionNode);
 			await ensureManual(siblings);
 			if (delta === "top") store.moveToTop([sessionNode.meta.id], siblings);
 			else store.move(sessionNode.meta.id, delta, siblings);

@@ -69,7 +69,7 @@ function metadataChanged(previous: SessionMeta | undefined, next: SessionMeta): 
 	const beforeQueue = previous.queue;
 	const afterQueue = next.queue;
 	return previous.updatedAt !== next.updatedAt || previous.status !== next.status || previous.title !== next.title ||
-		previous.cwd !== next.cwd || previous.createdAt !== next.createdAt || previous.cost !== next.cost ||
+		previous.cwd !== next.cwd || previous.parentSessionId !== next.parentSessionId || previous.createdAt !== next.createdAt || previous.cost !== next.cost ||
 		previous.lastText !== next.lastText || previous.model !== next.model || previous.changedFiles !== next.changedFiles ||
 		previous.exitCode !== next.exitCode || previous.exitReason !== next.exitReason || previous.hostVersion !== next.hostVersion ||
 		previous.authProblem !== next.authProblem || previous.ompSessionFile !== next.ompSessionFile ||

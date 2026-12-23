@@ -108,6 +108,21 @@ divergent histories. If Pilot cannot confirm a writer exited, see
 [terminal handoff recovery](troubleshooting.md#resolve-permission-and-terminal-handoff-errors).
 
 
+## Fork a conversation
+
+When the session is idle and has a saved transcript, choose **Session actions >
+Fork conversation** or send `/fork`. Pilot opens a copy in a new editor tab,
+including when you start from the side bar. The original chat keeps its draft,
+attachments and task queue. The fork starts with the same permission mode and
+its own conversation history and queue. **Both sessions edit the same files.**
+Use [separate worktrees](tasks-and-reviews.md) for independent checkouts.
+
+In **Sessions**, expand the original session to see its forks above its changed
+files. The count shows direct forks in that group. Each fork has a **↳** marker
+and can have forks of its own. A fork starts in the same custom group and
+inherits the pin, if any. If filtering or grouping separates the two rows, or
+you remove the parent, the fork stays accessible as a separate row.
+
 ## Give OMP editor context
 
 Select **Add context** (the paperclip) or type `@` in chat to open the same six
@@ -251,8 +266,8 @@ finished. Check the message queue or **Tasks** for queued work.
   After navigation, the chat marks that point. Later turns remain available to
   read; their presence does not mean they are part of the selected context.
   `/branch` starts a new transcript from an earlier user message and puts the
-  selected prompt back in the composer. `/fork` continues in a new copy. None
-  of these commands reverses external side effects.
+  selected prompt back in the composer. `/fork` [opens a separate session](#fork-a-conversation)
+  without switching the original. None of these commands reverses external side effects.
   For file checkpoints and recorded reviews, see [Tasks and reviews](tasks-and-reviews.md).
 - `/goal` manages a goal, `/btw` asks a side question without interrupting the
   current turn, and `/agents` opens subagent controls. Use `/p:<name>` for

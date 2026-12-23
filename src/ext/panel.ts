@@ -202,7 +202,7 @@ type ComposerAction = Extract<ToWebview, { type: "insertText" | "focusComposer" 
 type ContextAction = "compact" | "toggleAutoCompact";
 
 function mergeCommands(server: SlashCommand[], snippets: PromptSnippet[]): SlashCommand[] {
-	const available = server.filter(c => c.name.toLowerCase() !== "export");
+	const available = server.filter(c => c.name.toLowerCase() !== "export" && c.name !== "fork");
 	const names = new Set(available.map(c => c.name));
 	return [...available, ...LOCAL_COMMANDS.filter(c => !names.has(c.name)), ...snippetCommands(snippets)];
 }
@@ -328,6 +328,7 @@ export class ChatPanel implements vscode.Disposable {
 		private readonly globalState: vscode.Memento,
 		private readonly connection: SessionConnection,
 		pilotLog: vscode.LogOutputChannel,
+		private readonly openFork: (parent: SessionMeta) => Promise<void>,
 	) {
 		this.lifecycle = new LifecycleLog(pilotLog, sessionId, "chat");
 		surface.webview.options = {
@@ -1385,7 +1386,7 @@ export class ChatPanel implements vscode.Disposable {
 		const state = rec(result.data);
 		if (!state || typeof state.isStreaming !== "boolean") throw new Error("OMP did not report current session activity; the action is unavailable.");
 		// Use metadata from the same host stream as chat, not the debounced Sessions index.
-		const meta = this.snapshot?.meta;
+		const meta = this.connection.mirror.meta;
 		if ((typeof state.sessionId === "string" && meta?.ompSessionId && state.sessionId !== meta.ompSessionId) || (typeof state.sessionFile === "string" && meta?.ompSessionFile && state.sessionFile !== meta.ompSessionFile)) throw new Error("The active OMP conversation changed. Choose again on the current conversation.");
 		if (busyRequired && !state.isStreaming) throw new Error("The agent is no longer working. Choose an action for the current session state.");
 		if (meta?.permissionState?.status !== "ready" || !meta.permissionMode) throw new Error("Session permission policy is not ready; nothing was sent or changed.");
@@ -1896,6 +1897,22 @@ export class ChatPanel implements vscode.Disposable {
 		}
 		if (name === "compact") {
 			await this.compactContext(context);
+			return;
+		}
+		if (name === "fork") {
+			// The in-place fork RPC replaces the parent's transcript and invalidates pending drafts.
+			const source = this.contextMeta();
+			if (!source || !context.client) throw new Error("Connect to the running session before forking the conversation.");
+			const binding = { sessionId: this.sessionId, generation: this.composerGeneration };
+			const { state, meta } = await this.deliveryState(binding, context.client, false);
+			if (meta.ompSessionId !== source.ompSessionId || state.sessionId !== source.ompSessionId || this.contextMeta() !== meta) {
+				throw new Error("The active conversation changed. Choose Fork conversation again on the current chat.");
+			}
+			const actions = this.contextActions(meta);
+			if (meta.status !== "idle" || state.isSettled !== true || state.isStreaming || state.hasPendingAsyncWork || state.isCompacting || actions.compacting || actions.compactPending) {
+				throw new Error("Wait for the session to finish working before forking the conversation.");
+			}
+			await this.openFork(meta);
 			return;
 		}
 		if (await runSessionAction(name, context)) return;

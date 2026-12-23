@@ -5,7 +5,7 @@
 // `omp gc` (`*.jsonl.gz`, see omp-paths.ts). Node-only.
 //
 // Transcript facts (omp 18.x): line 1 is a `title` record rewritten in place (padded to keep its size),
-// line 2 the `session` header (`cwd`, `id`, `parentSession` for subagents). Subagent transcripts live
+// line 2 the `session` header (`cwd`, `id`, `parentSession` for forks and subagents). Subagent transcripts live
 // in `<transcript without .jsonl>/<Agent>.jsonl` (possibly nested deeper). Apart from the title line,
 // live transcripts are append-only, so caches parse only the new tail.
 
@@ -37,7 +37,7 @@ export interface TranscriptHead {
 	cwd: string;
 	/** omp session id. */
 	id: string;
-	/** Set on subagent transcripts. */
+	/** Native parent of a fork or a subagent transcript. */
 	parentSession: string;
 }
 

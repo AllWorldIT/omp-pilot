@@ -17,6 +17,7 @@ import { cornerRollFirstFrame } from "../webview/spinner";
 import type { OmpApi } from "./api";
 import { registerBoard } from "./board";
 import { registerBridge } from "./bridge";
+import { registerChangedFiles } from "./changed-files";
 import { registerChatContext } from "./chat-context";
 import { registerDashboard } from "./dashboard";
 import { SNAPSHOT_SCHEME, SnapshotProvider, openSessionDiff } from "./diff";
@@ -39,7 +40,7 @@ import { registerServer } from "./server";
 import { registerSessionConfig } from "./session-config";
 import { SessionDraft } from "./session-draft";
 import { registerTasks } from "./tasks";
-import { type Node, SessionTree } from "./tree";
+import { SessionTree, isNode } from "./tree";
 import { registerToolbox } from "./toolbox";
 import { registerVscodeOpen } from "./vscode-open";
 import { registerWorktrees } from "./worktree";
@@ -143,12 +144,7 @@ let lastActive: ChatPanel | undefined;
 
 function idFrom(arg: unknown): string | undefined {
 	if (typeof arg === "string") return arg;
-	if (arg && typeof arg === "object" && "kind" in arg) {
-		const node = arg as Node;
-		if (node.kind === "session") return node.meta.id;
-		if (node.kind === "file") return node.sessionId;
-	}
-	return undefined;
+	return isNode(arg) && arg.kind === "session" ? arg.meta.id : undefined;
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -190,9 +186,9 @@ export function activate(context: vscode.ExtensionContext): void {
 	context.subscriptions.push({ dispose: () => organizeWatch.dispose() });
 	const tree = new SessionTree(sessions, id => unread.has(id), organize);
 	const treeView = vscode.window.createTreeView("ompPilot.sessions", { treeDataProvider: tree, dragAndDropController: tree, canSelectMany: true, showCollapseAll: true });
+	// When activated before the sidebar opens, setting a description can otherwise clear the native title and tree label.
+	treeView.title = "Sessions";
 	context.subscriptions.push(sessions, treeView, vscode.workspace.registerTextDocumentContentProvider(SNAPSHOT_SCHEME, snapshots));
-	tree.setVisible(treeView.visible);
-	context.subscriptions.push(treeView.onDidChangeVisibility(({ visible }) => tree.setVisible(visible)));
 
 	// ---------- panels ----------
 	const chatIcon = vscode.Uri.joinPath(context.extensionUri, "media", "pilot.svg");
@@ -357,7 +353,7 @@ export function activate(context: vscode.ExtensionContext): void {
 	// ---------- helpers ----------
 	async function pickFolder(arg?: unknown): Promise<string | undefined> {
 		if (typeof arg === "string" && arg) return arg;
-		if (arg && typeof arg === "object" && "kind" in arg && (arg as Node).kind === "project") return (arg as Extract<Node, { kind: "project" }>).root;
+		if (isNode(arg) && arg.kind === "project") return arg.root;
 		if (arg instanceof vscode.Uri) {
 			const stat = await vscode.workspace.fs.stat(arg);
 			return stat.type & vscode.FileType.Directory ? arg.fsPath : path.dirname(arg.fsPath);
@@ -840,10 +836,7 @@ export function activate(context: vscode.ExtensionContext): void {
 	reg("ompPilot.scm.review", scmPrompt("Review the uncommitted changes in this repository (`git diff` and `git diff --staged`) like a senior reviewer: correctness bugs, edge cases, security, missing tests. Report findings with file:line references, most severe first. Don't change files."));
 	reg("ompPilot.scm.pr", scmPrompt("Write a pull request title and description for the work on the current branch compared to its upstream/main (`git log` and `git diff` against the merge base): summary, motivation, notable changes, testing done, risks. Don't push or open anything."));
 
-	reg("ompPilot.refresh", () => {
-		sessions.refresh();
-		tree.refresh();
-	});
+	reg("ompPilot.refresh", () => sessions.refresh(true));
 
 	reg("ompPilot.showOutput", () => pilotLog.show());
 
@@ -867,6 +860,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		sessions, targetPanel,
 		reviewAnchors: (sessionId, doc, entry, pair) => recordedReview.projectedAnchors(doc, hosts.get(sessionId).client, entry, pair),
 	});
+	registerChangedFiles(api);
 	registerTasks(api);
 	// Feature modules: one `register*(api)` line each.
 	const server = registerServer(api, pilotLog);

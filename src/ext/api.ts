@@ -4,11 +4,12 @@
 import type * as vscode from "vscode";
 import type { LaunchOptions } from "../shared/launch";
 import type { OrganizeStore } from "../shared/organize";
+import type { ViewNode } from "../shared/organize-view";
 import type { SessionMeta } from "../shared/protocol";
 import type { SnapshotProvider } from "./diff";
 import type { ChatPanel } from "./panel";
 import type { SessionManager } from "./sessions";
-import type { Node, SessionTree } from "./tree";
+import type { SessionTree } from "./tree";
 
 /** What feature modules (`register*(context, api)`) get from extension.ts. */
 export interface OmpApi {
@@ -25,7 +26,7 @@ export interface OmpApi {
 	pickFolder(arg?: unknown): Promise<string | undefined>;
 	/** The chat that editor actions should send to (active/related chat, else asks). */
 	targetPanel(cwdHint?: string): Promise<ChatPanel | undefined>;
-	/** Session id from a command argument (id string, session node, file node). */
+	/** Session id from a command argument (id string or session node). */
 	idFrom(arg: unknown): string | undefined;
 	/** Refresh the Sessions view. */
 	refreshTree(): void;
@@ -35,5 +36,5 @@ export interface OmpApi {
 	readonly organize: OrganizeStore;
 	/** Sessions view data provider and view (selection, description, reveal). */
 	readonly sessionTree: SessionTree;
-	readonly sessionsView: vscode.TreeView<Node>;
+	readonly sessionsView: vscode.TreeView<ViewNode>;
 }

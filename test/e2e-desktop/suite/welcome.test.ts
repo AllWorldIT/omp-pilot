@@ -72,7 +72,7 @@ describe("OMP Pilot — Empty views", () => {
 				const toast = ".notification-toast-container .notification-list-item-message";
 				await config.update("chatLocation", "editor", workspaceSettings);
 				await vscode.commands.executeCommand("ompPilot.chatView.focus");
-				await workbench.withRoomForSidebarChat(async () => {
+				await workbench.withRoomForSidebarView("Chat", async () => {
 					await workbench.prepareNotification();
 					await workbench.activateWebviewLink("a", "Choose a session…");
 					await workbench.waitForToast(empty);
@@ -95,7 +95,7 @@ describe("OMP Pilot — Empty views", () => {
 				source.selection = new vscode.Selection(line.range.start, line.range.end);
 				await config.update("chatLocation", "sidebar", workspaceSettings);
 				await workbench.pressPilotShortcut("k");
-				await workbench.withRoomForSidebarChat(async () => {
+				await workbench.withRoomForSidebarView("Chat", async () => {
 					const draft = ["existing.txt:1", `\`\`\`${source.document.languageId}`, line.text, "```", ""].join("\n");
 					await workbench.waitForDraft(draft);
 					assert.ok(live.ompSessionFile);

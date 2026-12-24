@@ -72,7 +72,7 @@ async function inspectVsix(vsixPath, sourceManifest, { expectedVersion = sourceM
 		"docs/README.md", "docs/getting-started.md", "docs/sessions-and-chat.md", "docs/tasks-and-reviews.md",
 		"docs/how-it-works.md", "docs/reference.md", "docs/troubleshooting.md",
 		"docs/images/pilot-banner.png", "docs/images/pilot-banner.svg",
-		"docs/screenshots/session-chat.png", "docs/screenshots/sessions-board.png", "docs/screenshots/review-diff.png",
+		"docs/screenshots/session-chat.png", "docs/screenshots/sessions-board.png", "docs/screenshots/changed-files.png", "docs/screenshots/review-diff.png",
 		"docs/screenshots/empty-chat.png", "docs/screenshots/chat-context.png", "docs/screenshots/chat-questions.png", "docs/screenshots/prewalk.png",
 		"docs/screenshots/prompt-navigation.png", "docs/screenshots/context-usage.png", "docs/screenshots/draft-context.png",
 		"docs/screenshots/send-options-idle.png", "docs/screenshots/send-options-working.png", "docs/screenshots/project-actions.png",

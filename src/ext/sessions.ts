@@ -152,7 +152,7 @@ export class SessionManager implements vscode.Disposable {
 		if (ids.size || force) this.emitter.fire({ ids, force });
 	}
 
-	/** A recorded-review frame can change the file children without changing metadata. */
+	/** A recorded-review frame can change the file list without changing metadata. */
 	refreshSession(id: string): void {
 		const prev = this.sessions.get(id);
 		const disk = readMeta(id);
@@ -184,7 +184,12 @@ export class SessionManager implements vscode.Disposable {
 			live.meta = meta;
 			live.connected = true;
 		} else this.live.set(meta.id, { meta, connected: true });
-		if (previous.status === meta.status) return;
+		if (previous.status === meta.status) {
+			// A reconnect snapshot can replace recorded changes missed while disconnected,
+			// even when neither metadata nor status changed.
+			if (snapshot) this.emitter.fire({ recordedReviewId: meta.id });
+			return;
+		}
 		this.sessions.set(meta.id, { ...previous, status: meta.status });
 		this.transitionEmitter.fire({ meta, from: previous.status, snapshot });
 		this.emitter.fire({ ids: new Set([meta.id]), force: false });

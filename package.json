@@ -74,6 +74,12 @@
 					"icon": "media/pilot.svg"
 				},
 				{
+					"id": "ompPilot.changedFiles",
+					"name": "Changed Files",
+					"icon": "$(diff-multiple)",
+					"visibility": "collapsed"
+				},
+				{
 					"type": "webview",
 					"id": "ompPilot.chatView",
 					"name": "Chat",

@@ -117,11 +117,32 @@ attachments and task queue. The fork starts with the same permission mode and
 its own conversation history and queue. **Both sessions edit the same files.**
 Use [separate worktrees](tasks-and-reviews.md) for independent checkouts.
 
-In **Sessions**, expand the original session to see its forks above its changed
-files. The count shows direct forks in that group. Each fork has a **↳** marker
+In **Sessions**, expand the original session to see its forks. The fork count
+shows direct forks in that group. Each fork has a **↳** marker
 and can have forks of its own. A fork starts in the same custom group and
 inherits the pin, if any. If filtering or grouping separates the two rows, or
 you remove the parent, the fork stays accessible as a separate row.
+
+## See one session’s changed files
+
+Select one conversation in **Sessions**, then expand **Changed Files** below it.
+The pane starts collapsed. You can leave it open and select a parent or any of
+its forks without expanding their descendants. Switching editor tabs does not
+change which session the pane follows. Selecting a group, multiple rows or no
+session clears the list.
+
+![Changed Files shows README.md for the selected session, separate from the fork tree above.](screenshots/changed-files.png)
+
+The pane header names the selected session and counts distinct file paths.
+**Sessions** shows the same count next to the status when it’s nonzero. A
+**recorded** row opens the live file when available. A **session history** row
+opens **Session Start vs. Current**. If both rows exist for one path, it counts
+once. A multiplier such as **×3** means three changes in that row’s history.
+
+Each list belongs to that session, not to its descendants. It isn’t a diff against
+the parent. If both sessions edit the same path, it can appear in both lists,
+and the live file can include later edits from either session. To see the exact
+before and after versions of a recording, use [Compare Recorded Change](tasks-and-reviews.md#review-recorded-changes).
 
 ## Give OMP editor context
 

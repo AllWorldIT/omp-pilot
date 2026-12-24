@@ -15,9 +15,10 @@ import { test, type TestContext } from "node:test";
 import type * as Esbuild from "esbuild";
 import type { LogLevel, TerminalExitStatus } from "vscode";
 import type * as Extension from "../../src/ext/extension";
-import type { Node, SessionTree } from "../../src/ext/tree";
+import type { SessionTree } from "../../src/ext/tree";
 import { gitOk } from "../../src/ext/worktree-git";
 import { claimTerminalHandoff, hostLockPath, launchHost, readRawMeta, releaseTerminalHandoff, terminalHandoffActive, terminalLockPath, writeMetaFile } from "../../src/shared/launch";
+import type { ViewNode } from "../../src/shared/organize-view";
 import { lockOwner, processStamp, stampAlive } from "../../src/shared/process-lock";
 import { writeLaunchArgs } from "../../src/shared/session-config";
 import { HOST_PROTOCOL_VERSION, type ClientToHost, type HostToClient, type SessionMeta } from "../../src/shared/protocol";
@@ -257,7 +258,7 @@ async function harness(t: TestContext, selection?: string, chatLocation = "edito
 	};
 	const waitForConnection = (id: string) => waitFor(logs.event, message => message.startsWith(`[lifecycle] [${id}] host connected `));
 	const setLogLevel = (level: LogLevel) => { logLevel = level; logLevelChanged.fire(level); };
-	const sessionRows = (parent?: Node) => { assert.ok(sessionsTree); return sessionsTree.getChildren(parent); };
+	const sessionRows = (parent?: ViewNode) => { assert.ok(sessionsTree); return sessionsTree.getChildren(parent); };
 	return { root, panels, errors, warnings, errorShown, terminal, settings, workspaceState, record, recordHandoff, refresh, sessionRows, resolve, openSidebar, close, command, executeCommand: api.commands.executeCommand, onLog: logs.event, waitForConnection, setLogLevel, sidebarRequested: sidebarRequested.promise, confirm: (fn: typeof warning) => { warning = fn; }, pickSession: (fn: typeof pick) => { pick = fn; } };
 }
 

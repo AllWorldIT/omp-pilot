@@ -1449,7 +1449,7 @@ describe("OMP Pilot — Native menus", () => {
 		try {
 			await config.update("chatLocation", surface === "sidebar" ? "editor" : "sidebar", settingTarget);
 			await vscode.commands.executeCommand(surface === "sidebar" ? "ompPilot.openInSidebar" : "ompPilot.openInEditor", id);
-			if (surface === "sidebar") await workbench.withRoomForSidebarChat(exercise);
+			if (surface === "sidebar") await workbench.withRoomForSidebarView("Chat", exercise);
 			else {
 				await waitFor("the stopped editor chat is the active editor tab", () => subjectTabs().some(tab => tab.isActive));
 				await workbench.waitForNativeControl(".part.sidebar .pane-header h3.title", "Chat", false);

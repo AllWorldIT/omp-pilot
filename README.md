@@ -80,6 +80,12 @@ Choose [**Fork conversation**](docs/sessions-and-chat.md#fork-a-conversation) to
 try a different approach in a new chat tab. **Sessions** nests forks under the
 original. The conversations stay separate, but they share the same files.
 
+Select one session and expand [**Changed Files**](docs/sessions-and-chat.md#see-one-sessions-changed-files)
+below **Sessions**. The pane lists only that session’s files. Select a different
+fork to see its files without changing which conversations are expanded.
+
+[![Sessions shows a conversation and its fork. Changed Files lists the selected session’s README.md.](docs/screenshots/changed-files.png)](docs/screenshots/changed-files.png)
+
 Use **Tasks** to order the work *inside* a session. Start its queue now or
 schedule it for later. The **Sessions Board** shows work *across* sessions:
 here, **Forecast validation** has the one running slot, **Release checklist**

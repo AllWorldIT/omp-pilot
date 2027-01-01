@@ -328,34 +328,38 @@ describe("OMP Pilot — Native queue", () => {
 		const publish: QueueTask = { ...pendingTask("Publish release"), status: "failed" };
 		const archivedLabel = strikeAscii(archived.title);
 		const reviewedLabel = strikeAscii(reviewed.title);
-		const id = await showQueue([release, archived, build, publish], {
-			visibleRows: [release.title, draft.title, inspect.title, verify.title, reviewedLabel, build.title, publish.title, archivedLabel],
+		// The native tree virtualizes rows outside its pane. Keep all nine mounted for every order check.
+		await vscode.commands.executeCommand("ompPilot.tasks.focus");
+		await workbench.withRoomForSidebarView("Tasks", async () => {
+			const id = await showQueue([release, archived, build, publish], {
+				visibleRows: [release.title, draft.title, inspect.title, verify.title, reviewedLabel, build.title, publish.title, archivedLabel],
+			});
+
+			await useTaskMenu(inspect.title, "Move Up");
+			await workbench.waitForNativeOrder(taskLabels, [
+				release.title, inspect.title, draft.title, verify.title, reviewedLabel, build.title, publish.title, archivedLabel,
+			]);
+			assert.deepEqual(readQueue(id)?.tasks, [{ ...release, subtasks: [inspect, draft, reviewed, verify] }, archived, build, publish]);
+
+			await useTaskMenu(draft.title, "Move Down");
+			await workbench.waitForNativeOrder(taskLabels, [
+				release.title, inspect.title, verify.title, draft.title, reviewedLabel, build.title, publish.title, archivedLabel,
+			]);
+			const reordered = { ...release, subtasks: [inspect, reviewed, verify, draft] };
+			assert.deepEqual(readQueue(id)?.tasks, [reordered, archived, build, publish]);
+
+			await useTaskMenu(build.title, "Move Up");
+			await workbench.waitForNativeOrder(taskLabels, [
+				build.title, release.title, inspect.title, verify.title, draft.title, reviewedLabel, publish.title, archivedLabel,
+			]);
+			assert.deepEqual(readQueue(id)?.tasks, [build, reordered, archived, publish]);
+
+			await useTaskMenu(release.title, "Move Down");
+			await workbench.waitForNativeOrder(taskLabels, [
+				build.title, publish.title, release.title, inspect.title, verify.title, draft.title, reviewedLabel, archivedLabel,
+			]);
+			assert.deepEqual(readQueue(id), { autoRun: false, tasks: [build, archived, publish, reordered] });
 		});
-
-		await useTaskMenu(inspect.title, "Move Up");
-		await workbench.waitForNativeOrder(taskLabels, [
-			release.title, inspect.title, draft.title, verify.title, reviewedLabel, build.title, publish.title, archivedLabel,
-		]);
-		assert.deepEqual(readQueue(id)?.tasks, [{ ...release, subtasks: [inspect, draft, reviewed, verify] }, archived, build, publish]);
-
-		await useTaskMenu(draft.title, "Move Down");
-		await workbench.waitForNativeOrder(taskLabels, [
-			release.title, inspect.title, verify.title, draft.title, reviewedLabel, build.title, publish.title, archivedLabel,
-		]);
-		const reordered = { ...release, subtasks: [inspect, reviewed, verify, draft] };
-		assert.deepEqual(readQueue(id)?.tasks, [reordered, archived, build, publish]);
-
-		await useTaskMenu(build.title, "Move Up");
-		await workbench.waitForNativeOrder(taskLabels, [
-			build.title, release.title, inspect.title, verify.title, draft.title, reviewedLabel, publish.title, archivedLabel,
-		]);
-		assert.deepEqual(readQueue(id)?.tasks, [build, reordered, archived, publish]);
-
-		await useTaskMenu(release.title, "Move Down");
-		await workbench.waitForNativeOrder(taskLabels, [
-			build.title, publish.title, release.title, inspect.title, verify.title, draft.title, reviewedLabel, archivedLabel,
-		]);
-		assert.deepEqual(readQueue(id), { autoRun: false, tasks: [build, archived, publish, reordered] });
 	});
 
 	it("skips and requeues a task without exposing Clear Finished Tasks in the session menu", async () => {

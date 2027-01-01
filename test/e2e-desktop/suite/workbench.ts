@@ -391,16 +391,17 @@ export class Workbench {
 			element.checkVisibility() && (${label === undefined} || [element.getAttribute('aria-label'), element.getAttribute('title'), element.textContent.trim()].includes(${JSON.stringify(label ?? "")})))`;
 	}
 
-	async waitForNativeControl(selector: string, label: string, visible = true): Promise<void> {
-		const expression = `!!(${this.nativeControl(selector, label)})`;
-		await waitFor(`workbench control “${label}” to be ${visible ? "visible" : "absent"}`, async () => {
-			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
-			return result?.result?.value === visible;
-		}, 7_000);
+	async isNativeControlVisible(selector: string, label?: string): Promise<boolean> {
+		return await this.evaluateNative<boolean>(`!!(${this.nativeControl(selector, label)})`) === true;
 	}
 
-	/** Give the chat the available sidebar height without changing its webview layout. */
-	async withRoomForSidebarChat(run: () => Promise<void>): Promise<void> {
+	async waitForNativeControl(selector: string, label: string, visible = true): Promise<void> {
+		await waitFor(`workbench control “${label}” to be ${visible ? "visible" : "absent"}`,
+			async () => await this.isNativeControlVisible(selector, label) === visible, 7_000);
+	}
+
+	/** Give the active view the available height, then restore its neighbors. */
+	async withRoomForSidebarView(view: "Chat" | "Tasks", run: () => Promise<void>): Promise<void> {
 		const togglePane = async (label: string, expanded: boolean): Promise<boolean> => {
 			const selector = `.part.sidebar .pane-header[aria-expanded="${expanded}"] h3.title`;
 			const expression = `(() => {
@@ -411,10 +412,11 @@ export class Workbench {
 			const result = await this.request("Runtime.evaluate", { expression, returnByValue: true });
 			return result?.result?.value === true;
 		};
+		await this.waitForNativeControl('.part.sidebar .pane-header[aria-expanded="true"] h3.title', view);
 		const collapsed: string[] = [];
 		try {
-			for (const label of ["Sessions", "Tasks"]) {
-				if (await togglePane(label, true)) collapsed.push(label);
+			for (const label of ["Sessions", "Changed Files", "Chat", "Tasks"]) {
+				if (label !== view && await togglePane(label, true)) collapsed.push(label);
 			}
 			await run();
 		} finally {

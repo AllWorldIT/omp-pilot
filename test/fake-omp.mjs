@@ -80,6 +80,7 @@ if (argv[0] === "--rpc-exit-follower") {
 	process.exit(0);
 }
 const resumeFile = flag("--resume");
+const forkFile = flag("--fork");
 let approvalMode = flag("--approval-mode") ?? "yolo";
 const sessionsDir = process.env.FAKE_OMP_SESSIONS || path.join(os.tmpdir(), "fake-omp-pilot");
 const logFile = process.env.FAKE_OMP_LOG;
@@ -174,31 +175,52 @@ function newId() {
 	return crypto.randomBytes(4).toString("hex");
 }
 
-function startSession(initial = [], parentSession) {
+function createSessionFile(parentSession, entries = "") {
 	sessionId = crypto.randomUUID();
-	sessionFile = path.join(sessionsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}_${sessionId}.jsonl`);
+	const timestamp = new Date().toISOString();
+	sessionFile = path.join(sessionsDir, `${timestamp.replace(/[:.]/g, "-")}_${sessionId}.jsonl`);
+	const header = JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp, cwd, parentSession });
+	fs.writeFileSync(sessionFile, `${header}\n${entries}`);
+}
+
+function startSession(initial = [], parentSession) {
+	createSessionFile(parentSession);
 	sessionName = undefined;
 	messages = [];
 	entryIds = [];
 	subagentSnapshots = [];
-	fs.writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: new Date().toISOString(), cwd, parentSession })}\n`);
 	for (const m of initial) persistMessage(m);
 }
 
-function loadSession(file) {
-	sessionFile = path.resolve(file);
+function loadSession(file, fork = false) {
+	const source = path.resolve(file);
+	const contents = fs.readFileSync(source, "utf8");
+	const delimiter = contents.indexOf("\n");
+	const headerLine = delimiter < 0 ? contents : contents.slice(0, delimiter);
+	const entries = delimiter < 0 ? "" : contents.slice(delimiter + 1);
+	const header = headerLine ? JSON.parse(headerLine) : undefined;
+	if (!header || header.type !== "session" || typeof header.id !== "string" || !header.id) throw new Error(`Could not ${fork ? "fork" : "resume"} transcript ${file}: invalid or empty session header`);
 	messages = [];
 	entryIds = [];
-	const lines = fs.readFileSync(sessionFile, "utf8").split("\n").filter(Boolean);
-	const header = lines.length ? JSON.parse(lines[0]) : undefined;
-	if (!header || header.type !== "session" || typeof header.id !== "string" || !header.id) throw new Error(`Could not resume transcript ${file}: invalid or empty session header`);
-	for (const line of lines) {
+	sessionName = undefined;
+	for (const line of entries.split("\n")) {
+		if (!line) continue;
 		const entry = JSON.parse(line);
-		if (entry.type === "session") sessionId = entry.id ?? crypto.randomUUID();
-		else if (entry.type === "message") {
+		if (entry.type === "message") {
 			messages.push(entry.message);
 			entryIds.push(entry.id ?? newId());
+		} else if (entry.type === "compaction" && entry.firstKeptEntryId === undefined) {
+			// finishCompact replaces the live fake conversation with the summary.
+			messages = [{ role: "compactionSummary", summary: entry.summary, tokensBefore: entry.tokensBefore, timestamp: Date.parse(entry.timestamp) }];
+			entryIds = [entry.id ?? newId()];
 		} else if (entry.type === "session_info") sessionName = entry.name;
+	}
+	if (fork) {
+		// Preserve record IDs, timestamps and non-message history, without changing the source.
+		createSessionFile(header.id, entries && !entries.endsWith("\n") ? `${entries}\n` : entries);
+	} else {
+		sessionFile = source;
+		sessionId = header.id;
 	}
 }
 
@@ -213,7 +235,8 @@ function persistMessage(message) {
 	appendEntry({ type: "message", id, timestamp: new Date().toISOString(), message });
 }
 
-if (resumeFile) loadSession(resumeFile);
+if (forkFile) loadSession(forkFile, true);
+else if (resumeFile) loadSession(resumeFile);
 else startSession();
 if (process.env.FAKE_OMP_ACTIVE_SUBAGENT === "1") {
 	subagentSnapshots = [{ id: "writer", index: 0, agent: "writer", status: "running", ...(process.env.FAKE_OMP_ACTIVE_SUBAGENT_HISTORY ? { sessionFile: path.join(sessionsDir, "writer.jsonl") } : {}) }];

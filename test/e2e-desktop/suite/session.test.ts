@@ -406,7 +406,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await observer.next("named sidebar session", msg => msg.t === "meta" && msg.meta.title === title);
 			const layout = '.part.sidebar .pane-header';
 			await sidebar.waitForNativeControl(`${layout} h3.title`, "Chat");
-			await sidebar.withRoomForSidebarChat(async () => {
+			await sidebar.withRoomForSidebarView("Chat", async () => {
 				await sidebar.waitForRootActivity("ready");
 				await editor.waitForRootActivity("ready");
 				for (const [iteration, chat] of [editor, sidebar, editor, sidebar].entries()) {
@@ -463,7 +463,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				return lines();
 			};
 			await waitFor("desktop window is focused", () => vscode.window.state.focused);
-			await sidebar.withRoomForSidebarChat(async () => {
+			await sidebar.withRoomForSidebarView("Chat", async () => {
 				await sidebar.waitForRootActivity("ready");
 				await sidebar.prepareNotification();
 				const lines = await completed("sidebar-visible", true);
@@ -497,7 +497,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 			await sidebar.waitForSessionUnread(title, true);
 			await sidebar.waitForNativeControl(resultsBadge, "1");
 			await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
-			await sidebar.withRoomForSidebarChat(() => sidebar.chooseChatSessionAction("Close session"));
+			await sidebar.withRoomForSidebarView("Chat", () => sidebar.chooseChatSessionAction("Close session"));
 			await sidebar.waitForNativeControl(sidebarTitle, title, false);
 			await sidebar.waitForNativeControl(resultsBadge, "1", false);
 			scenarioPassed = true;
@@ -936,7 +936,7 @@ describe("OMP Pilot — local desktop extension host", () => {
 				await vscode.commands.executeCommand("ompPilot.openInSidebar", session);
 				const workbench = await Workbench.connect();
 				try {
-					await workbench.withRoomForSidebarChat(async () => {
+					await workbench.withRoomForSidebarView("Chat", async () => {
 						panel = await chat();
 						await exercise("ompPilot.openInSidebar");
 					});
@@ -1738,25 +1738,103 @@ describe("OMP Pilot — local desktop extension host", () => {
 		}
 	});
 
-	it("opens separate single-file and aggregate Session Start vs. Current diffs", async () => {
+	it("follows the selected session in Changed Files and opens single-file and aggregate history diffs", async () => {
 		const { id, cwd } = await startChangedSession();
+		const title = readMeta(id)?.title;
+		assert.ok(title, "changed session has a title");
 		const helloFile = path.join(cwd, "hello.txt");
 		const existingFile = path.join(cwd, "existing.txt");
-		await vscode.commands.executeCommand("ompPilot.openSessionFileDiff", id, existingFile);
-		await waitFor("text diff tab for existing.txt", () =>
-			vscode.window.tabGroups.all.some(g => g.tabs.some(t => t.label.includes("Session Start vs. Current") && t.input instanceof vscode.TabInputTextDiff && t.input.modified.fsPath === existingFile)),
-		);
-		await vscode.commands.executeCommand("ompPilot.reviewChanges", id);
-		const inputs = await waitFor("multi-file session history diff", () => {
-			for (const group of vscode.window.tabGroups.all) {
-				for (const { label, input } of group.tabs) {
-					if (label.includes("Session Start vs. Current") && input && typeof input === "object" && "textDiffs" in input && Array.isArray(input.textDiffs)) {
-						return input.textDiffs as vscode.TabInputTextDiff[];
+		const emptyId = `${id}-empty`;
+		const emptyDir = sessionDir(emptyId);
+		const emptyTitle = "Unchanged history fixture";
+		const stamp = Date.now();
+		const empty: SessionMeta = {
+			id: emptyId, title: emptyTitle, cwd, status: "stopped", pid: 0, socket: path.join(emptyDir, "s.sock"),
+			createdAt: stamp, updatedAt: stamp, changedFiles: 0,
+		};
+		const sessions = '.customview-tree [role="tree"][aria-label="Sessions"]';
+		const sessionRows = `${sessions} [role="treeitem"]`;
+		const header = '.part.sidebar .pane-header:has([aria-label="Changed Files actions"])';
+		const collapsed = `${header}[aria-expanded="false"]`;
+		const expanded = `${header}[aria-expanded="true"]`;
+		const pane = '.part.sidebar .pane:has(> .pane-header [aria-label="Changed Files actions"])';
+		const fileRows = `${pane} [role="treeitem"]`;
+		const message = `${pane} .message`;
+		const workbench = await Workbench.connect();
+		try {
+			fs.mkdirSync(emptyDir, { recursive: true });
+			fs.writeFileSync(path.join(emptyDir, "meta.json"), JSON.stringify(empty));
+			await vscode.commands.executeCommand("ompPilot.refresh");
+			const selectSession = async (label: string) => {
+				await vscode.commands.executeCommand("ompPilot.sessions.focus");
+				await workbench.useNativeControl(`${sessionRows} .monaco-icon-name-container`, label);
+				await workbench.waitForNativeControl(`${sessionRows}[aria-selected="true"] .monaco-icon-name-container`, label);
+			};
+			await vscode.commands.executeCommand("ompPilot.sessions.focus");
+			await workbench.waitForNativeControl(`${collapsed} h3.title`, "Changed Files");
+			await selectSession(title);
+			// The native view can defer rendering its contents until first expanded.
+			await workbench.useNativeControl(`${collapsed} h3.title`, "Changed Files");
+			await workbench.waitForNativeControl(`${expanded} h3.title`, "Changed Files");
+			await workbench.waitForNativeControl(`${expanded} .description`, `${title} (2)`);
+			await workbench.waitForNativeControl(`${fileRows} .monaco-icon-name-container`, path.basename(helloFile));
+			const historyLabels = `${fileRows}[aria-label*="Session Start vs. Current"] .monaco-icon-name-container`;
+			await workbench.waitForNativeControl(historyLabels, path.basename(existingFile));
+			await workbench.waitForNativeControl(message, "Select one session in Sessions to see its changed files.", false);
+
+			await selectSession(emptyTitle);
+			await workbench.waitForNativeControl(`${expanded} .description`, `${emptyTitle} (0)`);
+			await workbench.waitForNativeControl(message, "No changed files for this session.");
+			await workbench.waitForNativeControl(`${fileRows} .monaco-icon-name-container`, path.basename(helloFile), false);
+			await workbench.useNativeControl('.part.sidebar .pane-header[aria-expanded="true"] h3.title', "Sessions");
+			try {
+				await workbench.waitForNativeControl('.part.sidebar .pane-header[aria-expanded="false"] h3.title', "Sessions");
+				await workbench.waitForNativeControl(`${expanded} .description`, `${emptyTitle} (0)`);
+				await vscode.commands.executeCommand("ompPilot.organize.hideFinished");
+				await workbench.waitForNativeControl(message, "Select one session in Sessions to see its changed files.");
+			} finally {
+				await vscode.commands.executeCommand("ompPilot.organize.showFinished");
+				await vscode.commands.executeCommand("ompPilot.sessions.focus");
+			}
+
+			await selectSession(title);
+			await workbench.waitForNativeControl(`${expanded} .description`, `${title} (2)`);
+			await workbench.waitForNativeControl(message, "No changed files for this session.", false);
+			await workbench.useNativeControl(historyLabels, path.basename(existingFile));
+			await waitFor("text diff tab for existing.txt", () =>
+				vscode.window.tabGroups.all.some(g => g.tabs.some(t => t.label.includes("Session Start vs. Current") && t.input instanceof vscode.TabInputTextDiff && t.input.modified.fsPath === existingFile)),
+			);
+
+			await vscode.commands.executeCommand("ompPilot.sessions.focus");
+			await vscode.commands.executeCommand("list.clear");
+			await workbench.waitForNativeControl(message, "Select one session in Sessions to see its changed files.");
+			await workbench.waitForNativeControl(`${expanded}:not(:has(.description:not(:empty))) h3.title`, "Changed Files");
+			await workbench.waitForNativeControl(`${fileRows} .monaco-icon-name-container`, path.basename(helloFile), false);
+
+			await vscode.commands.executeCommand("ompPilot.reviewChanges", id);
+			const inputs = await waitFor("multi-file session history diff", () => {
+				for (const group of vscode.window.tabGroups.all) {
+					for (const { label, input } of group.tabs) {
+						if (label.includes("Session Start vs. Current") && input && typeof input === "object" && "textDiffs" in input && Array.isArray(input.textDiffs)) {
+							return input.textDiffs as vscode.TabInputTextDiff[];
+						}
 					}
 				}
+			});
+			assert.deepEqual(inputs.map(input => input.modified.fsPath).sort(), [existingFile, helloFile].sort());
+		} catch (error) {
+			throw new Error(`${String(error)}; workbench: ${JSON.stringify(await workbench.nativeContext())}`, { cause: error });
+		} finally {
+			try {
+				if (await workbench.isNativeControlVisible(`${expanded} h3.title`, "Changed Files")) {
+					await workbench.useNativeControl(`${expanded} h3.title`, "Changed Files");
+					await workbench.waitForNativeControl(`${collapsed} h3.title`, "Changed Files");
+				}
+			} finally {
+				workbench.close();
+				fs.rmSync(emptyDir, { recursive: true, force: true });
 			}
-		});
-		assert.deepEqual(inputs.map(input => input.modified.fsPath).sort(), [existingFile, helloFile].sort());
+		}
 	});
 
 	it("opens per-file changes from the selected Sessions row and aggregate diffs from every Review Changes placement", async () => {

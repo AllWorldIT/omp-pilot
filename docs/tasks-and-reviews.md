@@ -196,13 +196,14 @@ final output. **Snapshot source** shows the retained text before formatting.
 |To see|Use|What is compared|
 |---|---|---|
 |What a particular tool call reported|**Diff** on the tool card, when available|Historical evidence for that call, not a live-file comparison.|
-|How a tracked session file looks now|`/changes` in chat, **OMP Pilot: Review Changes**, or **OMP Pilot: Show Changed Files…** for one file|The content before the first captured edit versus the live file. This is not a checkout-wide review or a rollback.|
+|How a tracked session file looks now|A **session history** row in **Changed Files**, `/changes` in chat, or **OMP Pilot: Review Changes**|The content before the first captured edit versus the live file. This is not a checkout-wide review or a rollback.|
 |What OMP recorded for a specific change|**OMP Pilot: Review Recorded Changes…** → **Compare Recorded Change**|That journal entry's recorded before and after, independently of the current file.|
 |What changed in a worktree relative to its Git base|**OMP Pilot: Compare Worktree Branch with Base**|The net change from the Git merge base to the working tree, plus nonignored untracked files. This is not a separate index diff.|
 
-For a single file, run **OMP Pilot: Show Changed Files…**, then pick the session
-and file. The **Session Start vs. Current** editor puts the captured version on
-the left and the live file on the right.
+Select one session in **Sessions**, expand [**Changed Files**](sessions-and-chat.md#see-one-sessions-changed-files)
+and select a **session history** row. Alternatively, run **OMP Pilot: Show
+Changed Files…** and pick the session and file. **Session Start vs. Current**
+puts the captured version on the left and the live file on the right.
 
 A file changed only by a shell command may not appear in the session list. If
 a shell command changes the file before the first captured edit, that shell
@@ -222,7 +223,7 @@ With system-installed OMP 19 or newer on the workspace host:
    is not shown.
 2. Choose **Compare Recorded Change** to inspect the historical pair in the
    VS Code Diff editor. Choose **Open File** or select a recorded row in
-   **Sessions** to open the live file when available. The live file can differ
+   **Changed Files** to open the live file when available. The live file can differ
    from the recording. A recording without its before/after content cannot
    supply a comparison.
 3. When connected to the session, use **Mark File Reviewed** or select a hunk

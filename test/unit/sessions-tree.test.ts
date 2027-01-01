@@ -9,18 +9,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
+import type { ChangedFiles } from "../../src/ext/changed-files";
 import type { SessionManager } from "../../src/ext/sessions";
 import type { TaskNode, TasksProvider } from "../../src/ext/tasks";
-import type { Node, SessionTree } from "../../src/ext/tree";
+import type { SessionTree } from "../../src/ext/tree";
 import { ReviewJournal } from "../../src/host/review-journal";
 import { writeMetaFile } from "../../src/shared/launch";
 import { OrganizeStore } from "../../src/shared/organize";
-import { type QueueTask, type SessionMeta, type TaskQueue, sessionDir } from "../../src/shared/protocol";
+import type { ViewNode } from "../../src/shared/organize-view";
+import { type FileChange, type QueueTask, type SessionMeta, type TaskQueue, sessionDir } from "../../src/shared/protocol";
 import { applyQueueOps, queueSummary, writeQueueFile } from "../../src/shared/queue";
 import { queueFilePath } from "../../src/shared/stopped-queue";
 import { EventEmitter, MarkdownString, ThemeIcon } from "./vscode-fixture";
 
 interface SessionsTreeProvider {
+	ChangedFiles: typeof ChangedFiles;
 	SessionManager: typeof SessionManager;
 	SessionTree: typeof SessionTree;
 	TasksProvider: typeof TasksProvider;
@@ -45,6 +48,7 @@ async function loadProvider(t: TestContext): Promise<SessionsTreeProvider> {
 	const result = await build({
 		stdin: {
 			contents: [
+				'export { ChangedFiles } from "./src/ext/changed-files";',
 				'export { SessionManager } from "./src/ext/sessions";',
 				'export { SessionTree } from "./src/ext/tree";',
 				'export { TasksProvider } from "./src/ext/tasks";',
@@ -91,7 +95,7 @@ function fixture(t: TestContext, provider: SessionsTreeProvider) {
 	const sessions = new provider.SessionManager(path.join(home, "host.js"), () => undefined);
 	t.after(() => sessions.dispose());
 	const tree = new provider.SessionTree(sessions, () => false, new OrganizeStore());
-	const targets: (Node | undefined)[] = [];
+	const targets: (ViewNode | undefined)[] = [];
 	const subscription = tree.onDidChangeTreeData(target => targets.push(...(target === undefined || "kind" in target ? [target] : target)));
 	t.after(() => subscription.dispose());
 	const render = () => {
@@ -110,6 +114,14 @@ function fixture(t: TestContext, provider: SessionsTreeProvider) {
 	};
 	const queueTask = (id: string, status: QueueTask["status"]): QueueTask => ({ id, title: id, status, createdAt: now, subtasks: [] });
 	return { home, a, b, tree, targets, render, update, updateQueue, queueTask, sessions };
+}
+
+function appendHistory(meta: SessionMeta, files: readonly string[], timestamp = 1): void {
+	const change: FileChange = {
+		toolCallId: `edit-${timestamp}`, toolName: "edit", timestamp,
+		files: files.map(file => ({ path: file, op: "update", before: "before", after: "after" })),
+	};
+	fs.appendFileSync(path.join(sessionDir(meta.id), "changes.jsonl"), [JSON.stringify(change), ""].join("\n"));
 }
 
 function taskSession(tasks: TasksProvider, id: string) {
@@ -181,6 +193,124 @@ test("Sessions tree provider", async t => {
 		assert.match(text, /\$12\.34/);
 	});
 
+	await t.test("nests only visible forks and preserves ancestor lookup", t => {
+		const { a, tree, update } = fixture(t, provider);
+		const child: SessionMeta = { ...a, id: "c", title: "Charlie", updatedAt: a.updatedAt + 3, parentSessionId: a.id };
+		const sibling: SessionMeta = { ...child, id: "e", title: "Echo", updatedAt: a.updatedAt + 5 };
+		const grandchild: SessionMeta = { ...child, id: "d", title: "Delta", updatedAt: a.updatedAt + 4, parentSessionId: child.id };
+		update(child);
+		update(sibling);
+		update(grandchild);
+
+		const parent = tree.findSession(a.id);
+		const fork = tree.findSession(child.id);
+		const nested = tree.findSession(grandchild.id);
+		assert.ok(parent && fork && nested);
+		assert.strictEqual(tree.getParent(fork), parent);
+		assert.strictEqual(tree.getParent(nested), fork);
+		assert.deepEqual(tree.getChildren(parent).map(node => node.kind === "session" ? node.meta.id : node.kind), [sibling.id, child.id]);
+		assert.deepEqual(tree.siblingsOf(fork), [sibling.id, child.id]);
+		const forkItem = tree.getTreeItem(fork);
+		assert.equal(typeof forkItem.label === "object" ? forkItem.label.label : forkItem.label, "↳ Charlie");
+		assert.match(String(tree.getTreeItem(parent).description), /2 forks/);
+		assert.equal(tree.getTreeItem(parent).collapsibleState, 2);
+		assert.equal(forkItem.collapsibleState, 2);
+		assert.ok(typeof forkItem.tooltip === "object");
+		assert.match(forkItem.tooltip.value, /Fork of Alpha/);
+
+		tree.filter = "Charlie";
+		tree.refresh();
+		const detached = tree.findSession(child.id);
+		assert.ok(detached);
+		assert.equal(tree.getParent(detached)?.kind, "project");
+		const detachedItem = tree.getTreeItem(detached);
+		assert.equal(detachedItem.collapsibleState, 0);
+		assert.doesNotMatch(String(detachedItem.description), /fork/);
+		assert.ok(typeof detachedItem.tooltip === "object");
+		assert.match(detachedItem.tooltip.value, /Fork of Alpha/);
+	});
+
+	await t.test("Changed Files follows one selected session without mixing a parent's and fork's files", t => {
+		const { a, b, tree, update, sessions } = fixture(t, provider);
+		const changed = new provider.ChangedFiles(sessions);
+		t.after(() => changed.dispose());
+		const fork: SessionMeta = { ...a, id: "c", title: "Charlie", parentSessionId: a.id, changedFiles: 1 };
+		const parentFile = path.join(a.cwd, "parent.txt");
+		const forkFile = path.join(fork.cwd, "fork.txt");
+		update(fork);
+		appendHistory(fork, [forkFile]);
+		appendHistory(a, [parentFile]);
+		update({ ...a, changedFiles: 1 });
+
+		const [project] = tree.getChildren();
+		const parent = tree.findSession(a.id);
+		const child = tree.findSession(fork.id);
+		const empty = tree.findSession(b.id);
+		assert.ok(parent && child && empty);
+		assert.deepEqual(tree.getChildren(parent), [child]);
+		assert.deepEqual(tree.getChildren(child), []);
+		assert.equal(tree.getTreeItem(child).collapsibleState, 0);
+
+		const assertNoSelection = () => {
+			assert.equal(changed.description, undefined);
+			assert.equal(changed.message, "Select one session in Sessions to see its changed files.");
+			assert.deepEqual(changed.getChildren(), []);
+		};
+		assertNoSelection();
+		changed.select([parent]);
+		assert.equal(changed.description, "Alpha (1)");
+		assert.equal(changed.message, undefined);
+		assert.deepEqual(changed.getChildren().map(row => [row.sessionId, row.file]), [[a.id, parentFile]]);
+		changed.select([child]);
+		assert.equal(changed.description, "Charlie (1)");
+		assert.deepEqual(changed.getChildren().map(row => [row.sessionId, row.file]), [[fork.id, forkFile]]);
+
+		for (const selection of [[parent, child], [project], []]) {
+			changed.select([child]);
+			changed.select(selection);
+			assertNoSelection();
+		}
+		changed.select([child]);
+		changed.select([empty]);
+		assert.equal(changed.description, "Bravo (0)");
+		assert.equal(changed.message, "No changed files for this session.");
+		assert.deepEqual(changed.getChildren(), []);
+
+		changed.select([child]);
+		fs.rmSync(sessionDir(fork.id), { recursive: true });
+		sessions.refresh();
+		assertNoSelection();
+	});
+
+	await t.test("a crashed host's last persisted edit is available even before its count was flushed", t => {
+		const { b, sessions, tree, update } = fixture(t, provider);
+		const changed = new provider.ChangedFiles(sessions);
+		t.after(() => changed.dispose());
+		const file = path.join(b.cwd, "saved.txt");
+		appendHistory(b, [file]);
+		update({ ...b, status: "working", pid: 0 });
+		const row = tree.findSession(b.id);
+		assert.ok(row);
+		assert.match(String(tree.getTreeItem(row).description), /stopped · 1 file ·/);
+		changed.select([row]);
+		assert.equal(changed.description, "Bravo (1)");
+		assert.deepEqual(changed.getTreeItem(changed.getChildren()[0]).command?.arguments, [b.id, file]);
+	});
+
+	await t.test("breaks fork cycles without hiding session rows", t => {
+		const { a, tree, update } = fixture(t, provider);
+		const child: SessionMeta = { ...a, id: "c", title: "Charlie", updatedAt: a.updatedAt + 3, parentSessionId: a.id };
+		update(child);
+		update({ ...a, parentSessionId: child.id });
+
+		const parent = tree.findSession(a.id);
+		const fork = tree.findSession(child.id);
+		assert.ok(parent && fork);
+		assert.equal(tree.getParent(parent)?.kind, "project");
+		assert.equal(tree.getParent(fork)?.kind, "project");
+		assert.deepEqual(tree.getChildren(parent).map(node => node.kind === "session" ? node.meta.id : node.kind), []);
+		assert.deepEqual(tree.getChildren(fork).map(node => node.kind === "session" ? node.meta.id : node.kind), []);
+	});
 	await t.test("observes a short live turn once without replaying it from disk or on reconnect", t => {
 		const { b, sessions, update } = fixture(t, provider);
 		const transitions: string[] = [];
@@ -290,49 +420,99 @@ test("Sessions tree provider", async t => {
 		const { b, sessions, targets, render } = fixture(t, provider);
 		render();
 		sessions.refreshSession(b.id);
-		assert.deepEqual(targets, [], "no file children or session details changed");
+		assert.deepEqual(targets, [], "the file count and session details did not change");
 	});
 
-	await t.test("reloads recorded-file children on a forced refresh without invalidating their project", t => {
-		const { home, b, tree, targets, render, sessions } = fixture(t, provider);
+	await t.test("refreshes the selected title and files while preserving recorded and history actions", t => {
+		const now = Date.now();
+		t.mock.method(Date, "now", () => now);
+		const { home, b, tree, targets, render, sessions, update } = fixture(t, provider);
+		const changed = new provider.ChangedFiles(sessions);
+		t.after(() => changed.dispose());
 		const { row } = render();
-		assert.deepEqual(tree.getChildren(row), []);
+		changed.select([row]);
+		let refreshed = false;
+		const subscription = changed.onDidChangeTreeData(() => { refreshed = true; });
+		t.after(() => subscription.dispose());
+
+		const renamed = { ...b, title: B_RENAMED };
+		update(renamed);
+		assert.ok(refreshed, "renaming the selected session refreshes the header");
+		assert.equal(changed.description, `${B_RENAMED} (0)`);
+
 		const artifacts = path.join(home, "native-session");
 		const transcript = `${artifacts}.jsonl`;
 		const file = path.join(b.cwd, "notes.txt");
-		fs.writeFileSync(transcript, JSON.stringify({ type: "session", version: 3, id: "native-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: b.cwd }) + "\n");
+		fs.writeFileSync(transcript, [JSON.stringify({ type: "session", version: 3, id: "native-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: b.cwd }), ""].join("\n"));
 		const before = { key: "v-1wybgxhyybuig", text: [" anchor ", "  café old  ", "tail", ""].join("\r\n") };
 		const after = { key: "v-282kzdrip1n74", text: [" anchor ", "  café new  ", "tail", ""].join("\r\n") };
 		fs.mkdirSync(path.join(artifacts, "blobs"), { recursive: true });
 		fs.writeFileSync(file, after.text);
 		fs.writeFileSync(path.join(artifacts, "blobs", before.key), gzipSync(before.text));
 		fs.writeFileSync(path.join(artifacts, "blobs", after.key), gzipSync(after.text));
-		const changes = path.join(artifacts, "changes.jsonl");
-		fs.writeFileSync(changes, [JSON.stringify({ type: "change", agent: "Main", tool: "edit", at: 200, path: file, before: before.key, after: after.key }), ""].join("\n"));
-		const imported = new ReviewJournal(sessionDir(b.id), b.cwd).update(transcript);
-		assert.equal(imported.entries.length, 1);
-		sessions.refreshSession(b.id);
-		assert.deepEqual(targets, [row], "the first recorded file must make the session expandable");
-		assert.equal(tree.getTreeItem(row).collapsibleState, 1);
+		const journal = new ReviewJournal(sessionDir(b.id), b.cwd);
+		const record = (at: number) => {
+			fs.appendFileSync(path.join(artifacts, "changes.jsonl"), [JSON.stringify({ type: "change", agent: "Main", tool: "edit", at, path: file, before: before.key, after: after.key }), ""].join("\n"));
+			const entry = journal.update(transcript).entries.find(entry => entry.latest && entry.timestamp === at);
+			assert.ok(entry);
+			return entry.id;
+		};
+
+		const first = record(200);
+		refreshed = false;
 		targets.length = 0;
 		sessions.refresh(true);
-
+		assert.ok(refreshed, "a forced refresh picks up recordings for the selected session");
 		assert.ok(targets.includes(row));
 		assert.ok(targets.every(target => target?.kind === "session"));
-		const files = tree.getChildren(row).map(child => tree.getTreeItem(child));
-		assert.deepEqual(files.map(item => typeof item.label === "object" && item.label !== null && "fsPath" in item.label ? item.label.fsPath : undefined), [file]);
-		assert.equal(files[0].command?.command, "ompPilot.recordedReviewAction");
-		assert.equal(files[0].command?.arguments?.[0], b.id);
+		assert.equal(changed.description, `${B_RENAMED} (1)`);
+		assert.deepEqual(changed.getChildren().map(child => [child.file, child.entryId]), [[file, first]]);
+		assert.deepEqual(tree.getChildren(row), []);
+		assert.equal(tree.getTreeItem(row).collapsibleState, 0);
+		assert.match(String(tree.getTreeItem(row).description), /^idle · 1 file · .*just now$/);
+
+		const latest = record(201);
+		refreshed = false;
+		sessions.refreshSession(b.id);
+		assert.ok(refreshed, "a review-only update refreshes recordings even when the path count stays the same");
+		assert.equal(changed.description, `${B_RENAMED} (1)`);
+		assert.deepEqual(changed.getChildren().map(child => [child.file, child.entryId, child.count]), [[file, latest, 2]]);
+
+		sessions.acceptHostMeta(renamed, true);
+		sessions.hostDisconnected(b.id);
+		const reconnected = record(202);
+		refreshed = false;
+		sessions.acceptHostMeta(renamed, true);
+		assert.ok(refreshed, "a reconnect picks up recordings made without a metadata change");
+		assert.equal(changed.getChildren()[0].entryId, reconnected);
 
 		const secondFile = path.join(b.cwd, "second.txt");
-		fs.writeFileSync(secondFile, after.text);
-		fs.appendFileSync(changes, `${JSON.stringify({ type: "change", agent: "Main", tool: "edit", at: 201, path: secondFile, before: before.key, after: after.key })}\n`);
-		new ReviewJournal(sessionDir(b.id), b.cwd).update(transcript);
-		targets.length = 0;
-		sessions.refreshSession(b.id);
-
-		assert.deepEqual(targets, [row]);
-		assert.deepEqual(tree.getChildren(row).map(child => child.kind === "file" ? child.file : "unexpected"), [file, secondFile]);
+		appendHistory(b, [file]);
+		appendHistory(b, [file, secondFile], 2);
+		refreshed = false;
+		update({ ...renamed, changedFiles: 2 });
+		assert.ok(refreshed, "new session history refreshes the selected session's files");
+		assert.equal(changed.description, `${B_RENAMED} (2)`);
+		assert.equal(changed.message, undefined);
+		assert.match(String(tree.getTreeItem(row).description), /^idle · 2 files · .*just now$/);
+		const files = changed.getChildren();
+		assert.deepEqual(files.map(child => child.file).sort(), [file, file, secondFile]);
+		const recorded = files.find(child => child.file === file && child.entryId);
+		const history = files.find(child => child.file === file && !child.entryId);
+		assert.ok(recorded && history);
+		const recordedItem = changed.getTreeItem(recorded);
+		const historyItem = changed.getTreeItem(history);
+		assert.notEqual(recordedItem.id, historyItem.id);
+		assert.deepEqual(recordedItem.label, { fsPath: file });
+		assert.match(String(recordedItem.description), / · recorded ×3$/);
+		assert.equal(recordedItem.command?.command, "ompPilot.recordedReviewAction");
+		assert.deepEqual(recordedItem.command?.arguments, [b.id, reconnected, "open"]);
+		assert.match(String(historyItem.description), / · update ×2 · session history$/);
+		assert.equal(historyItem.command?.command, "ompPilot.openSessionFileDiff");
+		assert.equal(historyItem.command?.title, "Session Start vs. Current");
+		assert.deepEqual(historyItem.command?.arguments, [b.id, file]);
+		fs.unlinkSync(file);
+		assert.deepEqual(changed.getTreeItem(recorded).command, recordedItem.command, "the recording remains the open target when the live file is gone");
 	});
 
 	await t.test("only a nonempty, fully completed queue crosses out its session, even with auto-run on", t => {

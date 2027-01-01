@@ -7,6 +7,7 @@ window: install and configure OMP on the remote host.
 |I want to…|Guide|
 |---|---|
 |Start a chat, answer a question or reconnect|[Sessions and chat](sessions-and-chat.md)|
+|See which files a session or fork changed|[Changed Files](sessions-and-chat.md#see-one-sessions-changed-files)|
 |Search for a file to attach or add editor context|[Give OMP editor context](sessions-and-chat.md#give-omp-editor-context)|
 |Jump through a conversation or find retained evidence|[Read evidence and recover history](sessions-and-chat.md#read-evidence-and-recover-history)|
 |Queue work, compare changes or review a worktree before merging|[Tasks, worktrees and review](tasks-and-reviews.md)|

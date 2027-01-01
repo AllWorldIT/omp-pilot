@@ -2,7 +2,7 @@
 	"name": "omp-pilot",
 	"displayName": "OMP Pilot",
 	"description": "Run Oh-My-Pi in VS Code. Chat with your agent, queue tasks, and review diffs. Sessions keep running when you close the editor.",
-	"version": "0.1.13",
+	"version": "0.1.14",
 	"publisher": "AllWorldIT",
 	"license": "MIT",
 	"author": "Nigel Kukard <nkukard@LBSD.net>",
@@ -72,6 +72,12 @@
 					"id": "ompPilot.sessions",
 					"name": "Sessions",
 					"icon": "media/pilot.svg"
+				},
+				{
+					"id": "ompPilot.changedFiles",
+					"name": "Changed Files",
+					"icon": "$(diff-multiple)",
+					"visibility": "collapsed"
 				},
 				{
 					"type": "webview",
@@ -1911,7 +1917,7 @@
 						"Group sessions under their project (git repository, else folder).",
 						"Your custom groups and sub-groups; ungrouped sessions at the bottom.",
 						"By status: needs input, working, idle, stopped.",
-						"Flat list for this workspace."
+						"List sessions without project groups. Forks stay nested under their parents."
 					],
 					"description": "How the Sessions view organizes sessions."
 				},
@@ -2117,18 +2123,18 @@
 		"esbuild": "^0.28.2",
 		"highlight.js": "^11.13.0",
 		"https-proxy-agent": "^7.0.6",
-		"marked": "^18.4.2",
+		"marked": "^18.4.5",
 		"mocha": "^12.0.3",
 		"semver": "^7.8.6",
-		"typescript": "^7.0.2"
+		"typescript": "^7.1.2"
 	},
 	"overrides": {
 		"@vscode/vsce": {
-			"minimatch": "^11.0.10"
+			"minimatch": "^11.0.33"
 		},
 		"mocha": {
 			"glob": "^15.0.0",
-			"minimatch": "^11.0.10"
+			"minimatch": "^11.0.33"
 		}
 	}
 }

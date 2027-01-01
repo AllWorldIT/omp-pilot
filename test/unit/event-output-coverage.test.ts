@@ -6,9 +6,9 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { after, test } from "node:test";
-import * as ts from "typescript/unstable/ast";
-import type * as TypeScript from "typescript/unstable/ast";
-import type * as TypeScriptApi from "typescript/unstable/sync";
+import * as ts from "typescript/ast";
+import type * as TypeScript from "typescript/ast";
+import type * as TypeScriptApi from "typescript/sync";
 import {
 	assertEventOutputCoverage,
 	hostReplyFrameNames,
@@ -20,27 +20,17 @@ import {
 } from "./event-output-cases";
 
 // Keep the native API external to esbuild so its worker/binary paths stay package-relative.
-const { API } = createRequire(import.meta.url)("typescript/unstable/sync") as typeof TypeScriptApi;
-const virtualRoot = path.resolve(".event-output-inventory");
-const virtualFiles = new Map<string, string>();
-const parser = new API({ fs: {
-	readFile: filename => virtualFiles.get(filename),
-	fileExists: filename => virtualFiles.has(filename) || undefined,
-	directoryExists: filename => filename === virtualRoot || undefined,
-} });
+const { API } = createRequire(import.meta.url)("typescript/sync") as typeof TypeScriptApi;
+const parser = new API();
 after(() => parser.close());
-let parseSequence = 0;
 
 function parse(text: string): TypeScript.SourceFile {
-	// Each immutable input needs a distinct identity: open native documents cache their text.
-	const virtualFilename = path.join(virtualRoot, `inventory-${parseSequence++}.ts`);
-	virtualFiles.set(virtualFilename, text);
-	const snapshot = parser.updateSnapshot({ openFiles: [virtualFilename], fileChanges: { created: [virtualFilename] } });
+	const lease = parser.createSourceFile("inventory.ts", text);
 	try {
-		const project = required(snapshot.getDefaultProjectForFile(virtualFilename), virtualFilename);
-		return required(project.program.getSourceFile(virtualFilename), virtualFilename);
+		return lease.sourceFile;
 	} finally {
-		snapshot.dispose();
+		// The inventory only reads the local syntax tree, not the native program.
+		lease.dispose();
 	}
 }
 

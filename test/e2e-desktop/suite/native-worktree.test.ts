@@ -350,7 +350,7 @@ describe("OMP Pilot — Native worktree menus", () => {
 			assert.ok(turns.some(line => line.includes(title)));
 			const chat = await Workbench.connect(title);
 			try {
-				await workbench.withRoomForSidebarChat(async () => {
+				await workbench.withRoomForSidebarView("Chat", async () => {
 					await chat.waitForRootActivity("ready");
 					await workbench.waitForNativeControl('.part.sidebar .pane-header[aria-expanded="true"] h3.title + .description', title);
 					assert.equal(fixtureTabs(fixture).length, 0, "the ready sidebar worktree chat must not also open an editor tab");

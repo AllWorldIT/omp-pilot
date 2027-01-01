@@ -108,6 +108,42 @@ divergent histories. If Pilot cannot confirm a writer exited, see
 [terminal handoff recovery](troubleshooting.md#resolve-permission-and-terminal-handoff-errors).
 
 
+## Fork a conversation
+
+When the session is idle and has a saved transcript, choose **Session actions >
+Fork conversation** or send `/fork`. Pilot opens a copy in a new editor tab,
+including when you start from the side bar. The original chat keeps its draft,
+attachments and task queue. The fork starts with the same permission mode and
+its own conversation history and queue. **Both sessions edit the same files.**
+Use [separate worktrees](tasks-and-reviews.md) for independent checkouts.
+
+In **Sessions**, expand the original session to see its forks. The fork count
+shows direct forks in that group. Each fork has a **↳** marker
+and can have forks of its own. A fork starts in the same custom group and
+inherits the pin, if any. If filtering or grouping separates the two rows, or
+you remove the parent, the fork stays accessible as a separate row.
+
+## See one session’s changed files
+
+Select one conversation in **Sessions**, then expand **Changed Files** below it.
+The pane starts collapsed. You can leave it open and select a parent or any of
+its forks without expanding their descendants. Switching editor tabs does not
+change which session the pane follows. Selecting a group, multiple rows or no
+session clears the list.
+
+![Changed Files shows README.md for the selected session, separate from the fork tree above.](screenshots/changed-files.png)
+
+The pane header names the selected session and counts distinct file paths.
+**Sessions** shows the same count next to the status when it’s nonzero. A
+**recorded** row opens the live file when available. A **session history** row
+opens **Session Start vs. Current**. If both rows exist for one path, it counts
+once. A multiplier such as **×3** means three changes in that row’s history.
+
+Each list belongs to that session, not to its descendants. It isn’t a diff against
+the parent. If both sessions edit the same path, it can appear in both lists,
+and the live file can include later edits from either session. To see the exact
+before and after versions of a recording, use [Compare Recorded Change](tasks-and-reviews.md#review-recorded-changes).
+
 ## Give OMP editor context
 
 Select **Add context** (the paperclip) or type `@` in chat to open the same six
@@ -251,8 +287,8 @@ finished. Check the message queue or **Tasks** for queued work.
   After navigation, the chat marks that point. Later turns remain available to
   read; their presence does not mean they are part of the selected context.
   `/branch` starts a new transcript from an earlier user message and puts the
-  selected prompt back in the composer. `/fork` continues in a new copy. None
-  of these commands reverses external side effects.
+  selected prompt back in the composer. `/fork` [opens a separate session](#fork-a-conversation)
+  without switching the original. None of these commands reverses external side effects.
   For file checkpoints and recorded reviews, see [Tasks and reviews](tasks-and-reviews.md).
 - `/goal` manages a goal, `/btw` asks a side question without interrupting the
   current turn, and `/agents` opens subagent controls. Use `/p:<name>` for

@@ -11,16 +11,14 @@ import { isDeepStrictEqual } from "node:util";
 import * as vscode from "vscode";
 import { backgroundOmpDescendantsUnknown, sendToHost, terminalHandoffActive } from "../shared/launch";
 import { ORG_COLORS, type OrgColor, type OrgData, type OrgGroup, PRIORITIES, type Priority, childGroups, effectiveColor, groupPath } from "../shared/organize";
-import { GROUP_MODES, type GroupMode, ROOT_KEY, SORT_MODES, type SortMode, isGroupMode, isSortMode, resolveSort } from "../shared/organize-view";
+import { GROUP_MODES, type GroupMode, ROOT_KEY, SORT_MODES, type SortMode, type ViewNode, isGroupMode, isSortMode, resolveSort } from "../shared/organize-view";
 import { type SessionMeta, type TaskQueue, sessionDir } from "../shared/protocol";
 import { isFinishedTask } from "../shared/queue";
 import { type SessionLaunchCheck, captureSessionLaunch } from "../shared/session-removal";
 import type { OmpApi } from "./api";
 import { setChatDecorator } from "./panel";
 import { plain } from "./plain";
-import { type ContainerNode, type Node, isNode } from "./tree";
-
-type SessionNode = Extract<Node, { kind: "session" }>;
+import { type ContainerNode, isNode } from "./tree";
 
 /** Hex of the colored π used as chat tab icon (theme colors can't be used in an SVG file). */
 const COLOR_HEX: Record<OrgColor, string> = {
@@ -89,7 +87,7 @@ const GROUP_MODE_INFO: Record<GroupMode, { label: string; detail: string }> = {
 	project: { label: "$(repo) Project", detail: "One folder per git repository / folder" },
 	group: { label: "$(folder-library) Custom Groups", detail: "Your groups and sub-groups; ungrouped sessions at the bottom" },
 	status: { label: "$(pulse) Status", detail: "Needs input · Working · Idle · Stopped" },
-	none: { label: "$(list-flat) None", detail: "A flat list (other folders in their own section)" },
+	none: { label: "$(list-flat) None", detail: "No grouping except forks and other folders" },
 };
 
 const SORT_MODE_INFO: Record<SortMode, { label: string; detail: string }> = {
@@ -266,8 +264,8 @@ export function registerOrganize(api: OmpApi): void {
 	);
 
 	// ---------- collapse state ----------
-	const remember = (node: Node, collapsed: boolean) => {
-		if (tree.filter || node.kind === "session" || node.kind === "file") return;
+	const remember = (node: ViewNode, collapsed: boolean) => {
+		if (tree.filter || node.kind === "session") return;
 		store.setCollapsed(node.key, collapsed);
 	};
 	context.subscriptions.push(
@@ -276,7 +274,7 @@ export function registerOrganize(api: OmpApi): void {
 	);
 
 	// ---------- argument resolution (single click, multi-select, keybinding, palette) ----------
-	const pickedNodes = (arg: unknown, all: unknown): Node[] => {
+	const pickedNodes = (arg: unknown, all: unknown): ViewNode[] => {
 		if (Array.isArray(all)) {
 			const nodes = all.filter(isNode);
 			if (nodes.length) return nodes;
@@ -285,8 +283,8 @@ export function registerOrganize(api: OmpApi): void {
 		if (arg === undefined && view.visible) return [...view.selection];
 		return [];
 	};
-	const sessionIdsOf = (nodes: readonly Node[]): string[] => [...new Set(nodes.flatMap(n => (n.kind === "session" ? [n.meta.id] : n.kind === "file" ? [n.sessionId] : [])))];
-	const groupsOf = (nodes: readonly Node[]): OrgGroup[] => nodes.flatMap(n => (n.kind === "orgGroup" ? [n.group] : []));
+	const sessionIdsOf = (nodes: readonly ViewNode[]): string[] => [...new Set(nodes.flatMap(n => (n.kind === "session" ? [n.meta.id] : [])))];
+	const groupsOf = (nodes: readonly ViewNode[]): OrgGroup[] => nodes.flatMap(n => (n.kind === "orgGroup" ? [n.group] : []));
 	function selectedSessions(arg: unknown, all: unknown): SessionMeta[] | undefined {
 		if (typeof arg === "string") {
 			const meta = sessions.get(arg);
@@ -361,23 +359,23 @@ export function registerOrganize(api: OmpApi): void {
 	}
 
 	// ---------- drag & drop ----------
+	const displayBox = (node: ViewNode | undefined): ContainerNode | undefined => {
+		while (node?.kind === "session") node = tree.getParent(node);
+		return node;
+	};
 	tree.onDrop = async (target, dragged) => {
-		const ids = sessionIdsOf(dragged.filter(n => n.kind === "session"));
+		const ids = sessionIdsOf(dragged);
 		const groups = groupsOf(dragged);
-		let container: Node | undefined = target?.kind === "file" ? tree.findSession(target.sessionId) : target;
-		let before: string | undefined;
-		if (container?.kind === "session") {
-			before = container.meta.id;
-			container = tree.getParent(container);
-		}
-		const box: ContainerNode | undefined = container && container.kind !== "session" && container.kind !== "file" ? container : undefined;
+		const anchor = target?.kind === "session" ? target : undefined;
+		const box = displayBox(anchor ? tree.getParent(anchor) : target);
 		for (const g of groups) {
 			const parentId = box?.kind === "orgGroup" ? box.group.id : undefined;
 			if (g.id === parentId) continue;
 			if (!store.moveGroup(g.id, parentId)) void vscode.window.showWarningMessage(plain(`Can't move “${g.name}” into its own sub-group.`));
 		}
 		if (ids.length === 0) return;
-		const sameBox = dragged.every(n => n.kind !== "session" || n.parent === (box?.key ?? ROOT_KEY));
+		const boxKey = box?.key ?? ROOT_KEY;
+		const sameBox = dragged.every(n => n.kind !== "session" || (displayBox(tree.getParent(n))?.key ?? ROOT_KEY) === boxKey);
 		if (!sameBox) {
 			store.update(d => {
 				for (const id of ids) {
@@ -396,12 +394,17 @@ export function registerOrganize(api: OmpApi): void {
 				}
 			});
 		}
-		if (!before || ids.includes(before)) return;
-		const siblings = tree.sessionIdsIn(box?.key ?? ROOT_KEY);
+		if (!anchor || ids.includes(anchor.meta.id)) return;
+		const before = tree.findSession(anchor.meta.id);
+		if (!before) return;
+		const siblings = tree.siblingsOf(before);
+		// Within a display bucket only reorder direct siblings; cross-bucket drops retain the existing move behavior.
+		const moving = sameBox ? ids.filter(id => siblings.includes(id)) : ids;
+		if (!moving.length) return;
 		if (sameBox) await ensureManual(siblings);
 		else if (resolveSort(sortBy(), groupBy()) !== "manual") return;
-		const rest = siblings.filter(id => !ids.includes(id));
-		store.place(ids, siblings, rest.indexOf(before));
+		const rest = siblings.filter(id => !moving.includes(id));
+		store.place(moving, siblings, rest.indexOf(before.meta.id));
 	};
 
 	// ---------- view title ----------
@@ -596,12 +599,11 @@ export function registerOrganize(api: OmpApi): void {
 				else store.shiftGroup(node.group.id, delta);
 				return;
 			}
-			const sessionNode: SessionNode | undefined = node.kind === "session" ? node : node.kind === "file" ? tree.findSession(node.sessionId) : undefined;
-			if (!sessionNode) return;
-			const siblings = tree.sessionIdsIn(sessionNode.parent);
+			if (node.kind !== "session") return;
+			const siblings = tree.siblingsOf(node);
 			await ensureManual(siblings);
-			if (delta === "top") store.moveToTop([sessionNode.meta.id], siblings);
-			else store.move(sessionNode.meta.id, delta, siblings);
+			if (delta === "top") store.moveToTop([node.meta.id], siblings);
+			else store.move(node.meta.id, delta, siblings);
 		});
 	moveCommand("ompPilot.organize.moveUp", -1);
 	moveCommand("ompPilot.organize.moveDown", 1);

@@ -19,7 +19,7 @@ import { diagnosticEvent } from "../shared/event-diagnostics";
 import { TranscriptResponses } from "../shared/response-transcripts";
 import { type SessionUsage, summarizeResponseUsage } from "../shared/response-usage";
 import { HOST_CRASHED, isAuthError, settleDeadHost } from "../shared/health";
-import { hostLockPath, readLauncherSettings, terminalHandoffActive } from "../shared/launch";
+import { type LaunchOptions, hostLockPath, readLauncherSettings, terminalHandoffActive, validateForkLaunch } from "../shared/launch";
 import { prepareResume } from "../shared/omp-paths";
 import { beforeBoot, claimLock, lockOwner, pidAlive, processStamp, releaseLock } from "../shared/process-lock";
 import { emptyPresentation, reducePresentation, SubagentPresentationStore, subagentSnapshotFrames } from "../shared/presentation";
@@ -64,7 +64,8 @@ import { isVisibleAssistantFailure, matchesAssistantRetry, retryStatus } from ".
 import { TRANSCRIPT_PAGE_SIZE, TranscriptPageIndex } from "../shared/transcript-page";
 import { loadRecordedSubagents } from "../shared/recorded-subagents";
 import { SUBAGENT_STEERING_TYPE, TranscriptOutput } from "../shared/transcript-output";
-import { parseTranscriptLine } from "../shared/transcript-files";
+import { parseTranscriptLine, readTranscriptHead } from "../shared/transcript-files";
+import { isSessionId } from "../shared/vscode-open";
 import { finishScaleTiming, getScaleWork, recordScaleTiming, resetScaleWork, setScaleWorkEnabled, startScaleTiming } from "../shared/scale-stats";
 import { modelDefaultThinkingLevel } from "../shared/thinking";
 import { isVSCodeToolRegistration, toolCommandChanges, toolCommandLabel, toolCommandSummary } from "../shared/tool-command-notice";
@@ -79,6 +80,7 @@ interface HostArgs {
 	cwd: string;
 	omp: string;
 	resume?: string;
+	forkFrom?: LaunchOptions["forkFrom"];
 	/** Extension version that launched this host, recorded in meta for upgrade checks. */
 	hostVersion?: string;
 	title?: string;
@@ -93,6 +95,8 @@ interface HostArgs {
 
 function parseArgs(argv: string[]): HostArgs {
 	const out: Partial<HostArgs> & { ompArgs: string[] } = { ompArgs: [] };
+	let forkFile: string | undefined;
+	let parentSessionId: string | undefined;
 	for (let i = 0; i < argv.length; i++) {
 		const key = argv[i];
 		const value = argv[i + 1];
@@ -102,6 +106,8 @@ function parseArgs(argv: string[]): HostArgs {
 		else if (key === "--cwd") out.cwd = value;
 		else if (key === "--omp") out.omp = value;
 		else if (key === "--resume") out.resume = value;
+		else if (key === "--fork" && forkFile === undefined) forkFile = value;
+		else if (key === "--parent-session-id" && parentSessionId === undefined) parentSessionId = value;
 		else if (key === "--host-version") out.hostVersion = value;
 		else if (key === "--title") out.title = value;
 		else if (key === "--goal") out.goal = value;
@@ -112,6 +118,13 @@ function parseArgs(argv: string[]): HostArgs {
 		else throw new Error(`unknown argument ${key}`);
 	}
 	if (!out.id || !out.cwd || !out.omp) throw new Error("--id, --cwd and --omp are required");
+	if (forkFile !== undefined || parentSessionId !== undefined) {
+		if (!forkFile || !parentSessionId || out.resume !== undefined || out.goal !== undefined) {
+			throw new Error("--fork and --parent-session-id must be passed together, without --resume or --goal");
+		}
+		if (!isSessionId(out.id)) throw new Error("Forking needs a valid new Pilot session ID");
+		out.forkFrom = { sessionId: parentSessionId, file: forkFile };
+	}
 	return out as HostArgs;
 }
 
@@ -161,6 +174,10 @@ const lockFile = hostLockPath(args.id);
 		process.exit(0);
 	}
 	process.on("exit", () => releaseLock(lockFile));
+}
+if (args.forkFrom && fs.lstatSync(metaPath, { throwIfNoEntry: false })) {
+	process.stderr.write("cannot fork into an existing Pilot session\n");
+	process.exit(1);
 }
 // A handoff reservation is acquired before stopping the old host; only new startup is blocked.
 if (terminalHandoffActive(args.id)) {
@@ -288,6 +305,7 @@ args.reviewRestore = previous?.reviewRestore === true || (args.reviewRestore ===
 const crashedMidTurn = !!previous && settleDeadHost(previous, false).exitReason === HOST_CRASHED;
 const meta: SessionMeta = {
 	id: args.id,
+	parentSessionId: args.forkFrom?.sessionId ?? previous?.parentSessionId,
 	cwd: args.cwd,
 	reviewRestore: args.reviewRestore === true || undefined,
 	title: args.title || previous?.title || "New session",
@@ -1025,6 +1043,16 @@ function onToolEnd(toolCallId: string, toolName: string, result: unknown): void 
 // do in the TUI (omp only auto-continues goals for "interactive" by default).
 const overlayPath = path.join(dir, "omp-overlay.yml");
 fs.writeFileSync(overlayPath, "goal:\n  continuationModes:\n    - interactive\n    - rpc\n");
+let forkSourceId: string | undefined;
+if (args.forkFrom) {
+	try {
+		forkSourceId = validateForkLaunch(args.id, args.forkFrom, args.ompArgs);
+	} catch (error) {
+		startupError ??= error instanceof Error ? error.message : String(error);
+	}
+} else if (meta.parentSessionId && !meta.ompSessionFile) {
+	startupError ??= "This fork never recorded its own OMP transcript. Start a new fork from the original conversation.";
+}
 // Archived transcripts are restored before launch; a failed resume must never start a new conversation.
 const resume = meta.ompSessionFile ? prepareResume(meta.ompSessionFile) : undefined;
 let resumeNotice: { level: "info"; message: string } | undefined;
@@ -1042,7 +1070,7 @@ const ompArgv = [
 	args.cwd,
 	"--config",
 	overlayPath,
-	...(resume && resume.kind !== "missing" ? ["--resume", resume.file] : []),
+	...(args.forkFrom ? ["--fork", args.forkFrom.file] : resume && resume.kind !== "missing" ? ["--resume", resume.file] : []),
 	// Pilot owns only this session's native approval setting; never answer approval dialogs.
 	...withoutApprovalArgs(args.ompArgs),
 ];
@@ -1125,9 +1153,11 @@ let lastStderr = "";
 let stderrError = "";
 let fatalDiagnostic = "";
 function safeDiagnostic(line: string): string {
+	// The one-shot parent path does not belong in the child's persisted startup errors.
+	const redacted = args.forkFrom ? line.replaceAll(args.forkFrom.file, "[fork source]") : line;
 	// Strip CSI and ISO 2022 escapes with intermediate bytes before Node's partial terminal filter.
 	// biome-ignore lint/suspicious/noControlCharactersInRegex: terminal escapes start with ESC or C1 CSI
-	const plain = stripVTControlCharacters(line.replace(/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]|\u001b[ -/]+[0-~]/g, ""));
+	const plain = stripVTControlCharacters(redacted.replace(/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]|\u001b[ -/]+[0-~]/g, ""));
 	// biome-ignore lint/suspicious/noControlCharactersInRegex: preserve word boundaries around tab-separated credentials
 	return plain.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
 		// A residual terminal byte or an adjacent label must not hide a recognizable credential.
@@ -1188,7 +1218,9 @@ child.on("close", (code, signal) => {
 	const diagnostic = fatalDiagnostic || stderrError || (!readySeen ? lastStderr : "");
 	const outcome = signal ? `signal ${signal}` : code === 0 ? "exited" : `exit code ${code}`;
 	const reason = diagnostic && (code !== 0 || fatalDiagnostic) ? `${outcome}: ${diagnostic}` : outcome;
-	const stoppedReason = readySeen ? reason : `${reason} (OMP exited before ready${resume ? "; could not resume requested conversation" : ""})`;
+	const stoppedReason = args.forkFrom && !meta.ompSessionFile
+		? `${reason} (could not fork requested conversation)`
+		: readySeen ? reason : `${reason} (OMP exited before ready${resume ? "; could not resume requested conversation" : ""})`;
 	// Only a terminal RPC failure supersedes an intentional stop, not an earlier recoverable error.
 	if (meta.exitReason === "stopped" && fatalDiagnostic) meta.exitReason = stoppedReason;
 	finish(code, stoppedReason);
@@ -1528,7 +1560,7 @@ function slimState(data: unknown): Record<string, unknown> {
 let stateTimer: NodeJS.Timeout | undefined;
 let refreshSubagentRegistry = false;
 function refreshState(checkSubagents = false): void {
-	if (stopping || finished) return;
+	if (stopping || finished || (forkSourceId && !state)) return;
 	refreshSubagentRegistry ||= checkSubagents;
 	stateTimer ??= setTimeout(() => {
 		stateTimer = undefined;
@@ -1866,7 +1898,17 @@ async function onReady(): Promise<void> {
 	if (!subscription.success) throw new Error(`subagent subscription failed: ${String(subscription.error)}`);
 	const st = await request({ type: "get_state" }, res => {
 		if (!res.success || !rec(res.data)) return;
-		state = slimState(res.data);
+		const next = slimState(res.data);
+		if (args.forkFrom && forkSourceId) {
+			const file = str(next.sessionFile);
+			const head = file && path.isAbsolute(file) && readTranscriptHead(file);
+			// Never bind or title the source, or present a fresh blank session as a successful fork.
+			if (!head || !head.id || head.id === forkSourceId || head.id !== next.sessionId || file === args.forkFrom.file ||
+				(head.parentSession !== forkSourceId && head.parentSession !== args.forkFrom.file)) {
+				throw new Error("OMP did not confirm a separate fork transcript");
+			}
+		}
+		state = next;
 		bindConversation(state.sessionId);
 		sessionSettled = state.isSettled === true && state.hasPendingAsyncWork !== true;
 		if (sessionSettled) setAwaitingAsyncWork(false);
